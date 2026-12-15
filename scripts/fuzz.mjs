@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * 运行可重放的网络故障属性测试。
+ * 运行可重放的网络故障与有状态模型 fuzz 属性测试。
  *
- * 用法：node scripts/fuzz.mjs [--seed <非负整数>] [--runs <正整数>] [--path <反例路径>]
- * 等价环境变量：FUZZ_SEED / FUZZ_RUNS / FUZZ_PATH。
- * --path 对应 fast-check 的反例路径，重放时必须同时指定 seed。
+ * 用法：node scripts/fuzz.mjs [--property <id>] [--seed <非负整数>] [--runs <正整数>] [--path <反例路径>]
+ * 等价环境变量：FUZZ_PROPERTY / FUZZ_SEED / FUZZ_RUNS / FUZZ_PATH。
+ * --path 对应 fast-check 的反例路径，重放时必须同时指定 seed（建议同时指定 property）。
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -12,15 +12,25 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PROPERTY_FILES = {
+  'network.searxng': '__tests__/network-fuzz.test.ts',
+  'network.direct': '__tests__/network-fuzz.test.ts',
+  'network.flaresolverr': '__tests__/network-fuzz.test.ts',
+  'search.stateful': '__tests__/search-stateful-fuzz.test.ts',
+  'flaresolverr.stateful': '__tests__/flaresolverr-stateful-fuzz.test.ts',
+};
+const ALL_FILES = [...new Set(Object.values(PROPERTY_FILES))];
+const PROPERTY_LIST = Object.keys(PROPERTY_FILES).join(' | ');
 const USAGE = `用法: node scripts/fuzz.mjs [选项]
 
 选项:
-  --seed <n>   fast-check 随机种子（非负整数）
-  --runs <n>   属性测试运行次数（正整数）
-  --path <p>   fast-check 反例路径（重放时需同时给出 --seed）
-  -h, --help   显示本帮助
+  --property <id>  只运行指定属性（${PROPERTY_LIST}）
+  --seed <n>       fast-check 随机种子（非负整数）
+  --runs <n>       属性测试运行次数（正整数）
+  --path <p>       fast-check 反例路径（重放时需同时给出 --seed）
+  -h, --help       显示本帮助
 
-也可通过环境变量 FUZZ_SEED / FUZZ_RUNS / FUZZ_PATH 指定。`;
+也可通过环境变量 FUZZ_PROPERTY / FUZZ_SEED / FUZZ_RUNS / FUZZ_PATH 指定。`;
 
 function fail(message) {
   console.error(`[fuzz] ${message}\n\n${USAGE}`);
@@ -50,6 +60,12 @@ for (let i = 0; i < args.length; i += 1) {
     return next;
   };
   switch (flag) {
+    case '--property': {
+      const text = takeValue();
+      if (!text) fail('--property 不能为空');
+      env.FUZZ_PROPERTY = text;
+      break;
+    }
     case '--seed': {
       const text = takeValue();
       const seed = Number(text);
@@ -78,16 +94,21 @@ for (let i = 0; i < args.length; i += 1) {
 if (env.FUZZ_PATH && !env.FUZZ_SEED) {
   fail('--path 重放必须同时提供 --seed（或 FUZZ_SEED）');
 }
+if (env.FUZZ_PROPERTY === '') delete env.FUZZ_PROPERTY;
+if (env.FUZZ_PROPERTY && !(env.FUZZ_PROPERTY in PROPERTY_FILES)) {
+  fail(`未知属性：${env.FUZZ_PROPERTY}（可选：${PROPERTY_LIST}）`);
+}
 if (!env.FUZZ_SEED) env.FUZZ_SEED = String(Math.floor(Math.random() * 0xffffffff));
 if (!env.FUZZ_RUNS) env.FUZZ_RUNS = '50';
 console.log(
-  `[fuzz] seed=${env.FUZZ_SEED} runs=${env.FUZZ_RUNS}${env.FUZZ_PATH ? ` path=${env.FUZZ_PATH}` : ''}`,
+  `[fuzz]${env.FUZZ_PROPERTY ? ` property=${env.FUZZ_PROPERTY}` : ''} seed=${env.FUZZ_SEED} runs=${env.FUZZ_RUNS}${env.FUZZ_PATH ? ` path=${env.FUZZ_PATH}` : ''}`,
 );
 
 const vitestBin = path.join(ROOT, 'node_modules', 'vitest', 'vitest.mjs');
 if (!existsSync(vitestBin)) fail('未找到 vitest，请先执行 npm install');
 
-const result = spawnSync(process.execPath, [vitestBin, 'run', '__tests__/network-fuzz.test.ts'], {
+const files = env.FUZZ_PROPERTY ? [PROPERTY_FILES[env.FUZZ_PROPERTY]] : ALL_FILES;
+const result = spawnSync(process.execPath, [vitestBin, 'run', ...files], {
   cwd: ROOT,
   env,
   stdio: 'inherit',

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { directFetch } from "../src/fetch/direct.js";
 import { createFlareSolverrClient } from "../src/fetch/flaresolverr.js";
 import { searchSearxng } from "../src/search/searxng.js";
+import { isFuzzPropertyEnabled } from "./helpers/fuzz.js";
 import { deepMerge, directDeps, flareSolverrDeps, makeSettings } from "./helpers/settings.js";
 import {
   delayWithSignal,
@@ -312,7 +313,7 @@ afterEach(() => {
 });
 
 describe("网络故障 fuzz：随机故障序列下的分类、预算与定时器清理", () => {
-  it("SearXNG", async () => {
+  it.skipIf(!isFuzzPropertyEnabled("network.searxng"))("SearXNG", async () => {
     await fc.assert(
       fc.asyncProperty(scenarioArb, async (scenario) => {
         const outcome = await runTarget("searxng", scenario);
@@ -322,7 +323,7 @@ describe("网络故障 fuzz：随机故障序列下的分类、预算与定时�
     );
   });
 
-  it("Direct Fetch", async () => {
+  it.skipIf(!isFuzzPropertyEnabled("network.direct"))("Direct Fetch", async () => {
     await fc.assert(
       fc.asyncProperty(scenarioArb, async (scenario) => {
         const outcome = await runTarget("direct", scenario);
@@ -332,7 +333,7 @@ describe("网络故障 fuzz：随机故障序列下的分类、预算与定时�
     );
   });
 
-  it("FlareSolverr", async () => {
+  it.skipIf(!isFuzzPropertyEnabled("network.flaresolverr"))("FlareSolverr", async () => {
     await fc.assert(
       fc.asyncProperty(scenarioArb, async (scenario) => {
         const outcome = await runTarget("flaresolverr", scenario);
