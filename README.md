@@ -725,8 +725,8 @@ asg search "测试" --json          # 带 endpoint / 耗时 / 错误码
 
 - `npm test`：全部测试（含虚拟时钟、网络故障与有状态模型 fuzz）
 - `npm run test:fuzz`：可重放的网络故障与有状态模型 fuzz（fast-check），默认 50 runs
-  - 复现：`npm run test:fuzz -- --seed <seed> --runs <n>`；重放反例：`npm run test:fuzz -- --property <id> --seed <seed> --path <path>`
-  - 也支持环境变量 `FUZZ_PROPERTY` / `FUZZ_SEED` / `FUZZ_RUNS` / `FUZZ_PATH`；每次运行会打印实际 seed
+  - 复现：`npm run test:fuzz -- --seed <seed> --runs <n>`；重放反例：`npm run test:fuzz -- --property <id> --seed <seed> --path <path>`；模型属性还需按 fast-check 官方要求带上 `--replay-path <replayPath>`（错误输出 Counterexample 末尾 `replayPath="..."` 的值）
+  - 也支持环境变量 `FUZZ_PROPERTY` / `FUZZ_SEED` / `FUZZ_RUNS` / `FUZZ_PATH` / `FUZZ_REPLAY_PATH`；每次运行会打印实际 seed
   - 属性：`network.searxng` / `network.direct` / `network.flaresolverr`（单次延迟、挂起、断流、异常、超时边界与定时器清理）；`search.stateful`（真实 SearchService 连续命令：多上游部分故障/超时/恢复、缓存 TTL 与降级不写缓存）；`flaresolverr.stateful`（共享并发槽排队、失败释放与恢复）
   - 有状态属性使用 fast-check `commands` + `asyncModelRun` 与虚拟时钟，不产生真实等待；全程拦截网络，逐命令校验模型与中间状态，结束时校验无遗留请求/计时器
 - `scripts/bench.sh`：测量各组件内存/延迟，验证 3.8GB 预算

@@ -29,8 +29,12 @@ function parseEnvInt(name: string, fallback: number): number {
 const FUZZ_SEED = parseEnvInt("FUZZ_SEED", Math.floor(Math.random() * 0xffffffff));
 const FUZZ_RUNS = parseEnvInt("FUZZ_RUNS", 50);
 const FUZZ_PATH = process.env.FUZZ_PATH;
+const FUZZ_REPLAY_PATH = process.env.FUZZ_REPLAY_PATH;
 if (ACTIVE && FUZZ_PATH && !process.env.FUZZ_SEED) {
   throw new Error("设置 FUZZ_PATH 重放时必须同时设置 FUZZ_SEED");
+}
+if (ACTIVE && FUZZ_REPLAY_PATH && !FUZZ_PATH) {
+  throw new Error("设置 FUZZ_REPLAY_PATH 重放时必须同时设置 FUZZ_PATH 与 FUZZ_SEED");
 }
 if (ACTIVE && FUZZ_RUNS <= 0) {
   throw new Error("FUZZ_RUNS 必须大于 0");
@@ -44,7 +48,7 @@ const fuzzOptions = {
 
 if (ACTIVE) {
   console.log(
-    `[fuzz] property=${PROPERTY_ID} seed=${FUZZ_SEED} numRuns=${FUZZ_RUNS}${FUZZ_PATH ? ` path=${FUZZ_PATH}` : ""}`,
+    `[fuzz] property=${PROPERTY_ID} seed=${FUZZ_SEED} numRuns=${FUZZ_RUNS}${FUZZ_PATH ? ` path=${FUZZ_PATH}` : ""}${FUZZ_REPLAY_PATH ? ` replayPath=${FUZZ_REPLAY_PATH}` : ""}`,
   );
 }
 
@@ -613,7 +617,11 @@ const commandsArb = fc.commands(
     setSearxngArb,
     setDeepseekArb,
   ],
-  { maxCommands: 16, size: "max" },
+  {
+    maxCommands: 16,
+    size: "max",
+    ...(FUZZ_REPLAY_PATH ? { replayPath: FUZZ_REPLAY_PATH } : {}),
+  },
 );
 
 afterEach(() => {
