@@ -1,5 +1,6 @@
 import type { SearxngResult } from "./searxng.js";
 import { classifyFetchError, type ImageInput, type SourceCall } from "./sources.js";
+import { startTimeout } from "../utils/timeout.js";
 
 /**
  * 百度识图附加源（ADR-0012）：**中文 / 国内图**反查。
@@ -153,9 +154,11 @@ export async function searchBaiduReverse(opts: BaiduReverseOptions, input: Image
     filename = input.filename;
     mime = input.mime;
   } else {
+    const timeout = startTimeout(opts.timeoutMs);
     try {
-      const r = await fetch(input.url, { signal: AbortSignal.timeout(opts.timeoutMs), redirect: "follow" });
+      const r = await fetch(input.url, { signal: timeout.signal, redirect: "follow" });
       if (!r.ok) {
+        await r.body?.cancel().catch(() => {});
         return { ok: false, error: { kind: "http", status: r.status, message: `百度识图：下载待查图片 HTTP ${r.status}` } };
       }
       const buf = new Uint8Array(await r.arrayBuffer());
@@ -169,12 +172,16 @@ export async function searchBaiduReverse(opts: BaiduReverseOptions, input: Image
       filename = "image";
       mime = (r.headers.get("content-type") ?? "image/jpeg").split(";")[0]?.trim() || "image/jpeg";
     } catch (err) {
-      return { ok: false, error: classifyFetchError(err, opts.timeoutMs, "百度识图（下载图片）") };
+      return { ok: false, error: classifyFetchError(err, opts.timeoutMs, "百度识图（下载图片）", timeout.timedOut()) };
+    } finally {
+      timeout.dispose();
     }
   }
 
+  // ① 上传
+  let up: { status?: number; msg?: string; data?: { url?: string } };
+  const uploadTimeout = startTimeout(opts.timeoutMs);
   try {
-    // ① 上传
     const form = new FormData();
     form.append("from", "pc");
     form.append("image", new Blob([bytes as BlobPart], { type: mime }), filename);
@@ -182,53 +189,73 @@ export async function searchBaiduReverse(opts: BaiduReverseOptions, input: Image
       method: "POST",
       headers: { "Acs-Token": "" },
       body: form,
-      signal: AbortSignal.timeout(opts.timeoutMs),
+      signal: uploadTimeout.signal,
       redirect: "follow",
     });
     if (!upRes.ok) {
+      await upRes.body?.cancel().catch(() => {});
       return { ok: false, error: { kind: "http", status: upRes.status, message: `百度识图上传 HTTP ${upRes.status}` } };
     }
-    let up: { status?: number; msg?: string; data?: { url?: string } };
+    const text = await upRes.text();
     try {
-      up = (await upRes.json()) as typeof up;
+      up = JSON.parse(text) as typeof up;
     } catch {
       return { ok: false, error: { kind: "invalid_json", message: "百度识图上传返回非 JSON" } };
     }
-    const dataUrl = up.data?.url;
-    if (typeof dataUrl !== "string" || dataUrl.length === 0) {
-      const msg = [up.status !== undefined ? `status=${up.status}` : "", up.msg ?? ""].filter(Boolean).join(" ");
-      return { ok: false, error: { kind: "api", message: `百度识图上传被拒（${msg || "无 data.url"}）` } };
-    }
+  } catch (err) {
+    return { ok: false, error: classifyFetchError(err, opts.timeoutMs, "百度识图", uploadTimeout.timedOut()) };
+  } finally {
+    uploadTimeout.dispose();
+  }
+  const dataUrl = up.data?.url;
+  if (typeof dataUrl !== "string" || dataUrl.length === 0) {
+    const msg = [up.status !== undefined ? `status=${up.status}` : "", up.msg ?? ""].filter(Boolean).join(" ");
+    return { ok: false, error: { kind: "api", message: `百度识图上传被拒（${msg || "无 data.url"}）` } };
+  }
 
-    // ② 结果页 → cardData
-    const pageRes = await fetch(dataUrl, { signal: AbortSignal.timeout(opts.timeoutMs), redirect: "follow" });
+  // ② 结果页 → cardData
+  let html: string;
+  const pageTimeout = startTimeout(opts.timeoutMs);
+  try {
+    const pageRes = await fetch(dataUrl, { signal: pageTimeout.signal, redirect: "follow" });
     if (!pageRes.ok) {
+      await pageRes.body?.cancel().catch(() => {});
       return { ok: false, error: { kind: "http", status: pageRes.status, message: `百度识图结果页 HTTP ${pageRes.status}` } };
     }
-    const html = await pageRes.text();
-    const cards = extractBaiduCardData(html);
-    if (!cards) {
-      return { ok: false, error: { kind: "api", message: "百度识图结果页结构变化（未找到 cardData）" } };
-    }
-    if (cards.some((c) => c.cardName === "noresult")) {
-      return { ok: true, results: [], latencyMs: Date.now() - start };
-    }
-
-    // ③ 相似图详情（失败不影响已拿到的 same 结果）
-    let detail: BaiduSimipicDetail | undefined;
-    const simipic = cards.find((c) => c.cardName === "simipic")?.tplData;
-    const firstUrl = asString(simipic?.firstUrl);
-    if (firstUrl) {
-      try {
-        const dRes = await fetch(firstUrl, { signal: AbortSignal.timeout(opts.timeoutMs), redirect: "follow" });
-        if (dRes.ok) detail = (await dRes.json()) as BaiduSimipicDetail;
-      } catch {
-        // 忽略：same 结果仍然可用
-      }
-    }
-
-    return { ok: true, results: baiduToResults(cards, detail, opts.maxResults), latencyMs: Date.now() - start };
+    html = await pageRes.text();
   } catch (err) {
-    return { ok: false, error: classifyFetchError(err, opts.timeoutMs, "百度识图") };
+    return { ok: false, error: classifyFetchError(err, opts.timeoutMs, "百度识图", pageTimeout.timedOut()) };
+  } finally {
+    pageTimeout.dispose();
   }
+  const cards = extractBaiduCardData(html);
+  if (!cards) {
+    return { ok: false, error: { kind: "api", message: "百度识图结果页结构变化（未找到 cardData）" } };
+  }
+  if (cards.some((c) => c.cardName === "noresult")) {
+    return { ok: true, results: [], latencyMs: Date.now() - start };
+  }
+
+  // ③ 相似图详情（失败不影响已拿到的 same 结果）
+  let detail: BaiduSimipicDetail | undefined;
+  const simipic = cards.find((c) => c.cardName === "simipic")?.tplData;
+  const firstUrl = asString(simipic?.firstUrl);
+  if (firstUrl) {
+    const detailTimeout = startTimeout(opts.timeoutMs);
+    try {
+      const dRes = await fetch(firstUrl, { signal: detailTimeout.signal, redirect: "follow" });
+      if (dRes.ok) {
+        const text = await dRes.text();
+        detail = JSON.parse(text) as BaiduSimipicDetail;
+      } else {
+        await dRes.body?.cancel().catch(() => {});
+      }
+    } catch {
+      // 忽略：same 结果仍然可用
+    } finally {
+      detailTimeout.dispose();
+    }
+  }
+
+  return { ok: true, results: baiduToResults(cards, detail, opts.maxResults), latencyMs: Date.now() - start };
 }

@@ -1,4 +1,5 @@
 import { Semaphore } from "../utils/semaphore.js";
+import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
 import { assertPublicHttpUrl } from "./ssrf.js";
 import type { FlaresolverrSettings, SsrfSettings } from "../settings/index.js";
 
@@ -71,12 +72,11 @@ export function createFlareSolverrClient(
       };
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), deps.flaresolverr.timeout_ms);
+    const timeout = startTimeout(deps.flaresolverr.timeout_ms);
     try {
       const res = await fetch(`${deps.flaresolverr.url}/v1`, {
         method: "POST",
-        signal: controller.signal,
+        signal: timeout.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           cmd: "request.get",
@@ -87,6 +87,7 @@ export function createFlareSolverrClient(
       });
 
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
         return { ok: false, errorKind: "http", errorMessage: `FlareSolverr HTTP ${res.status}` };
       }
 
@@ -133,12 +134,12 @@ export function createFlareSolverrClient(
       };
     } catch (err) {
       const e = err as Error;
-      if (e.name === "AbortError") {
+      if (timeout.timedOut() || isAbortLikeError(e)) {
         return { ok: false, errorKind: "timeout", errorMessage: `FlareSolverr 超时 (>${deps.flaresolverr.timeout_ms}ms)` };
       }
       return { ok: false, errorKind: "network", errorMessage: e.message };
     } finally {
-      clearTimeout(timer);
+      timeout.dispose();
     }
   }
 

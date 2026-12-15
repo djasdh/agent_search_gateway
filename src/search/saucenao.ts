@@ -1,5 +1,6 @@
 import type { SearxngResult } from "./searxng.js";
 import { classifyFetchError, type ImageInput, type SourceCall } from "./sources.js";
+import { startTimeout } from "../utils/timeout.js";
 
 /**
  * SauceNAO 附加源（ADR-0012）：**插画 / 同人图出处**（Pixiv / Danbooru / Twitter …）。
@@ -180,20 +181,23 @@ export async function searchSaucenao(opts: SaucenaoOptions, input: ImageInput): 
   }
 
   const start = Date.now();
+  const timeout = startTimeout(opts.timeoutMs);
   try {
     const res = await fetch(`${base}/search.php?${params.toString()}`, {
       method: "POST",
       body,
-      signal: AbortSignal.timeout(opts.timeoutMs),
+      signal: timeout.signal,
       redirect: "follow",
     });
     const latencyMs = Date.now() - start;
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       return { ok: false, error: { kind: "http", status: res.status, message: `SauceNAO HTTP ${res.status}` } };
     }
+    const text = await res.text();
     let data: SaucenaoResponse;
     try {
-      data = (await res.json()) as SaucenaoResponse;
+      data = JSON.parse(text) as SaucenaoResponse;
     } catch {
       return { ok: false, error: { kind: "invalid_json", message: "SauceNAO 返回非 JSON" } };
     }
@@ -211,6 +215,8 @@ export async function searchSaucenao(opts: SaucenaoOptions, input: ImageInput): 
       remaining: { short: toInt(header.short_remaining), long: toInt(header.long_remaining) },
     };
   } catch (err) {
-    return { ok: false, error: classifyFetchError(err, opts.timeoutMs, "SauceNAO") };
+    return { ok: false, error: classifyFetchError(err, opts.timeoutMs, "SauceNAO", timeout.timedOut()) };
+  } finally {
+    timeout.dispose();
   }
 }

@@ -17,6 +17,7 @@ import { rootPaths } from "../root.js";
 import { getYamlPath, readYamlDocument, writeFileAtomic } from "../config/gateway.js";
 import { HOSTS_SOURCES } from "../../filter/domain-filter.js";
 import type { AdFilterLevel } from "../../settings/types.js";
+import { startTimeout } from "../../utils/timeout.js";
 
 export const ADLIST_TIMEOUT_MS = 60_000;
 
@@ -70,9 +71,17 @@ function fetchWithCurl(url: string, timeoutMs: number): Promise<string> {
 }
 
 async function fetchWithNode(url: string, timeoutMs: number): Promise<string> {
-  const res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(timeoutMs) });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return await res.text();
+  const timeout = startTimeout(timeoutMs);
+  try {
+    const res = await fetch(url, { redirect: "follow", signal: timeout.signal });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return await res.text();
+  } finally {
+    timeout.dispose();
+  }
 }
 
 async function fetchHostsDefault(url: string, timeoutMs: number): Promise<string> {

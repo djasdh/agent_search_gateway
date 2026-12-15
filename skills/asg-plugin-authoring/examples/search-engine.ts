@@ -91,8 +91,11 @@ async function callUpstream(
   if (!hot) url.searchParams.set("q", query);
   url.searchParams.set("limit", String(limit));
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await globalThis.fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    // 定时器在 finally 清理，同时约束响应头与响应体读取。
+    const res = await globalThis.fetch(url, { signal: controller.signal });
     if (!res.ok) {
       await res.body?.cancel().catch(() => undefined);
       return {
@@ -109,7 +112,8 @@ async function callUpstream(
       latencyMs: Date.now() - started,
     };
   } catch (err) {
-    const timeout = (err as Error)?.name === "TimeoutError";
+    const timeoutName = (err as Error)?.name;
+    const timeout = timeoutName === "TimeoutError" || timeoutName === "AbortError";
     return {
       ok: false,
       latencyMs: Date.now() - started,
@@ -118,6 +122,8 @@ async function callUpstream(
         message: timeout ? `请求超时（>${timeoutMs}ms）` : (err as Error).message,
       },
     };
+  } finally {
+    clearTimeout(timer);
   }
 }
 

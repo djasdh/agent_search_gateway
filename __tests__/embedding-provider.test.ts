@@ -3,7 +3,13 @@ import { createEmbeddingProvider, type EmbeddingProviderOptions } from "../src/s
 import { profileFor, resolvePrefixes } from "../src/search/embedding/profiles.js";
 
 function jsonResponse(body: unknown, status = 200) {
-  return { ok: status >= 200 && status < 300, status, json: async () => body };
+  const text = JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => text,
+    json: async () => body,
+  };
 }
 
 const openaiOpts: EmbeddingProviderOptions = {

@@ -12,6 +12,7 @@ import {
   type SearxngEngineState,
 } from "../../config/searxng.js";
 import { routingFor, stringArray, asObject } from "../shared.js";
+import { isAbortLikeError, startTimeout } from "../../../utils/timeout.js";
 import type { EngineChange, EngineContext, EngineGroup, EnginePlan, EngineRecord, EngineStore } from "../types.js";
 
 interface RemoteEngine {
@@ -20,30 +21,53 @@ interface RemoteEngine {
 }
 
 async function fetchSearxngEngines(url: string): Promise<RemoteEngine[]> {
-  let res: Response;
-  try {
-    res = await fetch(`${url}/config`, { signal: AbortSignal.timeout(3000) });
-  } catch (error) {
-    throw new CliError(
-      "BACKEND_DOWN",
-      EXIT.FAIL,
-      `无法连接 searxng（${url}/config）：${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-
-  if (!res.ok) {
-    throw new CliError("BACKEND_DOWN", EXIT.FAIL, `searxng /config 返回 HTTP ${res.status}`);
-  }
-
+  const timeout = startTimeout(3000);
   let payload: unknown;
   try {
-    payload = await res.json();
-  } catch (error) {
-    throw new CliError(
-      "BACKEND_DOWN",
-      EXIT.FAIL,
-      `searxng /config 不是合法 JSON：${error instanceof Error ? error.message : String(error)}`,
-    );
+    let res: Response;
+    try {
+      res = await fetch(`${url}/config`, { signal: timeout.signal });
+    } catch (error) {
+      if (timeout.timedOut() || isAbortLikeError(error)) {
+        throw new CliError("BACKEND_DOWN", EXIT.FAIL, `无法连接 searxng（${url}/config）：请求超时 (>3000ms)`);
+      }
+      throw new CliError(
+        "BACKEND_DOWN",
+        EXIT.FAIL,
+        `无法连接 searxng（${url}/config）：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new CliError("BACKEND_DOWN", EXIT.FAIL, `searxng /config 返回 HTTP ${res.status}`);
+    }
+
+    let text: string;
+    try {
+      text = await res.text();
+    } catch (error) {
+      if (timeout.timedOut() || isAbortLikeError(error)) {
+        throw new CliError("BACKEND_DOWN", EXIT.FAIL, `无法连接 searxng（${url}/config）：请求超时 (>3000ms)`);
+      }
+      throw new CliError(
+        "BACKEND_DOWN",
+        EXIT.FAIL,
+        `无法连接 searxng（${url}/config）：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    try {
+      payload = JSON.parse(text) as unknown;
+    } catch (error) {
+      throw new CliError(
+        "BACKEND_DOWN",
+        EXIT.FAIL,
+        `searxng /config 不是合法 JSON：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  } finally {
+    timeout.dispose();
   }
 
   const engines = (payload as { engines?: unknown })?.engines;

@@ -1,4 +1,5 @@
 import type { SearxngResult } from "./searxng.js";
+import { isAbortLikeError } from "../utils/timeout.js";
 
 /**
  * 反向图搜「附加源」的统一契约（ADR-0012）。
@@ -45,9 +46,13 @@ export type ImageInput =
   | { kind: "bytes"; bytes: Uint8Array; filename: string; mime: string };
 
 /** `fetch` 抛错 → 统一错误分类（超时 vs 网络）。 */
-export function classifyFetchError(err: unknown, timeoutMs: number, label: string): SourceError {
-  const name = (err as Error)?.name;
-  if (name === "TimeoutError" || name === "AbortError") {
+export function classifyFetchError(
+  err: unknown,
+  timeoutMs: number,
+  label: string,
+  timedOut = false,
+): SourceError {
+  if (timedOut || isAbortLikeError(err)) {
     return { kind: "timeout", message: `${label} 请求超时 (>${timeoutMs}ms)` };
   }
   return { kind: "network", message: err instanceof Error ? err.message : String(err) };

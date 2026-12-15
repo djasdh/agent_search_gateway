@@ -68,13 +68,19 @@ async function postRaw(
     Accept: "application/json, text/event-stream",
   };
   if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
-  const res = await fetch(`${base}/mcp`, {
-    method: "POST",
-    headers,
-    body: raw,
-    signal: AbortSignal.timeout(2000),
-  });
-  return { status: res.status, body: await res.json() };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2000);
+  try {
+    const res = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers,
+      body: raw,
+      signal: controller.signal,
+    });
+    return { status: res.status, body: await res.json() };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 describe("MCP HTTP server", () => {

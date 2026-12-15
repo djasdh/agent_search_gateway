@@ -63,49 +63,54 @@ async function fetchArticle(url: URL, ctx: FetchProviderContext): Promise<FetchP
   // `asg extensions secret example --name cookie --stdin` 写入。
   const cookie = ctx.pluginSecrets?.cookie;
 
-  let res: Response;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     // 插件自管 headers / 重定向 / 超时；这里只接受同域跳转。
-    res = await globalThis.fetch(url, {
+    // 定时器在 finally 清理，同时约束响应头与响应体读取。
+    const res = await globalThis.fetch(url, {
       redirect: "follow",
       headers: {
         "user-agent": userAgent,
         accept: "text/html,application/xhtml+xml",
         ...(cookie ? { cookie } : {}),
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: controller.signal,
     });
+
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return {
+        ok: false,
+        status: res.status,
+        finalUrl: res.url || url.toString(),
+        errorCode: "EXAMPLE_HTTP",
+        errorMessage: `example.com 返回 HTTP ${res.status}`,
+      };
+    }
+
+    // 纯 HTML 交给宿主转 Markdown；需要结构化输出时改成 bytes + application/json。
+    const html = await res.text();
+    ctx.logger?.debug(`example: ${url.pathname} → ${html.length} chars`);
+    return {
+      ok: true,
+      status: res.status,
+      contentType: "text/html",
+      finalUrl: res.url || url.toString(),
+      html,
+    };
   } catch (err) {
-    const timeout = (err as Error)?.name === "TimeoutError";
+    const timeoutName = (err as Error)?.name;
+    const timeout = timeoutName === "TimeoutError" || timeoutName === "AbortError";
     return {
       ok: false,
       finalUrl: url.toString(),
       errorCode: timeout ? "EXAMPLE_TIMEOUT" : "EXAMPLE_NETWORK",
       errorMessage: timeout ? `请求超时（>${timeoutMs}ms）` : `请求失败：${(err as Error).message}`,
     };
+  } finally {
+    clearTimeout(timer);
   }
-
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => undefined);
-    return {
-      ok: false,
-      status: res.status,
-      finalUrl: res.url || url.toString(),
-      errorCode: "EXAMPLE_HTTP",
-      errorMessage: `example.com 返回 HTTP ${res.status}`,
-    };
-  }
-
-  // 纯 HTML 交给宿主转 Markdown；需要结构化输出时改成 bytes + application/json。
-  const html = await res.text();
-  ctx.logger?.debug(`example: ${url.pathname} → ${html.length} chars`);
-  return {
-    ok: true,
-    status: res.status,
-    contentType: "text/html",
-    finalUrl: res.url || url.toString(),
-    html,
-  };
 }
 
 export const examplePlugin: FetchProvider = {

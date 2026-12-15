@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import type { AdFilterSettings } from "../settings/index.js";
 import { HOSTS_SOURCES } from "./domain-filter.js";
 import type { Logger } from "../logger.js";
+import { startTimeout } from "../utils/timeout.js";
 
 /**
  * 拉取 StevenBlack hosts 到本地。失败不抛异常（保留本地缓存，供 buildDomainFilter 兜底）。
@@ -16,15 +17,21 @@ export async function fetchAdList(adFilter: AdFilterSettings): Promise<boolean> 
   const dir = dirname(adFilter.hosts_file);
   mkdirSync(dir, { recursive: true });
 
+  const timeout = startTimeout(60000);
   try {
-    const res = await fetch(src, { redirect: "follow", signal: AbortSignal.timeout(60000) });
-    if (!res.ok) return false;
+    const res = await fetch(src, { redirect: "follow", signal: timeout.signal });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return false;
+    }
     const text = await res.text();
     const { writeFileSync } = await import("node:fs");
     writeFileSync(adFilter.hosts_file, text, "utf-8");
     return true;
   } catch {
     return false;
+  } finally {
+    timeout.dispose();
   }
 }
 

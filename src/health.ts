@@ -1,4 +1,5 @@
 import type { EmbeddingSettings, FlaresolverrSettings, SearxngSettings } from "./settings/index.js";
+import { startTimeout } from "./utils/timeout.js";
 import { GATEWAY_VERSION } from "./version.js";
 
 export interface BackendProbe {
@@ -30,15 +31,15 @@ export interface HealthSettings {
 }
 
 async function probe(url: string, timeoutMs = 3000): Promise<BackendProbe> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timeout = startTimeout(timeoutMs);
   const start = Date.now();
   try {
     const res = await fetch(url, {
-      signal: controller.signal,
+      signal: timeout.signal,
       redirect: "manual",
     });
     const latencyMs = Date.now() - start;
+    await res.body?.cancel().catch(() => {});
     if (res.ok) return { status: "up", latencyMs };
     return { status: "down", latencyMs, error: `HTTP ${res.status}` };
   } catch (err) {
@@ -48,7 +49,7 @@ async function probe(url: string, timeoutMs = 3000): Promise<BackendProbe> {
     const code = cause && typeof cause === "object" && typeof cause.code === "string" ? cause.code : "";
     return { status: "down", latencyMs, error: code ? `${message} (${code})` : message };
   } finally {
-    clearTimeout(timer);
+    timeout.dispose();
   }
 }
 

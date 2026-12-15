@@ -1,6 +1,7 @@
 /** /health 与后端探针：所有探测都带超时，失败折算成结构化结果而非异常。 */
 
 import { gatewayHealthUrl } from "../ports.js";
+import { startTimeout } from "../../utils/timeout.js";
 
 export interface ServiceProbe {
   up: boolean;
@@ -49,18 +50,25 @@ export function describeError(error: unknown): string {
   return String(error);
 }
 
-async function fetchWithTimeout(
+async function withTimeoutResponse<T>(
   url: string,
   timeoutMs: number,
-  headers?: Record<string, string>,
-): Promise<Response> {
-  return fetch(url, {
-    // AbortSignal.timeout 同时约束响应头与响应体读取。
-    signal: AbortSignal.timeout(Math.max(1, Math.ceil(timeoutMs))),
-    redirect: "manual",
-    // 探测是一次性的：不复用连接，避免 keep-alive socket 拖住 CLI/supervisor 退出。
-    headers: { connection: "close", ...(headers ?? {}) },
-  });
+  headers: Record<string, string> | undefined,
+  consume: (response: Response) => Promise<T>,
+): Promise<T> {
+  const timeout = startTimeout(Math.max(1, Math.ceil(timeoutMs)));
+  try {
+    const response = await fetch(url, {
+      // 超时同时约束响应头与响应体读取，统一在 finally 清理定时器。
+      signal: timeout.signal,
+      redirect: "manual",
+      // 探测是一次性的：不复用连接，避免 keep-alive socket 拖住 CLI/supervisor 退出。
+      headers: { connection: "close", ...(headers ?? {}) },
+    });
+    return await consume(response);
+  } finally {
+    timeout.dispose();
+  }
 }
 
 async function drain(response: Response): Promise<void> {
@@ -75,13 +83,15 @@ async function drain(response: Response): Promise<void> {
 export async function probeUrl(url: string, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS): Promise<ServiceProbe> {
   const started = Date.now();
   try {
-    const response = await fetchWithTimeout(url, timeoutMs);
-    const latency = Date.now() - started;
-    await drain(response);
-    if (!response.ok) {
-      return { up: false, latency_ms: latency, error: `HTTP ${response.status}` };
+    const result = await withTimeoutResponse(url, timeoutMs, undefined, async (response) => {
+      const latency = Date.now() - started;
+      await drain(response);
+      return { response, latency };
+    });
+    if (!result.response.ok) {
+      return { up: false, latency_ms: result.latency, error: `HTTP ${result.response.status}` };
     }
-    return { up: true, latency_ms: latency };
+    return { up: true, latency_ms: result.latency };
   } catch (error) {
     return {
       up: false,
@@ -108,11 +118,17 @@ export async function probeGateway(
 ): Promise<GatewayProbeResult> {
   const started = Date.now();
   try {
-    const response = await fetchWithTimeout(gatewayHealthUrl(port), timeoutMs, {
-      accept: "application/json",
-    });
-    const text = await response.text().catch(() => "");
-    const latency = Date.now() - started;
+    const result = await withTimeoutResponse(
+      gatewayHealthUrl(port),
+      timeoutMs,
+      { accept: "application/json" },
+      async (response) => {
+        const latency = Date.now() - started;
+        const text = await response.text().catch(() => "");
+        return { response, latency, text };
+      },
+    );
+    const { response, latency, text } = result;
     if (!response.ok) {
       return {
         probe: { up: false, latency_ms: latency, error: `HTTP ${response.status}` },

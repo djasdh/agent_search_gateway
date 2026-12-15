@@ -12,6 +12,7 @@
 import type { GatewaySearchError, GatewaySearchResult } from "../engines/provider.js";
 import { normalizeUrlKey } from "./clean.js";
 import type { SearxngResult } from "./searxng.js";
+import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
 
 export interface DeepSeekRawOptions {
   baseUrl: string;
@@ -110,7 +111,7 @@ function errorBodyMessage(data: unknown): string {
 }
 
 /** 尽量从错误响应 body 里取 `error.message`（兼容纯文本）。 */
-async function readErrorMessage(res: Response): Promise<string | undefined> {
+async function readErrorMessage(res: Response, isTimedOut: () => boolean): Promise<string | undefined> {
   try {
     const text = await res.text();
     if (!text) return undefined;
@@ -131,30 +132,41 @@ async function readErrorMessage(res: Response): Promise<string | undefined> {
       /* 非 JSON：退回原文 */
     }
     return text.length > 200 ? `${text.slice(0, 200)}…` : text;
-  } catch {
+  } catch (err) {
+    if (isTimedOut() || isAbortLikeError(err)) throw err;
     return undefined;
   }
 }
 
-async function httpFailure(res: Response, started: number): Promise<GatewaySearchResult> {
+async function httpFailure(
+  res: Response,
+  started: number,
+  isTimedOut: () => boolean,
+): Promise<GatewaySearchResult> {
   if (res.status === 401 || res.status === 403) {
+    await res.body?.cancel().catch(() => {});
     return fail("auth", `DeepSeek 鉴权失败（HTTP ${res.status}）`, started);
   }
   if (res.status === 402) {
+    await res.body?.cancel().catch(() => {});
     return fail("api", `DeepSeek 余额不足（HTTP 402）`, started);
   }
   if (res.status === 429) {
+    await res.body?.cancel().catch(() => {});
     return fail("api", `DeepSeek 请求限流（HTTP 429）`, started);
   }
-  const detail = await readErrorMessage(res);
+  const detail = await readErrorMessage(res, isTimedOut);
   const suffix = detail ? `：${detail}` : "";
   return fail("api", `DeepSeek HTTP ${res.status}${suffix}`, started);
 }
 
-function thrownFailure(err: unknown, timeoutMs: number, started: number): GatewaySearchResult {
-  const rawName = (err as { name?: unknown } | undefined)?.name;
-  const name = typeof rawName === "string" ? rawName : "";
-  if (name === "TimeoutError" || name === "AbortError") {
+function thrownFailure(
+  err: unknown,
+  timeoutMs: number,
+  started: number,
+  timedOut = false,
+): GatewaySearchResult {
+  if (timedOut || isAbortLikeError(err)) {
     return fail("timeout", `DeepSeek 请求超时（>${timeoutMs}ms）`, started);
   }
   return fail("network", err instanceof Error ? err.message : String(err), started);
@@ -253,6 +265,7 @@ export async function searchDeepSeekRaw(
   };
   if (options.localization.length > 0) payload.localization = options.localization;
 
+  const timeout = startTimeout(options.timeoutMs);
   try {
     const res = await fetch(joinUrl(options.baseUrl, "/search"), {
       method: "POST",
@@ -263,14 +276,15 @@ export async function searchDeepSeekRaw(
       },
       body: JSON.stringify(payload),
       redirect: "error",
-      signal: AbortSignal.timeout(options.timeoutMs),
+      signal: timeout.signal,
     });
 
-    if (!res.ok) return await httpFailure(res, started);
+    if (!res.ok) return await httpFailure(res, started, timeout.timedOut);
 
+    const text = await res.text();
     let data: RawResponse;
     try {
-      data = (await res.json()) as RawResponse;
+      data = JSON.parse(text) as RawResponse;
     } catch {
       return fail("invalid", "DeepSeek 返回非 JSON", started);
     }
@@ -298,7 +312,9 @@ export async function searchDeepSeekRaw(
       latencyMs: Date.now() - started,
     };
   } catch (err) {
-    return thrownFailure(err, options.timeoutMs, started);
+    return thrownFailure(err, options.timeoutMs, started, timeout.timedOut());
+  } finally {
+    timeout.dispose();
   }
 }
 
@@ -316,6 +332,7 @@ export async function searchDeepSeekHarness(
     thinking: { type: "disabled" },
   };
 
+  const timeout = startTimeout(options.timeoutMs);
   try {
     const res = await fetch(joinUrl(options.baseUrl, "/messages"), {
       method: "POST",
@@ -328,14 +345,15 @@ export async function searchDeepSeekHarness(
       },
       body: JSON.stringify(payload),
       redirect: "error",
-      signal: AbortSignal.timeout(options.timeoutMs),
+      signal: timeout.signal,
     });
 
-    if (!res.ok) return await httpFailure(res, started);
+    if (!res.ok) return await httpFailure(res, started, timeout.timedOut);
 
+    const text = await res.text();
     let data: HarnessResponse;
     try {
-      data = (await res.json()) as HarnessResponse;
+      data = JSON.parse(text) as HarnessResponse;
     } catch {
       return fail("invalid", "DeepSeek 返回非 JSON", started);
     }
@@ -395,6 +413,8 @@ export async function searchDeepSeekHarness(
       latencyMs: Date.now() - started,
     };
   } catch (err) {
-    return thrownFailure(err, options.timeoutMs, started);
+    return thrownFailure(err, options.timeoutMs, started, timeout.timedOut());
+  } finally {
+    timeout.dispose();
   }
 }

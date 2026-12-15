@@ -1,5 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import { basename } from "node:path";
+import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
 
 /**
  * 本地图片的**公网发布**（ADR-0011）。
@@ -129,20 +130,23 @@ export async function publishImage(
   const start = Date.now();
   const form = new FormData();
   form.append("files[]", new Blob([image.bytes as BlobPart], { type: image.mime }), image.filename);
+  const timeout = startTimeout(timeoutMs);
   try {
     const res = await fetch(endpoint, {
       method: "POST",
       body: form,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: timeout.signal,
       redirect: "follow",
     });
     const latencyMs = Date.now() - start;
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       return { ok: false, error: { kind: "http", status: res.status, message: `图床 HTTP ${res.status}` } };
     }
+    const text = await res.text();
     let raw: unknown;
     try {
-      raw = await res.json();
+      raw = JSON.parse(text) as unknown;
     } catch {
       return { ok: false, error: { kind: "invalid_json", message: "图床返回非 JSON" } };
     }
@@ -152,12 +156,14 @@ export async function publishImage(
     }
     return { ok: true, url, latencyMs };
   } catch (err) {
-    const aborted = (err as Error)?.name === "TimeoutError" || (err as Error)?.name === "AbortError";
+    const aborted = timeout.timedOut() || isAbortLikeError(err);
     return {
       ok: false,
       error: aborted
         ? { kind: "timeout", message: `图床请求超时 (>${timeoutMs}ms)` }
         : { kind: "network", message: err instanceof Error ? err.message : String(err) },
     };
+  } finally {
+    timeout.dispose();
   }
 }

@@ -1,6 +1,7 @@
 import { normalizeUrlKey, resultEngines } from "./clean.js";
 import type { SearxngResult } from "./searxng.js";
 import { classifyFetchError, type SourceCall, type SourceError } from "./sources.js";
+import { startTimeout } from "../utils/timeout.js";
 
 /**
  * 反向图搜（以图搜图）的**网关侧附加源**（ADR-0010）。
@@ -153,15 +154,18 @@ async function callTraceMoe(
   maxResults: number,
 ): Promise<TraceMoeCall> {
   const start = Date.now();
+  const timeout = startTimeout(timeoutMs);
   try {
-    const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs), redirect: "follow" });
+    const res = await fetch(url, { ...init, signal: timeout.signal, redirect: "follow" });
     const latencyMs = Date.now() - start;
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       return { ok: false, error: { kind: "http", status: res.status, message: `trace.moe HTTP ${res.status}` } };
     }
+    const text = await res.text();
     let data: TraceMoeResponse;
     try {
-      data = (await res.json()) as TraceMoeResponse;
+      data = JSON.parse(text) as TraceMoeResponse;
     } catch {
       return { ok: false, error: { kind: "invalid_json", message: "trace.moe 返回非 JSON" } };
     }
@@ -179,7 +183,9 @@ async function callTraceMoe(
       quotaUsed: data.quotaUsed,
     };
   } catch (err) {
-    return { ok: false, error: classifyFetchError(err, timeoutMs, "trace.moe") };
+    return { ok: false, error: classifyFetchError(err, timeoutMs, "trace.moe", timeout.timedOut()) };
+  } finally {
+    timeout.dispose();
   }
 }
 

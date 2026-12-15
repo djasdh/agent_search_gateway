@@ -1,3 +1,5 @@
+import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
+
 export interface SearxngResult {
   url?: string;
   title?: string;
@@ -95,20 +97,24 @@ export async function searchSearxng(
   if (req.engines) params.set("engines", req.engines);
 
   const url = `${baseUrl}/search?${params.toString()}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timeout = startTimeout(timeoutMs);
   const start = Date.now();
 
   try {
-    const res = await fetch(url, { signal: controller.signal, redirect: "follow" });
+    const res = await fetch(url, { signal: timeout.signal, redirect: "follow" });
     const latencyMs = Date.now() - start;
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       return { ok: false, error: { kind: "http", status: res.status, message: `searxng HTTP ${res.status}` } };
     }
+    const text = await res.text();
     let data: SearxngResponse;
     try {
-      data = (await res.json()) as SearxngResponse;
+      data = JSON.parse(text) as SearxngResponse;
     } catch {
+      return { ok: false, error: { kind: "invalid_json", message: "searxng 返回非 JSON" } };
+    }
+    if (!data || typeof data !== "object") {
       return { ok: false, error: { kind: "invalid_json", message: "searxng 返回非 JSON" } };
     }
     if (!Array.isArray(data.results)) {
@@ -117,7 +123,7 @@ export async function searchSearxng(
     return { ok: true, data, latencyMs };
   } catch (err) {
     const latencyMs = Date.now() - start;
-    const aborted = (err as Error)?.name === "AbortError";
+    const aborted = timeout.timedOut() || isAbortLikeError(err);
     return {
       ok: false,
       error: aborted
@@ -125,6 +131,6 @@ export async function searchSearxng(
         : { kind: "network", message: err instanceof Error ? err.message : String(err) },
     };
   } finally {
-    clearTimeout(timer);
+    timeout.dispose();
   }
 }

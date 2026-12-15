@@ -1,5 +1,6 @@
 import type { Logger } from "../../logger.js";
 import { normalize } from "../../utils/vector.js";
+import { isAbortLikeError, startTimeout } from "../../utils/timeout.js";
 import { resolvePrefixes } from "./profiles.js";
 import type { EmbedError, EmbedKind, EmbedResult } from "./types.js";
 
@@ -83,8 +84,7 @@ export function createEmbeddingProvider(
   async function postJson(url: string, body: unknown): Promise<
     { ok: true; json: unknown } | { ok: false; error: EmbedError }
   > {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+    const timeout = startTimeout(opts.timeoutMs);
     try {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
@@ -92,20 +92,22 @@ export function createEmbeddingProvider(
         method: "POST",
         headers,
         body: JSON.stringify(body),
-        signal: controller.signal,
+        signal: timeout.signal,
       });
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
         return { ok: false, error: { kind: "http", status: res.status, message: `embedding HTTP ${res.status}` } };
       }
+      const text = await res.text();
       let json: unknown;
       try {
-        json = await res.json();
+        json = JSON.parse(text) as unknown;
       } catch {
         return { ok: false, error: { kind: "invalid", message: "embedding 返回非 JSON" } };
       }
       return { ok: true, json };
     } catch (err) {
-      const aborted = (err as Error)?.name === "AbortError";
+      const aborted = timeout.timedOut() || isAbortLikeError(err);
       return {
         ok: false,
         error: aborted
@@ -113,7 +115,7 @@ export function createEmbeddingProvider(
           : { kind: "network", message: err instanceof Error ? err.message : String(err) },
       };
     } finally {
-      clearTimeout(timer);
+      timeout.dispose();
     }
   }
 

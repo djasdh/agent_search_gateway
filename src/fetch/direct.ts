@@ -1,4 +1,5 @@
 import type { Logger } from "../logger.js";
+import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
 import { baseContentType, classifyContentType, formatBytes, looksLikeText } from "./convert.js";
 import { fetchProviderRegistry } from "./plugins/index.js";
 import type { FetchProviderRegistry } from "./plugins/registry.js";
@@ -307,11 +308,10 @@ export async function directFetch(
   let contentType = "";
 
   for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), fetchSettings.timeout_ms);
+    const timeout = startTimeout(fetchSettings.timeout_ms);
     try {
       const res = await fetch(currentUrl.toString(), {
-        signal: controller.signal,
+        signal: timeout.signal,
         redirect: "manual",
         headers: {
           "User-Agent": ua,
@@ -325,6 +325,7 @@ export async function directFetch(
       // 304 只应出现在带条件请求的场景；本网关不发 If-None-Match/If-Modified-Since，
       // 遇到即视为异常，不能落进下面的 3xx 分支报“重定向无 location”。
       if (status === 304) {
+        await res.body?.cancel().catch(() => {});
         return {
           ok: false,
           errorKind: "http",
@@ -339,27 +340,32 @@ export async function directFetch(
       if (status >= 300 && status < 400) {
         const loc = res.headers.get("location");
         if (!loc) {
+          await res.body?.cancel().catch(() => {});
           return { ok: false, errorKind: "http", status, errorMessage: `重定向无 location (${status})` };
         }
         let nextUrl: URL;
         try {
           nextUrl = new URL(loc, currentUrl);
         } catch {
+          await res.body?.cancel().catch(() => {});
           return { ok: false, errorKind: "invalid_url", status, errorMessage: `重定向 location 非法: ${loc}` };
         }
         const nextCheck = await checkUrlAllowed(fetchSettings, nextUrl);
         if (!nextCheck.ok) {
+          await res.body?.cancel().catch(() => {});
           return {
             ok: false,
             errorKind: nextCheck.errorKind,
             errorMessage: `${nextCheck.errorMessage}（重定向目标 ${nextUrl.hostname}）`,
           };
         }
+        await res.body?.cancel().catch(() => {});
         currentUrl = nextUrl;
         continue;
       }
 
       if (status < 200 || status >= 300) {
+        await res.body?.cancel().catch(() => {});
         return { ok: false, errorKind: "http", status, errorMessage: `HTTP ${status}` };
       }
 
@@ -400,8 +406,13 @@ export async function directFetch(
       if (!reader) {
         return { ok: false, errorKind: "empty", errorMessage: "响应无内容" };
       }
-      const { buf, truncated: wasTruncated } = await readLimited(reader, limit);
-      await reader.cancel().catch(() => {});
+      let buf: Buffer;
+      let wasTruncated: boolean;
+      try {
+        ({ buf, truncated: wasTruncated } = await readLimited(reader, limit));
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
       truncated = wasTruncated;
 
       // 二进制超上限（无 Content-Length 的兜底路径）：截断的文件是残片，直接报错不落盘
@@ -476,12 +487,12 @@ export async function directFetch(
       };
     } catch (err) {
       const e = err as Error;
-      if (e.name === "AbortError") {
+      if (timeout.timedOut() || isAbortLikeError(e)) {
         return { ok: false, errorKind: "timeout", errorMessage: `抓取超时 (>${fetchSettings.timeout_ms}ms)` };
       }
       return { ok: false, errorKind: "network", errorMessage: e.message };
     } finally {
-      clearTimeout(timer);
+      timeout.dispose();
     }
   }
 

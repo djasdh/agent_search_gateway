@@ -1,3 +1,4 @@
+import { startTimeout } from "../utils/timeout.js";
 import type { RerankSettings, SearchSettings, SearxngSettings } from "../settings/index.js";
 import type { DomainFilter } from "../filter/domain-filter.js";
 import { isBlocked } from "../filter/domain-filter.js";
@@ -495,10 +496,15 @@ function createSearxngConfigLoader(searxngUrl: string, logger: Logger) {
   return async (): Promise<SearxngConfigSnapshot | undefined> => {
     const now = Date.now();
     if (cached && now - cached.at < ENABLED_ENGINES_TTL_MS) return cached.config;
+    const timeout = startTimeout(3000);
     try {
-      const res = await fetch(`${searxngUrl}/config`, { signal: AbortSignal.timeout(3000) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as {
+      const res = await fetch(`${searxngUrl}/config`, { signal: timeout.signal });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const text = await res.text();
+      const data = JSON.parse(text) as {
         engines?: Array<{ name?: string; enabled?: boolean }>;
         categories?: unknown;
       };
@@ -519,6 +525,8 @@ function createSearxngConfigLoader(searxngUrl: string, logger: Logger) {
       logger.debug(`enabled engines fetch failed: ${String(err)}`);
       cached = { at: now, config: undefined };
       return undefined;
+    } finally {
+      timeout.dispose();
     }
   };
 }
