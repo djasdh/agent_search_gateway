@@ -19,6 +19,7 @@
 | 包 | 许可证 | 说明 |
 |---|---|---|
 | vitest / vite / typescript / tsx | MIT / Apache-2.0 等 | 测试与构建 |
+| fast-check | MIT | 可重放属性测试（网络故障 fuzz），仅开发依赖 |
 | lightningcss（vitest→vite 传递） | MPL-2.0 | **弱 copyleft（文件级）**。仅测试时使用，未修改其文件，不分发 |
 
 > MPL-2.0 说明：仅当你修改 lightningcss 自身源码文件时才受其约束。本仓库仅作为测试工具链传递依赖使用，未修改，无传染影响。

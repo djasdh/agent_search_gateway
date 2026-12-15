@@ -723,7 +723,11 @@ asg search "测试" --json          # 带 endpoint / 耗时 / 错误码
 
 ## 测试与压测
 
-- `npm test`：256 个测试（30 个测试文件）
+- `npm test`：全部测试（含虚拟时钟与网络故障属性测试）
+- `npm run test:fuzz`：可重放的网络故障 fuzz（fast-check），默认 50 runs
+  - 复现：`npm run test:fuzz -- --seed <seed> --runs <n>`；重放反例：`npm run test:fuzz -- --seed <seed> --path <path>`
+  - 也支持环境变量 `FUZZ_SEED` / `FUZZ_RUNS` / `FUZZ_PATH`；每次运行会打印实际 seed
+  - 覆盖 SearXNG / Direct Fetch / FlareSolverr 的延迟、挂起、断流、异常、超时边界与定时器清理
 - `scripts/bench.sh`：测量各组件内存/延迟，验证 3.8GB 预算
 
 实测（本机模拟）：
