@@ -9,6 +9,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { download, verifySha256 } from './http.mjs';
+import { startTimeout } from '../lib/timeout.mjs';
 
 /** Xvfb 常见安装位置：PATH 之外，系统包、X11、Homebrew 都要考虑。 */
 const XVFB_EXTRA_DIRS = ['/usr/bin', '/usr/local/bin', '/opt/X11/bin', '/opt/homebrew/bin'];
@@ -175,16 +176,21 @@ async function smokeTest(binary, cwd, timeoutMs = 120_000, options = {}) {
   let healthy = false;
   const deadline = Date.now() + timeoutMs;
   while (!exited && Date.now() < deadline) {
+    const requestTimeout = startTimeout(1500);
     try {
       const res = await fetch(`http://127.0.0.1:${port}/`, {
-        signal: AbortSignal.timeout(1500),
+        signal: requestTimeout.signal,
       });
-      if (res.ok) {
+      const ok = res.ok;
+      await res.body?.cancel().catch(() => {});
+      if (ok) {
         healthy = true;
         break;
       }
     } catch {
       // 继续等
+    } finally {
+      requestTimeout.dispose();
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }

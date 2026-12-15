@@ -20,6 +20,7 @@ import { installFlareSolverr } from './flaresolverr.mjs';
 import { writeLaunchJson } from './launch.mjs';
 import { installSearxng } from './deps/searxng.mjs';
 import { installService } from './service.mjs';
+import { startTimeout } from '../lib/timeout.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CURRENT_DIR = path.resolve(HERE, '..', '..');
@@ -353,11 +354,16 @@ async function installDeps({ installRoot, platform, pins, opts, logger }) {
 async function waitHealth(url, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    const timeout = startTimeout(3000);
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
-      if (res.ok) return true;
+      const res = await fetch(url, { signal: timeout.signal });
+      const ok = res.ok;
+      await res.body?.cancel().catch(() => {});
+      if (ok) return true;
     } catch {
       /* 继续等 */
+    } finally {
+      timeout.dispose();
     }
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }

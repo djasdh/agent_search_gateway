@@ -20,6 +20,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { isAbortLikeError, startTimeout } from '../lib/timeout.mjs';
 
 // ---------------------------------------------------------------------------
 // 常量
@@ -371,18 +372,24 @@ function authHeaders(url, token, accept) {
   return headers;
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 30000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+async function fetchWithTimeout(
+  url,
+  options = {},
+  timeoutMs = 30000,
+  consume = async (res) => ({ res }),
+) {
+  const timeout = startTimeout(timeoutMs);
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    const res = await fetch(url, { ...options, signal: timeout.signal });
+    return await consume(res);
   } catch (error) {
-    if (error && error.name === 'AbortError') {
+    if (error instanceof UpdateError) throw error;
+    if (timeout.timedOut() || isAbortLikeError(error)) {
       throw new UpdateError(`请求超时（${Math.round(timeoutMs / 1000)} 秒）: ${url}`);
     }
     throw new UpdateError(`网络请求失败: ${url}\n${error.message}`);
   } finally {
-    clearTimeout(timer);
+    timeout.dispose();
   }
 }
 
@@ -424,8 +431,10 @@ async function fetchJson(url, token) {
   };
 
   const viaFetch = async () => {
-    const res = await fetchWithTimeout(url, { headers });
-    const text = await res.text();
+    const { res, text } = await fetchWithTimeout(url, { headers }, 30000, async (response) => ({
+      res: response,
+      text: await response.text(),
+    }));
     if (!res.ok) {
       throw new UpdateError(
         `GitHub API 请求失败 (${res.status} ${res.statusText || ''}): ${url}\n${truncate(text, 500)}`,
@@ -497,21 +506,18 @@ export async function resolveRelease({ repo, version, token }) {
 }
 
 async function downloadWithFetch(url, tmp, headers) {
-  const res = await fetchWithTimeout(
-    url,
-    { headers, redirect: 'follow' },
-    120000,
-  );
-
-  if (!res.ok) {
-    throw new UpdateError(`下载失败 (${res.status} ${res.statusText || ''}): ${url}`);
-  }
-  if (!res.body) {
-    throw new UpdateError(`下载响应为空: ${url}`);
-  }
-  // 跟随重定向后仍然要求 https
-  assertHttps(res.url || url);
-  await pipeline(Readable.fromWeb(res.body), createWriteStream(tmp));
+  await fetchWithTimeout(url, { headers, redirect: 'follow' }, 120000, async (res) => {
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new UpdateError(`下载失败 (${res.status} ${res.statusText || ''}): ${url}`);
+    }
+    if (!res.body) {
+      throw new UpdateError(`下载响应为空: ${url}`);
+    }
+    // 跟随重定向后仍然要求 https
+    assertHttps(res.url || url);
+    await pipeline(Readable.fromWeb(res.body), createWriteStream(tmp));
+  });
 }
 
 async function downloadWithCurl(url, tmp, headers) {
@@ -1327,20 +1333,21 @@ export async function waitForHealth({ port, timeoutMs = HEALTH_TIMEOUT_MS, inter
   while (Date.now() < deadline) {
     attempt += 1;
     try {
-      const res = await fetchWithTimeout(
+      const ok = await fetchWithTimeout(
         url,
         {},
         Math.min(3000, Math.max(500, deadline - Date.now())),
+        async (res) => {
+          // 尽快释放连接；响应体读取也在超时作用域内。
+          try {
+            await res.arrayBuffer();
+          } catch {
+            /* 忽略 */
+          }
+          return res.ok;
+        },
       );
-      if (res.ok) {
-        // 尽快释放连接
-        try {
-          await res.arrayBuffer();
-        } catch {
-          /* 忽略 */
-        }
-        return true;
-      }
+      if (ok) return true;
     } catch {
       /* 服务尚未就绪，继续重试 */
     }

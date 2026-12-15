@@ -11,6 +11,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { startTimeout } from '../lib/timeout.mjs';
 
 const PROXY_KEYS = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy'];
 
@@ -103,11 +104,13 @@ async function downloadWithWget(url, dest, headers, logger) {
 }
 
 async function downloadWithFetch(url, dest, headers, logger) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 600_000);
+  const timeout = startTimeout(600_000);
   try {
-    const res = await fetch(url, { headers, redirect: 'follow', signal: controller.signal });
-    if (!res.ok) return `HTTP ${res.status}`;
+    const res = await fetch(url, { headers, redirect: 'follow', signal: timeout.signal });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return `HTTP ${res.status}`;
+    }
     if (!res.body) return '响应没有内容';
     assertHttps(res.url || url);
     await pipeline(Readable.fromWeb(res.body), createWriteStream(dest));
@@ -116,7 +119,7 @@ async function downloadWithFetch(url, dest, headers, logger) {
   } catch (error) {
     return `fetch: ${error instanceof Error ? error.message : String(error)}`;
   } finally {
-    clearTimeout(timer);
+    timeout.dispose();
   }
 }
 

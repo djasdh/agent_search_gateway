@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { download, sha256File, verifySha256 } from '../http.mjs';
 import { patchValkeyDbFile, unpackZip } from './windows-patch.mjs';
+import { startTimeout } from '../../lib/timeout.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** 完整包 / 仓库根（scripts/install/deps 的上三级） */
@@ -803,13 +804,19 @@ export async function searxngStatus({ root, platform, pins, logger } = {}) {
   const url = marker.url || (marker.port ? `http://127.0.0.1:${marker.port}` : null);
   let health = { ok: false, error: '缺少 URL' };
   if (url) {
+    const timeout = startTimeout(3000);
     try {
-      const res = await fetch(`${url}${HEALTH_PATH}`, { signal: AbortSignal.timeout(3000) });
-      health = res.ok
-        ? { ok: true, status: res.status }
-        : { ok: false, status: res.status, error: `HTTP ${res.status}` };
+      const res = await fetch(`${url}${HEALTH_PATH}`, { signal: timeout.signal });
+      const ok = res.ok;
+      const status = res.status;
+      await res.body?.cancel().catch(() => {});
+      health = ok
+        ? { ok: true, status }
+        : { ok: false, status, error: `HTTP ${status}` };
     } catch (error) {
       health = { ok: false, error: error?.message || String(error) };
+    } finally {
+      timeout.dispose();
     }
   }
   if (!health.ok) {
