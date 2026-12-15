@@ -1,7 +1,7 @@
 import fc, { type AsyncCommand } from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
-import type { Logger } from "../src/logger.js";
+import { Logger } from "../src/logger.js";
 import {
   createSearchService,
   type SearchMetrics,
@@ -62,13 +62,8 @@ const BASE_TIME_MS = 1_000_000;
 const MAX_SETTLE_MS = 120;
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = new Logger("error");
+silentLogger.error = () => {};
 
 const domainFilter: DomainFilter = {
   enabled: false,
