@@ -16,7 +16,7 @@ import type { SearxngResult } from "../src/search/searxng.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
 import { settingsSchema } from "../src/settings/schema.js";
 import type { Settings } from "../src/settings/index.js";
-import { makeFetchStub } from "./helpers/network.js";
+import { hangUntilAbort, makeFetchStub } from "./helpers/network.js";
 import { createSourceRerankFixture, parseRenderedResults } from "./helpers/source-rerank.js";
 import {
   deepMerge,
@@ -951,6 +951,58 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     });
     expect(invalid.ok).toBe(false);
     expect(invalid.code).toBe("SEARCH_INVALID");
+  });
+
+  it("本地图片图床发布缓慢/超时不阻断直传反图源结果", async () => {
+    const dir = tempRoot();
+    const imagePath = path.join(dir, "shot.jpg");
+    fs.writeFileSync(imagePath, LOCAL_JPEG);
+    const seen: ImageInput[] = [];
+    const hit = imageCandidate({
+      url: "https://bytes-rev.example/concurrent",
+      title: "Bytes Concurrent Hit",
+      engine: "bytes-engine",
+      score: 0.8,
+      category: "search_by_image",
+      img_src: "https://bytes-rev.example/concurrent.jpg",
+      resolution: "640 x 480",
+      img_format: "jpg",
+      source: "BytesSite",
+    });
+    setExternalEngineProviders([
+      fixedReverseProvider("bytesrev", (input) => {
+        seen.push(input);
+        return { ok: true, latencyMs: 1, results: [hit] };
+      }),
+    ]);
+    const stub = makeFetchStub(async (rawUrl, init) => {
+      const url = new URL(rawUrl);
+      if (url.origin === "http://publish.test") return hangUntilAbort(init.signal);
+      if (url.origin === "http://searxng.test" && url.pathname === "/config") {
+        return jsonResponse({
+          engines: [{ name: "tineye", enabled: true, categories: ["search_by_image"] }],
+          categories: ["search_by_image"],
+        });
+      }
+      if (url.origin === "http://searxng.test") return jsonResponse({ results: [] });
+      throw new Error(`unexpected fetch: ${rawUrl}`);
+    });
+    vi.stubGlobal("fetch", stub.fetch);
+
+    const res = await makeSvc({
+      search: reverseImageSearchConfig(["bytesrev"], {
+        request_timeout_ms: 100,
+        reverse_image: {
+          publish: { enabled: true, endpoint: "http://publish.test/upload", timeout_ms: 5000 },
+        },
+      }),
+      rerank: { enabled: false, engine_boost: {} },
+    }).search({ query: "", imagePath, categories: "search_by_image", numResults: 10 });
+    expect(res.ok, res.text).toBe(true);
+    expect(res.text).toContain("Bytes Concurrent Hit");
+    expectImageRendered(res.text, hit);
+    expect(seen).toHaveLength(1);
+    expect(stub.calls.some((call) => call.url.startsWith("http://publish.test/upload"))).toBe(true);
   });
 
   it("新反向图搜插件名应被 search.reverse_image.sources 配置 schema 接受", () => {

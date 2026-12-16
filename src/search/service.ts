@@ -144,6 +144,8 @@ function skipReasonText(reason: string | undefined): string {
       return "源未提供执行实现";
     case "config_timeout":
       return "配置探测超时";
+    case "timeout":
+      return "请求超时";
     case "image_not_published":
       return "本地图片未发布到公网图床，tineye 未参与";
     default:
@@ -1126,31 +1128,31 @@ export function createSearchService(
       }
 
       // 本地图片公网发布（仅 image_path + publish.enabled）：只用于给 SearXNG tineye 一个公网 URL。
+      // 发布与调度并发：直传反图源不等待图床，SearXNG 在发起请求前等待发布完成。
       let publish: PublishResult | undefined;
+      let publishPromise: Promise<PublishResult> | undefined;
+      let publishStartedAt = 0;
       let publishMs = 0;
       if (localImage && search.reverse_image.publish.enabled && plan.candidates.some((c) => c.isSearxng && !c.skipReason)) {
         if (budget.canceled) return canceledOutcome("cancelled");
         if (budget.exhausted) return canceledOutcome("budget");
-        const tPublish = performance.now();
+        publishStartedAt = performance.now();
         const publishTimeout = Math.max(
           1,
           Math.min(search.reverse_image.publish.timeout_ms, Math.max(1, Math.floor(budget.remainingMs()))),
         );
-        publish = await publishImage(
+        publishPromise = publishImage(
           search.reverse_image.publish.endpoint,
           publishTimeout,
           localImage,
           budget.signal,
         );
-        publishMs = performance.now() - tPublish;
-        logger.debug(
-          `反向图搜：图床发布 ${publish.ok ? "成功" : `失败(${publish.error.kind})`} (${Math.round(publishMs)}ms)`,
-        );
-        if (budget.canceled) return canceledOutcome("cancelled");
-        if (budget.exhausted) return canceledOutcome("budget");
+        publishPromise.catch(() => undefined);
       }
-      const upstreamQuery = localImage ? (publish?.ok ? publish.url : undefined) : effParams.query;
-      const disableSearxng = reverseImage && localImage && upstreamQuery === undefined;
+      const searxngQueryPromise = publishPromise
+        ? publishPromise.then((result) => (result.ok ? result.url : undefined))
+        : undefined;
+      const disableSearxng = reverseImage && localImage && !searxngQueryPromise;
       if (disableSearxng) {
         logger.debug("反向图搜：本地图未获得公网 URL，跳过 searxng（tineye 不参与）");
       }
@@ -1204,7 +1206,8 @@ export function createSearchService(
         limit,
         minScore: params.minScore,
         searxngCategories: searxngRawCategories,
-        ...(upstreamQuery !== undefined && reverseImage ? { queryForSearxng: upstreamQuery } : {}),
+        ...(reverseImage && !localImage ? { queryForSearxng: effParams.query } : {}),
+        ...(searxngQueryPromise ? { queryForSearxng: searxngQueryPromise } : {}),
         ...(disableSearxng ? { disableSearxng: true } : {}),
         ...(imageInput ? { imageInput } : {}),
       };
@@ -1223,6 +1226,13 @@ export function createSearchService(
           return searxngConfigSnapshot;
         },
       });
+      if (publishPromise) {
+        publish = await publishPromise;
+        publishMs = performance.now() - publishStartedAt;
+        logger.debug(
+          `反向图搜：图床发布 ${publish.ok ? "成功" : `失败(${publish.error.kind})`} (${Math.round(publishMs)}ms)`,
+        );
+      }
 
       const sourceMetrics = scheduled.sourceMetrics;
       metricsCtx.extra.sourceMetrics = sourceMetrics;

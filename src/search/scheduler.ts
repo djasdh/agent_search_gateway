@@ -34,8 +34,8 @@ export interface SchedulerRequest {
   hot?: boolean;
   /** 转发给 SearXNG 的原始类别串（保留大小写/顺序）。 */
   searxngCategories?: string;
-  /** 反向图搜：本地发布后的公网 URL 或普通请求 query 覆盖（仅 SearXNG 使用）。 */
-  queryForSearxng?: string;
+  /** 反向图搜：本地发布后的公网 URL 或普通请求 query 覆盖（仅 SearXNG 使用）；可为异步发布结果。 */
+  queryForSearxng?: string | Promise<string | undefined>;
   /** 本地图片未取得公网 URL 时跳过 SearXNG（tineye 不参与）。 */
   disableSearxng?: boolean;
   /** 反向图搜附加源的统一图片输入。 */
@@ -364,7 +364,27 @@ export async function executeRoutePlan(
           (req.query.trim().length === 0 || categoryCapability?.requiresQuery === false);
 
         let scope: ReturnType<typeof restrictSearxngRequest>;
+        let searxngQuery = req.query;
         if (source.isSearxng) {
+          if (typeof req.queryForSearxng === "string") {
+            searxngQuery = req.queryForSearxng;
+          } else if (req.queryForSearxng) {
+            try {
+              const resolved = await raceWithAbort(req.queryForSearxng, callChild.signal, callChild.timedOut);
+              if (resolved === undefined) {
+                callChild.dispose();
+                metric.status = "skipped";
+                metric.skipReason = "image_not_published";
+                return undefined;
+              }
+              searxngQuery = resolved;
+            } catch {
+              callChild.dispose();
+              metric.status = budget.canceled ? "cancelled" : "timeout";
+              metric.skipReason = budget.canceled ? "cancelled" : "timeout";
+              return undefined;
+            }
+          }
           try {
             const config = deps.prepareSearxng && await raceWithAbort(deps.prepareSearxng(), callChild.signal);
             scope = restrictSearxngRequest(config, source.searxngEngine ?? plan.searxngEngines?.join(","),
@@ -400,7 +420,7 @@ export async function executeRoutePlan(
                 searxng.url,
                 callTimeout,
                 {
-                  query: req.queryForSearxng ?? req.query,
+                  query: searxngQuery,
                   language: req.language,
                   safeSearch: req.safeSearch,
                   ...scope,
