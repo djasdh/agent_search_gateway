@@ -1089,6 +1089,23 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(m.resultSources).toEqual(["corpus"]);
   });
 
+  it("T-01/T-02：参数校验失败的单请求也产生完整终态记录（finalCount/resultSources）", async () => {
+    const metrics: SearchMetrics[] = [];
+    const { svc } = makeSvc({ search: { exa: { enabled: true } } }, NATIVE_SECRETS, (m) => metrics.push(m));
+    const res = await svc.search({ query: "  ", categories: "general", timeoutMs: 100 });
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe(ErrorCodes.SEARCH_INVALID);
+    expect(metrics).toHaveLength(1);
+    expect(metrics[0]).toMatchObject({
+      outcome: "invalid",
+      errorCode: ErrorCodes.SEARCH_INVALID,
+      finalCount: 0,
+      resultSources: [],
+      resultLimit: expect.any(Number),
+      totalBudgetMs: 100,
+    });
+  });
+
   it("D-06：部分源空结果、部分源失败且最终为空时保留失败信息并标记不完整", async () => {
     setExternalEngineProviders([
       fakeProvider("partialEmpty", async () => ({ ok: true, latencyMs: 1, results: [] })),
