@@ -497,25 +497,53 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     rotating: legacyRotating.length > 0 ? [...legacyRotating] : [...existingRotating],
     fanout: typeof search.fanout_default === "number" ? search.fanout_default : 1,
   };
+  const existingFallback = stringArray(generalExisting.fallback);
+  const existingExclude = stringArray(generalExisting.exclude);
+  const migratedExistingRefs = new Set<string>();
+  for (const ref of [...existingResident, ...existingRotating]) {
+    if (!ref.startsWith("searxng:")) continue;
+    const name = ref.slice("searxng:".length);
+    const mapping = MAPPING_BY_LEGACY.get(name.trim().toLowerCase());
+    if (mapping && onlyAllows(mapping)) migratedExistingRefs.add(ref);
+  }
+  const finalResident = shouldWriteConfig
+    ? existingResident.filter((item) => !migratedExistingRefs.has(item))
+    : [...existingResident];
+  if (shouldWriteConfig) for (const item of resident) if (!finalResident.includes(item)) finalResident.push(item);
+  const finalRotating = shouldWriteConfig
+    ? existingRotating.filter((item) => !migratedExistingRefs.has(item))
+    : [...existingRotating];
+  if (shouldWriteConfig) for (const item of rotating) if (!finalRotating.includes(item)) finalRotating.push(item);
+  const finalOrder = shouldWriteConfig
+    ? stringArray(generalExisting.order).filter((item) => !migratedExistingRefs.has(item))
+    : stringArray(generalExisting.order);
+  if (shouldWriteConfig) for (const item of order) if (!finalOrder.includes(item)) finalOrder.push(item);
+
   const afterRoute = {
     mode: "explicit",
-    resident,
-    rotating,
-    fallback: [] as string[],
-    order,
+    resident: finalResident,
+    rotating: finalRotating,
+    fallback: existingFallback,
+    order: finalOrder,
   };
-  const beforeSet = new Set([...legacyResident, ...legacyRotating]);
-  const afterSet = new Set([...resident, ...rotating]);
+  const beforeSet = new Set([...beforeRoute.resident, ...beforeRoute.rotating]);
+  const afterSet = new Set([...finalResident, ...finalRotating]);
+  const mappedTargetOf = (item: string): string | undefined => {
+    const legacyName = item.startsWith("searxng:") ? item.slice("searxng:".length) : item;
+    return MAPPING_BY_LEGACY.get(legacyName.trim().toLowerCase())?.sourceId;
+  };
   const routeDiff: MigrationReport["route_diff"] = [
     {
       category: "general",
       before: beforeRoute,
       after: afterRoute,
-      added_sources: afterRoute.order.filter((item) => !beforeSet.has(item) && !beforeSet.has(item.replace(/^searxng:/, ""))),
+      added_sources: finalOrder.filter(
+        (item) => !beforeSet.has(item) && !beforeSet.has(item.replace(/^searxng:/, "")),
+      ),
       removed_sources: [...beforeSet].filter(
         (item) =>
           !afterSet.has(item) &&
-          !afterRoute.order.some((entry) => entry === item || entry === `searxng:${item}` || entry === MAPPING_BY_LEGACY.get(item.toLowerCase())?.sourceId),
+          !finalOrder.some((entry) => entry === item || entry === `searxng:${item}` || entry === mappedTargetOf(item)),
       ),
       warnings: [...routeWarnings],
     },
@@ -558,27 +586,12 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
   const nextConfigDoc = YAML.parseDocument(ctx.config.text) as typeof configDoc;
   if (shouldWriteConfig) {
     // 仅当旧列表/待迁移引用非空时写入新的 general 显式策略（合并已有 general 配置）。
-    const existingFallback = stringArray(generalExisting.fallback);
-    const existingExclude = stringArray(generalExisting.exclude);
-    const migratedExistingRefs = new Set<string>();
-    for (const ref of [...existingResident, ...existingRotating]) {
-      if (!ref.startsWith("searxng:")) continue;
-      const name = ref.slice("searxng:".length);
-      const mapping = MAPPING_BY_LEGACY.get(name.trim().toLowerCase());
-      if (mapping && onlyAllows(mapping)) migratedExistingRefs.add(ref);
-    }
-    const mergedResident = existingResident.filter((item) => !migratedExistingRefs.has(item));
-    for (const item of resident) if (!mergedResident.includes(item)) mergedResident.push(item);
-    const mergedRotating = existingRotating.filter((item) => !migratedExistingRefs.has(item));
-    for (const item of rotating) if (!mergedRotating.includes(item)) mergedRotating.push(item);
-    const mergedOrder = stringArray(generalExisting.order).filter((item) => !migratedExistingRefs.has(item));
-    for (const item of order) if (!mergedOrder.includes(item)) mergedOrder.push(item);
     setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "mode"], "explicit");
-    setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "resident"], mergedResident);
-    setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "rotating"], mergedRotating);
+    setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "resident"], finalResident);
+    setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "rotating"], finalRotating);
     setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "fallback"], existingFallback);
     setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "exclude"], existingExclude);
-    setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "order"], mergedOrder);
+    setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "order"], finalOrder);
     // 启用迁移后的原生源（保留原有 searxng 名称不映射）。
     for (const entry of routeMappingEntries) {
       if (!entry.mapped || !entry.mapping?.enabledPath) continue;

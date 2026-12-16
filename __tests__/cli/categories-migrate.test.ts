@@ -462,6 +462,16 @@ describe("CLI migrate search-sources：可重复、可回滚、不泄露密钥",
     const settings2 = YAML.parse(read(root, "data/deps/searxng/settings.yml")) as any;
     expect(settings2.engines.find((e: any) => e.name === "tavily").disabled).toBe(true);
     expect(settings2.engines.find((e: any) => e.name === "bilibili").disabled).toBe(false);
+
+    const diff2 = (second.data as any).route_diff[0];
+    expect(diff2.before.rotating).toEqual(expect.arrayContaining(["gateway.search:exa", "searxng:tavily"]));
+    expect(diff2.after.rotating).toEqual(config2.search.routing.categories.general.rotating);
+    expect(diff2.after.rotating).toEqual(
+      expect.arrayContaining(["gateway.search:exa", "gateway.search:tavily", "searxng:bilibili"]),
+    );
+    expect(diff2.after.resident).toEqual(config2.search.routing.categories.general.resident);
+    expect(diff2.after.order).toEqual(config2.search.routing.categories.general.order);
+    expect(diff2.removed_sources).not.toContain("searxng:tavily");
   });
 
   it("参数校验：--check 与 --apply 互斥、未知子命令报用法", async () => {
