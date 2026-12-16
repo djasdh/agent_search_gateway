@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EngineProvider } from "../src/engines/provider.js";
 import {
@@ -864,6 +867,66 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(missing.ok).toBe(false);
     expect(missing.code).toBe(ErrorCodes.SEARCH_AUTH_REQUIRED);
     expect(missing.text).toContain("Exa");
+  });
+
+  it("A-08/P-06：配额台账恢复（窗口重置）后解除台账导致的共享账户额度耗尽", async () => {
+    vi.useFakeTimers();
+    const dir = mkdtempSync(join(tmpdir(), "asg-quota-"));
+    const quotaPath = join(dir, "quota.json");
+    try {
+      writeFileSync(
+        quotaPath,
+        JSON.stringify({
+          engines: { exaapi: { type: "monthly", window: "2026-12", limit: 10, used: 10 } },
+        }),
+      );
+      let exaCalls = 0;
+      stubFetch((call) => {
+        if (call.url.startsWith("https://api.exa.ai/search")) {
+          exaCalls += 1;
+          return jsonResponse({
+            results: [{ url: "https://exa.example/hit", title: "Exa Hit", highlights: ["content"] }],
+          });
+        }
+        throw new Error(`unexpected fetch: ${call.url}`);
+      });
+      const { svc } = makeSvc(
+        {
+          search: {
+            quota_enabled: true,
+            quota_ledger_path: quotaPath,
+            exa: { enabled: true },
+          },
+        },
+        NATIVE_SECRETS,
+      );
+      const exhausted = await svc.search({
+        query: "quota exhausted",
+        categories: "general",
+        engines: "gateway.search:exa",
+      });
+      expect(exhausted.ok).toBe(false);
+      expect(exaCalls).toBe(0);
+
+      writeFileSync(
+        quotaPath,
+        JSON.stringify({
+          engines: { exaapi: { type: "monthly", window: "2026-12", limit: 10, used: 0 } },
+        }),
+      );
+      // 越过配额台账读取缓存 TTL（10s）同服务实例重新读取台账。
+      vi.setSystemTime(Date.now() + 11_000);
+      const recovered = await svc.search({
+        query: "quota recovered",
+        categories: "general",
+        engines: "gateway.search:exa",
+      });
+      expect(recovered.ok).toBe(true);
+      expect(recovered.text).toContain("Exa Hit");
+      expect(exaCalls).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("D-02：secrets 整段传入即可提供原生源密钥（缺省显式 key 字段时不丢失）", async () => {

@@ -1327,14 +1327,26 @@ export function createSearchService(
       if (budget.canceled) return canceledOutcome("cancelled");
       if (budget.exhausted) return canceledOutcome("budget");
 
-      // 旧 SearXNG 配额台账的已耗尽状态映射到共享账户（P-06 / A-08，不重置/不重复累计）。
+      // 旧 SearXNG 配额台账的已耗尽状态映射到共享账户（P-06 / A-08，不重置/不重复累计）；
+      // 台账恢复后同步解除由台账设置的耗尽标记。
       const quotaLedger = await getQuota();
       if (quotaLedger) {
+        const accounts = new Set<string>();
+        const exhaustedAccounts = new Set<string>();
         for (const source of catalog.sources) {
           if (source.isSearxng) continue;
+          accounts.add(source.account);
           const keys = [source.id, source.name, source.account, ...source.aliases];
-          const exhausted = keys.some((key) => isExhausted(quotaLedger[key]));
-          if (exhausted) sourceState.markQuotaExhausted(source.account, `配额台账显示 ${source.account} 额度已耗尽`);
+          if (keys.some((key) => isExhausted(quotaLedger[key]))) {
+            exhaustedAccounts.add(source.account);
+          }
+        }
+        for (const account of accounts) {
+          sourceState.syncLedgerQuotaExhausted(
+            account,
+            exhaustedAccounts.has(account),
+            `配额台账显示 ${account} 额度已耗尽`,
+          );
         }
       }
 
