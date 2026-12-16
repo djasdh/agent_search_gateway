@@ -103,14 +103,15 @@ function safePlanHot(
   provider: EngineProvider,
   category: string,
   ctx: EngineProviderContext,
-): boolean | undefined {
+): { matched: boolean; hot: boolean } {
   const runtime = provider.runtime;
-  if (!runtime || runtime.kind !== "search") return undefined;
+  if (!runtime || runtime.kind !== "search") return { matched: true, hot: false };
   try {
     const plan = runtime.plan(category, ctx);
-    return plan ? plan.hot : undefined;
+    if (!plan) return { matched: false, hot: false };
+    return { matched: true, hot: plan.hot === true };
   } catch {
-    return undefined;
+    return { matched: false, hot: false };
   }
 }
 
@@ -140,13 +141,15 @@ function resolveProviderCapabilities(
       if (trimmed.toLowerCase().startsWith("category:")) {
         const name = normalizeCategory(trimmed.slice("category:".length));
         if (!name) continue;
-        const hot = safePlanHot(provider, name, ctx) === true;
-        raw.push({ category: name, own: true, requiresQuery: !hot });
+        const plan = safePlanHot(provider, name, ctx);
+        if (!plan.matched) continue;
+        raw.push({ category: name, own: true, requiresQuery: !plan.hot });
       } else {
         const name = normalizeCategory(trimmed);
         if (!name) continue;
-        const hot = safePlanHot(provider, name, ctx) === true;
-        raw.push({ category: name, requiresQuery: !hot });
+        const plan = safePlanHot(provider, name, ctx);
+        if (!plan.matched) continue;
+        raw.push({ category: name, requiresQuery: !plan.hot });
       }
     }
   }
@@ -211,19 +214,61 @@ export function buildSourceCatalog(
   const conflicts: CategoryConflict[] = [];
   const sources: SourceDescriptor[] = [];
   const ownedBy = new Map<string, string>();
+  const reverseCategory = normalizeCategory(options.reverseCategory ?? "search_by_image");
+  const reverseConfig =
+    ctx.config && typeof ctx.config === "object" && !Array.isArray(ctx.config)
+      ? (((ctx.config as Record<string, unknown>).search as Record<string, unknown> | undefined)?.reverse_image as
+          | Record<string, unknown>
+          | undefined) ?? {}
+      : {};
+  const reverseEnabled = reverseConfig.enabled !== false;
+  const configuredReverseSources = Array.isArray(reverseConfig.sources)
+    ? reverseConfig.sources.filter((item): item is string => typeof item === "string")
+    : undefined;
 
   const providers = allProviders().filter(
-    (provider) => provider.group === "gateway.search" || provider.group === "gateway.upstream",
+    (provider) =>
+      provider.group === "gateway.search" ||
+      provider.group === "gateway.upstream" ||
+      provider.group === "gateway.reverse_image",
   );
 
   for (const provider of providers) {
-    const capsResult = resolveProviderCapabilities(provider, ctx);
+    const isReverseImage = provider.group === "gateway.reverse_image";
+    const capsResult = isReverseImage && typeof provider.capabilities !== "function"
+      ? {
+          capabilities: [
+            {
+              category: reverseCategory,
+              own: false,
+              requiresQuery: false,
+              options: [],
+              multiCategory: false,
+            },
+          ],
+        }
+      : resolveProviderCapabilities(provider, ctx);
     if (capsResult.warning) warnings.push(capsResult.warning);
     const state = providerState(provider, ctx);
     if (state.warning) warnings.push(state.warning);
+    if (isReverseImage) {
+      const configured =
+        configuredReverseSources === undefined ? true : configuredReverseSources.includes(provider.name);
+      if (!reverseEnabled || !configured) {
+        state.enabled = false;
+        state.skipReason = "disabled";
+      } else if (!state.enabled) {
+        state.skipReason = "disabled";
+      }
+    }
 
     const accepted: ResolvedSourceCapability[] = [];
-    for (const cap of capsResult.capabilities) {
+    for (const rawCap of capsResult.capabilities) {
+      // 纯元数据 provider（无 runtime）保留类别可见性，但不独占自有类别，继续允许 SearXNG 兼容路径。
+      const cap =
+        provider.group === "gateway.search" && !provider.runtime && rawCap.own
+          ? { ...rawCap, own: false }
+          : rawCap;
       if (cap.own) {
         if (isNativeCategory(cap.category)) {
           conflicts.push({
@@ -271,7 +316,6 @@ export function buildSourceCatalog(
   }
 
   // SearXNG 虚拟聚合源：默认兜底；可发现内部类别，但不抢占已注册自有类别。
-  const reverseCategory = normalizeCategory(options.reverseCategory ?? "search_by_image");
   const searxngCaps: ResolvedSourceCapability[] = [];
   const seenSearxng = new Set<string>();
   const addSearxngCap = (name: string, own = false): void => {

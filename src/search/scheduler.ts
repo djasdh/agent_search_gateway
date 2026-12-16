@@ -19,6 +19,7 @@ import { searchSearxng } from "./searxng.js";
 import type { SearxngResponse } from "./searxng.js";
 import type { RoutePlan, PlanCandidate } from "./routing.js";
 import type { SourceExecutionMetric } from "./metrics.js";
+import type { ImageInput, SourceCall, SourceRemaining } from "./sources.js";
 import { Semaphore } from "../utils/semaphore.js";
 
 export interface SchedulerRequest {
@@ -32,6 +33,12 @@ export interface SchedulerRequest {
   hot?: boolean;
   /** 转发给 SearXNG 的原始类别串（保留大小写/顺序）。 */
   searxngCategories?: string;
+  /** 反向图搜：本地发布后的公网 URL 或普通请求 query 覆盖（仅 SearXNG 使用）。 */
+  queryForSearxng?: string;
+  /** 本地图片未取得公网 URL 时跳过 SearXNG（tineye 不参与）。 */
+  disableSearxng?: boolean;
+  /** 反向图搜附加源的统一图片输入。 */
+  imageInput?: ImageInput;
 }
 
 export interface ScheduledSourceOutcome {
@@ -46,6 +53,8 @@ export interface ScheduledSourceOutcome {
   error?: GatewaySearchError;
   metric: SourceExecutionMetric;
   searxngData?: SearxngResponse;
+  /** 反向图搜源的原始返回（保留配额/剩余额度与原始错误分类用于提示）。 */
+  sourceCall?: SourceCall;
 }
 
 export interface ScheduleResult {
@@ -70,6 +79,8 @@ export interface SchedulerDeps {
   state: SourceRuntimeState;
   sourceSemaphores: Map<string, Semaphore>;
   clean: (sourceId: string, results: NonNullable<Extract<GatewaySearchResult, { ok: true }>["results"]>) => CleanResult;
+  /** 仅在 SearXNG 实际被调度前调用（用于配置探测/校验；纯原生请求不触发）。 */
+  prepareSearxng?: () => Promise<unknown>;
 }
 
 function abortError(timeout: boolean): Error {
@@ -151,6 +162,19 @@ function mapSearxngFailure(err: { kind: string; status?: number; message: string
   return { kind: "network", message, retryable: true };
 }
 
+function orderOutcomesByPlan(outcomes: ScheduledSourceOutcome[], plan: RoutePlan): ScheduledSourceOutcome[] {
+  const order = new Map<string, number>();
+  plan.candidates.forEach((candidate, index) => order.set(candidate.sourceId, index));
+  return outcomes
+    .map((outcome, index) => ({ outcome, index }))
+    .sort((a, b) => {
+      const oa = order.get(a.outcome.sourceId) ?? Number.MAX_SAFE_INTEGER;
+      const ob = order.get(b.outcome.sourceId) ?? Number.MAX_SAFE_INTEGER;
+      return oa !== ob ? oa - ob : a.index - b.index;
+    })
+    .map((entry) => entry.outcome);
+}
+
 /** 执行一次已生成的路由计划。调用方负责全局信号量与请求预算生命周期。 */
 export async function executeRoutePlan(
   plan: RoutePlan,
@@ -167,7 +191,11 @@ export async function executeRoutePlan(
     const isExcluded = candidate.skipReason === "excluded" || candidate.skipReason === "not_allowed";
     const metric: SourceExecutionMetric = {
       sourceId: candidate.sourceId,
-      role: candidate.role === "explicit" ? "explicit" : candidate.role,
+      role: candidate.isSearxng
+        ? "searxng"
+        : candidate.role === "explicit"
+          ? "explicit"
+          : candidate.role,
       batch: candidate.batch,
       planned: !isExcluded,
       called: false,
@@ -204,8 +232,9 @@ export async function executeRoutePlan(
       const source = catalog.byId.get(sourceId);
       const metric = metricById.get(sourceId);
       if (!candidate || !source || !metric) return undefined;
-      if (role !== metric.role) {
-        metric.role = role;
+      const effectiveRole: SourceExecutionMetric["role"] = source.isSearxng ? "searxng" : role;
+      if (effectiveRole !== metric.role) {
+        metric.role = effectiveRole;
       }
       if (candidate.batch) metric.batch = candidate.batch;
       if (metric.skipReason && metric.skipReason !== "rate_limited" && metric.skipReason !== "quota_exhausted") {
@@ -236,6 +265,11 @@ export async function executeRoutePlan(
       if (!source.isSearxng && !source.provider?.runtime) {
         metric.status = "skipped";
         metric.skipReason = "no_runtime";
+        return undefined;
+      }
+      if (source.isSearxng && req.disableSearxng) {
+        metric.status = "skipped";
+        metric.skipReason = "image_not_published";
         return undefined;
       }
 
@@ -337,29 +371,53 @@ export async function executeRoutePlan(
 
         let result: GatewaySearchResult;
         let searxngData: SearxngResponse | undefined;
+        let sourceCallResult: SourceCall | undefined;
         try {
           let callPromise: Promise<GatewaySearchResult>;
           if (source.isSearxng) {
             const legacyEngine = source.searxngEngine;
-            const providerPromise = searchSearxng(
-              searxng.url,
-              callTimeout,
-              {
-                query: req.query,
-                language: req.language,
-                safeSearch: req.safeSearch,
-                categories: legacyEngine ? undefined : req.searxngCategories,
-                engines: legacyEngine ?? (plan.searxngEngines?.join(",") || undefined),
-              },
-              callChild.signal,
-            ).then((res): GatewaySearchResult => {
+            callPromise = (async (): Promise<GatewaySearchResult> => {
+              if (deps.prepareSearxng) await deps.prepareSearxng();
+              const res = await searchSearxng(
+                searxng.url,
+                callTimeout,
+                {
+                  query: req.queryForSearxng ?? req.query,
+                  language: req.language,
+                  safeSearch: req.safeSearch,
+                  categories: legacyEngine ? undefined : req.searxngCategories,
+                  engines: legacyEngine ?? (plan.searxngEngines?.join(",") || undefined),
+                },
+                callChild.signal,
+              );
               if (res.ok) {
                 searxngData = res.data;
                 return { ok: true, results: res.data.results, latencyMs: res.latencyMs };
               }
               return { ok: false, error: mapSearxngFailure(res.error), latencyMs: 0 };
-            });
-            callPromise = providerPromise;
+            })();
+          } else if (runtime && runtime.kind === "reverse_image") {
+            const imageInput = req.imageInput;
+            if (!imageInput) {
+              callPromise = Promise.resolve({
+                ok: false as const,
+                error: {
+                  kind: "invalid" as const,
+                  message: `源 ${source.displayName} 缺少反向图搜输入`,
+                  source: source.id,
+                  retryable: false,
+                },
+                latencyMs: 0,
+              });
+            } else {
+              callPromise = Promise.resolve()
+                .then(() => runtime.search(imageInput, providerCtx))
+                .then((value) => {
+                  const validated = validateSourceCall(value, source);
+                  sourceCallResult = validated.call;
+                  return validated.result;
+                });
+            }
           } else if (runtime && runtime.kind === "search") {
             callPromise = Promise.resolve().then(() =>
               runtime.search(
@@ -486,7 +544,7 @@ export async function executeRoutePlan(
         const outcome: ScheduledSourceOutcome = {
           sourceId: source.id,
           displayName: source.displayName,
-          role,
+          role: effectiveRole,
           batch,
           ok: result.ok,
           cleaned,
@@ -495,6 +553,7 @@ export async function executeRoutePlan(
           ...(result.ok ? {} : { error: result.error }),
           metric,
           ...(searxngData ? { searxngData } : {}),
+          ...(sourceCallResult ? { sourceCall: sourceCallResult } : {}),
         };
         outcomes.push(outcome);
         logger.debug(
@@ -509,6 +568,30 @@ export async function executeRoutePlan(
     return task;
   };
 
+  // ---- 反向图搜：附加源独立于类别角色，与 SearXNG 并发同批执行 ----
+  if (plan.reverseSources && plan.reverseSources.length > 0) {
+    await Promise.all(
+      plan.candidates
+        .filter((candidate) => !candidate.skipReason)
+        .map((candidate) => executeSource(candidate.sourceId, candidate.role, candidate.batch)),
+    );
+    for (const metric of metricOrder) {
+      if (!metric.called && metric.status === "not_triggered") {
+        metric.skipReason = budget.canceled ? "cancelled" : budget.exhausted ? "budget_exhausted" : "not_called";
+      }
+    }
+    const ordered = orderOutcomesByPlan(outcomes, plan);
+    const usable = ordered.some((outcome) => outcome.ok && outcome.cleaned.results.length > 0);
+    return {
+      plan,
+      outcomes: ordered,
+      sourceMetrics: metricOrder,
+      canceled: budget.canceled,
+      timedOut: budget.timedOut,
+      usable,
+    };
+  }
+
   // ---- 显式源：严格集合、并发一次执行完 ----
   if (plan.mode === "explicit") {
     await Promise.all(
@@ -522,10 +605,11 @@ export async function executeRoutePlan(
         metric.skipReason = "not_called";
       }
     }
-    const usable = outcomes.some((outcome) => outcome.ok && outcome.cleaned.results.length > 0);
+    const ordered = orderOutcomesByPlan(outcomes, plan);
+    const usable = ordered.some((outcome) => outcome.ok && outcome.cleaned.results.length > 0);
     return {
       plan,
-      outcomes,
+      outcomes: ordered,
       sourceMetrics: metricOrder,
       canceled: budget.canceled,
       timedOut: budget.timedOut,
@@ -619,15 +703,117 @@ export async function executeRoutePlan(
     }
   }
 
-  const usable = outcomes.some((outcome) => outcome.ok && outcome.cleaned.results.length > 0);
+  const orderedOutcomes = orderOutcomesByPlan(outcomes, plan);
+  const usable = orderedOutcomes.some((outcome) => outcome.ok && outcome.cleaned.results.length > 0);
   return {
     plan,
-    outcomes,
+    outcomes: orderedOutcomes,
     sourceMetrics: metricOrder,
     canceled: budget.canceled,
     timedOut: budget.timedOut,
     usable,
   };
+}
+
+function sourceErrorKindToGateway(kind: string): GatewaySearchError["kind"] {
+  switch (kind) {
+    case "timeout":
+      return "timeout";
+    case "network":
+      return "network";
+    case "http":
+    case "api":
+      return "api";
+    case "invalid_json":
+      return "invalid";
+    default:
+      return "invalid";
+  }
+}
+
+function validateSourceCall(
+  value: unknown,
+  source: SourceDescriptor,
+): { result: GatewaySearchResult; call?: SourceCall } {
+  const invalid = (reason: string): { result: GatewaySearchResult } => ({
+    result: {
+      ok: false,
+      error: {
+        kind: "invalid",
+        message: `源 ${source.displayName} 返回了无效结果：${reason}`,
+        source: source.id,
+        retryable: false,
+      },
+      latencyMs: 0,
+    },
+  });
+  if (!value || typeof value !== "object" || typeof (value as { ok?: unknown }).ok !== "boolean") {
+    return invalid("缺少 ok 布尔值");
+  }
+  const raw = value as {
+    ok: boolean;
+    results?: unknown;
+    latencyMs?: unknown;
+    quota?: unknown;
+    quotaUsed?: unknown;
+    remaining?: unknown;
+    error?: unknown;
+  };
+  if (!raw.ok) {
+    const error = raw.error;
+    if (!error || typeof error !== "object") return invalid("失败结果缺少 error");
+    const err = error as { kind?: unknown; message?: unknown; status?: unknown };
+    if (typeof err.kind !== "string" || typeof err.message !== "string") {
+      return invalid("error 缺少 kind/message");
+    }
+    const allowed = ["timeout", "http", "network", "invalid_json", "api"] as const;
+    if (!(allowed as readonly string[]).includes(err.kind)) return invalid(`未知错误类型 ${err.kind}`);
+    const sourceError: SourceCallFailError = {
+      kind: err.kind as SourceCallFailError["kind"],
+      message: err.message,
+      ...(typeof err.status === "number" && Number.isFinite(err.status) ? { status: err.status } : {}),
+    };
+    const call: SourceCall = { ok: false, error: sourceError };
+    return {
+      call,
+      result: {
+        ok: false,
+        error: {
+          kind: sourceErrorKindToGateway(sourceError.kind),
+          message: sourceError.message,
+          source: source.id,
+          ...(sourceError.status !== undefined ? { status: sourceError.status } : {}),
+          retryable: sourceError.kind === "timeout" || sourceError.kind === "network",
+        },
+        latencyMs: 0,
+      },
+    };
+  }
+  if (!Array.isArray(raw.results)) return invalid("results 不是数组");
+  const latencyMs =
+    typeof raw.latencyMs === "number" && Number.isFinite(raw.latencyMs) && raw.latencyMs >= 0
+      ? raw.latencyMs
+      : 0;
+  const call: SourceCall = {
+    ok: true,
+    results: raw.results as NonNullable<Extract<SourceCall, { ok: true }>["results"]>,
+    latencyMs,
+    ...(typeof raw.quota === "number" ? { quota: raw.quota } : {}),
+    ...(typeof raw.quotaUsed === "number" ? { quotaUsed: raw.quotaUsed } : {}),
+    ...(raw.remaining && typeof raw.remaining === "object"
+      ? { remaining: raw.remaining as SourceRemaining }
+      : {}),
+  };
+  return {
+    call,
+    result: { ok: true, results: call.results, latencyMs: call.latencyMs },
+  };
+}
+
+interface SourceCallFailError {
+  kind: "timeout" | "http" | "network" | "invalid_json" | "api";
+  status?: number;
+  message: string;
 }
 
 function validateResult(value: unknown, source: SourceDescriptor): GatewaySearchResult {

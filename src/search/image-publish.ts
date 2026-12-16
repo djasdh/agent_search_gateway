@@ -126,16 +126,33 @@ export async function publishImage(
   endpoint: string,
   timeoutMs: number,
   image: LocalImage,
+  externalSignal?: AbortSignal,
 ): Promise<PublishResult> {
   const start = Date.now();
   const form = new FormData();
   form.append("files[]", new Blob([image.bytes as BlobPart], { type: image.mime }), image.filename);
   const timeout = startTimeout(timeoutMs);
+  const controller = new AbortController();
+  let externallyAborted = false;
+  const onExternalAbort = (): void => {
+    externallyAborted = true;
+    if (!controller.signal.aborted) controller.abort();
+  };
+  if (externalSignal?.aborted) onExternalAbort();
+  else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+  const onTimeoutAbort = (): void => {
+    if (!controller.signal.aborted) controller.abort();
+  };
+  timeout.signal.addEventListener("abort", onTimeoutAbort, { once: true });
+  if (timeout.signal.aborted) onTimeoutAbort();
   try {
+    if (controller.signal.aborted) {
+      return { ok: false, error: { kind: "timeout", message: "图床请求已取消/超时" } };
+    }
     const res = await fetch(endpoint, {
       method: "POST",
       body: form,
-      signal: timeout.signal,
+      signal: controller.signal,
       redirect: "follow",
     });
     const latencyMs = Date.now() - start;
@@ -156,14 +173,22 @@ export async function publishImage(
     }
     return { ok: true, url, latencyMs };
   } catch (err) {
-    const aborted = timeout.timedOut() || isAbortLikeError(err);
+    const aborted =
+      timeout.timedOut() || externallyAborted || isAbortLikeError(err);
     return {
       ok: false,
       error: aborted
-        ? { kind: "timeout", message: `图床请求超时 (>${timeoutMs}ms)` }
+        ? {
+            kind: "timeout",
+            message: externallyAborted
+              ? "图床请求已取消/超时"
+              : `图床请求超时 (>${timeoutMs}ms)`,
+          }
         : { kind: "network", message: err instanceof Error ? err.message : String(err) },
     };
   } finally {
     timeout.dispose();
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+    timeout.signal.removeEventListener("abort", onTimeoutAbort);
   }
 }

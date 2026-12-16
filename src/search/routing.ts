@@ -62,7 +62,7 @@ export interface ResolvedPolicy {
 export interface PlanCandidate {
   sourceId: string;
   displayName: string;
-  role: RoutingRole | "explicit";
+  role: RoutingRole | "explicit" | "reverse_image";
   /** 轮换批次号（1-based）；resident/fallback 为 0。 */
   batch: number;
   /** 角色内优先级（越小越靠前）。 */
@@ -94,6 +94,8 @@ export interface RoutePlan {
   fallback: string[];
   /** 显式指定的 SearXNG 引擎名（仅显式 engines 路径）。 */
   searxngEngines?: string[];
+  /** 反向图搜附加源（按配置顺序；独立于类别角色，与 SearXNG 并发）。 */
+  reverseSources?: string[];
   /** 本次路由的稳定签名，用于缓存键与复现（R-05 / C-06）。 */
   signature: string;
 }
@@ -321,6 +323,8 @@ export interface PlanRouteInput {
   routing?: SearchRoutingConfig;
   /** 显式 engines 解析结果（已解析的网关源 id + 透传 SearXNG 的引擎名）。 */
   explicit?: { sourceIds: string[]; searxngEngines?: string[] };
+  /** 反向图搜附加源 id（来自生效目录中已配置的 gateway.reverse_image 源）。 */
+  reverseImageSources?: string[];
   /** `${sourceId}:${category}` 限定的源（仅允许一个）。 */
   sourceFilters?: string[];
   fanout?: number;
@@ -372,7 +376,7 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
   const missingSourceIds = new Set<string>();
   const makeCandidate = (
     source: SourceDescriptor,
-    role: RoutingRole | "explicit",
+    role: RoutingRole | "explicit" | "reverse_image",
     batch: number,
     priority: number,
     reason: string,
@@ -392,6 +396,23 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
       isSearxng: Boolean(source.isSearxng),
       reason,
     };
+  };
+
+  const appendReverseImageCandidates = (
+    candidates: PlanCandidate[],
+    existingIds: Set<string>,
+  ): string[] => {
+    const reverseSources: string[] = [];
+    for (const sourceId of input.reverseImageSources ?? []) {
+      const source = sourceById.get(sourceId);
+      if (!source) continue;
+      if (!existingIds.has(source.id)) {
+        existingIds.add(source.id);
+        candidates.push(makeCandidate(source, "reverse_image", 1, candidates.length, "反向图搜附加源"));
+      }
+      if (!reverseSources.includes(source.id)) reverseSources.push(source.id);
+    }
+    return reverseSources;
   };
 
   // ---- 显式路由：engines 或限定类别 ----
@@ -455,7 +476,8 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
     } else if (sourceFilters.length === 0 && explicitSourceIds.length > 0 && refs.length === 0) {
       // 全部显式源未知：保持无候选并由 issues 报告参数错误。
     }
-    const activeIds = candidates.map((c) => c.sourceId);
+    const candidateIds = new Set(candidates.map((candidate) => candidate.sourceId));
+    const reverseSources = appendReverseImageCandidates(candidates, candidateIds);
     const plan: RoutePlan = {
       category: primaryCategory,
       categories,
@@ -467,6 +489,7 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
       rotatingBatches: [],
       fallback: [],
       ...(searxngEngines.length > 0 ? { searxngEngines } : {}),
+      ...(reverseSources.length > 0 ? { reverseSources } : {}),
       signature: "",
     };
     plan.signature = routeSignature(plan, catalog);
@@ -478,6 +501,7 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
   const restrictToOwner = ownedEntry?.kind === "owned" && ownedEntry.owner;
   const eligibleSources: SourceDescriptor[] = [];
   for (const source of catalog.sources) {
+    if (source.group === "gateway.reverse_image") continue;
     if (restrictToOwner && source.id !== restrictToOwner) continue;
     if (ownedEntry?.kind === "owned" && !restrictToOwner) continue;
     if (!supports(source, categories)) continue;
@@ -578,6 +602,8 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
   addRoleCandidates(rotatingOrdered, "rotating", rotatingBatches);
   addRoleCandidates(fallbackOrdered, "fallback");
 
+  const candidateIds = new Set(candidates.map((candidate) => candidate.sourceId));
+  const reverseSources = appendReverseImageCandidates(candidates, candidateIds);
   const plan: RoutePlan = {
     category: primaryCategory,
     categories,
@@ -588,6 +614,7 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
     resident: residentOrdered.map((s) => s.id),
     rotatingBatches,
     fallback: fallbackOrdered.map((s) => s.id),
+    ...(reverseSources.length > 0 ? { reverseSources } : {}),
     signature: "",
   };
   plan.signature = routeSignature(plan, catalog);
@@ -630,6 +657,7 @@ function routeSignature(plan: RoutePlan, catalog: SourceCatalog): string {
     rotatingBatches: plan.rotatingBatches,
     fallback: plan.fallback,
     searxngEngines: plan.searxngEngines ?? [],
+    reverseSources: plan.reverseSources ?? [],
   });
 }
 

@@ -199,7 +199,9 @@ export function cleanResults(results: SearxngResult[], opts: CleanOptions): Clea
 
   let filtered = out;
   if (opts.minScore !== undefined) {
-    filtered = filtered.filter((r) => (r.score ?? 0) >= (opts.minScore ?? 0));
+    const floor = opts.minScore;
+    // 无分候选（如 harness / 未提供相似度的插件）不参与 min_score 过滤，避免被当成 0 分误杀。
+    filtered = filtered.filter((r) => r.score === undefined || r.score >= floor);
   }
   return { results: filtered, blockedCount };
 }
