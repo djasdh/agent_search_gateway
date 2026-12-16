@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { isAbortLikeError, startTimeout } from '../lib/timeout.mjs';
+import { assertNoLegacyConfig as assertNoLegacyInstallConfig } from '../install/config.mjs';
 
 // ---------------------------------------------------------------------------
 // 常量
@@ -296,6 +297,20 @@ export function checkNodeRuntime() {
     );
   }
 }
+
+/**
+ * 自更新切换 current 前的配置守卫：现有 gateway.yaml / secrets.yaml 若含已移除的旧字段，
+ * 新版本启动会拒绝加载；因此在下载与切换版本前 fail fast，保留当前版本与配置不变。
+ */
+export async function assertConfigCompatibleForUpdate(root) {
+  try {
+    await assertNoLegacyInstallConfig(root);
+  } catch (error) {
+    throw new UpdateError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+export const assertNoLegacyConfig = assertConfigCompatibleForUpdate;
 
 // ---------------------------------------------------------------------------
 // 平台与资产
@@ -1495,6 +1510,10 @@ export async function main(argv = process.argv.slice(2)) {
   checkNodeRuntime();
 
   const root = resolveRepoRoot();
+  if (!opts.check) {
+    // 升级/安装切换前先确认现有配置能被新版本加载；--check 只查询，不改配置也不切换。
+    await assertConfigCompatibleForUpdate(root);
+  }
   const dataDir = path.join(root, 'data');
   const repo = opts.repo || DEFAULT_REPO;
   const token = (process.env.GITHUB_TOKEN || '').trim();

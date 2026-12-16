@@ -13,7 +13,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { assertNoLegacyPlatformConfig, prepareConfig, readGatewayPort } from './config.mjs';
+import { assertNoLegacyConfig, prepareConfig, readGatewayPort } from './config.mjs';
 import { readCurrentSwitchState, switchCurrent } from './state.mjs';
 import { installBrowser } from './browser.mjs';
 import { installFlareSolverr } from './flaresolverr.mjs';
@@ -407,6 +407,13 @@ async function main(argv = process.argv.slice(2)) {
     return 0;
   }
 
+  // ---- 旧配置守卫 ----
+  // 0.4.x 移除了旧平台段与旧搜索路由字段；在安装依赖、重写配置与切换 current 前 fail fast。
+  // --launch-only / --deps-only 不重写配置，行为不变。
+  if (!opts.launchOnly && !opts.depsOnly) {
+    await assertNoLegacyConfig(installRoot);
+  }
+
   await fs.mkdir(path.join(installRoot, 'data'), { recursive: true });
   await ensureLauncher({ installRoot, currentDir: CURRENT_DIR });
 
@@ -447,11 +454,6 @@ async function main(argv = process.argv.slice(2)) {
     log(`依赖更新完成，启动清单: ${launchFile}`);
     return 0;
   }
-
-  // ---- 旧配置守卫 ----
-  // 0.4.0 删除了旧平台段；在重写配置与（随后）切换 current 之前 fail fast。
-  // --launch-only / --deps-only 已提前返回，行为不变。
-  await assertNoLegacyPlatformConfig(installRoot);
 
   // ---- 配置 ----
   const config = await prepareConfig({

@@ -11,13 +11,6 @@ import { GATEWAY_SOURCES } from "./gateway-sources.js";
  * 避免配置被静默忽略（尤其是 token/api_key 这类安全相关项）。
  */
 
-const enginesSchema = z
-  .object({
-    resident: z.array(z.string()).default([]),
-    rotating: z.array(z.string()).default([]),
-  })
-  .strict();
-
 const routingRoleSchema = z.enum(["resident", "rotating", "fallback"]);
 const categoryRoleSchema = z.enum(["resident", "rotating", "fallback", "exclude"]);
 
@@ -105,7 +98,14 @@ const reverseImageSchema = z
   .object({
     enabled: z.boolean().default(true),
     category: z.string().default("search_by_image"),
-    sources: z.array(z.enum(GATEWAY_SOURCES)).default([...GATEWAY_SOURCES]),
+    // 内置源与反向图搜插件共用该清单：允许任意非空插件源名，由注册表在运行期匹配 provider。
+    sources: z
+      .array(
+        z
+          .string()
+          .refine((value) => value.trim().length > 0, "reverse_image.sources 源名不能为空"),
+      )
+      .default([...GATEWAY_SOURCES]),
     tracemoe_url: z.string().url().default("https://api.trace.moe"),
     tracemoe_timeout_ms: z.number().int().positive().default(15000),
     tracemoe_max_results: z.number().int().positive().max(20).default(8),
@@ -197,14 +197,11 @@ export const searchSchema = z
     source_concurrency: z.record(z.string(), z.number().int().positive().max(32)).default({}),
     /** 请求级统一时间预算（全局排队/源队列/上游/轮换/兜底共享）。 */
     request_timeout_ms: z.number().int().positive().default(60000),
-    engines: enginesSchema.default(() => enginesSchema.parse({})),
     /** 类别路由策略；categories 非空时启用新调度器。 */
     routing: searchRoutingSchema.default(() => searchRoutingSchema.parse({})),
     fanout_default: z.number().int().min(1).max(8).default(1),
     quota_enabled: z.boolean().default(true),
     quota_ledger_path: z.string().default("~/.config/agent-search/quota.json"),
-    quota_tight_threshold: z.number().min(0).max(1).default(0.1),
-    resident_quota_floor: z.number().min(0).max(1).default(0.2),
     // 类别感知超时（ADR-0008 / ADR-0013）：science 等类别的引擎更慢
     category_timeout_ms: z.record(z.string(), z.number().int().positive()).default({}),
     reverse_image: reverseImageSchema.default(() => reverseImageSchema.parse({})),

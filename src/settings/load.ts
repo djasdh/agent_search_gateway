@@ -49,6 +49,16 @@ const LEGACY_PLATFORM_SECTIONS: Array<{ path: string[]; target: string }> = [
 const LEGACY_PLATFORM_HINT =
   "该迁移脚本只存在于 0.3.11：请先用 0.3.11 运行 node scripts/migrations/0.3.x.mjs --phase config，或手工把该段迁到 extensions.<id>.config。";
 
+/** 运行时已移除的旧搜索路由字段；出现即拒绝，包括空列表、空对象与空值。 */
+const LEGACY_SEARCH_CONFIG_FIELDS = [
+  ["search", "engines"],
+  ["search", "resident_quota_floor"],
+  ["search", "quota_tight_threshold"],
+] as const;
+
+const LEGACY_SEARCH_CONFIG_HINT =
+  "运行时已不再接受旧版搜索路由配置；请先离线迁移：使用新版 CLI 运行 `asg migrate search-sources` 预览，确认后运行 `asg migrate search-sources --apply`。回滚恢复旧格式后需使用兼容旧配置的版本启动。";
+
 /** secrets.yaml 里 0.4.0 已删除的旧段。 */
 function assertNoLegacySecrets(raw: JsonObject, secretsPath: string): void {
   if (!Object.prototype.hasOwnProperty.call(raw, "bilibili")) return;
@@ -91,7 +101,7 @@ function removePath(obj: unknown, path: string[]): void {
  * 迁移期保护：
  * - 旧密钥字段仍非空 → 直接报错（绝不能静默忽略，否则网关可能变成未鉴权）；
  * - 旧密钥字段为空 → 忽略并给 warning（照抄旧示例的配置不会因此启动失败）；
- * - 旧 `search.engines` 平铺数组 → 明确提示新写法。
+ * - 旧搜索路由字段（任何形态，包括空列表/空对象）→ 直接拒绝并提示离线迁移。
  */
 function migrateLegacyFormat(raw: JsonObject, warnings: string[]): void {
   for (const { path, hint } of LEGACY_SECRET_PATHS) {
@@ -114,10 +124,10 @@ function migrateLegacyFormat(raw: JsonObject, warnings: string[]): void {
     );
   }
 
-  const engines = dig(raw, ["search", "engines"]);
-  if (Array.isArray(engines)) {
+  for (const path of LEGACY_SEARCH_CONFIG_FIELDS) {
+    if (!hasPath(raw, [...path])) continue;
     throw new Error(
-      "search.engines 不再支持平铺数组：请改为 `engines: { resident: [...], rotating: [...] }`。",
+      `检测到旧版搜索配置字段 ${path.join(".")}（包括空列表、空对象与空值等任何旧形态）。${LEGACY_SEARCH_CONFIG_HINT}`,
     );
   }
 }

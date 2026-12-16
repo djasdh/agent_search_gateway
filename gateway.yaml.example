@@ -33,11 +33,6 @@ search:
   source_max_concurrent: 2  # 单源并发上限（与请求并发分开计数/排队）
   source_concurrency: {}    # 可选按源覆盖并发上限；键为源 id / 账户 / 名称，如 {"gateway.search:exa": 1}
   request_timeout_ms: 60000 # 请求级统一时间预算（全局排队+源队列+上游+轮换+兜底共享）
-  # 旧版引擎分档（兼容保留）：resident/rotating 写 SearXNG 内部引擎名。
-  # 新配置建议用 search.routing 按类别配置源角色；`asg migrate search-sources` 可迁移旧列表并回滚。
-  engines:
-    resident: [zhihu, "zhihu web", bilibili]
-    rotating: [exaapi, tavily, firecrawl]
   fanout_default: 1       # 默认扇出 1 家；仅作用于轮换批次宽度（也可在类别策略里覆盖）
   # 类别路由策略（M-04）：categories 非空时启用网关新调度器；只引用稳定源标识。
   # - 普通源自动发现默认进入 rotating；SearXNG 默认 fallback（见 routing.searxng_role）。
@@ -78,11 +73,9 @@ search:
       enabled: false
       limit: 20
   # §9 配额台账（searxng quota 插件写入，网关消费）：
-  #   剔除已耗尽引擎；fanout>1 时按剩余额度降序取前 N；整体余额紧张时扇出压回 1
+  #   剔除已耗尽引擎；fanout>1 时按剩余额度降序取前 N
   quota_enabled: true
   quota_ledger_path: ~/.config/agent-search/quota.json
-  quota_tight_threshold: 0.1   # 候选引擎整体剩余占比低于该值 → 扇出压回 1
-  resident_quota_floor: 0.2    # resident 引擎剩余占比低于该值 → 从常住档移出
   # 类别感知超时：命中请求类别时覆盖上面的 searxng.timeout_ms（学术引擎更慢）
   # 指定非 general 类别时还会抑制 resident/rotating，交 searxng 按类别选引擎（ADR-0008）
   # 须 ≥ 引擎自报的 timeout：cnki 按 page_size × num_pages 自算（默认 50 条 → 30s）

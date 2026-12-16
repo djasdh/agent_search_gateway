@@ -59,7 +59,16 @@ describe("loadSettings (gateway.yaml + secrets.yaml)", () => {
     expect(settings.fetch.download_max_total_bytes).toBe(4294967296);
     expect(settings.fetch.files_route).toBe(true);
     expect(settings.search.category_timeout_ms).toEqual({});
+    expect(settings.search.fanout_default).toBe(1);
+    expect(settings.search.quota_enabled).toBe(true);
+    expect(settings.search.quota_ledger_path).toBe(join(homedir(), ".config/agent-search/quota.json"));
+    expect(settings.search.routing.default_role).toBe("rotating");
+    expect(settings.search.routing.searxng_role).toBe("fallback");
+    expect(settings.search.routing.categories).toEqual({});
     expect(settings.search.reverse_image.sources).toEqual(["tracemoe", "saucenao", "baidu"]);
+    expect("engines" in settings.search).toBe(false);
+    expect("resident_quota_floor" in settings.search).toBe(false);
+    expect("quota_tight_threshold" in settings.search).toBe(false);
     expect(secrets.gateway.token).toBe("");
     expect(secrets.embedding.api_key).toBe("");
     expect(secrets.search.reverse_image.saucenao.api_key).toBe("");
@@ -82,9 +91,21 @@ searxng:
 search:
   max_results: 20
   max_result_chars: 300
-  engines:
-    resident: [zhihu, bilibili]
-    rotating: [exaapi, tavily]
+  fanout_default: 3
+  quota_enabled: false
+  quota_ledger_path: ~/quota.json
+  routing:
+    default_role: resident
+    searxng_role: exclude
+    categories:
+      general:
+        mode: explicit
+        resident: [searxng:zhihu]
+        rotating: [gateway.search:exa]
+        fallback: [searxng]
+        exclude: [searxng:bing]
+        order: [gateway.search:exa, searxng]
+        fanout: 2
 ad_filter:
   level: full
   extra_domains: ["spam.com"]
@@ -98,8 +119,20 @@ ad_filter:
     expect(settings.searxng.timeout_ms).toBe(5000);
     expect(settings.search.max_results).toBe(20);
     expect(settings.search.max_result_chars).toBe(300);
-    expect(settings.search.engines.resident).toEqual(["zhihu", "bilibili"]);
-    expect(settings.search.engines.rotating).toEqual(["exaapi", "tavily"]);
+    expect(settings.search.fanout_default).toBe(3);
+    expect(settings.search.quota_enabled).toBe(false);
+    expect(settings.search.quota_ledger_path).toBe(join(homedir(), "quota.json"));
+    expect(settings.search.routing.default_role).toBe("resident");
+    expect(settings.search.routing.searxng_role).toBe("exclude");
+    expect(settings.search.routing.categories.general).toEqual({
+      mode: "explicit",
+      resident: ["searxng:zhihu"],
+      rotating: ["gateway.search:exa"],
+      fallback: ["searxng"],
+      exclude: ["searxng:bing"],
+      order: ["gateway.search:exa", "searxng"],
+      fanout: 2,
+    });
     expect(settings.ad_filter.level).toBe("full");
     expect(settings.ad_filter.extra_domains).toEqual(["spam.com"]);
     expect(settings.ad_filter.allowlist).toEqual(["good.com"]);
@@ -186,10 +219,53 @@ browser:
     expect(() => load(d)).toThrow(/校验失败/);
   });
 
-  it("search.engines 旧平铺数组 → 明确迁移提示", () => {
+  it("旧搜索路由字段的所有旧形态 → 拒绝并提示离线迁移", () => {
+    const cases: Array<[string, RegExp]> = [
+      ["search:\n  engines: [exaapi, tavily]\n", /search\.engines/],
+      [
+        "search:\n  engines:\n    resident: [zhihu]\n    rotating: [exaapi]\n",
+        /search\.engines/,
+      ],
+      [
+        "search:\n  engines:\n    resident: []\n    rotating: []\n",
+        /search\.engines/,
+      ],
+      ["search:\n  engines: {}\n", /search\.engines/],
+      ["search:\n  engines: []\n", /search\.engines/],
+      ["search:\n  engines:\n", /search\.engines/],
+      ["search:\n  resident_quota_floor: 0.2\n", /search\.resident_quota_floor/],
+      ["search:\n  resident_quota_floor:\n", /search\.resident_quota_floor/],
+      ["search:\n  quota_tight_threshold: 0.1\n", /search\.quota_tight_threshold/],
+      ["search:\n  quota_tight_threshold: null\n", /search\.quota_tight_threshold/],
+    ];
+    for (const [text, field] of cases) {
+      const d = tempDir();
+      writeFile(d, "gateway.yaml", text);
+      expect(() => load(d), text).toThrow(field);
+      expect(() => load(d), text).toThrow(/离线迁移/);
+      expect(() => load(d), text).toThrow(/asg migrate search-sources/);
+    }
+  });
+
+  it("reverse_image.sources 接受合法反向图搜插件名，拒绝空名与非字符串", () => {
     const d = tempDir();
-    writeFile(d, "gateway.yaml", "search:\n  engines: [exaapi, tavily]\n");
-    expect(() => load(d)).toThrow(/平铺数组/);
+    writeFile(
+      d,
+      "gateway.yaml",
+      "search:\n  reverse_image:\n    sources: [tracemoe, pixivrev, custom-rev_2]\n",
+    );
+    const { settings } = load(d);
+    expect(settings.search.reverse_image.sources).toEqual([
+      "tracemoe",
+      "pixivrev",
+      "custom-rev_2",
+    ]);
+
+    for (const value of ['[""]', '["   "]', "[123]"]) {
+      const bad = tempDir();
+      writeFile(bad, "gateway.yaml", `search:\n  reverse_image:\n    sources: ${value}\n`);
+      expect(() => load(bad), value).toThrow(/校验失败/);
+    }
   });
 
   it("顶层 bilibili 段 → 提示迁移到 extensions.bilibili.config", () => {
