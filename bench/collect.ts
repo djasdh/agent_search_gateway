@@ -1,25 +1,19 @@
 /**
  * 从正式 SearchService 的 SearchOutcome + SearchMetrics 采集测试记录。
  *
- * 主线 SearchMetrics 已含 T-02/T-03/T-04 的请求级、源级与关键路径字段；基线 2dd6c12
- * 只有原始打点（queueMs/batchTimings/generalWaitMs 等）。这里优先直接消费增量字段，
- * 缺失时用原有打点做结构兼容回退，并在 metricsMissing / criticalPathMissing 中如实标注。
+ * 正式 SearchMetrics 已含 T-02/T-03/T-04 的请求级、源级与关键路径字段；这里直接消费真实
+ * 生产类型（src/search/service.ts 与 src/search/metrics.ts）。对历史旧打点记录（缺少新增
+ * 字段的 SearchMetrics 输入）按正式 legacy 转换口径回退，并如实标注 metricsMissing。
  */
 
 import { ErrorCodes } from "../src/utils/errors.js";
+import { computeCriticalPath } from "../src/search/metrics.js";
+import type { CriticalPathMetric, SourceExecutionMetric, SourceMetricStatus } from "../src/search/metrics.js";
+import type { SearchMetrics, SearchOutcome, SearchParams } from "../src/search/service.js";
 import { categoryKey, queryDigest } from "./queries.js";
 import { redactString, redactValue, sanitizeMetricsForStorage } from "./redact.js";
 import { roundMs, truncateText } from "./util.js";
-import type {
-  BenchMetrics,
-  BenchOutcome,
-  BenchSearchParams,
-  CriticalPathMetric,
-  RequestRecord,
-  SingleSourceResult,
-  SourceExecutionMetric,
-  SourceMetricStatus,
-} from "./types.js";
+import type { RequestRecord, SingleSourceResult } from "./types.js";
 
 export interface RenderedSummary {
   finalCount?: number;
@@ -49,213 +43,139 @@ function finiteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-function metricNumber(metrics: BenchMetrics | undefined, key: string): number | undefined {
-  if (!metrics) return undefined;
-  return finiteNumber((metrics as unknown as Record<string, unknown>)[key]);
-}
-
 function errorStatusOf(error: SourceExecutionMetric["error"]): number | undefined {
-  return finiteNumber(error?.status);
+  return typeof error?.status === "number" && Number.isFinite(error.status) ? error.status : undefined;
 }
 
-function legacySourceMetrics(metrics: BenchMetrics | undefined): SourceExecutionMetric[] {
-  if (!metrics) return [];
+/** 旧版 SearchMetrics 打点回退：与正式 emitMetricsSafe 的 legacy 转换口径一致。 */
+function legacySourceMetrics(metrics: SearchMetrics): SourceExecutionMetric[] {
   const out: SourceExecutionMetric[] = [];
-  if (Array.isArray(metrics.batchTimings)) {
-    metrics.batchTimings.forEach((batch, index) => {
-      const errorKind = batch.error;
-      const status: SourceMetricStatus = errorKind
-        ? errorKind === "timeout"
-          ? "timeout"
-          : "failed"
-        : batch.results > 0
-          ? "success"
-          : "empty";
-      out.push({
-        sourceId: batch.engines ? `searxng:${batch.engines}` : "searxng",
-        role: "searxng",
-        batch: index + 1,
-        planned: true,
-        called: true,
-        status,
-        callMs: batch.ms,
-        rawCount: batch.results,
-        ...(errorKind
-          ? { error: { kind: errorKind, message: `searxng batch ${errorKind}` } }
-          : {}),
-      });
-    });
-  }
-  if (Array.isArray(metrics.generalUpstreams)) {
-    for (const upstream of metrics.generalUpstreams) {
-      const status: SourceMetricStatus = !upstream.ok
-        ? upstream.error === "timeout"
-          ? "timeout"
-          : "failed"
-        : upstream.results > 0
-          ? "success"
-          : "empty";
-      out.push({
-        sourceId: upstream.id,
-        role: "resident",
-        planned: true,
-        called: true,
-        status,
-        callMs: upstream.ms,
-        rawCount: upstream.results,
-        ...(!upstream.ok
-          ? {
-              error: {
-                kind: upstream.error ?? "network",
-                message: `${upstream.id} ${upstream.error ?? "failed"}`,
-              },
-            }
-          : {}),
-      });
-    }
-  }
-  if (Array.isArray(metrics.reverseImage?.sources)) {
-    for (const source of metrics.reverseImage.sources) {
-      const status: SourceMetricStatus = !source.ok
-        ? source.error === "timeout"
-          ? "timeout"
-          : "failed"
-        : source.results > 0
-          ? "success"
-          : "empty";
-      out.push({
-        sourceId: source.name,
-        role: "reverse_image",
-        planned: true,
-        called: true,
-        status,
-        callMs: source.ms,
-        rawCount: source.results,
-        ...(!source.ok
-          ? { error: { kind: source.error ?? "network", message: `${source.name} ${source.error ?? "failed"}` } }
-          : {}),
-      });
-    }
-  }
-  if (out.length === 0 && metrics && ((metrics.upstreamBatches ?? 0) > 0 || (metrics.upstreamMs ?? 0) > 0)) {
+  const legacyStart = metrics.preMs ?? 0;
+  const legacyUpstream = metrics.upstreamMs ?? 0;
+  const legacyGeneralWait = metrics.generalWaitMs ?? 0;
+  if (metrics.batchTimings && metrics.batchTimings.length > 0) {
+    const lastError = metrics.batchTimings.find((batch) => batch.error)?.error;
+    const anyResults = metrics.batchTimings.some((batch) => batch.results > 0);
     out.push({
       sourceId: "searxng",
       role: "searxng",
-      batch: 1,
+      batch: metrics.upstreamBatches,
       planned: true,
-      called: true,
-      status: (metrics.upstreamRaw ?? 0) > 0 ? "success" : "empty",
-      callMs: metrics.upstreamMs,
-      rawCount: metrics.upstreamRaw,
+      called: (metrics.upstreamBatches ?? 0) > 0,
+      status: lastError && !anyResults ? (lastError === "timeout" ? "timeout" : "failed") : anyResults ? "success" : "empty",
+      queueMs: 0,
+      callMs: Math.round(legacyUpstream * 100) / 100,
+      startedAtMs: legacyStart,
+      endedAtMs: legacyStart + legacyUpstream,
+      rawCount: metrics.upstreamRaw ?? 0,
+      cleanedCount: metrics.finalCount ?? metrics.upstreamRaw ?? 0,
+      billing: {
+        calls: Math.max(1, metrics.upstreamBatches ?? 1),
+        billingKnown: false,
+      },
+      ...(lastError ? { error: { kind: lastError, message: `searxng ${lastError}` } } : {}),
     });
+  }
+  if (metrics.generalUpstreams) {
+    for (const item of metrics.generalUpstreams) {
+      out.push({
+        sourceId: item.id,
+        role: "explicit",
+        planned: true,
+        called: true,
+        status: item.ok ? (item.results > 0 ? "success" : "empty") : "failed",
+        queueMs: 0,
+        callMs: Math.round(item.ms * 100) / 100,
+        startedAtMs: legacyStart,
+        endedAtMs: legacyStart + legacyUpstream + Math.max(0, legacyGeneralWait),
+        rawCount: item.results,
+        cleanedCount: item.results,
+        billing: { calls: 1, billingKnown: false },
+        ...(item.error ? { error: { kind: item.error, message: item.error } } : {}),
+      });
+    }
+  }
+  if (metrics.reverseImage?.sources) {
+    const reverseMs = metrics.reverseImage.ms ?? 0;
+    for (const item of metrics.reverseImage.sources) {
+      out.push({
+        sourceId: item.name,
+        role: "reverse_image",
+        planned: true,
+        called: true,
+        status: item.ok ? (item.results > 0 ? "success" : "empty") : "failed",
+        queueMs: 0,
+        callMs: Math.round(item.ms * 100) / 100,
+        startedAtMs: legacyStart,
+        endedAtMs: legacyStart + reverseMs,
+        rawCount: item.results,
+        cleanedCount: item.results,
+        ...(item.error ? { error: { kind: item.error, message: item.error } } : {}),
+      });
+    }
   }
   return out;
 }
 
-function resolveSourceMetrics(metrics: BenchMetrics | undefined): {
+function resolveSourceMetrics(metrics: SearchMetrics | undefined): {
   items: SourceExecutionMetric[];
   origin: RequestRecord["sourceMetricsOrigin"];
 } {
   if (metrics && Array.isArray(metrics.sourceMetrics)) {
     return { items: metrics.sourceMetrics, origin: "metrics" };
   }
+  if (!metrics) return { items: [], origin: "none" };
   const legacy = legacySourceMetrics(metrics);
   if (legacy.length > 0) return { items: legacy, origin: "legacy" };
-  return { items: [], origin: metrics ? "metrics" : "none" };
+  return { items: [], origin: "none" };
 }
 
+/** 缺失 criticalPath 时复用正式 computeCriticalPath，按正式顶层阶段口径补齐。 */
 export function deriveLegacyCriticalPath(
-  metrics: BenchMetrics | undefined,
+  metrics: SearchMetrics | undefined,
   wallMs: number,
   sources: readonly SourceExecutionMetric[],
 ): CriticalPathMetric {
   if (metrics?.criticalPath) return metrics.criticalPath;
-  const totalMs = metricNumber(metrics, "totalMs") ?? wallMs;
-  const preMs = metricNumber(metrics, "preMs") ?? 0;
-  const queueMs = metricNumber(metrics, "queueMs");
-  const upstreamMs = metricNumber(metrics, "upstreamMs") ?? 0;
-  const generalWaitMs = metricNumber(metrics, "generalWaitMs");
-  const localMs = metricNumber(metrics, "localMs") ?? 0;
-  const mergeMs = metricNumber(metrics, "mergeMs") ?? 0;
-  const renderMs = metricNumber(metrics, "renderMs") ?? 0;
-  const residualMs = metricNumber(metrics, "residualMs") ?? 0;
-
-  const stages: Record<string, number> = {};
-  const routeMs = metricNumber(metrics, "routeMs");
-  if (routeMs !== undefined) stages.route = routeMs;
-  if (queueMs !== undefined) {
-    stages.global_queue = queueMs;
-    stages.pre_other = Math.max(0, preMs - queueMs);
-  } else {
-    stages.pre = preMs;
-  }
-  stages.upstream = upstreamMs;
-  if (generalWaitMs !== undefined) stages.general_wait = generalWaitMs;
-  const filterMs = metricNumber(metrics, "filterMs");
-  stages[filterMs !== undefined ? "filter" : "local"] = filterMs ?? localMs;
-  const fusionMs = metricNumber(metrics, "fusionMs");
-  stages[fusionMs !== undefined ? "fusion" : "merge"] = fusionMs ?? mergeMs;
-  const semanticMs = metricNumber(metrics, "semanticMs");
-  if (semanticMs !== undefined) stages.semantic = semanticMs;
-  stages.render = renderMs;
-  const residualOther = Math.max(0, residualMs - (generalWaitMs ?? 0));
-  if (residualOther > 0) stages.residual = residualOther;
-
-  const workMs = sources.reduce((sum, source) => sum + (source.called ? source.callMs ?? 0 : 0), 0);
-  let blockingStage = "unknown";
-  let blockingValue = -1;
-  for (const [name, value] of Object.entries(stages)) {
-    if (value > blockingValue) {
-      blockingValue = value;
-      blockingStage = name;
-    }
-  }
-  let blockingSource: string | undefined;
-  let latestCall = -1;
-  for (const source of sources) {
-    if (!source.called) continue;
-    const duration = source.callMs ?? 0;
-    if (duration > latestCall) {
-      latestCall = duration;
-      blockingSource = source.sourceId;
-    }
-  }
-  return {
-    wallMs: totalMs,
-    upstreamWorkMs: workMs,
-    upstreamSpanMs: 0,
-    globalQueueMs: queueMs ?? 0,
-    concurrencyPeak: 0,
-    blockingStage,
-    ...(blockingSource ? { blockingSource } : {}),
-    stages,
-    sourceIntervals: [],
+  const stages: Record<string, number> = {
+    route: metrics?.routeMs ?? 0,
+    global_queue: metrics?.queueMs ?? 0,
+    upstream: metrics?.upstreamMs ?? 0,
+    filter: metrics?.filterMs ?? 0,
+    fusion: metrics?.fusionMs ?? 0,
+    semantic: metrics?.semanticMs ?? metrics?.mergeMs ?? 0,
+    render: metrics?.renderMs ?? 0,
   };
+  return computeCriticalPath(
+    metrics?.totalMs ?? wallMs,
+    metrics?.queueMs ?? 0,
+    sources,
+    stages,
+    metrics?.routeMs ?? 0,
+  );
 }
 
 function criticalPathMissing(
-  metrics: BenchMetrics | undefined,
+  metrics: SearchMetrics | undefined,
   sources: readonly SourceExecutionMetric[],
 ): string[] {
   if (metrics?.criticalPath) {
-    const missing: string[] = [];
     const calledWithTimes = sources.filter(
       (source) => source.called && typeof source.startedAtMs === "number" && typeof source.endedAtMs === "number",
     );
-    if (sources.some((s) => s.called) && calledWithTimes.length === 0) {
-      missing.push("sourceMetrics.startedAtMs/endedAtMs");
-    }
-    return missing;
+    return sources.some((source) => source.called) && calledWithTimes.length === 0
+      ? ["sourceMetrics.startedAtMs/endedAtMs"]
+      : [];
   }
+  if (!metrics) return ["criticalPath", "metrics"];
   const missing: string[] = ["criticalPath"];
-  if (!metrics) return [...missing, "metrics"];
   if (metrics.queueMs === undefined) missing.push("queueMs");
   if (metrics.generalWaitMs === undefined) missing.push("generalWaitMs");
   missing.push("upstreamSpanMs", "concurrencyPeak", "sourceIntervals");
   return missing;
 }
 
-function metricsMissingList(metrics: BenchMetrics | undefined, sourcesOrigin: string): string[] {
+function metricsMissingList(metrics: SearchMetrics | undefined, sourcesOrigin: string): string[] {
   if (!metrics) return ["metrics"];
   const missing: string[] = [];
   for (const key of [
@@ -269,7 +189,8 @@ function metricsMissingList(metrics: BenchMetrics | undefined, sourcesOrigin: st
     "semanticStatus",
     "cacheStatus",
   ] as const) {
-    if ((metrics as unknown as Record<string, unknown>)[key] === undefined) missing.push(key);
+    if (key === "generalWaitMs" && metrics.routePlan !== undefined) continue;
+    if (metrics[key] === undefined) missing.push(key);
   }
   if (sourcesOrigin !== "metrics") missing.push("sourceMetrics");
   if (metrics.finalCount === undefined) missing.push("finalCount");
@@ -330,13 +251,13 @@ export interface CollectRequestInput {
   queryId: string;
   query: string;
   queryKind?: string;
-  params: BenchSearchParams;
+  params: SearchParams;
   submittedAt: string;
   finishedAt: string;
   wallMs: number;
-  outcome?: BenchOutcome;
+  outcome?: SearchOutcome;
   thrown?: unknown;
-  metrics?: BenchMetrics;
+  metrics?: SearchMetrics;
   round: number | null;
   slot: number | null;
   submitOrder: number;
@@ -449,7 +370,6 @@ export function collectRequestRecord(input: CollectRequestInput): RequestRecord 
   const rateLimited = classifyRateLimit(sourceMetrics, tailText);
   const quotaExhausted = classifyQuotaExhausted(sourceMetrics, tailText);
   const cancelled =
-    outcome?.cancelled === true ||
     metrics?.outcome === "cancelled" ||
     sourceMetrics.some((source) => source.status === "cancelled" || source.error?.kind === "cancelled") ||
     thrownCancelled ||

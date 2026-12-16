@@ -8,27 +8,28 @@
 import { resolve } from "node:path";
 import { loadSettings } from "../src/settings/index.js";
 import type { LoadedSettings, Secrets, Settings } from "../src/settings/index.js";
-import { buildDomainFilter } from "../src/filter/domain-filter.js";
 import { Logger } from "../src/logger.js";
 import { loadExtensions } from "../src/extensions/loader.js";
-import { allProviders, resetExternalEngineProvidersForTests, setExternalEngineProviders } from "../src/engines/registry.js";
+import { resetExternalEngineProvidersForTests, setExternalEngineProviders } from "../src/engines/registry.js";
 import type { EngineProviderContext, GatewaySearchResult } from "../src/engines/provider.js";
+import {
+  buildSourceCatalog,
+  lookupSource,
+  sourceSupportsCategories,
+  withLegacySearxngSources,
+} from "../src/engines/source-catalog.js";
 import { createEmbeddingProvider, type EmbeddingProvider } from "../src/search/embedding/provider.js";
 import { createCorpusStore, type CorpusStore } from "../src/search/embedding/store.js";
-import {
-  createSearchService,
-  resolveSearxngTimeout,
-  type SearchMetrics,
-  type SearchSettingsDeps,
-} from "../src/search/service.js";
+import { resolveSearxngTimeout, type SearchMetrics } from "../src/search/service.js";
+import { createRuntimeSearchService } from "../src/search/runtime-service.js";
 import { searchSearxng } from "../src/search/searxng.js";
+import { parseCategories } from "../src/search/categories.js";
+import { RequestBudget } from "../src/search/budget.js";
 import { ErrorCodes } from "../src/utils/errors.js";
 import { collectSecretStrings, redactString, secretsConfiguredList } from "./redact.js";
 import type {
   AppliedOverride,
   BenchOverrides,
-  BenchOutcome,
-  BenchSearchParams,
   DependencyStatus,
   MeasurementBoundary,
   OverrideRecord,
@@ -155,92 +156,50 @@ export function applyOverrides(
   return { settings: effective, applied: { requested: { ...overrides }, records, warnings } };
 }
 
-function silentSnakeErrorCode(kind: string, status?: number): string {
+function singleErrorCode(kind: string, status?: number): string {
   if (kind === "timeout") return ErrorCodes.SEARCH_TIMEOUT;
+  if (kind === "auth") return ErrorCodes.SEARCH_AUTH_REQUIRED;
+  if (kind === "invalid") return ErrorCodes.SEARCH_INVALID;
   if (status === 401 || status === 403) return ErrorCodes.SEARCH_AUTH_REQUIRED;
   return ErrorCodes.SEARCH_UPSTREAM;
 }
 
-function providerContext(settings: Settings, secrets: Secrets, logger: Logger): EngineProviderContext {
-  const fullSecrets = secrets as unknown as Record<string, unknown>;
-  const searchSecrets = (fullSecrets.search ?? {}) as Record<string, unknown>;
+/** 与正式运行期 SearchService 内部 providerCtx 同形：search 配置切片 + 已解析完整 secrets。 */
+function providerContext(settings: Settings, secrets: Secrets, logger?: Logger): EngineProviderContext {
   return {
-    config: { search: settings.search as unknown },
-    secrets: {
-      ...fullSecrets,
-      search: {
-        ...searchSecrets,
-        reverse_image: { saucenao: { api_key: secrets.search.reverse_image.saucenao.api_key } },
-        deepseek: { api_key: secrets.search.deepseek.api_key },
-      },
-    },
-    logger,
+    config: { search: settings.search },
+    secrets: Object.fromEntries(Object.entries(secrets)),
+    ...(logger ? { logger } : {}),
   };
 }
 
-function buildSources(
-  settings: Settings,
-  secrets: Secrets,
-  logger: Logger,
-): SourceDescriptor[] {
-  const ctx = providerContext(settings, secrets, logger);
-  const out: SourceDescriptor[] = [];
-  const seen = new Set<string>();
-  for (const provider of allProviders()) {
-    let enabled: boolean | null = true;
-    let available: boolean | null = true;
-    let routing: string[] | undefined;
-    const notes: string[] = [];
-    try {
-      enabled = provider.enabled ? provider.enabled(ctx) : true;
-    } catch (err) {
-      enabled = null;
-      notes.push(`enabled 检查失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-    try {
-      available = provider.available(ctx);
-    } catch (err) {
-      available = null;
-      notes.push(`available 检查失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-    try {
-      routing = provider.routing(ctx);
-    } catch {
-      /* 路由错误不影响清单 */
-    }
-    out.push({
-      id: provider.id,
-      group: provider.group,
-      name: provider.name,
-      displayName: provider.displayName,
-      ...(provider.pluginId ? { pluginId: provider.pluginId } : {}),
-      enabled,
-      available,
-      ...(routing ? { routing } : {}),
-      origin: "provider",
-      ...(notes.length > 0 ? { notes } : {}),
-    });
-    seen.add(provider.id);
-  }
-  const engines = new Set([
+function catalogFor(settings: Settings, secrets: Secrets) {
+  const ctx = providerContext(settings, secrets);
+  const catalog = buildSourceCatalog(ctx, {
+    reverseCategory: settings.search.reverse_image.category,
+  });
+  const refs = new Set<string>([
     ...(settings.search.engines.resident ?? []),
     ...(settings.search.engines.rotating ?? []),
   ]);
-  for (const engine of [...engines].sort()) {
-    const id = `searxng:${engine}`;
-    if (seen.has(id)) continue;
-    out.push({
-      id,
-      group: "searxng",
-      name: engine,
-      displayName: engine,
-      enabled: true,
-      available: null,
-      origin: "configured-searxng",
-      notes: ["配置中声明的 searxng 引擎；清单采集不主动探测 /config"],
-    });
-  }
-  return out;
+  return withLegacySearxngSources(catalog, refs);
+}
+
+function buildSources(catalog: ReturnType<typeof catalogFor>): SourceDescriptor[] {
+  return catalog.sources.map((source) => ({
+    id: source.id,
+    group: source.group,
+    name: source.name,
+    displayName: source.displayName,
+    ...(source.pluginId ? { pluginId: source.pluginId } : {}),
+    enabled: source.enabled,
+    available: source.available,
+    ...(source.capabilities.length > 0
+      ? { routing: source.capabilities.map((capability) => capability.category) }
+      : {}),
+    origin: source.isSearxng ? "configured-searxng" : "provider",
+    ...(source.isSearxng ? { notes: ["SearXNG 聚合源；清单采集不主动探测 /config"] } : {}),
+  }));
 }
 
 function embeddingProbeDetail(detail: string | undefined, secretValues: readonly string[]): string | undefined {
@@ -313,13 +272,6 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
   const { loaded, settings, secrets, logger } = input;
   const secretValues = collectSecretStrings(secrets);
   const warnings: string[] = [...loaded.warnings];
-  const domainFilter = buildDomainFilter(
-    settings.ad_filter.enabled,
-    settings.ad_filter.level,
-    settings.ad_filter.extra_domains,
-    settings.ad_filter.hosts_file,
-    settings.ad_filter.allowlist,
-  );
 
   let loadedExtensionCounts = { loadedFetch: 0, loadedEngines: 0, errors: [] as Array<{ id: string; error: string }> };
   try {
@@ -350,16 +302,7 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
   const semantic = await initSemanticRuntime(input);
   warnings.push(...semantic.warnings);
 
-  const baseDeps: SearchSettingsDeps = {
-    search: settings.search,
-    rerank: settings.rerank,
-    searxng: settings.searxng,
-    saucenao_api_key: secrets.search.reverse_image.saucenao.api_key,
-    deepseek_api_key: secrets.search.deepseek.api_key,
-  };
-  // 主线 SearchSettingsDeps 增加可选 secrets/原生源密钥字段时自动生效；基线类型忽略该额外字段。
-  const deps = { ...baseDeps, secrets } as unknown as SearchSettingsDeps;
-  const service = createSearchService(deps, domainFilter, logger, {
+  const service = createRuntimeSearchService(settings, secrets, logger, {
     embeddingProvider: semantic.provider,
     corpus: semantic.corpus,
     recallK: settings.corpus.recall_k,
@@ -367,6 +310,9 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
   });
 
   const ctx = providerContext(settings, secrets, logger);
+  const catalog = catalogFor(settings, secrets);
+  for (const warning of catalog.warnings) warnings.push(redactString(warning, secretValues));
+  for (const conflict of catalog.conflicts) warnings.push(redactString(conflict.message, secretValues));
   const dependencies: DependencyStatus = {
     searxng: {
       url: settings.searxng.url,
@@ -405,7 +351,7 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
   };
   const status: RuntimeStatus = {
     boundary: "service",
-    sources: buildSources(settings, secrets, logger),
+    sources: buildSources(catalog),
     dependencies,
     warnings,
   };
@@ -425,9 +371,79 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
     }
     const limitRequested = request.numResults ?? settings.search.max_results;
     const limit = Math.min(limitRequested, settings.search.max_results_cap);
-    if (request.sourceId.startsWith("gateway.")) {
-      const provider = allProviders().find((p) => p.id === request.sourceId);
-      if (!provider || !provider.runtime) {
+    const totalBudgetMs = request.timeoutMs ?? settings.search.request_timeout_ms;
+    const budget = new RequestBudget(totalBudgetMs, request.signal);
+
+    const cancelledResult = (): SingleSourceResult => ({
+      sourceId: request.sourceId,
+      ok: false,
+      resultsCount: 0,
+      latencyMs: performance.now() - started,
+      errorKind: "cancelled",
+      errorMessage: "请求已取消",
+      cancelled: true,
+    });
+
+    try {
+      // SearXNG 单源诊断：直接调用正式 searchSearxng（保留外部取消信号与类别超时）。
+      if (request.sourceId === "searxng" || request.sourceId.startsWith("searxng:")) {
+        const engine = request.sourceId.startsWith("searxng:")
+          ? request.sourceId.slice("searxng:".length)
+          : undefined;
+        const configuredTimeout = resolveSearxngTimeout(
+          {
+            query: request.query,
+            ...(request.language !== undefined ? { language: request.language } : {}),
+            ...(request.categories !== undefined ? { categories: request.categories } : {}),
+            ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
+          },
+          { search: settings.search, searxng: settings.searxng },
+        );
+        const timeoutMs = Math.max(1, Math.min(configuredTimeout, budget.remainingMs()));
+        const child = budget.child(timeoutMs);
+        try {
+          const result = await searchSearxng(
+            settings.searxng.url,
+            timeoutMs,
+            {
+              query: request.query,
+              ...(request.language !== undefined ? { language: request.language } : {}),
+              ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
+              ...(request.categories !== undefined ? { categories: request.categories } : {}),
+              ...(engine ? { engines: engine } : {}),
+            },
+            child.signal,
+          );
+          const latencyMs = performance.now() - started;
+          if (result.ok) {
+            return {
+              sourceId: request.sourceId,
+              ok: true,
+              resultsCount: result.data.results.length,
+              rawCount: result.data.results.length,
+              latencyMs,
+            };
+          }
+          if (budget.canceled) return cancelledResult();
+          return {
+            sourceId: request.sourceId,
+            ok: false,
+            resultsCount: 0,
+            latencyMs,
+            code: singleErrorCode(result.error.kind, result.error.status),
+            errorKind: result.error.kind,
+            ...(result.error.status !== undefined ? { errorStatus: result.error.status } : {}),
+            errorMessage: redactString(result.error.message, secretValues),
+          };
+        } finally {
+          child.dispose();
+        }
+      }
+
+      // 网关 provider 单源诊断：经正式来源目录解析启用/可用/能力与凭据。
+      const lookup = lookupSource(catalog, request.sourceId);
+      if (!lookup.ok) {
+        const detail = lookup.reason === "ambiguous" ? `源标识有歧义：${lookup.matches.join(", ")}` : `未找到可用源：${request.sourceId}`;
         return {
           sourceId: request.sourceId,
           ok: false,
@@ -435,165 +451,162 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
           latencyMs: performance.now() - started,
           code: ErrorCodes.SEARCH_INVALID,
           errorKind: "invalid",
-          errorMessage: `未找到可用源：${request.sourceId}`,
+          errorMessage: detail,
         };
       }
-      let enabled = true;
-      let available = true;
-      try {
-        enabled = provider.enabled ? provider.enabled(ctx) : true;
-        available = provider.available(ctx);
-      } catch (err) {
+      const source = lookup.source;
+      if (!source.enabled || !source.available || !source.provider?.runtime) {
+        const skipReason = source.skipReason ?? (source.enabled ? "unavailable" : "disabled");
         return {
-          sourceId: request.sourceId,
+          sourceId: source.id,
           ok: false,
           resultsCount: 0,
           latencyMs: performance.now() - started,
-          code: ErrorCodes.SEARCH_UPSTREAM,
-          errorKind: "network",
-          errorMessage: redactString(err instanceof Error ? err.message : String(err), secretValues),
+          code: skipReason === "missing_credentials" ? ErrorCodes.SEARCH_AUTH_REQUIRED : ErrorCodes.SEARCH_UPSTREAM,
+          errorKind: skipReason,
+          errorMessage: `源 ${source.id} 不可用（${skipReason}）`,
         };
       }
-      if (!enabled || !available) {
+      const provider = source.provider;
+      const runtime = provider.runtime;
+      if (!runtime) {
         return {
-          sourceId: request.sourceId,
+          sourceId: source.id,
           ok: false,
           resultsCount: 0,
           latencyMs: performance.now() - started,
-          code: available ? ErrorCodes.SEARCH_UPSTREAM : ErrorCodes.SEARCH_AUTH_REQUIRED,
-          errorKind: enabled ? "auth" : "disabled",
-          errorMessage: enabled ? "源缺少可用凭据或依赖" : "源未启用",
+          code: ErrorCodes.SEARCH_INVALID,
+          errorKind: "invalid",
+          errorMessage: `源 ${source.id} 没有可用运行时`,
         };
       }
+      if (runtime.kind === "reverse_image") {
+        return {
+          sourceId: source.id,
+          ok: false,
+          resultsCount: 0,
+          latencyMs: performance.now() - started,
+          code: ErrorCodes.SEARCH_INVALID,
+          errorKind: "invalid",
+          errorMessage: "单源诊断暂不支持反向图搜运行时",
+        };
+      }
+      const parsed = parseCategories(
+        request.categories,
+        catalog.sources.map((item) => item.id),
+      );
+      const requestedCategories = parsed.normalized;
+      const effectiveCategories =
+        requestedCategories.length > 0
+          ? requestedCategories
+          : source.capabilities.length > 0
+            ? [source.capabilities[0]!.category]
+            : ["general"];
+      const category = effectiveCategories[0] ?? "general";
+      if (requestedCategories.length > 0 && !sourceSupportsCategories(source, requestedCategories)) {
+        return {
+          sourceId: source.id,
+          ok: false,
+          resultsCount: 0,
+          latencyMs: performance.now() - started,
+          code: ErrorCodes.SEARCH_INVALID,
+          errorKind: "invalid",
+          errorMessage: `源 ${source.id} 不支持类别 ${requestedCategories.join(",")}`,
+        };
+      }
+      const configuredTimeout = provider.timeoutMs?.(ctx) ?? settings.search.request_timeout_ms;
+      const timeoutMs = Math.max(1, Math.min(configuredTimeout, budget.remainingMs()));
+      const child = budget.child(timeoutMs);
       let results: GatewaySearchResult;
       try {
-        if (provider.runtime.kind === "upstream") {
-          results = await provider.runtime.search(
+        if (runtime.kind === "upstream") {
+          results = await runtime.search(
             request.query,
             {
               limit,
               ...(request.minScore !== undefined ? { minScore: request.minScore } : {}),
               ...(request.language !== undefined ? { language: request.language } : {}),
               ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
+              category,
+              signal: child.signal,
+              timeoutMs,
             },
             ctx,
           );
-        } else if (provider.runtime.kind === "search") {
-          const plan = provider.runtime.plan(request.categories, ctx);
+        } else {
+          const plan = runtime.plan(effectiveCategories.join(","), ctx);
           if (!plan) {
             return {
-              sourceId: request.sourceId,
+              sourceId: source.id,
               ok: false,
               resultsCount: 0,
               latencyMs: performance.now() - started,
               code: ErrorCodes.SEARCH_INVALID,
               errorKind: "invalid",
-              errorMessage: `源 ${request.sourceId} 未命中类别 ${request.categories ?? ""}`.trim(),
+              errorMessage: `源 ${source.id} 未命中类别 ${request.categories ?? effectiveCategories.join(",")}`,
             };
           }
-          results = await provider.runtime.search(
+          results = await runtime.search(
             request.query,
-            { hot: plan.hot, limit },
+            {
+              hot: plan.hot,
+              limit,
+              category,
+              categories: effectiveCategories,
+              ...(request.language !== undefined ? { language: request.language } : {}),
+              ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
+              signal: child.signal,
+              timeoutMs,
+            },
             ctx,
           );
-        } else {
-          return {
-            sourceId: request.sourceId,
-            ok: false,
-            resultsCount: 0,
-            latencyMs: performance.now() - started,
-            code: ErrorCodes.SEARCH_INVALID,
-            errorKind: "invalid",
-            errorMessage: "单源诊断暂不支持反向图搜运行时",
-          };
         }
       } catch (err) {
+        if (budget.canceled || (err instanceof Error && err.name === "AbortError")) {
+          return cancelledResult();
+        }
         const message = redactString(err instanceof Error ? err.message : String(err), secretValues);
-        const cancelled = err instanceof Error && err.name === "AbortError";
         return {
-          sourceId: request.sourceId,
+          sourceId: source.id,
           ok: false,
           resultsCount: 0,
           latencyMs: performance.now() - started,
-          ...(cancelled ? { errorKind: "cancelled", cancelled: true } : { code: ErrorCodes.SEARCH_UPSTREAM, errorKind: "network" }),
-          errorMessage: cancelled ? "请求已取消" : message,
+          code: ErrorCodes.SEARCH_UPSTREAM,
+          errorKind: "network",
+          errorMessage: message,
         };
+      } finally {
+        child.dispose();
       }
       const latencyMs = performance.now() - started;
+      if (budget.canceled && !results.ok) return cancelledResult();
       if (results.ok) {
         return {
-          sourceId: request.sourceId,
+          sourceId: source.id,
           ok: true,
           resultsCount: results.results.length,
           rawCount: results.results.length,
           latencyMs,
         };
       }
-      const errorStatus = (results.error as { status?: number }).status;
       return {
-        sourceId: request.sourceId,
+        sourceId: source.id,
         ok: false,
         resultsCount: 0,
         latencyMs,
-        code: silentSnakeErrorCode(results.error.kind, errorStatus),
+        code: singleErrorCode(results.error.kind, results.error.status),
         errorKind: results.error.kind,
-        ...(errorStatus !== undefined ? { errorStatus } : {}),
+        ...(results.error.status !== undefined ? { errorStatus: results.error.status } : {}),
         errorMessage: redactString(results.error.message, secretValues),
       };
+    } finally {
+      budget.dispose();
     }
-
-    const engine = request.sourceId.startsWith("searxng:")
-      ? request.sourceId.slice("searxng:".length)
-      : request.sourceId;
-    const timeoutMs = resolveSearxngTimeout(
-      {
-        query: request.query,
-        ...(request.language !== undefined ? { language: request.language } : {}),
-        ...(request.categories !== undefined ? { categories: request.categories } : {}),
-        ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
-      },
-      { search: settings.search, searxng: settings.searxng },
-    );
-    const result = await searchSearxng(settings.searxng.url, timeoutMs, {
-      query: request.query,
-      ...(request.language !== undefined ? { language: request.language } : {}),
-      ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
-      ...(request.categories !== undefined ? { categories: request.categories } : {}),
-      ...(engine ? { engines: engine } : {}),
-    });
-    const latencyMs = performance.now() - started;
-    if (result.ok) {
-      return {
-        sourceId: request.sourceId,
-        ok: true,
-        resultsCount: result.data.results.length,
-        rawCount: result.data.results.length,
-        latencyMs,
-      };
-    }
-    return {
-      sourceId: request.sourceId,
-      ok: false,
-      resultsCount: 0,
-      latencyMs,
-      code: silentSnakeErrorCode(result.error.kind, result.error.status),
-      errorKind: result.error.kind,
-      ...(result.error.status !== undefined ? { errorStatus: result.error.status } : {}),
-      errorMessage: redactString(result.error.message, secretValues),
-    };
   };
 
   return {
     status,
-    search: (params: BenchSearchParams, options?: { signal?: AbortSignal }): Promise<BenchOutcome> =>
-      Promise.resolve().then(() => {
-        if (options?.signal?.aborted) {
-          const error = new Error("This operation was aborted");
-          error.name = "AbortError";
-          throw error;
-        }
-        return service.search(params);
-      }),
+    search: (params) => service.search(params),
     single: runSingle,
     close: () => {
       try {

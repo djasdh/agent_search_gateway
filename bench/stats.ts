@@ -1,11 +1,7 @@
 /** T-09 统计汇总：总体/类别/源/批次分组、分位数（R-7）、比率与关键路径汇总。 */
 
-import type {
-  CriticalPathMetric,
-  RequestRecord,
-  RunManifest,
-  SourceExecutionMetric,
-} from "./types.js";
+import type { CriticalPathMetric, SourceExecutionMetric } from "../src/search/metrics.js";
+import type { RequestRecord, RunManifest } from "./types.js";
 
 export const QUANTILE_ALGORITHM = "linear interpolation (R-7 / type 7)";
 

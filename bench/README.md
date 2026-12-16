@@ -14,8 +14,10 @@
 | 现有资产 | 本设施的用法 |
 |---|---|
 | `scripts/bench-timing.ts` | 查询集唯一来源：提取到 `bench/queries.ts`，脚本与测试设施共享；脚本原有用法/输出不变 |
-| `src/search/service.ts` 的 `SearchMetrics` | 直接作为采集接口；`bench/types.ts` 只补充主线 `src/search/metrics.ts` 尚未合入本分支基线 2dd6c12 时的结构兼容字段 |
-| 主线 `src/search/metrics.ts` | `SourceExecutionMetric` / `CriticalPathMetric` / `RoutePlanMetric` 与本设施 `bench/types.ts` 字段一一对应；合并主线后可直接替换为 `import type` |
+| `src/search/service.ts` 的 `SearchMetrics` | 直接作为采集接口（含请求级观测字段），不另建平行类型 |
+| `src/search/metrics.ts` | 直接 `import type` 复用 `SourceExecutionMetric` / `CriticalPathMetric` / `RoutePlanMetric` / `computeCriticalPath` |
+| `src/search/runtime-service.ts` | 默认工厂直接调用 `createRuntimeSearchService` / `searchServiceDepsFromSettings` 正式装配与凭据解析 |
+| `src/engines/source-catalog.ts` | 清单源状态与单源诊断通过正式 `buildSourceCatalog` / `lookupSource` 解析能力、启用/可用与别名 |
 | `eval/` | 保留为 §10 质量评测（MCP 端到端 hit-rate/precision/多样性/额度）；本设施不复制评测集或质量指标，报告与对比中明确引用 `eval/run_eval.py`，非空率不替代相关性/时效性评价 |
 | `__tests__/helpers/network.ts` | 单测复用 `makeFetchStub`、`delayWithSignal` 等模拟慢响应/超时/断流 |
 | `__tests__/helpers/settings.ts` | 单测复用 `makeSettings`、`makeSecrets`、`searchServiceDeps` 构造正式默认配置 |
@@ -29,9 +31,9 @@
 | 文件 | 职责 |
 |---|---|
 | `queries.ts` | 从脚本提取的 5×20 查询集、轮次/列轮换、数据摘要、类别键 |
-| `types.ts` | 清单/记录/工厂/主线增量指标的结构类型（对齐 `SearchMetrics` 与 `src/search/metrics.ts`） |
-| `runtime.ts` | 正式配置加载（`loadSettings`）、显式覆盖、扩展加载与注册、语义层初始化、`createSearchService` 封装；`SearchRuntimeFactory` 注入接口 |
-| `collect.ts` | 从正式 `SearchOutcome` + `SearchMetrics` 生成逐请求记录；优先消费主线请求级/源级/关键路径字段，缺失时用原始打点回退并标注缺失 |
+| `types.ts` | 清单/记录/工厂类型；指标类型直接复用生产 `SearchMetrics` 与 `src/search/metrics.ts` |
+| `runtime.ts` | `loadSettings`、显式覆盖、扩展加载与注册、语义层初始化、`createRuntimeSearchService` 正式装配；单源诊断复用 `RequestBudget`、来源目录与真实 provider 选项；`SearchRuntimeFactory` 注入接口 |
+| `collect.ts` | 从正式 `SearchOutcome` + `SearchMetrics` 生成逐请求记录；直接消费新指标，仅对历史旧打点输入按正式 legacy 口径回退并标注缺失 |
 | `stats.ts` | T-09 统计：总体/类别/源/批次分组、R-7 分位数、比率、吞吐量、独立贡献、关键路径汇总 |
 | `report.ts` | 人工可读 Markdown 报告（指标口径、分组、关键路径、覆盖项、依赖状态、脱敏说明） |
 | `compare.ts` | 基线与候选对比：列出负载/配置/缓存/源可用性差异，阻止把快速空返回解释为性能提升 |
@@ -158,42 +160,33 @@ npx tsx bench/cli.ts run --out /tmp/opencode/asg-bench-run --rounds=20 --cache=d
 - 清单的 `secretsConfigured` 只列密钥路径与“已配置/空”布尔值，不写值；
 - 请求/响应头如出现由 `sanitizeHeaders` 脱敏；报告不输出完整查询词与结果正文。
 
-## 5. `SearchMetrics` 增量兼容与主线合并
+## 5. `SearchMetrics` 与正式初始化接入
 
-本分支基线为 `2dd6c12`（含原始 `SearchMetrics` 打点：`queueMs`、`batchTimings`、
-`generalWaitMs`、`generalUpstreams`、`reverseImage`、`preMs`、`upstreamMs` 等）。主线实现新增的
-请求级/源级/关键路径字段（`requestId`、`category`、`cacheStatus`、`routeMs`、`filterMs`、
-`fusionMs`、`semanticMs`、`semanticStatus`、`finalCount`、`resultSources`、`outcome`、
-`errorCode`、`incomplete`、`localOnly`、`sourceMetrics`、`routePlan`、`criticalPath`）已在
-`bench/types.ts` 中按主线 `src/search/metrics.ts` 的结构兼容声明。
+本设施已直接接入主线生产类型与装配路径：
 
-- **主线字段存在时**：`collect.ts` 直接使用 `outcome`、`finalCount`、`localOnly`、`sourceMetrics`、
-  `criticalPath` 等字段，记录 `sourceMetricsOrigin = "metrics"`、`criticalPathOrigin = "metrics"`；
-  报告按 T-02/T-03/T-04 口径展示计划/调用/未触发/跳过/空/失败/超时/取消、角色、批次、起止区间、
-  独立贡献/共享候选、计费、路由阶段、关键路径重叠与阻塞阶段/源。
-- **主线字段缺失时（本分支基线单独运行）**：由原始 `batchTimings`/`generalUpstreams`/
-  `reverseImage` 回退合成主线同形的 `SourceExecutionMetric[]`（标记 `sourceMetricsOrigin =
-  "legacy"`），关键路径使用 `criticalPath` 的 legacy 回退（只填顶层阶段、累计工作量与估计阻塞
-  阶段/源），并在 `metricsMissing` / `criticalPathMissing` 中明确标出缺失项（如
-  `sourceMetrics`、`criticalPath`、`upstreamSpanMs`、`concurrencyPeak`、`sourceIntervals`）。
-  报告不会把回退值伪装成精确并发测量。
-- **关键路径口径**：主线存在 `criticalPath` 时直接消费主线 `computeCriticalPath` 产出的
-  `upstreamWorkMs`（源调用累计工作量）、`upstreamSpanMs`（并行时间并集跨度）、
-  `concurrencyPeak`、`blockingStage`、`blockingSource`、`stages`、`sourceIntervals`；本设施不另写
-  一套并发关键路径算法。报告分别展示墙钟、累计工作量与关键路径，不将并行源耗时相加当作端到端
-  耗时，也不把子阶段重复计入上游等待占比。
-- **合并主线时的对接**：
-  1. 若主线导出了 `src/search/metrics.ts` 类型，可将 `bench/types.ts` 中结构兼容声明替换为
-     `import type { ... } from "../src/search/metrics.js"`（字段已一一对齐，不替换也能通过结构类型
-     消费）；
-  2. 若主线提供了正式搜索运行初始化函数（统一的 extensions/semantic/searchService 工厂），只需
-     在 `bench/runtime.ts` 的 `createFormalRuntimeFactory()` 内替换 `createFormalRuntime` 的实现；
-     或让调用方通过 `runBenchmark({ factory })` / `runConcurrencyMatrix({ factory })` /
-     `runSingleSource({ factory })` 注入实现 `SearchRuntimeFactory` 的正式工厂；
-  3. 若主线 `SearchSettingsDeps` 增加完整 `secrets` 或原生源密钥字段，`runtime.ts` 已把完整
-     `secrets` 以兼容方式传入（基线类型忽略额外字段，主线自动消费）；
-  4. 主线 `SearchMetrics` 若继续增加字段，`collect.ts` 的 `sanitizeMetricsForStorage` 会原样保留
-     所有额外字段（仅删除 `query` 与脱敏），无需改报告框架。
+- **指标类型**：`bench/types.ts` 直接 `import type` `SearchMetrics`（`src/search/service.ts`）与
+  `SourceExecutionMetric` / `CriticalPathMetric` / `RoutePlanMetric`（`src/search/metrics.ts`），
+  不再维护重复的请求级/源级接口定义；`collect.ts` 直接使用真实 `SearchOutcome`/`SearchParams`/
+  `SearchMetrics`，关键路径回退直接调用正式 `computeCriticalPath`。
+- **正式初始化**：`bench/runtime.ts` 调用 `createRuntimeSearchService` 创建搜索服务，使用其统一
+  的 domain filter、完整 secrets 与 `SearchSettingsDeps` 装配（不手工构造 `SearchSettingsDeps`
+  或添加临时类型桥）。完整 secrets 经 `loadSettings` 解析后由正式装配传入 provider 上下文。
+- **单源诊断**：通过 `buildSourceCatalog` / `lookupSource` 解析源标识、别名、能力与启用/可用状态；
+  provider 调用使用正式 `GatewaySearchOptions`/`GatewayUpstreamOptions` 字段（`category`、
+  `categories`、`language`、`safeSearch`、`signal`、`timeoutMs`），并由正式 `RequestBudget` 统一
+  管理取消与超时；SearXNG 直连复用 `searchSearxng` 外部取消信号与 `resolveSearxngTimeout`。
+- **新/旧指标区分**：
+  - 新指标（正式 `SearchMetrics` 含 `sourceMetrics`/`criticalPath` 等字段）直接消费，记录为
+    `sourceMetricsOrigin = "metrics"` / `criticalPathOrigin = "metrics"`；
+  - 仅在输入为历史旧打点（缺少新增字段的 `SearchMetrics`）时，按正式 `emitMetricsSafe` 的 legacy
+    转换规则补出同形 `SourceExecutionMetric[]` 与关键路径，标记 origin 为 `legacy`，并在
+    `metricsMissing` / `criticalPathMissing` 中精确列出缺失字段；测试对新旧两条路径分别做精确断言，
+    不放宽缺失指标检查。
+- **主线后续扩展对接**：若正式启动入口或 `SearchService` 装配再次演进，替换
+  `bench/runtime.ts` 中 `createFormalRuntime` 的装配调用，或通过
+  `runBenchmark({ factory })` / `runConcurrencyMatrix({ factory })` /
+  `runSingleSource({ factory })` 注入自定义 `SearchRuntimeFactory` 即可；`SearchMetrics` 新增字段会被
+  `sanitizeMetricsForStorage` 原样保留（仅移除 `query` 并脱敏），无需改报告框架。
 
 ## 6. 统计口径（T-09）
 
@@ -226,9 +219,9 @@ npx vitest run __tests__/bench-*.test.ts
   摘要稳定、脚本文本不复制数据）与脱敏（配置树/错误文案/鉴权头/密钥路径/指标移除 query）。
 - `__tests__/bench-collect-report.test.ts`：通过 `makeFetchStub`/`delayWithSignal`/`makeSettings`/
   `makeSecrets`/`FakeEmbeddingProvider`/`FakeCorpusStore` 在 `vi.useFakeTimers()` 虚拟时钟下模拟
-  慢响应、空结果、鉴权失败、限流 429、超时、部分成功、语义失败与取消；验证主线条目
-  `sourceMetrics`/`criticalPath` 的源/批次分组、独立贡献、R-7 分位数、关键路径重叠与阻塞源、
-  缺失指标报告、分母为 0 的 N/A 口径。
+  慢响应、空结果、鉴权失败、限流 429、超时、部分成功、语义失败与取消；验证新指标 `sourceMetrics`/
+  `criticalPath` 的源/批次分组、独立贡献、R-7 分位数、关键路径重叠与阻塞源、缺失指标报告、
+  分母为 0 的 N/A 口径；并对仅含旧打点的 SearchMetrics 输入精确断言 legacy 回退及缺失项。
 - `__tests__/bench-runner.test.ts`：使用真实正式配置加载/启动路径（临时 `gateway.yaml`/
   `secrets.yaml` + 本机 fetch stub），验证 5×20 子集运行、显式覆盖清单、断点中断与续跑去重、
   脱敏（密钥/查询/结果正文不落盘）、单源边界（SearXNG 与 gateway.upstream provider）、2/3/5 并发

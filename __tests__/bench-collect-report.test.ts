@@ -3,7 +3,8 @@ import { Logger } from "../src/logger.js";
 import { ErrorCodes } from "../src/utils/errors.js";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
-import type { BenchMetrics, CriticalPathMetric, RequestRecord, RunManifest } from "../bench/types.js";
+import type { CriticalPathMetric } from "../src/search/metrics.js";
+import type { RequestRecord, RunManifest } from "../bench/types.js";
 import { collectRequestRecord, parseRenderedOutcome } from "../bench/collect.js";
 import {
   computeRequestGroupStats,
@@ -170,7 +171,7 @@ async function runSimulatedCase(
   const query = "bench fake query";
   const outcome = await settleVirtual(svc.search({ query, numResults: 5 }), `search ${searxngMode}/${deepseekMode}`);
   expect(captured.length).toBeLessThanOrEqual(1);
-  const metrics = captured.at(-1) as BenchMetrics | undefined;
+  const metrics = captured.at(-1);
   const record = collectRequestRecord({
     runId: "test-run",
     requestId: "req-1",
@@ -297,7 +298,7 @@ describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）",
       stages: { route: 0, upstream: 4 },
       sourceIntervals: [{ sourceId: "gateway.upstream:demo", startMs: 0, endMs: 4 }],
     };
-    const metrics: BenchMetrics = {
+    const metrics: SearchMetrics = {
       query: "取消查询正文",
       cacheHit: false,
       totalMs: 4,
@@ -435,7 +436,7 @@ describe("主线条目 sourceMetrics/criticalPath 的统计与报告（T-02/T-03
     };
   }
 
-  function baseMetrics(overrides: Partial<BenchMetrics>): BenchMetrics {
+  function baseMetrics(overrides: Partial<SearchMetrics>): SearchMetrics {
     return {
       query: "隐私查询词",
       cacheHit: false,
@@ -479,7 +480,7 @@ describe("主线条目 sourceMetrics/criticalPath 的统计与报告（T-02/T-03
     query: string;
     category: string;
     categories?: string;
-    metrics: BenchMetrics;
+    metrics: SearchMetrics;
     ok: boolean;
     wallMs: number;
     text: string;
@@ -705,22 +706,27 @@ describe("主线条目 sourceMetrics/criticalPath 的统计与报告（T-02/T-03
   });
 
   it("旧打点记录纳入统计时报告缺失指标（不伪造 sourceMetrics/criticalPath）", () => {
-    const legacyMetrics = baseMetrics({
-      queueMs: undefined,
-      batchTimings: undefined,
-      generalWaitMs: undefined,
-      criticalPath: undefined,
-      sourceMetrics: undefined,
-      routeMs: undefined,
-      filterMs: undefined,
-      fusionMs: undefined,
-      semanticStatus: undefined,
-      cacheStatus: undefined,
-      finalCount: undefined,
-      resultSources: undefined,
+    const legacyMetrics: SearchMetrics = {
+      query: "旧打点查询",
+      cacheHit: false,
+      totalMs: 12,
+      preMs: 2,
+      queueMs: 1,
+      batchTimings: [{ engines: "", ms: 5, results: 1 }],
+      generalWaitMs: 0,
+      upstreamMs: 5,
       upstreamBatches: 1,
       upstreamRaw: 1,
-    });
+      engineCounts: { mock: 1 },
+      localMs: 2,
+      mergeMs: 1,
+      renderMs: 1,
+      residualMs: 1,
+      semantic: null,
+      degraded: false,
+    };
+    expect(legacyMetrics.sourceMetrics).toBeUndefined();
+    expect(legacyMetrics.criticalPath).toBeUndefined();
     const record = makeRecord({
       requestId: "legacy-1",
       query: "旧打点查询",
@@ -730,11 +736,113 @@ describe("主线条目 sourceMetrics/criticalPath 的统计与报告（T-02/T-03
       text: "# Search: x\n\n*1 个结果*\n\n## 结果\n\n1. [A](https://a.example)",
       metrics: legacyMetrics,
     });
+    expect(record.sourceMetricsOrigin).toBe("legacy");
+    expect(record.sourceMetrics).toEqual([
+      {
+        sourceId: "searxng",
+        role: "searxng",
+        batch: 1,
+        planned: true,
+        called: true,
+        status: "success",
+        queueMs: 0,
+        callMs: 5,
+        startedAtMs: 2,
+        endedAtMs: 7,
+        rawCount: 1,
+        cleanedCount: 1,
+        billing: { calls: 1, billingKnown: false },
+      },
+    ]);
+    expect(record.criticalPathOrigin).toBe("legacy");
+    expect(record.criticalPath).toEqual({
+      wallMs: 12,
+      upstreamWorkMs: 5,
+      upstreamSpanMs: 5,
+      globalQueueMs: 1,
+      concurrencyPeak: 1,
+      blockingStage: "upstream",
+      blockingSource: "searxng",
+      stages: {
+        route: 0,
+        global_queue: 1,
+        upstream: 5,
+        filter: 0,
+        fusion: 0,
+        semantic: 1,
+        render: 1,
+      },
+      sourceIntervals: [{ sourceId: "searxng", startMs: 2, endMs: 7 }],
+    });
+    expect(record.criticalPathMissing).toEqual([
+      "criticalPath",
+      "upstreamSpanMs",
+      "concurrencyPeak",
+      "sourceIntervals",
+    ]);
+    expect(record.metricsMissing).toEqual([
+      "criticalPath",
+      "routeMs",
+      "filterMs",
+      "fusionMs",
+      "semanticStatus",
+      "cacheStatus",
+      "sourceMetrics",
+      "finalCount",
+      "resultSources",
+    ]);
+    expect(record.metrics).toEqual({
+      cacheHit: false,
+      totalMs: 12,
+      preMs: 2,
+      queueMs: 1,
+      batchTimings: [{ engines: "", ms: 5, results: 1 }],
+      generalWaitMs: 0,
+      upstreamMs: 5,
+      upstreamBatches: 1,
+      upstreamRaw: 1,
+      engineCounts: { mock: 1 },
+      localMs: 2,
+      mergeMs: 1,
+      renderMs: 1,
+      residualMs: 1,
+      semantic: null,
+      degraded: false,
+    });
+    expect(record.derivation).toEqual(["finalCount=rendered-text", "localOnly=rendered-text"]);
     const manifest = makeManifest([record]);
     const summary = computeSummary(manifest, [record]);
-    expect(summary.overall.missingMetrics).toEqual(
-      expect.arrayContaining(["sourceMetrics", "criticalPath", "queueMs", "finalCount"]),
-    );
+    expect(summary.overall.missingMetrics).toEqual([
+      "cacheStatus",
+      "criticalPath",
+      "criticalPath.concurrencyPeak",
+      "criticalPath.sourceIntervals",
+      "criticalPath.upstreamSpanMs",
+      "filterMs",
+      "finalCount",
+      "fusionMs",
+      "resultSources",
+      "routeMs",
+      "semanticStatus",
+      "sourceMetrics",
+    ]);
+    expect(summary.missingMetrics).toEqual([
+      "cacheStatus",
+      "concurrencyPeak",
+      "criticalPath",
+      "criticalPath.concurrencyPeak",
+      "criticalPath.sourceIntervals",
+      "criticalPath.upstreamSpanMs",
+      "filterMs",
+      "finalCount",
+      "fusionMs",
+      "resultSources",
+      "routeMs",
+      "semanticStatus",
+      "sourceIntervals",
+      "sourceMetrics",
+      "upstreamSpanMs",
+    ]);
     expect(summary.criticalPathSummary.legacyOriginCount).toBe(1);
     expect(summary.criticalPathSummary.metricsOriginCount).toBe(0);
     expect(renderReport(manifest, summary)).toContain("缺失指标");

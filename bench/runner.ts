@@ -8,7 +8,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Logger } from "../src/logger.js";
-import type { SearchMetrics } from "../src/search/service.js";
+import type { SearchMetrics, SearchOutcome, SearchParams } from "../src/search/service.js";
 import { applyOverrides, createFormalRuntimeFactory, defaultLogger, loadBenchSettings } from "./runtime.js";
 import {
   buildCheckpoint,
@@ -33,9 +33,6 @@ import { collectSecretStrings, redactString } from "./redact.js";
 import { generateRunId, roundMs, truncateText, writeJsonAtomic, writeTextAtomic } from "./util.js";
 import type {
   BenchOverrides,
-  BenchOutcome,
-  BenchMetrics,
-  BenchSearchParams,
   RequestRecord,
   RunManifest,
   SearchRuntimeFactory,
@@ -321,7 +318,7 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<RunBen
     const executeQuery = async (query: DatasetQuery): Promise<void> => {
       if (options.signal?.aborted) return;
       const queryText = query.query.trim();
-      const params: BenchSearchParams = {
+      const params: SearchParams = {
         query: queryText,
         ...(query.language !== undefined ? { language: query.language } : {}),
         ...(query.categories !== undefined ? { categories: query.categories } : {}),
@@ -330,10 +327,10 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<RunBen
       const token = collector.expect(queryText);
       const submittedAt = new Date().toISOString();
       const t0 = performance.now();
-      let outcome: BenchOutcome | undefined;
+      let outcome: SearchOutcome | undefined;
       let thrown: unknown;
       try {
-        outcome = await handle!.search(params, { signal: options.signal });
+        outcome = await handle!.search(params);
       } catch (error) {
         thrown = error;
       }
@@ -352,7 +349,7 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<RunBen
         wallMs,
         ...(outcome ? { outcome } : {}),
         ...(thrown !== undefined ? { thrown } : {}),
-        ...(token.metrics ? { metrics: token.metrics as BenchMetrics } : {}),
+        ...(token.metrics ? { metrics: token.metrics } : {}),
         round: query.round,
         slot: query.slot,
         submitOrder: (query.round - 1) * dataset.queriesPerRound + query.slot,

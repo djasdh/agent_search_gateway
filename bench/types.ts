@@ -1,143 +1,35 @@
-/** 测试设施类型：与主线 SearchMetrics / src/search/metrics.ts 的增量接口保持结构兼容。 */
+/** 测试设施类型：直接复用生产 SearchMetrics / src/search/metrics.ts 类型。 */
 
 import type { SearchMetrics, SearchOutcome, SearchParams, SearchService } from "../src/search/service.js";
+import type {
+  CriticalPathMetric,
+  RoutePlanMetric,
+  RoutePlanMetricCandidate,
+  SourceBillingMetric,
+  SourceErrorMetric,
+  SourceExecutionMetric,
+  SourceMetricStatus,
+} from "../src/search/metrics.js";
 import type { LoadedSettings, Secrets, Settings } from "../src/settings/index.js";
 import type { Logger } from "../src/logger.js";
 
-/*
- * 以下源级/关键路径类型对齐主线 src/search/metrics.ts。
- * 本分支基线 2dd6c12 尚未包含该模块，因此用结构等价声明消费 SearchMetrics 的可选增量字段；
- * 合并主线后可直接替换为 `import type { ... } from "../src/search/metrics.js"`。
- */
-export type SourceMetricStatus =
-  | "skipped"
-  | "not_triggered"
-  | "success"
-  | "empty"
-  | "failed"
-  | "timeout"
-  | "cancelled";
-
-export interface SourceErrorMetric {
-  kind: string;
-  message: string;
-  status?: number;
-  upstreamCode?: string;
-  retryable?: boolean;
-  retryAfterMs?: number;
-  quotaExhausted?: boolean;
-  source?: string;
-}
-
-export interface SourceBillingMetric {
-  calls: number;
-  billedCalls?: number;
-  estimatedCostUsd?: number;
-  billingKnown: boolean;
-  quotaExhausted?: boolean;
-}
-
-export interface SourceExecutionMetric {
-  sourceId: string;
-  role: "resident" | "rotating" | "fallback" | "explicit" | "reverse_image" | "searxng";
-  batch?: number;
-  planned: boolean;
-  called: boolean;
-  status: SourceMetricStatus;
-  skipReason?: string;
-  selectedReason?: string;
-  queueMs?: number;
-  callMs?: number;
-  /** 相对请求开始的起止时间（ms），用于复原并发重叠（T-04）。 */
-  startedAtMs?: number;
-  endedAtMs?: number;
-  rawCount?: number;
-  cleanedCount?: number;
-  /** 按正式去重规则仅由该源提供的候选数。 */
-  independentContribution?: number;
-  /** 与其他源共享的候选数（不计入独立贡献）。 */
-  sharedCandidates?: number;
-  error?: SourceErrorMetric;
-  billing?: SourceBillingMetric;
-}
-
-export interface CriticalPathMetric {
-  wallMs: number;
-  /** 并行源的调用耗时之和（累计工作量，不是端到端耗时）。 */
-  upstreamWorkMs: number;
-  /** 并行调用的时间并集跨度。 */
-  upstreamSpanMs: number;
-  globalQueueMs: number;
-  concurrencyPeak: number;
-  blockingStage: string;
-  blockingSource?: string;
-  /** 顶层阶段耗时；子阶段不重复计入上游等待占比。 */
-  stages: Record<string, number>;
-  sourceIntervals: Array<{ sourceId: string; startMs: number; endMs: number }>;
-}
-
-export interface RoutePlanMetricCandidate {
-  sourceId: string;
-  role: string;
-  batch: number;
-  priority: number;
-  enabled: boolean;
-  available: boolean;
-  skipReason?: string;
-  reason: string;
-}
-
-export interface RoutePlanMetric {
-  category: string;
-  categories: string[];
-  mode: string;
-  signature: string;
-  resident: string[];
-  rotatingBatches: Array<{ index: number; sources: string[] }>;
-  fallback: string[];
-  candidates: RoutePlanMetricCandidate[];
-  issues: Array<{ path: string; reason: string; message: string }>;
-}
-
-/** 主线 SearchMetrics 的请求级观测增量字段（T-02）。 */
-export interface RequestMetricFields {
-  requestId?: string;
-  category?: string;
-  categories?: string[];
-  cacheStatus?: "hit" | "miss" | "disabled";
-  resultLimit?: number;
-  totalBudgetMs?: number;
-  routeMs?: number;
-  filterMs?: number;
-  fusionMs?: number;
-  semanticMs?: number;
-  semanticStatus?: "disabled" | "ok" | "degraded" | "failed";
-  finalCount?: number;
-  resultSources?: string[];
-  outcome?:
-    | "success"
-    | "empty"
-    | "partial_empty"
-    | "local_only"
-    | "cache_hit"
-    | "invalid"
-    | "auth_required"
-    | "timeout"
-    | "upstream_error"
-    | "cancelled"
-    | "exception"
-    | "no_source";
-  errorCode?: string;
-  incomplete?: boolean;
-  localOnly?: boolean;
-  sourceMetrics?: SourceExecutionMetric[];
-  routePlan?: RoutePlanMetric;
-  criticalPath?: CriticalPathMetric;
-}
-
-export type BenchMetrics = SearchMetrics & RequestMetricFields;
-export type BenchSearchParams = SearchParams & { timeoutMs?: number };
-export type BenchOutcome = SearchOutcome & { cancelled?: boolean; exception?: unknown };
+export type {
+  CriticalPathMetric,
+  RoutePlanMetric,
+  RoutePlanMetricCandidate,
+  SearchMetrics,
+  SearchOutcome,
+  SearchParams,
+  SearchService,
+  SourceBillingMetric,
+  SourceErrorMetric,
+  SourceExecutionMetric,
+  SourceMetricStatus,
+  LoadedSettings,
+  Secrets,
+  Settings,
+  Logger,
+};
 
 export type MeasurementBoundary = "single-source" | "service" | "mcp" | "cli";
 
@@ -201,6 +93,7 @@ export interface SingleSourceRequest {
   minScore?: number;
   safeSearch?: string;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export interface SingleSourceResult {
@@ -229,7 +122,7 @@ export interface RuntimeFactoryInput {
 
 export interface SearchRuntimeHandle {
   status: RuntimeStatus;
-  search(params: BenchSearchParams, options?: { signal?: AbortSignal }): Promise<BenchOutcome>;
+  search(params: SearchParams): Promise<SearchOutcome>;
   single?(request: SingleSourceRequest): Promise<SingleSourceResult>;
   close(): Promise<void> | void;
 }
@@ -390,5 +283,3 @@ export interface Checkpoint {
   updatedAt: string;
   resumeAttempts: number;
 }
-
-export type { LoadedSettings, Secrets, Settings, Logger, SearchMetrics, SearchService, SearchOutcome, SearchParams };
