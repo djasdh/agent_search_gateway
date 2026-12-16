@@ -254,8 +254,16 @@ function withExtensionOptions(
   return {
     ...provider,
     routing: (ctx) => (hasRouting ? routingList() : provider.routing(augment(ctx))),
-    ...(provider.capabilities
-      ? { capabilities: (ctx: EngineProviderContext) => provider.capabilities!(augment(ctx)) }
+    ...(hasRouting || provider.capabilities
+      ? { capabilities: (ctx: EngineProviderContext) => {
+          const declared = provider.capabilities?.(augment(ctx)) ?? [];
+          if (!hasRouting) return declared;
+          // 覆盖改变的是类别绑定，不是所有权声明。由目录识别原生类别和自有类别。
+          return [routing.category, routing.hotCategory].filter((name): name is string => !!name).map((category) => {
+            const matching = declared.find((cap) => cap.category.trim().toLowerCase() === category.toLowerCase());
+            return { ...matching, category, own: undefined, requiresQuery: !plan(category)?.hot };
+          });
+        } }
       : {}),
     available: (ctx) => {
       if (!provider.available(augment(ctx))) return false;

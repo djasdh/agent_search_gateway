@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { EngineProvider } from "../../src/engines/provider.js";
+import { resetExternalEngineProvidersForTests, setExternalEngineProviders } from "../../src/engines/registry.js";
+import { buildSourceCatalog } from "../../src/engines/source-catalog.js";
 import type { Logger } from "../../src/logger.js";
 import { extensionsDir, loadExtensions } from "../../src/extensions/loader.js";
 import { backendInstallDir, extensionDataDir } from "../../src/extensions/paths.js";
@@ -431,6 +433,27 @@ describe("外部插件注册", () => {
 
 describe("扩展配置覆盖（routing / secret）", () => {
   const ctx = { config: {}, secrets: {} } as const;
+
+  it.each([false, true])("图片路由覆盖进入共享原生类别，热榜仍为自有类别（显式能力：%s）", async (declared) => {
+    const root = tempRoot();
+    writeExtension(root, "demo-search", manifest({ id: "demo-search", provides: ["search"] }),
+      declared ? ENGINE_ENTRY + "engine.capabilities = () => [{ category: 'demo', own: true }];" : ENGINE_ENTRY);
+    const id = "gateway.search:demo";
+    const loaded = await loadExtensions(root, {
+      extensionConfig: { [id]: { routing: { category: "images", hot_category: "demo_hot" } } },
+    });
+    setExternalEngineProviders(loaded.engines);
+    try {
+      const catalog = buildSourceCatalog(ctx);
+      expect(catalog.byId.get(id)?.capabilities).toMatchObject([
+        { category: "images", own: false, requiresQuery: true },
+        { category: "demo_hot", own: true, requiresQuery: false },
+      ]);
+      expect(catalog.conflicts.filter((item) => item.sources.includes(id))).toEqual([]);
+    } finally {
+      resetExternalEngineProvidersForTests();
+    }
+  });
 
   it("routing.category / hot_category 同步覆盖 routing() 与 plan()", async () => {
     const root = tempRoot();

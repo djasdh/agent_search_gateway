@@ -1,0 +1,999 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { setEngines } from "../src/cli/config/engines.js";
+import { loadExtensions } from "../src/extensions/loader.js";
+import type { EngineProvider, EngineProviderContext, GatewaySearchResult } from "../src/engines/provider.js";
+import {
+  resetExternalEngineProvidersForTests,
+  setExternalEngineProviders,
+} from "../src/engines/registry.js";
+import type { DomainFilter } from "../src/filter/domain-filter.js";
+import { Logger } from "../src/logger.js";
+import type { ImageInput, SourceCall } from "../src/search/sources.js";
+import type { SearxngResult } from "../src/search/searxng.js";
+import { createSearchService, type SearchMetrics } from "../src/search/service.js";
+import { settingsSchema } from "../src/settings/schema.js";
+import type { Settings } from "../src/settings/index.js";
+import { makeFetchStub } from "./helpers/network.js";
+import { createSourceRerankFixture, parseRenderedResults } from "./helpers/source-rerank.js";
+import {
+  deepMerge,
+  makeSecrets,
+  makeSettings,
+  searchServiceDeps,
+  type DeepPartial,
+} from "./helpers/settings.js";
+
+const silentLogger = new Logger("error");
+silentLogger.debug = () => {};
+silentLogger.info = () => {};
+silentLogger.warn = () => {};
+silentLogger.error = () => {};
+
+const domainFilter: DomainFilter = { enabled: false, blocked: new Set(), allowlist: new Set(), count: 0 };
+
+const IMG = "https://img.example/cat.jpg";
+const LOCAL_JPEG = Buffer.concat([
+  Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]),
+  Buffer.alloc(64, 0x5a),
+]);
+
+const tempDirs: string[] = [];
+
+function tempRoot(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "asg-source-rerank-image-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeSearchExtension(
+  root: string,
+  id: string,
+  engineId: string,
+  entry: string,
+): void {
+  const dir = path.join(root, "data", "extensions", id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "asg-extension.json"),
+    JSON.stringify({
+      id,
+      name: `Demo ${id}`,
+      version: "1.0.0",
+      api_version: 2,
+      provides: ["search"],
+      entry: "index.mjs",
+      search_engines: [{ id: engineId, name: `Demo ${id}` }],
+    }),
+    "utf8",
+  );
+  fs.writeFileSync(path.join(dir, "index.mjs"), entry, "utf8");
+}
+
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function makeSvc(options: {
+  search?: DeepPartial<Settings["search"]>;
+  rerank?: DeepPartial<Settings["rerank"]>;
+  metricsSink?: (metrics: SearchMetrics) => void;
+} = {}) {
+  const base: DeepPartial<Settings> = {
+    searxng: { url: "http://searxng.test", timeout_ms: 300 },
+    rerank: { enabled: false, engine_boost: {} },
+    search: { quota_enabled: false, cache_ttl_ms: 0, max_concurrent: 4, request_timeout_ms: 1000 },
+  };
+  const settings = makeSettings(
+    deepMerge(base, {
+      ...(options.search ? { search: options.search } : {}),
+      ...(options.rerank ? { rerank: options.rerank } : {}),
+    }),
+  );
+  return createSearchService(
+    searchServiceDeps(settings, makeSecrets()),
+    domainFilter,
+    silentLogger,
+    options.metricsSink ? { metricsSink: options.metricsSink } : {},
+  );
+}
+
+function imageCandidate(overrides: Partial<SearxngResult> = {}): SearxngResult {
+  return {
+    url: "https://page.example/a",
+    title: "Image A",
+    content: "",
+    engine: "engine-a",
+    score: 0.5,
+    category: "images",
+    img_src: "https://img.example/a.jpg",
+    thumbnail_src: "https://img.example/a-thumb.jpg",
+    resolution: "1200 x 800",
+    img_format: "jpg",
+    source: "ExampleSite",
+    ...overrides,
+  };
+}
+
+function expectImageRendered(text: string, candidate: SearxngResult): void {
+  expect(text).toContain(`![${candidate.title}](${candidate.img_src})`);
+  if (candidate.resolution) expect(text).toContain(candidate.resolution);
+  if (candidate.img_format) expect(text).toContain(candidate.img_format);
+  if (candidate.source) expect(text).toContain(candidate.source);
+}
+
+function fixedReverseProvider(
+  name: string,
+  search: (
+    input: ImageInput,
+    ctx: EngineProviderContext,
+  ) => SourceCall | Promise<SourceCall>,
+  options: Partial<EngineProvider> = {},
+): EngineProvider {
+  return {
+    ...options,
+    id: `gateway.reverse_image:${name}`,
+    group: "gateway.reverse_image",
+    name,
+    kind: "gateway",
+    displayName: `Reverse ${name}`,
+    routing: () => ["source"],
+    available: options.available ?? (() => true),
+    runtime: {
+      kind: "reverse_image",
+      search: async (input, ctx) => await search(input, ctx),
+    },
+  };
+}
+
+function reverseImageSearchConfig(
+  sources: readonly string[],
+  overrides: DeepPartial<Settings["search"]> = {},
+): DeepPartial<Settings["search"]> {
+  return deepMerge(
+    {
+      reverse_image: {
+        enabled: true,
+        category: "search_by_image",
+        sources: [...sources] as never,
+        publish: { enabled: false },
+        tracemoe_url: "http://tracemoe.test",
+        tracemoe_timeout_ms: 300,
+        tracemoe_max_results: 8,
+      },
+    },
+    overrides,
+  );
+}
+
+function stubSearxng(
+  results: SearxngResult[],
+  hooks: { traceMoe?: (url: URL) => Response | Promise<Response> } = {},
+) {
+  const stub = makeFetchStub(async (rawUrl) => {
+    const url = new URL(rawUrl);
+    if (url.origin === "http://searxng.test") {
+      if (url.pathname === "/config") {
+        return jsonResponse({
+          engines: [{ name: "mock", enabled: true }],
+          categories: ["images", "search_by_image"],
+        });
+      }
+      if (url.pathname === "/search") return jsonResponse({ results });
+    }
+    if (url.origin === "http://tracemoe.test" && url.pathname === "/search" && hooks.traceMoe) {
+      return await hooks.traceMoe(url);
+    }
+    throw new Error(`unexpected fetch: ${rawUrl}`);
+  });
+  vi.stubGlobal("fetch", stub.fetch);
+  return stub;
+}
+
+afterEach(() => {
+  resetExternalEngineProvidersForTests();
+  vi.unstubAllGlobals();
+  for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+describe("images 类别：统一 EngineProvider 抽象（内置 SearXNG / 插件）", () => {
+  const low = imageCandidate({
+    url: "https://page.example/low",
+    title: "Low Image",
+    engine: "mock",
+    score: 0.2,
+    img_src: "https://img.example/low.jpg",
+    thumbnail_src: "https://img.example/low-thumb.jpg",
+    resolution: "100 x 100",
+    img_format: "jpg",
+    source: "LowSite",
+  });
+  const high = imageCandidate({
+    url: "https://page.example/high",
+    title: "High Image",
+    engine: "mock",
+    score: 0.8,
+    img_src: "https://img.example/high.jpg",
+    thumbnail_src: "https://img.example/high-thumb.jpg",
+    resolution: "800 x 600",
+    img_format: "png",
+    source: "HighSite",
+  });
+
+  it("内置 EngineProvider 单源固定候选：rerank 开关决定实际顺序并保留图片元数据", async () => {
+    const offFixture = await createSourceRerankFixture({
+      sources: [{ name: "imgbuiltin", via: "builtin", categories: ["images"], results: [low, high] }],
+      category: "images",
+      query: "cat",
+      numResults: 10,
+      rerank: { enabled: false, engine_boost: {} },
+    });
+    try {
+      const off = await offFixture.search();
+      expect(off.ok).toBe(true);
+      const parsed = parseRenderedResults(off.text);
+      expect(parsed.map((item) => item.title)).toEqual(["Low Image", "High Image"]);
+      expect(parsed.map((item) => item.imageSrc)).toEqual([low.img_src, high.img_src]);
+      expect(off.text).toContain("· mock ·");
+      expectImageRendered(off.text, low);
+      expectImageRendered(off.text, high);
+      expect(offFixture.lastMetrics()?.resultSources).toEqual(["gateway.search:imgbuiltin"]);
+    } finally {
+      offFixture.dispose();
+    }
+
+    const onFixture = await createSourceRerankFixture({
+      sources: [{ name: "imgbuiltin", via: "builtin", categories: ["images"], results: [low, high] }],
+      category: "images",
+      query: "cat",
+      numResults: 10,
+      rerank: { enabled: true, engine_boost: {} },
+    });
+    try {
+      const on = await onFixture.search();
+      expect(on.ok).toBe(true);
+      expect(parseRenderedResults(on.text).map((item) => item.title)).toEqual(["High Image", "Low Image"]);
+      expectImageRendered(on.text, high);
+      expectImageRendered(on.text, low);
+    } finally {
+      onFixture.dispose();
+    }
+  });
+
+  it("SearXNG 网络夹具单源固定候选：rerank 开关、类别转发与图片来源元数据保留", async () => {
+    const offFixture = await createSourceRerankFixture({
+      sources: [{ name: "searxng", via: "searxng", categories: ["images"], results: [low, high] }],
+      category: "images",
+      query: "cat",
+      numResults: 10,
+      rerank: { enabled: false, engine_boost: {} },
+    });
+    try {
+      const off = await offFixture.search();
+      expect(off.ok).toBe(true);
+      expect(parseRenderedResults(off.text).map((item) => item.title)).toEqual(["Low Image", "High Image"]);
+      expectImageRendered(off.text, low);
+      expectImageRendered(off.text, high);
+      expect(offFixture.lastMetrics()?.resultSources).toEqual(["searxng"]);
+      const searchCall = offFixture.networkCalls.find((call) => call.url.includes("http://searxng.test/search"));
+      expect(searchCall).toBeDefined();
+      expect(new URL(searchCall!.url).searchParams.get("categories")).toBe("images");
+    } finally {
+      offFixture.dispose();
+    }
+
+    const onFixture = await createSourceRerankFixture({
+      sources: [{ name: "searxng", via: "searxng", categories: ["images"], results: [low, high] }],
+      category: "images",
+      query: "cat",
+      numResults: 10,
+      rerank: { enabled: true, engine_boost: {} },
+    });
+    try {
+      const on = await onFixture.search();
+      expect(on.ok).toBe(true);
+      expect(parseRenderedResults(on.text).map((item) => item.title)).toEqual(["High Image", "Low Image"]);
+      expectImageRendered(on.text, high);
+      expectImageRendered(on.text, low);
+    } finally {
+      onFixture.dispose();
+    }
+  });
+
+  it("换为真实 V2 search 插件单源：固定候选、重排开关、来源与图片元数据同级保留", async () => {
+    const pluginLow = imageCandidate({
+      ...low,
+      title: "Plugin Low",
+      engine: "imgplug",
+      img_src: "https://plugin.example/low.jpg",
+      source: "PluginLowSite",
+    });
+    const pluginHigh = imageCandidate({
+      ...high,
+      title: "Plugin High",
+      engine: "imgplug",
+      img_src: "https://plugin.example/high.jpg",
+      source: "PluginHighSite",
+    });
+    const offFixture = await createSourceRerankFixture({
+      sources: [{ name: "imgplug", via: "plugin", categories: ["images"], results: [pluginLow, pluginHigh] }],
+      category: "images",
+      query: "cat",
+      numResults: 10,
+      rerank: { enabled: false, engine_boost: {} },
+    });
+    try {
+      expect(offFixture.pluginIds).toHaveLength(1);
+      const off = await offFixture.search();
+      expect(off.ok).toBe(true);
+      const parsed = parseRenderedResults(off.text);
+      expect(parsed.map((item) => item.title)).toEqual(["Plugin Low", "Plugin High"]);
+      expect(parsed.map((item) => item.imageSrc)).toEqual([pluginLow.img_src, pluginHigh.img_src]);
+      expect(off.text).toContain("· imgplug ·");
+      expectImageRendered(off.text, pluginLow);
+      expectImageRendered(off.text, pluginHigh);
+      expect(offFixture.lastMetrics()?.resultSources).toEqual(["gateway.search:imgplug"]);
+    } finally {
+      offFixture.dispose();
+    }
+
+    const onFixture = await createSourceRerankFixture({
+      sources: [{ name: "imgplug", via: "plugin", categories: ["images"], results: [pluginLow, pluginHigh] }],
+      category: "images",
+      query: "cat",
+      numResults: 10,
+      rerank: { enabled: true, engine_boost: {} },
+    });
+    try {
+      const on = await onFixture.search();
+      expect(on.ok).toBe(true);
+      expect(parseRenderedResults(on.text).map((item) => item.title)).toEqual(["Plugin High", "Plugin Low"]);
+    } finally {
+      onFixture.dispose();
+    }
+  });
+
+  it("多插件源：实际顺序为源内名次归一化；rerank 关闭忽略 engine_boost，开启后应用", async () => {
+    const p1Low = imageCandidate({
+      url: "https://p1.example/low",
+      title: "P1 Low",
+      engine: "p1eng",
+      score: 0.2,
+      img_src: "https://p1.example/low.jpg",
+      resolution: "10 x 20",
+      source: "P1Site",
+    });
+    const p1High = imageCandidate({
+      url: "https://p1.example/high",
+      title: "P1 High",
+      engine: "p1eng",
+      score: 0.8,
+      img_src: "https://p1.example/high.jpg",
+      resolution: "30 x 40",
+      source: "P1Site",
+    });
+    const p2Mid = imageCandidate({
+      url: "https://p2.example/mid",
+      title: "P2 Mid",
+      engine: "p2eng",
+      score: 0.5,
+      img_src: "https://p2.example/mid.jpg",
+      resolution: "50 x 60",
+      source: "P2Site",
+    });
+    const sources = [
+      { name: "p1", via: "plugin" as const, categories: ["images"], results: [p1Low, p1High] },
+      { name: "p2", via: "plugin" as const, categories: ["images"], results: [p2Mid] },
+    ];
+    const offFixture = await createSourceRerankFixture({
+      sources,
+      category: "images",
+      query: "cat",
+      numResults: 10,
+      rerank: { enabled: false, engine_boost: { p2eng: 10 } },
+    });
+    try {
+      expect(offFixture.pluginIds).toHaveLength(2);
+      const off = await offFixture.search();
+      expect(off.ok).toBe(true);
+      expect(parseRenderedResults(off.text).map((item) => item.title)).toEqual([
+        "P1 Low",
+        "P2 Mid",
+        "P1 High",
+      ]);
+      expectImageRendered(off.text, p1Low);
+      expectImageRendered(off.text, p2Mid);
+      expectImageRendered(off.text, p1High);
+    } finally {
+      offFixture.dispose();
+    }
+
+    const onFixture = await createSourceRerankFixture({
+      sources,
+      category: "images",
+      query: "cat",
+      numResults: 10,
+      rerank: { enabled: true, engine_boost: { p2eng: 10 } },
+    });
+    try {
+      const on = await onFixture.search();
+      expect(on.ok).toBe(true);
+      expect(parseRenderedResults(on.text).map((item) => item.title)).toEqual([
+        "P2 Mid",
+        "P1 Low",
+        "P1 High",
+      ]);
+      expect(onFixture.lastMetrics()?.resultSources).toEqual([
+        "gateway.search:p1",
+        "gateway.search:p2",
+      ]);
+    } finally {
+      onFixture.dispose();
+    }
+  });
+
+  it("混合 SearXNG + 插件：重排开关、来源并集与图片元数据均保留", async () => {
+    const builtin = imageCandidate({
+      url: "https://searx.example/image",
+      title: "Builtin Image",
+      engine: "mock",
+      score: 0.3,
+      img_src: "https://searx.example/image.jpg",
+      resolution: "320 x 240",
+      source: "BuiltinSite",
+    });
+    const pluginFirst = imageCandidate({
+      url: "https://plugin.example/first",
+      title: "Plugin First",
+      engine: "plugeng",
+      score: 0.95,
+      img_src: "https://plugin.example/first.jpg",
+      resolution: "640 x 480",
+      source: "PluginSite",
+    });
+    const pluginSecond = imageCandidate({
+      url: "https://plugin.example/second",
+      title: "Plugin Second",
+      engine: "plugeng",
+      score: 0.4,
+      img_src: "https://plugin.example/second.jpg",
+      resolution: "800 x 600",
+      source: "PluginSite",
+    });
+    const sources = [
+      { name: "searxng", via: "searxng" as const, categories: ["images"], results: [builtin] },
+      {
+        name: "imgplug",
+        via: "plugin" as const,
+        categories: ["images"],
+        results: [pluginFirst, pluginSecond],
+      },
+    ];
+
+    const offFixture = await createSourceRerankFixture({
+      sources,
+      category: "images",
+      query: "cat",
+      numResults: 10,
+      rerank: { enabled: false, engine_boost: { plugeng: 10 } },
+    });
+    try {
+      const off = await offFixture.search();
+      expect(off.ok).toBe(true);
+      const offTitles = parseRenderedResults(off.text).map((item) => item.title);
+      // 关闭重排时忽略 boost：searxng（归一化 1）必在插件第 2 条（归一化 0.5）之前。
+      expect(offTitles).toHaveLength(3);
+      expect(offTitles.indexOf("Builtin Image")).toBeLessThan(offTitles.indexOf("Plugin Second"));
+      expectImageRendered(off.text, builtin);
+      expectImageRendered(off.text, pluginFirst);
+      expectImageRendered(off.text, pluginSecond);
+      expect(off.text).toContain("mock");
+      expect(off.text).toContain("plugeng");
+    } finally {
+      offFixture.dispose();
+    }
+
+    const onFixture = await createSourceRerankFixture({
+      sources,
+      category: "images",
+      query: "cat",
+      numResults: 10,
+      rerank: { enabled: true, engine_boost: { plugeng: 10 } },
+    });
+    try {
+      const on = await onFixture.search();
+      expect(on.ok).toBe(true);
+      expect(parseRenderedResults(on.text).map((item) => item.title)).toEqual([
+        "Plugin First",
+        "Plugin Second",
+        "Builtin Image",
+      ]);
+      expect(onFixture.lastMetrics()?.resultSources).toEqual(["gateway.search:imgplug", "searxng"]);
+    } finally {
+      onFixture.dispose();
+    }
+  });
+
+  it("图片重复 URL 混合源应合并保留图片直链/缩略图/尺寸/格式/来源元数据", async () => {
+    const fixture = await createSourceRerankFixture({
+      sources: [
+        {
+          name: "base",
+          via: "builtin",
+          role: "resident",
+          categories: ["images"],
+          results: [
+            {
+              url: "https://dup.example/page?utm_source=searx",
+              title: "Builtin Page",
+              content: "",
+              engine: "mock",
+              score: 0.4,
+              category: "images",
+            },
+          ],
+        },
+        {
+          name: "imgplug",
+          via: "plugin",
+          role: "rotating",
+          categories: ["images"],
+          results: [
+            imageCandidate({
+              url: "https://dup.example/page",
+              title: "Plugin Page",
+              content: "plugin content",
+              engine: "plugeng",
+              score: 0.9,
+              category: "images",
+              img_src: "https://dup.example/photo.jpg",
+              thumbnail_src: "https://dup.example/photo-thumb.jpg",
+              resolution: "640 x 480",
+              img_format: "jpg",
+              source: "PluginSite",
+            }),
+          ],
+        },
+      ],
+      category: "images",
+      query: "cat",
+      numResults: 10,
+      rerank: { enabled: false, engine_boost: {} },
+    });
+    try {
+      const res = await fixture.search();
+      expect(res.ok).toBe(true);
+      // 去重后任一来源提供的图片元数据都应被保留；当前 mergeCleanedResults 只补标题/正文/日期。
+      expect(res.text).toContain("https://dup.example/photo.jpg");
+      expect(res.text).toContain("640 x 480");
+      expect(res.text).toContain("jpg");
+      expect(res.text).toContain("PluginSite");
+      expect(res.text).toContain("mock");
+      expect(res.text).toContain("plugeng");
+    } finally {
+      fixture.dispose();
+    }
+  });
+});
+
+describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字节输入）", () => {
+  const tinEye = imageCandidate({
+    url: "https://searx.example/image",
+    title: "TinEye Hit",
+    engine: "tineye",
+    score: 0.3,
+    category: "search_by_image",
+    img_src: "https://searx.example/image.jpg",
+    thumbnail_src: "https://searx.example/thumb.jpg",
+    resolution: "1280 x 720",
+    img_format: "jpeg",
+    source: "TinEyeSite",
+  });
+
+  it("内置 tracemoe 与 SearXNG 混合：固定候选、rerank 开关、图片来源与输入 URL 保留", async () => {
+    const stub = stubSearxng([tinEye], {
+      traceMoe: (url) => {
+        expect(url.searchParams.get("url")).toBe(IMG);
+        expect(url.searchParams.get("anilistInfo")).toBe("1");
+        return jsonResponse({
+          quota: 100,
+          quotaUsed: 2,
+          result: [
+            {
+              anilist: { id: 21034, siteUrl: "https://anilist.co/anime/21034", title: { chinese: "点兔" } },
+              episode: 2,
+              similarity: 0.9,
+              at: 61,
+              image: "https://api.trace.moe/image/a",
+            },
+          ],
+        });
+      },
+    });
+    const off = await makeSvc({
+      search: reverseImageSearchConfig(["tracemoe"]),
+      rerank: { enabled: false, engine_boost: {} },
+    }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
+    expect(off.ok).toBe(true);
+    expect(parseRenderedResults(off.text).map((item) => item.title)).toEqual([
+      "TinEye Hit",
+      "点兔 · 第 2 集",
+    ]);
+    expectImageRendered(off.text, tinEye);
+    expect(off.text).toContain("![点兔 · 第 2 集](https://api.trace.moe/image/a)");
+    expect(off.text).toContain("tineye");
+    expect(off.text).toContain("tracemoe");
+    const searxSearch = stub.calls.find((call) => call.url.startsWith("http://searxng.test/search"));
+    expect(searxSearch).toBeDefined();
+    const searxSearchUrl = new URL(searxSearch!.url);
+    expect(searxSearchUrl.searchParams.get("categories")).toBe("search_by_image");
+    expect(searxSearchUrl.searchParams.get("engines")).toBeNull();
+
+    const on = await makeSvc({
+      search: reverseImageSearchConfig(["tracemoe"]),
+      rerank: { enabled: true, engine_boost: {} },
+    }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
+    expect(on.ok).toBe(true);
+    expect(parseRenderedResults(on.text).map((item) => item.title)).toEqual([
+      "点兔 · 第 2 集",
+      "TinEye Hit",
+    ]);
+  });
+
+  it("换为同 id 插件覆盖内置 tracemoe：无需改配置即可替换并收到统一 ImageInput", async () => {
+    const seen: ImageInput[] = [];
+    const pluginHit = imageCandidate({
+      url: "https://plugin-rev.example/page",
+      title: "Plugin Trace",
+      engine: "plugin-tracemoe",
+      score: 0.95,
+      category: "search_by_image",
+      img_src: "https://plugin-rev.example/pic.jpg",
+      thumbnail_src: "https://plugin-rev.example/thumb.jpg",
+      resolution: "500 x 500",
+      img_format: "png",
+      source: "PluginRevSite",
+    });
+    setExternalEngineProviders([
+      fixedReverseProvider("tracemoe", (input) => {
+        seen.push(input);
+        return { ok: true, latencyMs: 1, results: [pluginHit] };
+      }),
+    ]);
+    const stub = stubSearxng([], {
+      traceMoe: () => {
+        throw new Error("built-in trace.moe should have been replaced");
+      },
+    });
+
+    const res = await makeSvc({
+      search: reverseImageSearchConfig(["tracemoe"]),
+      rerank: { enabled: false, engine_boost: {} },
+    }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("Plugin Trace");
+    expect(res.text).not.toContain("点兔");
+    expectImageRendered(res.text, pluginHit);
+    expect(seen).toEqual([{ kind: "url", url: IMG }]);
+    expect(stub.calls.some((call) => call.url.startsWith("http://tracemoe.test"))).toBe(false);
+  });
+
+  it("反向图搜新插件（运行时）单源：URL 输入、rerank 开关与元数据保留", async () => {
+    const low = imageCandidate({
+      url: "https://rev.example/low",
+      title: "Rev Low",
+      engine: "rev-engine",
+      score: 0.2,
+      category: "search_by_image",
+      img_src: "https://rev.example/low.jpg",
+      resolution: "20 x 10",
+      img_format: "jpg",
+      source: "RevLowSite",
+    });
+    const high = imageCandidate({
+      url: "https://rev.example/high",
+      title: "Rev High",
+      engine: "rev-engine",
+      score: 0.9,
+      category: "search_by_image",
+      img_src: "https://rev.example/high.jpg",
+      resolution: "90 x 80",
+      img_format: "png",
+      source: "RevHighSite",
+    });
+    const seen: ImageInput[] = [];
+    setExternalEngineProviders([
+      fixedReverseProvider("pixivrev", (input) => {
+        seen.push(input);
+        return { ok: true, latencyMs: 1, results: [low, high] };
+      }),
+    ]);
+    stubSearxng([]);
+
+    const off = await makeSvc({
+      search: reverseImageSearchConfig(["pixivrev"]),
+      rerank: { enabled: false, engine_boost: {} },
+    }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
+    expect(off.ok).toBe(true);
+    expect(parseRenderedResults(off.text).map((item) => item.title)).toEqual([
+      "Rev Low",
+      "Rev High",
+    ]);
+    expectImageRendered(off.text, low);
+    expectImageRendered(off.text, high);
+    expect(seen).toEqual([{ kind: "url", url: IMG }]);
+
+    const on = await makeSvc({
+      search: reverseImageSearchConfig(["pixivrev"]),
+      rerank: { enabled: true, engine_boost: {} },
+    }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
+    expect(on.ok).toBe(true);
+    expect(parseRenderedResults(on.text).map((item) => item.title)).toEqual([
+      "Rev High",
+      "Rev Low",
+    ]);
+  });
+
+  it("反向图搜多/混合源：保持 searxng → sources 顺序，rerank 开启后按 score×boost 重排", async () => {
+    const searxHit = imageCandidate({
+      url: "https://s.example/s",
+      title: "Searx Reverse",
+      engine: "tineye",
+      score: 0.3,
+      category: "search_by_image",
+      img_src: "https://s.example/s.jpg",
+      resolution: "30 x 30",
+      source: "SearxSite",
+    });
+    const pluginHit = imageCandidate({
+      url: "https://p.example/p",
+      title: "Pixiv Reverse",
+      engine: "pixiv-engine",
+      score: 0.8,
+      category: "search_by_image",
+      img_src: "https://p.example/p.jpg",
+      resolution: "80 x 80",
+      source: "PixivSite",
+    });
+    const otherHit = imageCandidate({
+      url: "https://o.example/o",
+      title: "Other Reverse",
+      engine: "other-engine",
+      score: 0.5,
+      category: "search_by_image",
+      img_src: "https://o.example/o.jpg",
+      resolution: "50 x 50",
+      source: "OtherSite",
+    });
+    setExternalEngineProviders([
+      fixedReverseProvider("pixivrev", () => ({ ok: true, latencyMs: 1, results: [pluginHit] })),
+      fixedReverseProvider("otherrev", () => ({ ok: true, latencyMs: 1, results: [otherHit] })),
+    ]);
+    stubSearxng([searxHit]);
+
+    const offMetrics: SearchMetrics[] = [];
+    const off = await makeSvc({
+      search: reverseImageSearchConfig(["pixivrev", "otherrev"]),
+      rerank: { enabled: false, engine_boost: { "other-engine": 10 } },
+      metricsSink: (metric) => offMetrics.push(metric),
+    }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
+    expect(off.ok).toBe(true);
+    expect(parseRenderedResults(off.text).map((item) => item.title)).toEqual([
+      "Searx Reverse",
+      "Pixiv Reverse",
+      "Other Reverse",
+    ]);
+    expectImageRendered(off.text, searxHit);
+    expectImageRendered(off.text, pluginHit);
+    expectImageRendered(off.text, otherHit);
+    expect(offMetrics.at(-1)?.resultSources).toEqual(["otherrev", "pixivrev", "searxng"]);
+
+    const on = await makeSvc({
+      search: reverseImageSearchConfig(["pixivrev", "otherrev"]),
+      rerank: { enabled: true, engine_boost: { "other-engine": 10 } },
+    }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
+    expect(on.ok).toBe(true);
+    expect(parseRenderedResults(on.text).map((item) => item.title)).toEqual([
+      "Other Reverse",
+      "Pixiv Reverse",
+      "Searx Reverse",
+    ]);
+  });
+
+  it("反向图搜重复 URL 混合源应保留并补齐图片直链/缩略图/尺寸/格式/来源元数据", async () => {
+    stubSearxng([
+      {
+        url: "https://dup-rev.example/page?utm_source=searx",
+        title: "TinEye Base",
+        content: "",
+        engine: "tineye",
+        score: 0.4,
+        category: "search_by_image",
+      },
+    ]);
+    setExternalEngineProviders([
+      fixedReverseProvider("pixivrev", () => ({
+        ok: true,
+        latencyMs: 1,
+        results: [
+          imageCandidate({
+            url: "https://dup-rev.example/page",
+            title: "Plugin Reverse",
+            content: "plugin reverse",
+            engine: "pixiv-engine",
+            score: 0.9,
+            category: "search_by_image",
+            img_src: "https://dup-rev.example/pic.jpg",
+            thumbnail_src: "https://dup-rev.example/pic-thumb.jpg",
+            resolution: "1024 x 768",
+            img_format: "png",
+            source: "PluginReverseSite",
+          }),
+        ],
+      })),
+    ]);
+
+    const res = await makeSvc({
+      search: reverseImageSearchConfig(["pixivrev"]),
+      rerank: { enabled: false, engine_boost: {} },
+    }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
+    expect(res.ok).toBe(true);
+    // unionResults 只并集 engines[]，不会从后续同 URL 候选补齐图片元数据。
+    expect(res.text).toContain("https://dup-rev.example/pic.jpg");
+    expect(res.text).toContain("1024 x 768");
+    expect(res.text).toContain("png");
+    expect(res.text).toContain("PluginReverseSite");
+    expect(res.text).toContain("tineye");
+    expect(res.text).toContain("pixiv-engine");
+  });
+
+  it("反向图搜本地图片字节输入：ImageInput.kind=bytes 保留文件名/MIME/原始字节", async () => {
+    const dir = tempRoot();
+    const imagePath = path.join(dir, "shot.jpg");
+    fs.writeFileSync(imagePath, LOCAL_JPEG);
+    const seen: ImageInput[] = [];
+    const hit = imageCandidate({
+      url: "https://bytes-rev.example/page",
+      title: "Bytes Hit",
+      engine: "bytes-engine",
+      score: 0.7,
+      category: "search_by_image",
+      img_src: "https://bytes-rev.example/pic.jpg",
+      resolution: "400 x 300",
+      img_format: "jpg",
+      source: "BytesSite",
+    });
+    setExternalEngineProviders([
+      fixedReverseProvider("bytesrev", (input) => {
+        seen.push(input);
+        return { ok: true, latencyMs: 1, results: [hit] };
+      }),
+    ]);
+    const stub = stubSearxng([]);
+
+    const res = await makeSvc({
+      search: reverseImageSearchConfig(["bytesrev"]),
+      rerank: { enabled: false, engine_boost: {} },
+    }).search({ query: "", imagePath, categories: "search_by_image", numResults: 10 });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("# Search: 本地图片 shot.jpg");
+    expectImageRendered(res.text, hit);
+    expect(seen).toHaveLength(1);
+    const input = seen[0]!;
+    expect(input.kind).toBe("bytes");
+    if (input.kind === "bytes") {
+      expect(input.filename).toBe("shot.jpg");
+      expect(input.mime).toBe("image/jpeg");
+      expect(Buffer.from(input.bytes)).toEqual(LOCAL_JPEG);
+    }
+    expect(stub.calls.some((call) => call.url.startsWith("http://searxng.test/search"))).toBe(false);
+  });
+
+  it("[接入缺口] 新反向图搜插件名应被 search.reverse_image.sources 配置 schema 接受", () => {
+    const parsed = settingsSchema.safeParse({
+      search: { reverse_image: { sources: ["pixivrev"] } },
+    });
+    // 当前 sources 使用固定 enum(GATEWAY_SOURCES)，插件无法通过正式配置启用。
+    expect(parsed.success, parsed.success ? "" : JSON.stringify(parsed.error.issues)).toBe(true);
+  });
+
+  it("[接入缺口] 已加载的反向图搜插件应可经 CLI engines enable 写入配置", async () => {
+    const root = tempRoot();
+    fs.writeFileSync(
+      path.join(root, "gateway.yaml"),
+      ["search:", "  reverse_image:", "    sources: [tracemoe]", ""].join("\n"),
+      "utf8",
+    );
+    const entry = [
+      "export const engine = {",
+      '  id: "gateway.reverse_image:pixivrev",',
+      '  group: "gateway.reverse_image",',
+      '  name: "pixivrev",',
+      '  kind: "gateway",',
+      '  displayName: "Pixiv Reverse",',
+      '  routing: () => ["source"],',
+      "  available: () => true,",
+      "  runtime: {",
+      '    kind: "reverse_image",',
+      "    search: async () => ({ ok: true, latencyMs: 0, results: [] }),",
+      "  },",
+      "};",
+      "",
+    ].join("\n");
+    writeSearchExtension(root, "pixivrev", "gateway.reverse_image:pixivrev", entry);
+    const loaded = await loadExtensions(root);
+    expect(loaded.errors).toEqual([]);
+    setExternalEngineProviders(loaded.engines);
+
+    // GatewayStore 只按 isGatewaySource 过滤 sources，写入后的配置也会被 schema 枚举拒绝。
+    await expect(setEngines(root, ["gateway.reverse_image:pixivrev"], true)).resolves.toEqual({
+      changed: ["gateway.reverse_image:pixivrev"],
+    });
+  });
+
+  it("[接入缺口] 反向图搜 provider 的 enabled()=false 应阻止调用", async () => {
+    const calls: string[] = [];
+    setExternalEngineProviders([
+      fixedReverseProvider("disabledrev", () => {
+        calls.push("disabledrev");
+        return {
+          ok: true,
+          latencyMs: 1,
+          results: [
+            imageCandidate({
+              url: "https://disabled.example/page",
+              title: "Disabled Hit",
+              engine: "disabled-engine",
+              category: "search_by_image",
+              img_src: "https://disabled.example/pic.jpg",
+            }),
+          ],
+        };
+      }, { enabled: () => false }),
+    ]);
+    stubSearxng([]);
+
+    const res = await makeSvc({
+      search: reverseImageSearchConfig(["disabledrev"]),
+      rerank: { enabled: false, engine_boost: {} },
+    }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
+    expect(res.ok).toBe(true);
+    expect(calls).toEqual([]);
+    expect(res.text).not.toContain("Disabled Hit");
+  });
+
+  it("[接入缺口] 单个反向图搜插件抛错应隔离为源失败，不得吞掉其它源结果", async () => {
+    setExternalEngineProviders([
+      fixedReverseProvider("goodrev", () => ({
+        ok: true,
+        latencyMs: 1,
+        results: [
+          imageCandidate({
+            url: "https://good.example/page",
+            title: "Good Reverse Hit",
+            engine: "good-engine",
+            category: "search_by_image",
+            img_src: "https://good.example/pic.jpg",
+          }),
+        ],
+      })),
+      fixedReverseProvider("badrev", () => {
+        throw new Error("plugin boom");
+      }),
+    ]);
+    stubSearxng([]);
+
+    const res = await makeSvc({
+      search: reverseImageSearchConfig(["goodrev", "badrev"]),
+      rerank: { enabled: false, engine_boost: {} },
+    }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("Good Reverse Hit");
+    expect(res.text).toContain("badrev 不可用");
+  });
+});

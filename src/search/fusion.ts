@@ -17,6 +17,42 @@ export function rankNormalize<T extends { score?: number }>(results: readonly T[
   return results.map((result, index) => ({ ...result, score: (n - index) / n }));
 }
 
+function hasImageFields(result: CleanedResult): boolean {
+  return Boolean(
+    result.imgSrc ||
+      result.thumbnailSrc ||
+      result.resolution ||
+      result.imgFormat ||
+      result.imgSource,
+  );
+}
+
+/**
+ * 重复 URL 的图片元数据补齐：目标无图片信息时整体接收来源字段；
+ * 双方都有图片信息时，仅同一图片身份（imgSrc/thumbnailSrc 一致）才补缺，避免拼接不同图片的字段。
+ */
+function mergeImageFields(target: CleanedResult, incoming: CleanedResult): void {
+  if (!hasImageFields(incoming)) return;
+  if (!hasImageFields(target)) {
+    if (incoming.imgSrc) target.imgSrc = incoming.imgSrc;
+    if (incoming.thumbnailSrc) target.thumbnailSrc = incoming.thumbnailSrc;
+    if (incoming.resolution) target.resolution = incoming.resolution;
+    if (incoming.imgFormat) target.imgFormat = incoming.imgFormat;
+    if (incoming.imgSource) target.imgSource = incoming.imgSource;
+    if (incoming.category) target.category = incoming.category;
+    return;
+  }
+  const targetId = target.imgSrc ?? target.thumbnailSrc;
+  const incomingId = incoming.imgSrc ?? incoming.thumbnailSrc;
+  if (!targetId || !incomingId || targetId !== incomingId) return;
+  if (!target.imgSrc && incoming.imgSrc) target.imgSrc = incoming.imgSrc;
+  if (!target.thumbnailSrc && incoming.thumbnailSrc) target.thumbnailSrc = incoming.thumbnailSrc;
+  if (!target.resolution && incoming.resolution) target.resolution = incoming.resolution;
+  if (!target.imgFormat && incoming.imgFormat) target.imgFormat = incoming.imgFormat;
+  if (!target.imgSource && incoming.imgSource) target.imgSource = incoming.imgSource;
+  if (!target.category && incoming.category) target.category = incoming.category;
+}
+
 /** 合并已清洗的多个源：URL 去重、engines 并集、空字段补齐、score 取较大值。 */
 export function mergeCleanedResults(lists: readonly CleanedResult[][]): CleanedResult[] {
   const byKey = new Map<string, CleanedResult>();
@@ -50,6 +86,7 @@ export function mergeCleanedResults(lists: readonly CleanedResult[][]): CleanedR
       if (!existing.publishedDate && result.publishedDate) {
         existing.publishedDate = result.publishedDate;
       }
+      mergeImageFields(existing, result);
       existing.score = Math.max(existing.score ?? 0, result.score ?? 0);
       if (existing.origin !== "upstream" && result.origin === "upstream") {
         existing.origin = "upstream";

@@ -225,6 +225,44 @@ export function searchTraceMoeUpload(
   return callTraceMoe(url, timeoutMs, { method: "POST", body: form }, maxResults);
 }
 
+function hasReverseImageFields(result: SearxngResult): boolean {
+  return Boolean(
+    result.img_src ||
+      result.thumbnail_src ||
+      result.resolution ||
+      result.img_format ||
+      result.source,
+  );
+}
+
+/**
+ * 重复 URL 的图片元数据补齐：目标无图片信息时整体接收来源字段；
+ * 双方都有图片信息时，仅同一图片身份（img_src/thumbnail_src 一致）才补缺，避免拼接不同图片的字段。
+ */
+function mergeReverseImageFields(target: SearxngResult, incoming: SearxngResult): void {
+  if (!hasReverseImageFields(incoming)) return;
+  if (!hasReverseImageFields(target)) {
+    if (incoming.img_src) target.img_src = incoming.img_src;
+    if (incoming.thumbnail_src) target.thumbnail_src = incoming.thumbnail_src;
+    if (incoming.resolution) target.resolution = incoming.resolution;
+    if (incoming.img_format) target.img_format = incoming.img_format;
+    if (incoming.source) target.source = incoming.source;
+    if (incoming.category) target.category = incoming.category;
+    return;
+  }
+  const targetId = target.img_src ?? target.thumbnail_src;
+  const incomingId = incoming.img_src ?? incoming.thumbnail_src;
+  if (!targetId || !incomingId || targetId !== incomingId) return;
+  if (!target.img_src && incoming.img_src) target.img_src = incoming.img_src;
+  if (!target.thumbnail_src && incoming.thumbnail_src) {
+    target.thumbnail_src = incoming.thumbnail_src;
+  }
+  if (!target.resolution && incoming.resolution) target.resolution = incoming.resolution;
+  if (!target.img_format && incoming.img_format) target.img_format = incoming.img_format;
+  if (!target.source && incoming.source) target.source = incoming.source;
+  if (!target.category && incoming.category) target.category = incoming.category;
+}
+
 /**
  * 合并多源候选：按规范化 URL 去重，同 URL 的**引擎归属取并集**
  * （写进 `engines[]`，`engine` 保留首个）。顺序稳定：主源在前，附加源在后。
@@ -240,8 +278,12 @@ export function unionResults(base: SearxngResult[], extra: SearxngResult[]): Sea
       out.push(r);
       continue;
     }
-    const engines = [...new Set([...resultEngines(out[at]), ...resultEngines(r)])];
-    out[at] = { ...out[at], engines };
+    const merged: SearxngResult = {
+      ...out[at],
+      engines: [...new Set([...resultEngines(out[at]), ...resultEngines(r)])],
+    };
+    mergeReverseImageFields(merged, r);
+    out[at] = merged;
   }
   return out;
 }
