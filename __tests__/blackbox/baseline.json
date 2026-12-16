@@ -1,0 +1,84 @@
+{
+  "cli.config.validate": {
+    "status": 0,
+    "ok": true,
+    "command": "config.validate",
+    "data": {
+      "valid": true,
+      "warnings": []
+    }
+  },
+  "cli.engines.list.plugin": {
+    "status": 0,
+    "ok": true,
+    "command": "engines.list",
+    "engine": {
+      "id": "gateway.search:bbdemo",
+      "group": "gateway.search",
+      "name": "bbdemo",
+      "enabled": true,
+      "available": true,
+      "routing": [
+        "category:bbdemo",
+        "category:bbdemo_hot"
+      ],
+      "requires": [
+        "secret:token"
+      ]
+    }
+  },
+  "mcp.explicit.engines.images": {
+    "text": "# Search: baseline images\n*2 个结果 · <MS>*\n\n## 结果\n\n1. [Baseline General Hit: baseline images](https://searx.example/baseline%20images) · mock · score 0.90\n   searx category=images engines=exaapi q=baseline images\n\n2. ![Baseline Image](https://img.example/one.jpg)\n   [来源页](https://searx.example/image/baseline%20images) · 800 x 600 · jpg · example · mock · score 0.80",
+    "searxng": [
+      {
+        "method": "GET",
+        "path": "/config"
+      },
+      {
+        "method": "GET",
+        "path": "/search",
+        "q": "baseline images",
+        "categories": "images",
+        "engines": "exaapi"
+      }
+    ]
+  },
+  "mcp.general": {
+    "isError": false,
+    "text": "# Search: baseline general\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [Baseline General Hit: baseline general](https://searx.example/baseline%20general) · mock · score 0.90\n   searx category= engines= q=baseline general",
+    "searxng": [
+      {
+        "method": "GET",
+        "path": "/config"
+      },
+      {
+        "method": "GET",
+        "path": "/search",
+        "q": "baseline general"
+      }
+    ]
+  },
+  "mcp.plugin.category": {
+    "text": "# Search: baseline plugin\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [cfg 结果](https://bbdemo.example/search) · bbdemo · score 0.88\n   query=baseline plugin hot=false limit=4 prefix=cfg secret=present",
+    "searxngDelta": 0
+  },
+  "mcp.plugin.hot": {
+    "text": "# Search: BB Demo Search热搜\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [cfg 热榜](https://bbdemo.example/hot) · bbdemo · score 0.88\n   query= hot=true limit=5 prefix=cfg secret=present",
+    "searxngDelta": 0
+  },
+  "mcp.unknown.category": {
+    "text": "# Search: baseline mystery\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [Baseline General Hit: baseline mystery](https://searx.example/baseline%20mystery) · mock · score 0.90\n   searx category=mystery engines= q=baseline mystery\n\n> 注：类别 mystery 未被 searxng 声明，已按普通搜索处理；若为扩展类别，请先安装对应扩展。",
+    "searxng": [
+      {
+        "method": "GET",
+        "path": "/config"
+      },
+      {
+        "method": "GET",
+        "path": "/search",
+        "q": "baseline mystery",
+        "categories": "mystery"
+      }
+    ]
+  }
+}

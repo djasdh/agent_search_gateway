@@ -1,0 +1,31 @@
+{
+  "id": "bb-search",
+  "name": "Blackbox Search Fixture",
+  "version": "1.0.0",
+  "api_version": 2,
+  "description": "黑盒基线夹具：检验 V2 搜索插件经真实网关入口的行为一致性",
+  "provides": ["search"],
+  "entry": "index.mjs",
+  "search_engines": [
+    {
+      "id": "gateway.search:bbdemo",
+      "name": "BB Demo Search",
+      "description": "类别直接路由的测试搜索源"
+    }
+  ],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "enabled": {
+        "type": "boolean",
+        "default": true,
+        "description": "插件搜索开关"
+      },
+      "prefix": {
+        "type": "string",
+        "default": "demo",
+        "description": "结果标题前缀"
+      }
+    }
+  }
+}

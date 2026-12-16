@@ -430,6 +430,12 @@ export interface SearchMetrics {
   totalMs: number;
   /** 引擎集合/配额台账加载 + 缓存查 + 信号量等待。 */
   preMs: number;
+  /** preMs 中等待搜索并发槽的时间。 */
+  queueMs?: number;
+  /** 按实际执行顺序记录串行批次，包括空结果和失败。 */
+  batchTimings?: Array<{ engines: string; ms: number; results: number; error?: string }>;
+  /** searxng 结束后仍需等待通用上游的时间（计入 residualMs）。 */
+  generalWaitMs?: number;
   /** searxng 请求墙钟（跨批次累加）。 */
   upstreamMs: number;
   /** 实际发出的上游批次数。 */
@@ -935,8 +941,11 @@ export function createSearchService(
       logger.debug(`反向图搜：本地图片 ${localImage.filename} ${localImage.mime} ${localImage.size}B`);
     }
 
+    const tQueue = performance.now();
     const release = await sem.acquire();
-    const preMs = performance.now() - tStart;
+    const acquired = performance.now();
+    const preMs = acquired - tStart;
+    const queueMs = acquired - tQueue;
     // 通用上游（ADR-0023）：与 searxng 并发启动（在信号量之后、批次之前），
     // 每个 promise 用 catch 兜底成结构化失败，绝不抛裸异常。
     const generalTasks = activeUpstreams.map((p) => {
@@ -1024,6 +1033,7 @@ export function createSearchService(
       let latencyMs = 0;
       let upstreamMs = 0;
       let upstreamBatches = 0;
+      const batchTimings: SearchMetrics["batchTimings"] = [];
 
       // 类别感知超时（D18）：science 等类别的引擎更慢，取该类别配置的超时
       const searxngTimeoutMs = resolveSearxngTimeout(effParams, { search, searxng });
@@ -1041,7 +1051,14 @@ export function createSearchService(
           upstreamBatches++;
           const tUp = performance.now();
           const result = await searchSearxng(searxng.url, searxngTimeoutMs, req);
-          upstreamMs += performance.now() - tUp;
+          const ms = performance.now() - tUp;
+          upstreamMs += ms;
+          batchTimings.push({
+            engines: batch.engines,
+            ms,
+            results: result.ok ? result.data.results.length : 0,
+            error: result.ok ? undefined : result.error.kind,
+          });
           if (!result.ok) {
             lastError = result.error;
             logger.debug(`search engine batch "${batch.engines}" failed (${result.error.kind}), trying next`);
@@ -1059,9 +1076,11 @@ export function createSearchService(
       }
 
       // 通用上游（ADR-0023）：searxng 批次结束后统一等待（此前与批次并发）
+      const tGeneralWait = performance.now();
       const generalResults = await Promise.all(
         generalTasks.map(async (t) => ({ ...t, result: await t.promise })),
       );
+      const generalWaitMs = generalTasks.length ? performance.now() - tGeneralWait : 0;
 
       // 反向图搜：等所有附加源（与上面的 searxng 批次并发），逐源汇总提示
       const sourceResults = await Promise.all(
@@ -1325,6 +1344,9 @@ export function createSearchService(
         cacheHit: false,
         totalMs,
         preMs,
+        queueMs,
+        batchTimings,
+        generalWaitMs,
         upstreamMs,
         upstreamBatches,
         upstreamRaw: rawCount,

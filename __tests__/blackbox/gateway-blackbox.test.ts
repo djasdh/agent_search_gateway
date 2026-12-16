@@ -1,0 +1,176 @@
+/**
+ * 黑盒基线测试：通过真实外部入口（网关 HTTP/MCP 进程 + asg CLI 进程）和
+ * V2 插件夹具记录原始协议行为。
+ *
+ * 默认模式与 committed `baseline.json` 对比；设置 BLACKBOX_UPDATE_BASELINE=1
+ * 时重写基线（仅在实现前基线采集时使用）。基线只保存脱敏后的协议字段。
+ */
+
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  mcpCall,
+  readBaselineFile,
+  runCli,
+  sanitizeValue,
+  startBlackboxGateway,
+  writeBaselineFile,
+  type BlackboxEnv,
+} from "./helpers.js";
+
+const UPDATE = process.env.BLACKBOX_UPDATE_BASELINE === "1";
+const observed: Record<string, unknown> = {};
+
+function record(name: string, value: unknown, env: BlackboxEnv): void {
+  const clean = sanitizeValue(value, env);
+  observed[name] = clean;
+  if (!UPDATE) {
+    const baseline = readBaselineFile();
+    expect(baseline[name], `baseline key ${name}`).toBeDefined();
+    expect(clean, `blackbox baseline mismatch: ${name}`).toEqual(baseline[name]);
+  }
+}
+
+let env: BlackboxEnv;
+
+beforeAll(async () => {
+  env = await startBlackboxGateway();
+}, 30_000);
+
+afterAll(async () => {
+  if (env && UPDATE) {
+    const sorted = Object.fromEntries(
+      Object.keys(observed)
+        .sort()
+        .map((key) => [key, observed[key]]),
+    );
+    writeBaselineFile(sorted);
+  }
+  await env?.close();
+});
+
+describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
+  it("MCP general 搜索经 searxng 返回稳定结果", async () => {
+    const before = env.searxngRequests.length;
+    const res = await mcpCall(env.baseUrl, "search", {
+      query: "baseline general",
+      language: "en",
+      num_results: 3,
+    });
+    expect(res.status).toBe(200);
+    expect(res.isError).toBe(false);
+    expect(res.text).toContain("Baseline General Hit: baseline general");
+    const calls = env.searxngRequests.slice(before);
+    expect(calls.some((c) => c.path === "/search")).toBe(true);
+    record("mcp.general", { isError: res.isError, text: res.text, searxng: calls }, env);
+  });
+
+  it("插件类别经类别路由直连插件，不探测 searxng", async () => {
+    const before = env.searxngRequests.length;
+    const res = await mcpCall(env.baseUrl, "search", {
+      query: "baseline plugin",
+      categories: "bbdemo",
+      num_results: 4,
+    });
+    expect(res.isError).toBe(false);
+    expect(res.text).toContain("cfg 结果");
+    expect(res.text).toContain("query=baseline plugin");
+    expect(res.text).toContain("hot=false");
+    expect(res.text).toContain("limit=4");
+    expect(res.text).toContain("prefix=cfg");
+    expect(res.text).toContain("secret=present");
+    expect(env.searxngRequests.length).toBe(before);
+    record("mcp.plugin.category", { text: res.text, searxngDelta: env.searxngRequests.length - before }, env);
+  });
+
+  it("插件热榜类别无需关键词（hot=true）", async () => {
+    const before = env.searxngRequests.length;
+    const res = await mcpCall(env.baseUrl, "search", {
+      query: "",
+      categories: "bbdemo_hot",
+    });
+    expect(res.isError).toBe(false);
+    expect(res.text).toContain("cfg 热榜");
+    expect(res.text).toContain("hot=true");
+    expect(env.searxngRequests.length).toBe(before);
+    record("mcp.plugin.hot", { text: res.text, searxngDelta: env.searxngRequests.length - before }, env);
+  });
+
+  it("显式 engines + 非 general 类别按原协议转发 searxng", async () => {
+    const before = env.searxngRequests.length;
+    const res = await mcpCall(env.baseUrl, "search", {
+      query: "baseline images",
+      categories: "images",
+      engines: "exaapi",
+      num_results: 2,
+    });
+    expect(res.isError).toBe(false);
+    const calls = env.searxngRequests.slice(before);
+    const searchCalls = calls.filter((c) => c.path === "/search");
+    expect(searchCalls).toHaveLength(1);
+    expect(searchCalls[0]).toMatchObject({
+      q: "baseline images",
+      categories: "images",
+      engines: "exaapi",
+    });
+    record("mcp.explicit.engines.images", { text: res.text, searxng: calls }, env);
+  });
+
+  it("未知类别保持提示语义而非参数错误", async () => {
+    const before = env.searxngRequests.length;
+    const res = await mcpCall(env.baseUrl, "search", {
+      query: "baseline mystery",
+      categories: "mystery",
+    });
+    expect(res.isError).toBe(false);
+    expect(res.text).toContain("mystery");
+    const calls = env.searxngRequests.slice(before);
+    record("mcp.unknown.category", { text: res.text, searxng: calls }, env);
+  });
+
+  it("CLI engines list 从插件加载并展示路由/依赖", () => {
+    const res = runCli(env.root, ["engines", "list"]);
+    expect(res.status).toBe(0);
+    expect(res.json?.ok).toBe(true);
+    const engines = (res.json?.data?.engines ?? []) as Array<Record<string, unknown>>;
+    const plugin = engines.find((item) => item.id === "gateway.search:bbdemo");
+    expect(plugin).toMatchObject({
+      id: "gateway.search:bbdemo",
+      group: "gateway.search",
+      name: "bbdemo",
+      enabled: true,
+      available: true,
+      routing: ["category:bbdemo", "category:bbdemo_hot"],
+      requires: ["secret:token"],
+    });
+    // 只固定插件视角的记录；后续新增原生源会合法扩充列表，不应破坏兼容性基线。
+    record(
+      "cli.engines.list.plugin",
+      {
+        status: res.status,
+        ok: res.json?.ok,
+        command: res.json?.command,
+        engine: {
+          id: plugin!.id,
+          group: plugin!.group,
+          name: plugin!.name,
+          enabled: plugin!.enabled,
+          available: plugin!.available,
+          routing: plugin!.routing,
+          requires: plugin!.requires,
+        },
+      },
+      env,
+    );
+  });
+
+  it("CLI config validate 接受 V2 插件配置", () => {
+    const res = runCli(env.root, ["config", "validate"]);
+    expect(res.status).toBe(0);
+    expect(res.json?.ok).toBe(true);
+    record(
+      "cli.config.validate",
+      { status: res.status, ok: res.json?.ok, command: res.json?.command, data: res.json?.data },
+      env,
+    );
+  });
+});
