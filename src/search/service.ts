@@ -1278,6 +1278,13 @@ export function createSearchService(
       for (const source of catalog.sources) {
         if (source.group !== "gateway.upstream") continue;
         if (!source.enabled || source.available) continue;
+        const candidate = plan.candidates.find((item) => item.sourceId === source.id);
+        if (
+          !candidate ||
+          (candidate.skipReason !== "missing_credentials" && candidate.skipReason !== "unavailable")
+        ) {
+          continue;
+        }
         unavailableUpstreamNotes.push(
           `${source.displayName} 上游已启用但不可用（未配置 API key）；已跳过。`,
         );

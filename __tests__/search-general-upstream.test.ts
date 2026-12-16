@@ -466,6 +466,30 @@ describe("DeepSeek 通用上游参与条件", () => {
     expect(mock.harnessRequests).toBe(0);
   });
 
+  it("启用但不可用的 DeepSeek 只在参与当前类别计划时给出跳过提示", async () => {
+    const deps = makeDeps();
+    deps.deepseek_api_key = "";
+    deps.secrets = makeSecrets() as unknown as Record<string, unknown>;
+    mock.searxngResults = [searchResult("https://searxng.example/only", "Searxng Only", { score: 0.9 })];
+    const svc = createSearchService(deps, domainFilter, silentLogger);
+
+    const general = await svc.search({ query: "general unavailable upstream" });
+    expect(general.ok).toBe(true);
+    expect(general.text).toContain("DeepSeek 上游已启用但不可用");
+
+    resetMock();
+    mock.searxngResults = [searchResult("https://searxng.example/image", "Searxng Image", { score: 0.9 })];
+    const images = await svc.search({ query: "images unavailable upstream", categories: "images" });
+    expect(images.ok).toBe(true);
+    expect(images.text).not.toContain("DeepSeek 上游已启用但不可用");
+
+    resetMock();
+    mock.searxngResults = [searchResult("https://searxng.example/mock", "Searxng Explicit", { score: 0.9 })];
+    const explicit = await svc.search({ query: "explicit unavailable upstream", engines: "mock" });
+    expect(explicit.ok).toBe(true);
+    expect(explicit.text).not.toContain("DeepSeek 上游已启用但不可用");
+  });
+
   it("search.deepseek.enabled=false 不调用 DeepSeek", async () => {
     await expectSkipped({ query: "disabled" }, { search: { deepseek: { enabled: false } } });
   });
