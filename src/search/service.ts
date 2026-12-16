@@ -1608,6 +1608,9 @@ export function createSearchService(
       let cleaned: CleanedResult[];
       if (successful.length === 1) {
         cleaned = successful[0]!.cleaned.results.slice();
+        if (rerank.enabled) {
+          cleaned = sortByWeightedScore(cleaned, rerank.engine_boost);
+        }
       } else {
         const lists = successful.map((outcome) => rankNormalize(outcome.cleaned.results));
         cleaned = sortByWeightedScore(

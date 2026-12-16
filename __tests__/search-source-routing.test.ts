@@ -789,6 +789,38 @@ describe("S-01..S-04 调度语义与源级观测", () => {
     expect(calls).toEqual(["owner1"]);
   });
 
+  it("E-04：新调度器单源结果在 rerank.enabled 时按 score×engine_boost 重排", async () => {
+    setExternalEngineProviders([
+      fakeProvider("unsorted", async () => ({
+        ok: true,
+        latencyMs: 1,
+        results: [
+          { url: "https://u.example/low", title: "Low Score", content: "low", engine: "fake", score: 0.2 },
+          { url: "https://u.example/high", title: "High Score", content: "high", engine: "fake", score: 0.9 },
+        ],
+      })),
+    ]);
+    const { svc } = makeSvc({
+      rerank: { enabled: true, engine_boost: {} },
+      search: {
+        routing: {
+          categories: {
+            general: {
+              mode: "auto",
+              rotating: ["gateway.search:unsorted"],
+              exclude: ["searxng"],
+              fanout: 1,
+            },
+          },
+        },
+      },
+    });
+    const res = await svc.search({ query: "rerank single", categories: "general" });
+    expect(res.ok).toBe(true);
+    expect(res.text.indexOf("High Score")).toBeGreaterThan(0);
+    expect(res.text.indexOf("High Score")).toBeLessThan(res.text.indexOf("Low Score"));
+  });
+
   it("A-11/T-04：并发源耗时可区分墙钟/累计工作量，并定位阻塞源", async () => {
     const slow = (ms: number, title: string) => async () => {
       await new Promise((resolve) => setTimeout(resolve, ms));
