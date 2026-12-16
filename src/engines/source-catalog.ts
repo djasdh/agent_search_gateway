@@ -17,6 +17,7 @@ import {
   normalizeCategory,
   type NativeCategoryDefinition,
 } from "../search/categories.js";
+import { isGatewaySource } from "../settings/gateway-sources.js";
 
 export interface ResolvedSourceCapability {
   category: string;
@@ -252,7 +253,9 @@ export function buildSourceCatalog(
     if (state.warning) warnings.push(state.warning);
     if (isReverseImage) {
       const configured =
-        configuredReverseSources === undefined ? true : configuredReverseSources.includes(provider.name);
+        configuredReverseSources === undefined
+          ? isGatewaySource(provider.name)
+          : configuredReverseSources.includes(provider.name);
       if (!reverseEnabled || !configured) {
         state.enabled = false;
         state.skipReason = "disabled";

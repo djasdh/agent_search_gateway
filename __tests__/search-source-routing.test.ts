@@ -789,6 +789,32 @@ describe("S-01..S-04 调度语义与源级观测", () => {
     expect(calls).toEqual(["owner1"]);
   });
 
+  it("未配置 reverse_image.sources 时仅启用内置反图源，反图插件需显式列入", () => {
+    const plugin: EngineProvider = {
+      id: "gateway.reverse_image:pixivrev",
+      group: "gateway.reverse_image",
+      name: "pixivrev",
+      kind: "gateway",
+      displayName: "Pixiv Reverse",
+      routing: () => ["source"],
+      available: () => true,
+      runtime: { kind: "reverse_image", search: async () => ({ ok: true, latencyMs: 0, results: [] }) },
+    };
+    setExternalEngineProviders([plugin]);
+    try {
+      const omitted = buildSourceCatalog({ config: { search: { reverse_image: {} } }, secrets: {} });
+      expect(omitted.byId.get("gateway.reverse_image:tracemoe")?.enabled).toBe(true);
+      expect(omitted.byId.get("gateway.reverse_image:pixivrev")?.enabled).toBe(false);
+      const configured = buildSourceCatalog({
+        config: { search: { reverse_image: { sources: ["pixivrev"] } } },
+        secrets: {},
+      });
+      expect(configured.byId.get("gateway.reverse_image:pixivrev")?.enabled).toBe(true);
+    } finally {
+      resetExternalEngineProvidersForTests();
+    }
+  });
+
   it("E-04：新调度器单源结果在 rerank.enabled 时按 score×engine_boost 重排", async () => {
     setExternalEngineProviders([
       fakeProvider("unsorted", async () => ({
