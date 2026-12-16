@@ -363,6 +363,43 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     expect(readArtifacts(outDir)).not.toContain("sk-run-secret");
   });
 
+  it("单源 provider 超时不依赖底层 fetch 响应 AbortSignal，且记为 timeout 而非 cancelled", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(2_600_000);
+    const { root, configPath, secretsPath } = makeTempConfig({ deepseek: true });
+    const outDir = join(root, "single-timeout");
+    const stub = makeFetchStub((url) => {
+      if (url.includes("deepseek.test")) {
+        // 模拟忽略 AbortSignal 的挂起请求：预算到点后仍必须返回终态。
+        return new Promise<Response>(() => {});
+      }
+      throw new Error(`意外请求：${url}`);
+    });
+    vi.stubGlobal("fetch", stub.fetch);
+    const result = await settleVirtual(
+      runSingleSource({
+        outDir,
+        sourceId: "gateway.upstream:deepseek",
+        query: "单源超时",
+        load: { configPath, secretsPath, env: {} },
+        logger: silentLogger,
+        overrides: { cache: "disable" },
+        codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
+      }),
+      "single timeout",
+      500,
+    );
+    expect(result.record.ok).toBe(false);
+    expect(result.record.errorCode).toBe("SEARCH_TIMEOUT");
+    expect(result.record.timedOut).toBe(true);
+    expect(result.record.cancelled).toBe(false);
+    expect(result.record.sourceMetrics[0]).toMatchObject({
+      sourceId: "gateway.upstream:deepseek",
+      status: "timeout",
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("并发矩阵 2/3/5 槽分别记录提交并发与网关并发上限", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(3_000_000);

@@ -164,6 +164,41 @@ function singleErrorCode(kind: string, status?: number): string {
   return ErrorCodes.SEARCH_UPSTREAM;
 }
 
+/** 与调度器一致：即使 provider 忽略 AbortSignal，也要按时释放单源诊断并返回终态。 */
+async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    const err = new Error("This operation was aborted");
+    err.name = "AbortError";
+    throw err;
+  }
+  return await new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      const err = new Error("This operation was aborted");
+      err.name = "AbortError";
+      reject(err);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 /** 与正式运行期 SearchService 内部 providerCtx 同形：search 配置切片 + 已解析完整 secrets。 */
 function providerContext(settings: Settings, secrets: Secrets, logger?: Logger): EngineProviderContext {
   return {
@@ -519,34 +554,25 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
       const child = budget.child(timeoutMs);
       let results: GatewaySearchResult;
       try {
-        if (runtime.kind === "upstream") {
-          results = await runtime.search(
-            request.query,
-            {
-              limit,
-              ...(request.minScore !== undefined ? { minScore: request.minScore } : {}),
-              ...(request.language !== undefined ? { language: request.language } : {}),
-              ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
-              category,
-              signal: child.signal,
-              timeoutMs,
-            },
-            ctx,
-          );
-        } else {
-          const plan = runtime.plan(effectiveCategories.join(","), ctx);
-          if (!plan) {
-            return {
-              sourceId: source.id,
-              ok: false,
-              resultsCount: 0,
-              latencyMs: performance.now() - started,
-              code: ErrorCodes.SEARCH_INVALID,
-              errorKind: "invalid",
-              errorMessage: `源 ${source.id} 未命中类别 ${request.categories ?? effectiveCategories.join(",")}`,
-            };
+        const callPromise = (async (): Promise<GatewaySearchResult | undefined> => {
+          if (runtime.kind === "upstream") {
+            return await runtime.search(
+              request.query,
+              {
+                limit,
+                ...(request.minScore !== undefined ? { minScore: request.minScore } : {}),
+                ...(request.language !== undefined ? { language: request.language } : {}),
+                ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
+                category,
+                signal: child.signal,
+                timeoutMs,
+              },
+              ctx,
+            );
           }
-          results = await runtime.search(
+          const plan = runtime.plan(effectiveCategories.join(","), ctx);
+          if (!plan) return undefined;
+          return await runtime.search(
             request.query,
             {
               hot: plan.hot,
@@ -560,10 +586,39 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
             },
             ctx,
           );
+        })();
+        const value = await raceWithAbort(callPromise, child.signal);
+        if (value === undefined) {
+          return {
+            sourceId: source.id,
+            ok: false,
+            resultsCount: 0,
+            latencyMs: performance.now() - started,
+            code: ErrorCodes.SEARCH_INVALID,
+            errorKind: "invalid",
+            errorMessage: `源 ${source.id} 未命中类别 ${request.categories ?? effectiveCategories.join(",")}`,
+          };
         }
+        results = value;
       } catch (err) {
-        if (budget.canceled || (err instanceof Error && err.name === "AbortError")) {
+        if (budget.canceled && !budget.timedOut) {
           return cancelledResult();
+        }
+        const timedOut =
+          budget.timedOut ||
+          child.timedOut() ||
+          (err instanceof Error &&
+            (err.name === "TimeoutError" || (err.name === "AbortError" && !budget.canceled)));
+        if (timedOut) {
+          return {
+            sourceId: source.id,
+            ok: false,
+            resultsCount: 0,
+            latencyMs: performance.now() - started,
+            code: ErrorCodes.SEARCH_TIMEOUT,
+            errorKind: "timeout",
+            errorMessage: `源 ${source.id} 请求超时（>${timeoutMs}ms）`,
+          };
         }
         const message = redactString(err instanceof Error ? err.message : String(err), secretValues);
         return {
