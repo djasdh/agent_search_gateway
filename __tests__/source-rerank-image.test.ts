@@ -906,6 +906,53 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     expect(stub.calls.some((call) => call.url.startsWith("http://searxng.test/search"))).toBe(false);
   });
 
+  it("裸名显式引擎与 SearXNG 免费引擎同名且非反图类别时仍转发到 SearXNG", async () => {
+    const stub = makeFetchStub(async (rawUrl) => {
+      const url = new URL(rawUrl);
+      if (url.pathname === "/config") {
+        return jsonResponse({
+          engines: [{ name: "baidu", enabled: true }],
+          categories: ["general", "images"],
+        });
+      }
+      if (url.pathname === "/search") {
+        return jsonResponse({
+          results: [
+            {
+              url: "https://baidu.example/web",
+              title: "Baidu Web Hit",
+              content: "web",
+              engine: "baidu",
+              score: 0.8,
+            },
+          ],
+        });
+      }
+      throw new Error(`unexpected fetch: ${rawUrl}`);
+    });
+    vi.stubGlobal("fetch", stub.fetch);
+    const res = await makeSvc({
+      search: reverseImageSearchConfig(["baidu"]),
+    }).search({ query: "baidu web", categories: "general", engines: "baidu" });
+    expect(res.ok, res.text).toBe(true);
+    expect(res.text).toContain("Baidu Web Hit");
+    const searchCall = stub.calls.find((call) => call.url.includes("http://searxng.test/search"));
+    expect(searchCall).toBeDefined();
+    expect(new URL(searchCall!.url).searchParams.get("engines")).toBe("baidu");
+    expect(stub.calls.some((call) => call.url.startsWith("http://tracemoe.test"))).toBe(false);
+
+    // 明确用完整 id 指定反图源但类别不匹配时仍返回参数错误。
+    const invalid = await makeSvc({
+      search: reverseImageSearchConfig(["baidu"]),
+    }).search({
+      query: "explicit reverse on general",
+      categories: "general",
+      engines: "gateway.reverse_image:baidu",
+    });
+    expect(invalid.ok).toBe(false);
+    expect(invalid.code).toBe("SEARCH_INVALID");
+  });
+
   it("新反向图搜插件名应被 search.reverse_image.sources 配置 schema 接受", () => {
     const parsed = settingsSchema.safeParse({
       search: { reverse_image: { sources: ["pixivrev"] } },

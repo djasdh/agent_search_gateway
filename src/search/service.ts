@@ -30,6 +30,7 @@ import { providersForGroup } from "../engines/registry.js";
 import {
   buildSourceCatalog,
   lookupSource,
+  sourceSupportsCategories,
   withLegacySearxngSources,
   type SourceCatalog,
 } from "../engines/source-catalog.js";
@@ -875,7 +876,14 @@ export function createSearchService(
       if (found.ok && found.source.isSearxng) {
         explicitSourceIds.push(found.source.id);
       } else if (found.ok && !found.source.isSearxng) {
-        if (found.source.id === ref || found.source.enabled || isRetiredCommercialSearxngEngine(ref)) {
+        const bareReverseCollision =
+          found.source.group === "gateway.reverse_image" &&
+          found.source.id !== ref &&
+          !sourceSupportsCategories(found.source, categories);
+        if (bareReverseCollision) {
+          // 裸名与 SearXNG 免费引擎同名（如 baidu），且请求类别不属于反图时按 SearXNG 引擎转发。
+          explicitSearxngEngines.push(ref.replace(/^searxng:/i, ""));
+        } else if (found.source.id === ref || found.source.enabled || isRetiredCommercialSearxngEngine(ref)) {
           explicitSourceIds.push(found.source.id);
         } else {
           explicitSearxngEngines.push(ref);
