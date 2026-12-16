@@ -436,6 +436,11 @@ describe("CLI migrate search-sources：可重复、可回滚、不泄露密钥",
     const { root } = writeLegacyRoot();
     const first = await migrateRun({ root, reporter, rest: ["search-sources", "--apply", "--only", "exa"] });
     expect((first.data as any).action).toBe("apply");
+    expect(
+      ((first.data as any).quota.tracked as Array<{ account: string }>).some(
+        (item) => item.account === "exa",
+      ),
+    ).toBe(true);
     const config1 = YAML.parse(read(root, "gateway.yaml")) as any;
     expect(config1.search.routing.categories.general.rotating).toContain("gateway.search:exa");
     expect(config1.search.routing.categories.general.rotating).toContain("searxng:tavily");

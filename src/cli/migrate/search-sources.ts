@@ -256,10 +256,22 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     "gateway.search:zhihu": "zhihu",
     "gateway.search:zhihu_web": "zhihu",
   };
+  const only = onlySources && onlySources.length > 0 ? new Set(onlySources) : undefined;
+  const onlyAllows = (mapping: LegacyEngineMapping | undefined): boolean => {
+    if (!mapping) return true;
+    if (!only) return true;
+    return only.has(mapping.sourceId) || only.has(mapping.sourceKey);
+  };
   const quota = {
     ledger_path: quotaLedgerPath,
     tracked: Object.entries(accountOfSource)
-      .filter(([sourceId]) => !onlySources || onlySources.length === 0 || onlySources.includes(sourceId))
+      .filter(([sourceId]) => {
+        if (!onlySources || onlySources.length === 0) return true;
+        if (onlySources.includes(sourceId)) return true;
+        return LEGACY_SOURCE_MAPPINGS.some(
+          (mapping) => mapping.sourceId === sourceId && onlyAllows(mapping),
+        );
+      })
       .map(([sourceId, account]) => {
         const legacyKeys: string[] = [];
         for (const mapping of LEGACY_SOURCE_MAPPINGS) {
@@ -283,12 +295,6 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     ...legacyRotating.map((name) => ({ role: "rotating" as const, name })),
   ];
   const legacySecretTargetPath = (sourceKey: string) => `secrets.search.${sourceKey}.api_key`;
-  const only = onlySources && onlySources.length > 0 ? new Set(onlySources) : undefined;
-  const onlyAllows = (mapping: LegacyEngineMapping | undefined): boolean => {
-    if (!mapping) return true;
-    if (!only) return true;
-    return only.has(mapping.sourceId) || only.has(mapping.sourceKey);
-  };
 
   // 支持按源分批迁移：之前以 searxng:<旧名> 保留在策略里的商业引擎，可在后续 --only/再次迁移中继续切换。
   const existingResident = stringArray(generalExisting.resident);
