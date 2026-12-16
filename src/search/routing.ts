@@ -108,8 +108,8 @@ function resolveRefs(
   category: string,
   field: string,
   issues: RoutingIssue[],
-): Array<{ ref: string; id: string }> {
-  const out: Array<{ ref: string; id: string }> = [];
+): Array<{ ref: string; id: string; index: number }> {
+  const out: Array<{ ref: string; id: string; index: number }> = [];
   for (let i = 0; i < refs.length; i += 1) {
     const ref = refs[i]!;
     const found = lookupSource(catalog, ref);
@@ -126,7 +126,7 @@ function resolveRefs(
       });
       continue;
     }
-    out.push({ ref, id: found.source.id });
+    out.push({ ref, id: found.source.id, index: i });
   }
   return out;
 }
@@ -141,7 +141,7 @@ export function validateCategoryPolicy(
   const issues: RoutingIssue[] = [];
   if (!category) return issues;
   const p = policy ?? {};
-  const roleEntries: Record<RoutingRole, Array<{ ref: string; id: string }>> = {
+  const roleEntries: Record<RoutingRole, Array<{ ref: string; id: string; index: number }>> = {
     resident: resolveRefs(asArray(p.resident), catalog, category, "resident", issues),
     rotating: resolveRefs(asArray(p.rotating), catalog, category, "rotating", issues),
     fallback: resolveRefs(asArray(p.fallback), catalog, category, "fallback", issues),
@@ -155,11 +155,11 @@ export function validateCategoryPolicy(
 
   // 已知源不支持的类别：报告位置和原因。
   for (const role of ["resident", "rotating", "fallback"] as const) {
-    roleEntries[role].forEach((entry, idx) => {
+    roleEntries[role].forEach((entry) => {
       const source = catalog.byId.get(entry.id)!;
       if (!sourceSupportsCategories(source, [category]) && !searxngCategoryAllowed(source)) {
         issues.push({
-          path: `search.routing.categories.${category}.${role}[${idx}]`,
+          path: `search.routing.categories.${category}.${role}[${entry.index}]`,
           category,
           source: entry.id,
           reason: "unsupported_category",
@@ -168,12 +168,11 @@ export function validateCategoryPolicy(
       }
     });
   }
-  for (let i = 0; i < orderEntries.length; i += 1) {
-    const entry = orderEntries[i]!;
+  for (const entry of orderEntries) {
     const source = catalog.byId.get(entry.id)!;
     if (!sourceSupportsCategories(source, [category]) && !searxngCategoryAllowed(source)) {
       issues.push({
-        path: `search.routing.categories.${category}.order[${i}]`,
+        path: `search.routing.categories.${category}.order[${entry.index}]`,
         category,
         source: entry.id,
         reason: "unsupported_category",
@@ -183,10 +182,10 @@ export function validateCategoryPolicy(
   }
 
   const seenOrder = new Set<string>();
-  orderEntries.forEach((entry, i) => {
+  orderEntries.forEach((entry) => {
     if (seenOrder.has(entry.id)) {
       issues.push({
-        path: `search.routing.categories.${category}.order[${i}]`,
+        path: `search.routing.categories.${category}.order[${entry.index}]`,
         category,
         source: entry.id,
         reason: "duplicate_order",
@@ -205,10 +204,8 @@ export function validateCategoryPolicy(
   };
   for (const role of ["resident", "rotating", "fallback", "exclude"] as const) {
     const entries = role === "exclude" ? excludeEntries : roleEntries[role];
-    entries.forEach((entry, i) => {
-      const original = asArray(p[role]);
-      const pathIndex = original.findIndex((item, idx) => idx >= i && item === entry.ref);
-      addAssignment(entry.id, role, `search.routing.categories.${category}.${role}[${pathIndex >= 0 ? pathIndex : i}]`);
+    entries.forEach((entry) => {
+      addAssignment(entry.id, role, `search.routing.categories.${category}.${role}[${entry.index}]`);
     });
   }
   for (const [sourceId, list] of assignments) {

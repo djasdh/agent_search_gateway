@@ -741,6 +741,37 @@ describe("S-01..S-04 调度语义与源级观测", () => {
     expect(plan.issues.every((issue) => issue.path.includes("search.routing.categories.news"))).toBe(true);
   });
 
+  it("R-03：未知源排在前面时冲突路径仍使用原始配置下标", () => {
+    const catalog = buildSourceCatalog(
+      { config: { search: {} }, secrets: {} },
+      { reverseCategory: "search_by_image" },
+    );
+    const plan = buildRoutePlan({
+      categories: ["news"],
+      query: "q",
+      catalog,
+      routing: {
+        categories: {
+          news: {
+            resident: ["missing-src", "gateway.search:zhihu"],
+            rotating: ["gateway.search:zhihu"],
+            order: ["missing-order", "gateway.search:zhihu", "gateway.search:zhihu"],
+          },
+        },
+      },
+      allowUnknownPassthrough: true,
+    });
+    const unsupported = plan.issues.find(
+      (issue) => issue.reason === "unsupported_category" && issue.source === "gateway.search:zhihu",
+    );
+    expect(unsupported?.path).toContain("news.resident[1]");
+    const duplicate = plan.issues.find((issue) => issue.reason === "duplicate_order");
+    expect(duplicate?.path).toContain("news.order[2]");
+    const multiple = plan.issues.find((issue) => issue.reason === "multiple_roles");
+    expect(multiple?.path).toContain("news.resident[1]");
+    expect(multiple?.path).toContain("news.rotating[0]");
+  });
+
   it("A-03：自有类别冲突被拒绝并报告冲突源，已生效类别的源继续工作", async () => {
     const calls: string[] = [];
     setExternalEngineProviders([
