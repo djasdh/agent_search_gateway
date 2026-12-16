@@ -1334,7 +1334,8 @@ export function createSearchService(
       if (scheduled.canceled) return canceledOutcome("cancelled");
       if (scheduled.timedOut && !usable) return canceledOutcome("budget");
 
-      if (successful.length === 0) {
+      const primaryFailedWithoutResults = Boolean(searxngOutcome && !searxngOutcome.ok) && !usable;
+      if (successful.length === 0 || primaryFailedWithoutResults) {
         const searxngFailure = searxngOutcome && !searxngOutcome.ok ? searxngOutcome : undefined;
         const authFailed =
           failed.some((outcome) => outcome.error?.kind === "auth") ||
@@ -1354,6 +1355,9 @@ export function createSearchService(
               ? ErrorCodes.SEARCH_TIMEOUT
               : ErrorCodes.SEARCH_UPSTREAM;
         const reasons: string[] = [];
+        for (const outcome of successful) {
+          if (outcome.cleaned.results.length === 0) reasons.push(`${outcome.displayName}：无结果`);
+        }
         for (const outcome of failed) {
           const err = outcome.error!;
           const wait =
