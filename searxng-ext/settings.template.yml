@@ -1,15 +1,16 @@
 # agent_search_gateway —— searxng 配置模板
 #
 # 一键安装器（scripts/install/deps/searxng.mjs）读取本模板，替换 ${VAR}
-# 占位符后生成 data/deps/searxng/settings.yml。密钥只经环境变量注入，不写进仓库。
+# 占位符后生成 data/deps/searxng/settings.yml。
+# 本模板只配置免费引擎（cnki / tineye），不含商业适配器与商业 API 密钥注入。
 #
-#   ${EXA_API_KEY}        —— exaapi 引擎（上游引擎只认 settings.yml）
 #   ${SEARXNG_SECRET_KEY} —— server.secret_key（缺省由安装器随机生成）
-#
-# tavily / zhihu 引擎改读环境变量（TAVILY_API_KEY / ZHIHU_ACCESS_SECRET），
-# 此处留空即可。
 
-use_default_settings: true
+# 显式移除上游默认自带的 exaapi 引擎，避免未配置密钥时仍出现在引擎清单中。
+use_default_settings:
+  engines:
+    remove:
+      - exaapi
 
 general:
   debug: false
@@ -25,7 +26,7 @@ search:
 
 outgoing:
   request_timeout: 5.0
-  # 不再走代理：API 引擎直连可达，且内置通用爬虫已整体 disabled。
+  # 不再走代理：内置通用爬虫已整体 disabled。
 
 server:
   port: 8888
@@ -66,8 +67,6 @@ plugins:
     active: false
   searx.plugins.tracker_url_remover.SXNGPlugin:
     active: true
-  searx.plugins.quota.QuotaPlugin:
-    active: true
 
 engines:
   # 保留：实测非噪声的垂直源
@@ -96,51 +95,6 @@ engines:
     disabled: true
   - name: yandex
     disabled: true
-  # 免费 API 引擎
-  - name: exaapi
-    engine: exaapi
-    shortcut: exa
-    api_key: "${EXA_API_KEY}"
-    about:
-      require_api_key: true
-    search_type: instant
-    content_mode: highlights
-    inactive: false
-  - name: tavily
-    engine: tavily
-    shortcut: tvy
-    api_key: "${TAVILY_API_KEY}"
-    about:
-      require_api_key: true
-    disabled: false
-  - name: youcom
-    engine: youcom
-    shortcut: you
-    disabled: true
-  - name: firecrawl
-    engine: firecrawl
-    shortcut: fc
-    api_key: ""              # 空 = keyless（限速低）；直连即可
-    about:
-      require_api_key: false
-    disabled: false
-  # 知乎官方 API：一个模块两个 scope（站内 / 全网），读 ZHIHU_ACCESS_SECRET
-  - name: zhihu
-    engine: zhihu
-    shortcut: zh
-    scope: zhihu
-    api_key: "${ZHIHU_ACCESS_SECRET}"
-    about:
-      require_api_key: true
-    disabled: false
-  - name: zhihu web
-    engine: zhihu
-    shortcut: zhw
-    scope: web
-    api_key: "${ZHIHU_ACCESS_SECRET}"
-    about:
-      require_api_key: true
-    disabled: false
 
   # 知网学术检索：检索匿名可用；摘要/下载需要机构出口 IP（会话票据 LID）。
   # 容器内无代理，network 用默认即可；若部署在机构出口之外，只会返回标题。

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runSupervisor } from "../../src/cli/runtime/supervisor.js";
 
 const tempDirs: string[] = [];
@@ -92,10 +92,29 @@ async function runHarness(
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
 describe("supervisor 可选服务", () => {
+  it("托管 SearXNG 不继承网关密钥，保留自身启动参数", async () => {
+    vi.stubEnv("EXA_API_KEY", "fixture-only");
+    const root = tempRoot();
+    const port = await freePort();
+    const server = writeServer(root);
+    fs.appendFileSync(server, `
+      if (!process.env.EXA_API_KEY && !process.env.TAVILY_API_KEY && process.env.SEARXNG_SETTINGS_PATH === 'fixture.yml')
+        console.log('isolated-env');
+    `);
+    writeLaunch(root, [{ name: "searxng", cwd: root, command: [process.execPath, server, String(port)],
+      env: { TAVILY_API_KEY: "old-launch-value", SEARXNG_SETTINGS_PATH: "fixture.yml" },
+      health: `http://127.0.0.1:${port}/` }]);
+    await runHarness(root, async () => {
+      await waitForText(path.join(root, "data/logs/searxng.log"), "isolated-env");
+      expect(process.env.EXA_API_KEY).toBe("fixture-only");
+    });
+  });
+
   it("可选服务无法 spawn 时继续启动必需服务", async () => {
     const root = tempRoot();
     const port = await freePort();

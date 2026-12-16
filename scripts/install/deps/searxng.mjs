@@ -7,10 +7,9 @@
  *   - external：连接已有 searxng，不安装
  *
  * 目录：<root>/data/deps/searxng/
- *   ├─ settings.yml      生成的配置（含自定义引擎/插件）
- *   ├─ src/              原生源码（pins.searxng.commit）
+ *   ├─ settings.yml      生成的配置（含免费扩展引擎）
+ *   ├─ src/              原生源码（pins.searxng.commit）+ searxng-ext 免费引擎
  *   ├─ venv/             原生 Python 虚拟环境
- *   ├─ ext/              从 searxng-ext 复制出的引擎/插件
  *   ├─ cache/            下载缓存（源码 ZIP、Windows Python 安装包）
  *   └─ install.json      安装记录（模式/版本/端口）
  *
@@ -174,6 +173,17 @@ function venvPythonPath(venvDir, platform) {
 // 项目资产：settings 模板 / searxng-ext
 // ---------------------------------------------------------------------------
 
+const RETIRED_COMMERCIAL_ENGINE_NAMES = new Set([
+  'exaapi',
+  'tavily',
+  'firecrawl',
+  'zhihu',
+  'zhihu web',
+  'youcom',
+]);
+const RETIRED_COMMERCIAL_ENGINE_FILES = ['firecrawl.py', 'tavily.py', 'youcom.py', 'zhihu.py'];
+const RETIRED_COMMERCIAL_PLUGIN_FILES = ['quota.py'];
+
 async function loadTemplate(root) {
   const file = await resolveProjectPath(root, path.join('searxng-ext', 'settings.template.yml'), {
     required: true,
@@ -181,56 +191,101 @@ async function loadTemplate(root) {
   return { file, text: await fs.readFile(file, 'utf8') };
 }
 
-/**
- * 配额种子配置：searxng quota 插件与网关共用 ~/.config/agent-search/。
- * 只在用户尚无配置时写入，避免覆盖已有额度设置。
- */
-async function seedQuotaConfig(root, logger) {
-  const seed = await resolveProjectPath(root, path.join('searxng-ext', 'quota.config.json'));
-  if (!seed) return null;
-  const target = path.join(os.homedir(), '.config', 'agent-search', 'quota.config.json');
-  if (await exists(target)) return target;
-  try {
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    await fs.copyFile(seed, target);
-    logger(`已写入配额种子配置: ${target}`);
-  } catch (error) {
-    logger(`写入配额种子配置失败（忽略）：${error.message}`);
-  }
-  return target;
-}
-
 async function resolveExtDir(root) {
   const dir = await resolveProjectPath(root, 'searxng-ext', { kind: 'dir' });
   if (!dir) {
-    throw new Error('找不到 searxng-ext 目录（无法安装自定义引擎/插件）');
+    throw new Error('找不到 searxng-ext 目录（无法安装免费扩展引擎）');
   }
   return dir;
 }
 
-/** 用 `${VAR}` 占位符替换环境变量；未知变量置空并记录 */
-function substituteEnv(value, missing, keyPath = '') {
-  if (typeof value === 'string') {
-    return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name) => {
-      const envValue = process.env[name];
-      if (envValue === undefined || envValue === '') {
-        missing.add(name);
-        return '';
+function isRetiredCommercialEngine(engine) {
+  if (!engine || typeof engine !== 'object') return false;
+  const name = String(engine.name ?? '').trim().toLowerCase();
+  const impl = String(engine.engine ?? '').trim().toLowerCase();
+  return RETIRED_COMMERCIAL_ENGINE_NAMES.has(name) || RETIRED_COMMERCIAL_ENGINE_NAMES.has(impl);
+}
+
+function isRetiredQuotaPlugin(key) {
+  return /(?:^|[./_-])quota(?:[./_-]|$)|QuotaPlugin/i.test(String(key));
+}
+
+function forceExaapiRemoval(useDefaultSettings) {
+  if (useDefaultSettings === false) return false;
+  const settings =
+    useDefaultSettings && typeof useDefaultSettings === 'object' && !Array.isArray(useDefaultSettings)
+      ? { ...useDefaultSettings }
+      : {};
+  const engines =
+    settings.engines && typeof settings.engines === 'object' && !Array.isArray(settings.engines)
+      ? { ...settings.engines }
+      : {};
+  const remove = Array.isArray(engines.remove) ? [...engines.remove] : [];
+  if (!remove.some((name) => String(name).trim().toLowerCase() === 'exaapi')) {
+    remove.push('exaapi');
+  }
+  engines.remove = remove;
+  settings.engines = engines;
+  return settings;
+}
+
+function sanitizePlugins(plugins) {
+  if (Array.isArray(plugins)) {
+    return plugins.filter((item) => {
+      if (typeof item === 'string') return !isRetiredQuotaPlugin(item);
+      if (item && typeof item === 'object') {
+        return !Object.keys(item).some(isRetiredQuotaPlugin);
       }
-      return envValue;
+      return true;
     });
   }
+  if (plugins && typeof plugins === 'object') {
+    const out = {};
+    for (const [key, value] of Object.entries(plugins)) {
+      if (!isRetiredQuotaPlugin(key)) out[key] = value;
+    }
+    return out;
+  }
+  return plugins;
+}
+
+/** 清除模板中的 `${VAR}` 占位符（searxng 不支持环境变量插值，也不再注入商业密钥） */
+function clearEnvPlaceholders(value) {
+  if (typeof value === 'string') {
+    return value.replace(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/g, '');
+  }
   if (Array.isArray(value)) {
-    return value.map((item, index) => substituteEnv(item, missing, `${keyPath}[${index}]`));
+    return value.map((item) => clearEnvPlaceholders(item));
   }
   if (value && typeof value === 'object') {
     const out = {};
     for (const [key, item] of Object.entries(value)) {
-      out[key] = substituteEnv(item, missing, keyPath ? `${keyPath}.${key}` : key);
+      out[key] = clearEnvPlaceholders(item);
     }
     return out;
   }
   return value;
+}
+
+/**
+ * 移除旧版安装器复制进 searxng 源码树的商业扩展文件。
+ * 只处理明确的旧版托管文件名，保留用户自行添加的其它定制文件。
+ */
+export async function removeLegacyCommercialFiles(sourceDir, logger = makeLogger()) {
+  const removed = [];
+  const targets = [
+    ...RETIRED_COMMERCIAL_ENGINE_FILES.map((name) => path.join(sourceDir, 'searx', 'engines', name)),
+    ...RETIRED_COMMERCIAL_PLUGIN_FILES.map((name) => path.join(sourceDir, 'searx', 'plugins', name)),
+  ];
+  for (const file of targets) {
+    if (!(await exists(file))) continue;
+    await fs.rm(file, { force: true });
+    removed.push(file);
+  }
+  if (removed.length > 0) {
+    logger(`已移除旧版托管的商业扩展文件: ${removed.map((file) => path.basename(file)).join(', ')}`);
+  }
+  return removed;
 }
 
 async function readExistingSecret(settingsPath) {
@@ -250,9 +305,10 @@ async function readExistingSecret(settingsPath) {
 /**
  * 生成 settings.yml：
  *   - 基础项（use_default_settings / server / limiter / formats / valkey）由安装器控制；
- *   - engines / plugins / outgoing / ui 等从项目模板合并，保留自定义引擎与配额插件。
+ *   - engines / plugins / outgoing / ui 等从项目模板合并；
+ *   - 始终移除上游 exaapi 与历史商业引擎/配额插件，且不从环境变量注入密钥。
  */
-async function buildSettings({ root, templateText, port, bindAddress, secretKey, logger }) {
+export async function buildSettings({ root, templateText, port, bindAddress, secretKey, logger }) {
   let template;
   try {
     template = parseYaml(templateText) || {};
@@ -274,7 +330,6 @@ async function buildSettings({ root, templateText, port, bindAddress, secretKey,
     template,
   );
 
-  doc.use_default_settings = true;
   doc.server = {
     ...(doc.server && typeof doc.server === 'object' ? doc.server : {}),
     port,
@@ -290,14 +345,15 @@ async function buildSettings({ root, templateText, port, bindAddress, secretKey,
     formats: ['html', 'json'],
   };
   doc.valkey = { url: false };
-
-  const missing = new Set();
-  const substituted = substituteEnv(doc, missing);
-  if (missing.size > 0) {
-    logger(`未设置的环境变量（已置空）：${[...missing].sort().join(', ')}`);
+  doc.use_default_settings = forceExaapiRemoval(doc.use_default_settings);
+  if (Array.isArray(doc.engines)) {
+    doc.engines = doc.engines.filter((engine) => !isRetiredCommercialEngine(engine));
+  }
+  if ('plugins' in doc) {
+    doc.plugins = sanitizePlugins(doc.plugins);
   }
 
-  return stringifyYaml(substituted, { lineWidth: 0 });
+  return stringifyYaml(clearEnvPlaceholders(doc), { lineWidth: 0 });
 }
 
 async function writeSettings({
@@ -635,16 +691,18 @@ async function installNative({ root, platform, pins, options, depsDir, logger })
   const archivePath = await ensureArchive({ root, pins, depsDir, logger });
   const sourceDir = await ensureSource({ root, platform, pins, depsDir, archivePath, logger });
 
-  // 自定义引擎 / 插件
+  // 免费扩展引擎（仅复制 searxng-ext 中的免费引擎，跳过旧版商业适配器）
   const engineDest = path.join(sourceDir, 'searx', 'engines');
-  const pluginDest = path.join(sourceDir, 'searx', 'plugins');
   const enginesSrc = path.join(extDir, 'searx', 'engines');
+  const copiedEngines = [];
   for (const name of await fs.readdir(enginesSrc)) {
     if (!name.endsWith('.py') || name.startsWith('__')) continue;
+    if (RETIRED_COMMERCIAL_ENGINE_FILES.includes(name)) continue;
     await fs.copyFile(path.join(enginesSrc, name), path.join(engineDest, name));
+    copiedEngines.push(name);
   }
-  await fs.copyFile(path.join(extDir, 'searx', 'plugins', 'quota.py'), path.join(pluginDest, 'quota.py'));
-  logger('已复制自定义引擎与 quota 插件');
+  await removeLegacyCommercialFiles(sourceDir, logger);
+  logger(`已复制免费扩展引擎: ${copiedEngines.join(', ') || '无'}`);
 
   // Windows：pwd 补丁
   if (platform.startsWith('win32')) {
@@ -672,9 +730,7 @@ async function installNative({ root, platform, pins, options, depsDir, logger })
     logger,
   });
 
-  // 配额种子配置（不覆盖用户已有配置）
-  await seedQuotaConfig(root, logger);
-
+  // 不写入/删除 ~/.config/agent-search 下的用户历史台账与自定义配置。
   const url = `http://127.0.0.1:${port}`;
   const launch = {
     command: [venvPython, '-m', 'granian', 'searx.webapp:app'],

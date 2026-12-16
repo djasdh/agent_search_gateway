@@ -121,6 +121,15 @@ const SECRET_ENV: Array<[string, (s: Secrets, v: string) => void]> = [
   ["BROWSER_PROXY_PASSWORD", (s, v) => void (s.browser.proxy_password = v)],
 ];
 
+/** 派生服务不应继承网关内置密钥；环境变量名在 Windows 上不区分大小写。 */
+export function stripGatewaySecrets(env: NodeJS.ProcessEnv): void {
+  const keys = new Set(SECRET_ENV.map(([name]) => name));
+  keys.add("YOUCOM_API_KEY");
+  for (const name of Object.keys(env)) {
+    if (keys.has(name.toUpperCase())) delete env[name];
+  }
+}
+
 /** 内置密钥路径 → 环境变量名；供 CLI 在未落盘密钥时判断依赖是否满足。 */
 export function secretEnvNameForPath(path: readonly string[]): string | undefined {
   switch (path.join(".")) {

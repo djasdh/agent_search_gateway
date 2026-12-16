@@ -10,6 +10,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { stripGatewaySecrets } from "../../settings/secrets.js";
 import { rootPaths } from "../root.js";
 import { loadLaunchConfig, type LaunchService } from "./launch.js";
 import { probeUrl } from "./health.js";
@@ -188,9 +189,11 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
 
   function startService(svc: LaunchService): ServiceRecord {
     const [command, ...args] = svc.command;
+    const env = { ...process.env, ...svc.env };
+    if (svc.name === "searxng") stripGatewaySecrets(env);
     const child = spawn(command!, args, {
       cwd: svc.cwd,
-      env: { ...process.env, ...svc.env },
+      env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       detached: platform !== "win32",

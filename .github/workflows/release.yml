@@ -66,11 +66,10 @@ jobs:
           cp -r dist node_modules bin package.json package-lock.json \
             gateway.yaml.example secrets.yaml.example scripts runtime skills \
             README.md LICENSE THIRD_PARTY_LICENSES.md "$STAGE/"
-          # 原生 searxng 安装所需资源（settings 模板 + quota 种子配置）
-          mkdir -p "$STAGE/searxng-ext/searx/engines" "$STAGE/searxng-ext/searx/plugins"
-          cp searxng-ext/settings.template.yml searxng-ext/quota.config.json "$STAGE/searxng-ext/"
-          cp searxng-ext/searx/engines/*.py "$STAGE/searxng-ext/searx/engines/"
-          cp searxng-ext/searx/plugins/quota.py "$STAGE/searxng-ext/searx/plugins/"
+          # 原生 searxng 安装所需资源（settings 模板 + 免费扩展引擎）
+          mkdir -p "$STAGE/searxng-ext/searx/engines"
+          cp searxng-ext/settings.template.yml "$STAGE/searxng-ext/"
+          cp searxng-ext/searx/engines/cnki.py "$STAGE/searxng-ext/searx/engines/"
           cp searxng-ext/LICENSE "$STAGE/searxng-ext/"
           node -e "
             const fs = require('node:fs');

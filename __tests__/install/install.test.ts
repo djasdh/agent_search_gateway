@@ -17,7 +17,11 @@ import {
   refreshLaunchWithGateway,
 } from "../../scripts/install/cli.mjs";
 // @ts-expect-error 纯 JS 安装脚本没有类型声明
-import { installSearxng } from "../../scripts/install/deps/searxng.mjs";
+import {
+  buildSettings,
+  installSearxng,
+  removeLegacyCommercialFiles,
+} from "../../scripts/install/deps/searxng.mjs";
 // @ts-expect-error 纯 JS 安装脚本没有类型声明
 import { buildHeaders, formatDownloadFailure, proxyEnvName, sha256File, verifySha256 } from "../../scripts/install/http.mjs";
 // @ts-expect-error 纯 JS 安装脚本没有类型声明
@@ -37,6 +41,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -104,18 +109,175 @@ describe("searxng 安装资源", () => {
     },
   };
 
-  it("settings 模板与 quota 种子已迁到 searxng-ext", () => {
-    const template = join(ROOT, "searxng-ext/settings.template.yml");
-    const quota = join(ROOT, "searxng-ext/quota.config.json");
-    expect(existsSync(template)).toBe(true);
-    expect(existsSync(quota)).toBe(true);
-    expect(parse(readFileSync(template, "utf8")).use_default_settings).toBe(true);
-    expect(Object.keys(parse(readFileSync(quota, "utf8")).engines).length).toBeGreaterThan(0);
+  const COMMERCIAL_ENGINES = ["exaapi", "tavily", "firecrawl", "zhihu", "zhihu web", "youcom"];
+
+  function engineNames(doc: any): string[] {
+    return (doc.engines || []).map((engine: any) => String(engine.name));
+  }
+
+  it("仅保留免费扩展资源，清除商业适配器、quota 插件与密钥种子", () => {
+    const extDir = join(ROOT, "searxng-ext");
+    const templatePath = join(extDir, "settings.template.yml");
+    const examplePath = join(extDir, "settings.example.yml");
+    expect(
+      readdirSync(join(extDir, "searx/engines"))
+        .filter((name) => name.endsWith(".py"))
+        .sort(),
+    ).toEqual(["cnki.py"]);
+    expect(existsSync(join(extDir, "LICENSE"))).toBe(true);
+    expect(existsSync(join(extDir, "searx/plugins"))).toBe(false);
+    expect(existsSync(join(extDir, "quota.config.json"))).toBe(false);
+    expect(existsSync(join(ROOT, "searxng-tavily"))).toBe(false);
+
+    const templateText = readFileSync(templatePath, "utf8");
+    const template = parse(templateText);
+    expect(template.use_default_settings.engines.remove).toContain("exaapi");
+    expect(engineNames(template)).toEqual(expect.arrayContaining(["cnki", "tineye"]));
+    for (const name of COMMERCIAL_ENGINES) {
+      expect(engineNames(template)).not.toContain(name);
+    }
+    expect(JSON.stringify(template.plugins || {})).not.toMatch(/quota/i);
+    expect(JSON.stringify(template)).not.toMatch(
+      /EXA_API_KEY|TAVILY_API_KEY|ZHIHU_ACCESS_SECRET|FIRECRAWL_API_KEY/,
+    );
+
+    const example = parse(readFileSync(examplePath, "utf8"));
+    expect(example.use_default_settings.engines.remove).toContain("exaapi");
+    expect(engineNames(example).sort()).toEqual(["cnki", "tineye"]);
+    expect(JSON.stringify(example)).not.toMatch(/quota|TAVILY_API_KEY|EXA_API_KEY|ZHIHU_ACCESS_SECRET/i);
 
     const source = readFileSync(join(ROOT, "scripts/install/deps/searxng.mjs"), "utf8");
     expect(source).toContain("'searxng-ext', 'settings.template.yml'");
-    expect(source).toContain("'searxng-ext', 'quota.config.json'");
+    expect(source).not.toContain("'searxng-ext', 'quota.config.json'");
+    expect(source).not.toMatch(/seedQuotaConfig|substituteEnv/);
     expect(source).not.toMatch(/installDocker|dockerCompose|dockerUsable/);
+    expect(source).not.toMatch(/EXA_API_KEY|TAVILY_API_KEY|ZHIHU_ACCESS_SECRET|FIRECRAWL_API_KEY/);
+
+    const installSh = readFileSync(join(extDir, "install.sh"), "utf8");
+    expect(installSh).not.toMatch(/quota|tavily|zhihu|firecrawl|youcom|exaapi/i);
+    expect(spawnSync("bash", ["-n", join(extDir, "install.sh")]).status).toBe(0);
+
+    const workflow = readFileSync(join(ROOT, ".github/workflows/release.yml"), "utf8");
+    expect(workflow).toContain("searxng-ext/settings.template.yml");
+    expect(workflow).toContain("searxng-ext/searx/engines/cnki.py");
+    expect(workflow).toContain("searxng-ext/LICENSE");
+    expect(workflow).not.toMatch(/quota|searxng-ext\/searx\/plugins/);
+    expect(workflow).not.toMatch(/tavily\.py|firecrawl\.py|zhihu\.py|youcom\.py/);
+
+    const licenses = readFileSync(join(ROOT, "THIRD_PARTY_LICENSES.md"), "utf8");
+    expect(licenses).toMatch(/searxng-ext.*AGPL-3\.0-or-later/);
+    expect(licenses).toContain("cnki");
+    expect(licenses).not.toMatch(/quota|firecrawl \/ tavily \/ youcom \/ zhihu/i);
+  });
+
+  it("buildSettings 渲染模板并移除上游 exaapi，不注入商业密钥", async () => {
+    const templateText = readFileSync(join(ROOT, "searxng-ext/settings.template.yml"), "utf8");
+    const envBackup = {
+      EXA_API_KEY: process.env.EXA_API_KEY,
+      TAVILY_API_KEY: process.env.TAVILY_API_KEY,
+      ZHIHU_ACCESS_SECRET: process.env.ZHIHU_ACCESS_SECRET,
+    };
+    process.env.EXA_API_KEY = "exa-secret-should-not-leak";
+    process.env.TAVILY_API_KEY = "tavily-secret-should-not-leak";
+    process.env.ZHIHU_ACCESS_SECRET = "zhihu-secret-should-not-leak";
+    try {
+      const text = await buildSettings({
+        root: ROOT,
+        templateText,
+        port: 18888,
+        bindAddress: "127.0.0.1",
+        secretKey: "s3cret",
+        logger: () => {},
+      });
+      const doc = parse(text);
+      expect(doc.server.port).toBe(18888);
+      expect(doc.server.secret_key).toBe("s3cret");
+      expect(doc.use_default_settings.engines.remove).toContain("exaapi");
+      expect(engineNames(doc)).toEqual(expect.arrayContaining(["cnki", "tineye"]));
+      for (const name of COMMERCIAL_ENGINES) {
+        expect(engineNames(doc)).not.toContain(name);
+      }
+      expect(JSON.stringify(doc.plugins || {})).not.toMatch(/quota/i);
+      expect(text).not.toContain("should-not-leak");
+      expect(text).not.toContain("${");
+    } finally {
+      for (const [key, value] of Object.entries(envBackup)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it("buildSettings 清理旧模板中的商业引擎、quota 插件与占位符", async () => {
+    const legacyTemplate = [
+      "use_default_settings: true",
+      "plugins:",
+      "  searx.plugins.calculator.SXNGPlugin:",
+      "    active: true",
+      "  searx.plugins.quota.QuotaPlugin:",
+      "    active: true",
+      "engines:",
+      "  - name: exaapi",
+      "    engine: exaapi",
+      '    api_key: "${EXA_API_KEY}"',
+      "  - name: tavily",
+      "    engine: tavily",
+      '    api_key: "${TAVILY_API_KEY}"',
+      "  - name: firecrawl",
+      "    engine: firecrawl",
+      "  - name: zhihu",
+      "    engine: zhihu",
+      "  - name: zhihu web",
+      "    engine: zhihu",
+      "  - name: youcom",
+      "    engine: youcom",
+      "  - name: cnki",
+      "    engine: cnki",
+      "  - name: tineye",
+      "    engine: tineye",
+    ].join("\n");
+    const text = await buildSettings({
+      root: ROOT,
+      templateText: legacyTemplate,
+      port: 8888,
+      bindAddress: "127.0.0.1",
+      secretKey: "abc",
+      logger: () => {},
+    });
+    const doc = parse(text);
+    expect(doc.use_default_settings.engines.remove).toContain("exaapi");
+    expect(engineNames(doc).sort()).toEqual(["cnki", "tineye"]);
+    expect(Object.keys(doc.plugins)).toEqual(["searx.plugins.calculator.SXNGPlugin"]);
+    expect(text).not.toMatch(/tavily|firecrawl|zhihu|youcom|EXA_API_KEY|TAVILY_API_KEY/i);
+    expect(text).not.toContain("${");
+  });
+
+  it("旧版托管的商业扩展文件会被清理，用户定制引擎保留", async () => {
+    const root = tmp();
+    const sourceDir = join(root, "src");
+    const enginesDir = join(sourceDir, "searx", "engines");
+    const pluginsDir = join(sourceDir, "searx", "plugins");
+    mkdirSync(enginesDir, { recursive: true });
+    mkdirSync(pluginsDir, { recursive: true });
+    for (const name of ["firecrawl.py", "tavily.py", "youcom.py", "zhihu.py"]) {
+      writeFileSync(join(enginesDir, name), "# retired managed adapter\n");
+    }
+    writeFileSync(join(pluginsDir, "quota.py"), "# retired quota plugin\n");
+    writeFileSync(join(enginesDir, "cnki.py"), "# free engine\n");
+    writeFileSync(join(enginesDir, "my_custom.py"), "# user customized engine\n");
+    writeFileSync(join(pluginsDir, "my_plugin.py"), "# user customized plugin\n");
+
+    const removed = await removeLegacyCommercialFiles(sourceDir, () => {});
+    expect(removed).toHaveLength(5);
+    for (const name of ["firecrawl.py", "tavily.py", "youcom.py", "zhihu.py"]) {
+      expect(existsSync(join(enginesDir, name))).toBe(false);
+    }
+    expect(existsSync(join(pluginsDir, "quota.py"))).toBe(false);
+    expect(existsSync(join(enginesDir, "cnki.py"))).toBe(true);
+    expect(existsSync(join(enginesDir, "my_custom.py"))).toBe(true);
+    expect(existsSync(join(pluginsDir, "my_plugin.py"))).toBe(true);
+
+    await expect(removeLegacyCommercialFiles(sourceDir, () => {})).resolves.toEqual([]);
   });
 
   it("拒绝 docker 安装模式", async () => {
