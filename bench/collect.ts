@@ -338,7 +338,16 @@ export function collectRequestRecord(input: CollectRequestInput): RequestRecord 
   const sourceFailure = calledSources.some(
     (source) => source.status === "failed" || source.status === "timeout" || source.status === "cancelled",
   );
-  const sourceSkipped = sourceMetrics.some((source) => source.status === "skipped");
+  const degradingSkipReasons = new Set([
+    "missing_credentials",
+    "unavailable",
+    "rate_limited",
+    "quota_exhausted",
+  ]);
+  const sourceSkipped = sourceMetrics.some(
+    (source) =>
+      source.status === "skipped" && degradingSkipReasons.has(source.skipReason ?? ""),
+  );
   const semanticStatus: RequestRecord["semanticStatus"] =
     metrics?.semanticStatus ??
     (!input.semanticEnabled ? "disabled" : metrics ? (metrics.degraded ? "degraded" : "ok") : "unknown");

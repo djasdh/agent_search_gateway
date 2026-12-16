@@ -286,6 +286,97 @@ describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）",
     expect(record.degraded).toBe(true);
   });
 
+  it("降级统计：被路由策略排除/显式模式未列入的跳过不算降级", () => {
+    const metrics: SearchMetrics = {
+      query: "策略跳过",
+      cacheHit: false,
+      totalMs: 4,
+      preMs: 1,
+      queueMs: 0,
+      batchTimings: [],
+      generalWaitMs: 0,
+      upstreamMs: 2,
+      upstreamBatches: 1,
+      upstreamRaw: 1,
+      engineCounts: { mock: 1 },
+      localMs: 1,
+      mergeMs: 0,
+      renderMs: 0,
+      residualMs: 1,
+      semantic: null,
+      degraded: false,
+      requestId: "svc-policy-skip",
+      category: "general",
+      categories: ["general"],
+      cacheStatus: "miss",
+      resultLimit: 5,
+      totalBudgetMs: 1000,
+      routeMs: 0,
+      filterMs: 1,
+      fusionMs: 0,
+      semanticMs: 0,
+      semanticStatus: "disabled",
+      finalCount: 1,
+      resultSources: ["gateway.search:ok"],
+      outcome: "success",
+      incomplete: false,
+      localOnly: false,
+      sourceMetrics: [
+        {
+          sourceId: "gateway.search:ok",
+          role: "rotating",
+          batch: 1,
+          planned: true,
+          called: true,
+          status: "success",
+          rawCount: 1,
+          cleanedCount: 1,
+          independentContribution: 1,
+          sharedCandidates: 0,
+        },
+        {
+          sourceId: "gateway.search:excluded",
+          role: "rotating",
+          batch: 0,
+          planned: false,
+          called: false,
+          status: "skipped",
+          skipReason: "excluded",
+        },
+        {
+          sourceId: "gateway.search:not-listed",
+          role: "rotating",
+          batch: 0,
+          planned: false,
+          called: false,
+          status: "skipped",
+          skipReason: "not_allowed",
+        },
+      ],
+    };
+    const record = collectRequestRecord({
+      runId: "run",
+      requestId: "req-policy-skip",
+      queryId: "policy-skip",
+      query: "策略跳过",
+      params: { query: "策略跳过" },
+      submittedAt: new Date(0).toISOString(),
+      finishedAt: new Date(4).toISOString(),
+      wallMs: 4,
+      outcome: { ok: true, text: "# Search: x\n\n## 结果\n\n1. [Hit](https://ok.example) · mock" },
+      metrics,
+      round: 1,
+      slot: 0,
+      submitOrder: 0,
+      requestedLimit: 5,
+      effectiveLimit: 5,
+      semanticEnabled: false,
+    });
+    expect(record.degraded).toBe(false);
+    expect(record.incomplete).toBe(false);
+    expect(record.ok).toBe(true);
+  });
+
   it("取消：主线 outcome/sourceMetrics 状态被计入取消统计", () => {
     const criticalPath: CriticalPathMetric = {
       wallMs: 4,
