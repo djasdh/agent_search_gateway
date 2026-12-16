@@ -21,9 +21,11 @@ const silentLogger: Logger = {
 let mockServer: ReturnType<typeof createHttpServer>;
 let searxngPort = 0;
 let lastQuery = "";
+let requestCount = 0;
 
 beforeAll(async () => {
   mockServer = createHttpServer((req, res) => {
+    requestCount++;
     const url = new URL(req.url ?? "/", "http://localhost");
     lastQuery = url.searchParams.get("q") ?? "";
     if (lastQuery.startsWith("img:")) {
@@ -272,10 +274,14 @@ describe("createSearchService + 语义语料", () => {
   });
 });
 
-describe("query 归一化", () => {
-  it("纯空白 query 发送前 trim 成空串", async () => {
+describe("空白 query（C-02）", () => {
+  it("纯空白 query 返回 SEARCH_INVALID 且不发起上游请求", async () => {
     const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
-    await svc.search({ query: "   " });
-    expect(lastQuery).toBe("");
+    requestCount = 0;
+    const r = await svc.search({ query: "   " });
+    expect(r.ok).toBe(false);
+    expect(r.code).toBe("SEARCH_INVALID");
+    expect(r.text).toContain("搜索需要一个关键词");
+    expect(requestCount).toBe(0);
   });
 });

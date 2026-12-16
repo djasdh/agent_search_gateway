@@ -260,7 +260,7 @@ asg fetch <url> [--max-chars <n>] [--render auto|always|never] [--timeout <秒>]
 |---|---|
 | 端口、searxng URL、FlareSolverr 开关、浏览器开关 | `gateway.yaml` |
 | 搜索引擎启用/禁用 | `data/deps/searxng/settings.yml` |
-| 引擎路由策略（resident / rotating） | `gateway.yaml` |
+| 类别路由策略（resident / rotating / fallback） | `gateway.yaml` 的 `search.routing.categories` |
 | 通用上游启用/禁用 | `gateway.yaml` → `search.deepseek.enabled` |
 | 扩展引擎路由覆盖 | `gateway.yaml` → `extensions.<engineId>.routing` |
 | 扩展插件私有配置 | `gateway.yaml` → `extensions.<manifest id>.config` |
@@ -330,7 +330,7 @@ asg engines list --all
 asg engines enable <name|group:name...>
 asg engines disable <name|group:name...>
 
-asg engines route <engine> resident|rotating|none
+asg categories route <source> --category <category> resident|rotating|fallback|exclude
 asg engines route <engine> --category <name> [--hot-category <name>]
 asg engines route <engine> --clear
 
@@ -355,10 +355,10 @@ asg engines secret <engine> [--name <name>] --clear
 - `gateway.*` 组不做远端兜底：本地没有就是 `ENGINE_NOT_FOUND`；
 - `route` / `secret` 一次只接受一个引擎，同样支持 `group:name` 与唯一裸名；
 - `route` 按 group 分流：
-  - `searxng`：只接受位置参数 `resident` / `rotating` / `none`，写 `gateway.yaml` 的 `search.engines.resident` / `search.engines.rotating`（两个列表互斥）；
-  - `gateway.search`：只接受 `--category` / `--hot-category` / `--clear`，写 `extensions.<engineId>.routing.category` / `.hot_category`；`--clear` 删除 `routing`，回退插件默认；
+  - `searxng`：旧位置参数已移除，使用 `asg categories route searxng:<name> --category <类别> <角色>`；
+  - `gateway.search` 扩展：接受 `--category` / `--hot-category` / `--clear`，写 `extensions.<engineId>.routing.category` / `.hot_category`；`--clear` 删除 `routing`，回退插件默认；
   - `gateway.reverse_image`：不支持路由，报 `ENGINE_NO_ROUTING`（退出码 4），用 `enable` / `disable` 控制 `search.reverse_image.sources`；
-  - `gateway.upstream`：不支持路由，报 `ENGINE_NO_ROUTING`（退出码 4），用 `enable` / `disable` 控制 `search.deepseek.enabled`；
+  - `gateway.upstream` 与 `gateway.search` 内置源：通过 `--category <类别> <角色>` 设置类别角色；
 - `secret` 从引擎 `requires` 推导密钥路径：
   - `secrets.a.b` → 内置密钥，写 `secrets.yaml` 的 `a.b`；
   - `secret:<name>` → 扩展密钥，写 `secrets.yaml` 的 `extensions.<manifest id>.<name>`
@@ -483,7 +483,7 @@ asg migrate search-sources [--check] [--apply] [--rollback [--id <id>]] [--only 
   `explain` 展示某个类别当前生效策略、候选角色/批次/跳过原因与校验 issue；`route` / `clear` 写
   `gateway.yaml → search.routing.categories.<category>`，写前按正式 schema 与路由冲突规则校验，成功后整栈重启。
 - `engines` 新增内置源 id：`gateway.search:exa` / `gateway.search:tavily` / `gateway.search:firecrawl` /
-  `gateway.search:zhihu`（站内）/ `gateway.search:zhihu_web`（全网）；`gateway.search` 原生生与
+  `gateway.search:zhihu`（站内）/ `gateway.search:zhihu_web`（全网）；`gateway.search` 原生源与
   `gateway.upstream:deepseek` 支持 `route <engine> --category <category> <role>`（旧位置语法
   `gateway.upstream:deepseek resident` 仍按旧契约报 `ENGINE_NO_ROUTING`）。原生源密钥依赖分别为
   `secrets.search.{exa,tavily,firecrawl,zhihu}.api_key`；知乎两入口共用 `zhihu` 密钥与账户。
@@ -492,7 +492,7 @@ asg migrate search-sources [--check] [--apply] [--rollback [--id <id>]] [--only 
   `--apply` 幂等写入配置/凭据（secrets 0600）/停用本地 SearXNG 重复商业引擎，并在
   `data/migrations/search-sources/<id>.json` 保存 0600 回滚快照（包含原始文件文本用于回滚，不进入报告/日志）；
   首次迁移旧列表采用 `explicit` 模式保留原选择范围（D-07），已存在不同有效密钥时保留现值并报告冲突。
-  `--rollback [--id]` 恢复原始配置/凭据/SearXNG 配置；已迁移/已回滚状态幂等跳过。
+  `--rollback [--id <id>]` 恢复原始配置/凭据/SearXNG 配置；已迁移/已回滚状态幂等跳过。恢复旧路由格式后须用兼容该格式的程序版本启动。
 
 ### 5.6 插件后端（0.4.1 起已删除）
 

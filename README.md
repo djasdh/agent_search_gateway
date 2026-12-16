@@ -330,9 +330,10 @@ search:
   取消/超时释放并发槽，迟到结果被忽略。
 - **时延与失败语义**：沿用 `SEARCH_*` 错误码与文本前缀；429 标记限流冷却（不推断月度额度），上游明确
   额度耗尽时共享账户后续请求跳过该源（例：知乎站内/全网共用账户）。部分源失败仍返回可用结果并标注不完整。
-- **旧配置迁移**：`asg migrate search-sources` 预览迁移前后路由差异；`--apply` 幂等迁移凭据、启用原生源、
+- **旧配置迁移**：升级前检查 `gateway.yaml`。旧 `search.engines`（包括空列表）、`search.resident_quota_floor`
+  和 `search.quota_tight_threshold` 不再是运行时配置。用新版 `asg migrate search-sources` 预览迁移前后路由差异；`--apply` 幂等迁移凭据、启用原生源、
   停用本地 SearXNG 重复商业引擎并保存可回滚快照；`--rollback [--id <id>]` 恢复。报告/日志不输出密钥值，
-  无法映射的旧引擎名保留并显式告警，不会静默丢弃或改调其他商业源。
+  无法映射的旧引擎名保留并显式告警。若回滚恢复了旧配置，请配合升级前的兼容版本启动。
 - **CLI 管理**：`asg categories route <source> --category <类别> resident|rotating|fallback|exclude`、
   `asg categories clear ...`；`asg engines list/enable/disable/secret` 同样支持新源 id
   （`gateway.search:exa` 等），`asg engines route <原生源> --category <类别> <角色>` 可用。
@@ -616,7 +617,7 @@ corpus:         # enabled/store_path/ttl_ms/recall_k/sweep_interval_ms
 - settings.yml 是独立配置文件，**不要放 `/tmp`**（重启会丢）
 - `settings.yml` 由一键安装器从 `searxng-ext/settings.template.yml` 渲染；手改后重装会被覆盖，改模板或改生成后的文件并重启
 - 引擎开关用 `asg engines enable/disable <name|group:name>`；searxng 引擎写 settings.yml，网关源写 gateway.yaml，然后整栈重启（会断开 MCP 连接）
-- 引擎路由用 `asg engines route`：searxng 引擎设 `resident` / `rotating` / `none`，扩展文本源设 `--category` / `--hot-category`，内核原生源/DeepSeek 用 `--category <类别> <resident|rotating|fallback|exclude>`；类别路由也可用 `asg categories route/clear`；密钥用 `asg engines secret <engine> --stdin`（值只从 stdin 读）；searxng 引擎的 `api_key` 由该命令写入 settings.yml，也可继续用 `env:` / `${VAR}` 占位符
+- 类别角色用 `asg categories route <source> --category <类别> <角色>`，例如 `asg categories route searxng:google --category general rotating`。扩展类别覆盖用 `asg engines route <engine> --category <name> [--hot-category <name>]`。商业源密钥用 `asg engines secret <原生源 ID> --stdin`，值只从标准输入读取。
 - 通用上游 `gateway.upstream:deepseek` 在未配置类别策略时保持旧并发行为；配置 `search.routing` 后按统一能力/角色模型参与。`asg engines route <engine>` 的旧位置语法仍报 `ENGINE_NO_ROUTING`，类别角色用 `--category <类别> <角色>`
 - 旧配置迁移：`asg migrate search-sources`（检查）/ `--apply` / `--rollback`；重复执行幂等，报告不包含密钥值
 - 裸名冲突时用限定名区分：`searxng:baidu` / `gateway.reverse_image:baidu` / `gateway.search:tavily`（原生 Tavily 与 SearXNG 内部引擎同名）；扩展搜索源用完整 id（如 `gateway.search:weibo`，需安装对应扩展并开启其配置）；DeepSeek 用 `gateway.upstream:deepseek`
@@ -734,7 +735,8 @@ asg start | stop | restart                 # 整栈启停
 asg logs [gateway|searxng|flaresolverr|supervisor|all] [-f]
 asg config get|set|validate
 asg engines list [--all] | enable <name|group:name> | disable <name|group:name>
-asg engines route <engine> resident|rotating|none | --category <name> [--hot-category <name>] | --clear
+asg categories route <source> --category <category> resident|rotating|fallback|exclude
+asg engines route <扩展源> --category <name> [--hot-category <name>] | --clear
 asg engines secret <engine> [--name <name>] --stdin | --clear
 asg categories list | explain <category> | route <source> --category <name> <role> | clear <source> --category <name>
 asg migrate search-sources [--check] [--apply] [--rollback [--id <id>]] [--only <sources>]

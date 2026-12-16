@@ -160,7 +160,7 @@ function reverseImageSearchConfig(
       reverse_image: {
         enabled: true,
         category: "search_by_image",
-        sources: [...sources] as never,
+        sources: [...sources],
         publish: { enabled: false },
         tracemoe_url: "http://tracemoe.test",
         tracemoe_timeout_ms: 300,
@@ -358,7 +358,7 @@ describe("images 类别：统一 EngineProvider 抽象（内置 SearXNG / 插件
     }
   });
 
-  it("多插件源：实际顺序为源内名次归一化；rerank 关闭忽略 engine_boost，开启后应用", async () => {
+  it("多插件源：显式 order 固定关闭重排时的同分顺序，开启后按 engine_boost 重排", async () => {
     const p1Low = imageCandidate({
       url: "https://p1.example/low",
       title: "P1 Low",
@@ -395,12 +395,14 @@ describe("images 类别：统一 EngineProvider 抽象（内置 SearXNG / 插件
       category: "images",
       query: "cat",
       numResults: 10,
-      rerank: { enabled: false, engine_boost: { p2eng: 10 } },
+      categoryPolicy: { order: ["gateway.search:p1", "gateway.search:p2"] },
+      rerank: { enabled: false, engine_boost: {} },
     });
     try {
       expect(offFixture.pluginIds).toHaveLength(2);
       const off = await offFixture.search();
       expect(off.ok).toBe(true);
+      // 显式 order 决定名次归一化后同分候选的稳定顺序（不依赖完成竞速）。
       expect(parseRenderedResults(off.text).map((item) => item.title)).toEqual([
         "P1 Low",
         "P2 Mid",
@@ -418,6 +420,7 @@ describe("images 类别：统一 EngineProvider 抽象（内置 SearXNG / 插件
       category: "images",
       query: "cat",
       numResults: 10,
+      categoryPolicy: { order: ["gateway.search:p1", "gateway.search:p2"] },
       rerank: { enabled: true, engine_boost: { p2eng: 10 } },
     });
     try {
@@ -480,20 +483,24 @@ describe("images 类别：统一 EngineProvider 抽象（内置 SearXNG / 插件
       category: "images",
       query: "cat",
       numResults: 10,
-      rerank: { enabled: false, engine_boost: { plugeng: 10 } },
+      categoryPolicy: { order: ["searxng", "gateway.search:imgplug"] },
+      rerank: { enabled: false, engine_boost: {} },
     });
     try {
       const off = await offFixture.search();
       expect(off.ok).toBe(true);
-      const offTitles = parseRenderedResults(off.text).map((item) => item.title);
-      // 关闭重排时忽略 boost：searxng（归一化 1）必在插件第 2 条（归一化 0.5）之前。
-      expect(offTitles).toHaveLength(3);
-      expect(offTitles.indexOf("Builtin Image")).toBeLessThan(offTitles.indexOf("Plugin Second"));
+      // 显式 order：SearXNG 与插件首条归一化同为 1 时，SearXNG 在前；插件次条 0.5 在后。
+      expect(parseRenderedResults(off.text).map((item) => item.title)).toEqual([
+        "Builtin Image",
+        "Plugin First",
+        "Plugin Second",
+      ]);
       expectImageRendered(off.text, builtin);
       expectImageRendered(off.text, pluginFirst);
       expectImageRendered(off.text, pluginSecond);
       expect(off.text).toContain("mock");
       expect(off.text).toContain("plugeng");
+      expect(offFixture.lastMetrics()?.resultSources).toEqual(["gateway.search:imgplug", "searxng"]);
     } finally {
       offFixture.dispose();
     }
@@ -503,6 +510,7 @@ describe("images 类别：统一 EngineProvider 抽象（内置 SearXNG / 插件
       category: "images",
       query: "cat",
       numResults: 10,
+      categoryPolicy: { order: ["searxng", "gateway.search:imgplug"] },
       rerank: { enabled: true, engine_boost: { plugeng: 10 } },
     });
     try {
@@ -568,7 +576,7 @@ describe("images 类别：统一 EngineProvider 抽象（内置 SearXNG / 插件
     try {
       const res = await fixture.search();
       expect(res.ok).toBe(true);
-      // 去重后任一来源提供的图片元数据都应被保留；当前 mergeCleanedResults 只补标题/正文/日期。
+      // 去重后任一来源提供的图片元数据都应被保留且不被后续同 URL 候选覆盖。
       expect(res.text).toContain("https://dup.example/photo.jpg");
       expect(res.text).toContain("640 x 480");
       expect(res.text).toContain("jpg");
@@ -791,7 +799,11 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     expectImageRendered(off.text, searxHit);
     expectImageRendered(off.text, pluginHit);
     expectImageRendered(off.text, otherHit);
-    expect(offMetrics.at(-1)?.resultSources).toEqual(["otherrev", "pixivrev", "searxng"]);
+    expect(offMetrics.at(-1)?.resultSources).toEqual([
+      "gateway.reverse_image:otherrev",
+      "gateway.reverse_image:pixivrev",
+      "searxng",
+    ]);
 
     const on = await makeSvc({
       search: reverseImageSearchConfig(["pixivrev", "otherrev"]),
@@ -843,7 +855,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
       rerank: { enabled: false, engine_boost: {} },
     }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
     expect(res.ok).toBe(true);
-    // unionResults 只并集 engines[]，不会从后续同 URL 候选补齐图片元数据。
+    // 重复 URL 合并应保留并补齐后续来源提供的图片元数据。
     expect(res.text).toContain("https://dup-rev.example/pic.jpg");
     expect(res.text).toContain("1024 x 768");
     expect(res.text).toContain("png");
@@ -894,15 +906,14 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     expect(stub.calls.some((call) => call.url.startsWith("http://searxng.test/search"))).toBe(false);
   });
 
-  it("[接入缺口] 新反向图搜插件名应被 search.reverse_image.sources 配置 schema 接受", () => {
+  it("新反向图搜插件名应被 search.reverse_image.sources 配置 schema 接受", () => {
     const parsed = settingsSchema.safeParse({
       search: { reverse_image: { sources: ["pixivrev"] } },
     });
-    // 当前 sources 使用固定 enum(GATEWAY_SOURCES)，插件无法通过正式配置启用。
     expect(parsed.success, parsed.success ? "" : JSON.stringify(parsed.error.issues)).toBe(true);
   });
 
-  it("[接入缺口] 已加载的反向图搜插件应可经 CLI engines enable 写入配置", async () => {
+  it("已加载的反向图搜插件可经 CLI engines enable 写入配置", async () => {
     const root = tempRoot();
     fs.writeFileSync(
       path.join(root, "gateway.yaml"),
@@ -930,13 +941,36 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     expect(loaded.errors).toEqual([]);
     setExternalEngineProviders(loaded.engines);
 
-    // GatewayStore 只按 isGatewaySource 过滤 sources，写入后的配置也会被 schema 枚举拒绝。
-    await expect(setEngines(root, ["gateway.reverse_image:pixivrev"], true)).resolves.toEqual({
+    expect(setEngines(root, ["gateway.reverse_image:pixivrev"], true)).toEqual({
       changed: ["gateway.reverse_image:pixivrev"],
     });
   });
 
-  it("[接入缺口] 反向图搜 provider 的 enabled()=false 应阻止调用", async () => {
+  it.each(["限定类别", "显式引擎", "类别策略"])("%s 仅选择一个反图插件，不探测 SearXNG 或调用其他源", async (mode) => {
+    const calls: string[] = [];
+    const id = "gateway.reverse_image:pixivrev";
+    const stub = stubSearxng([]);
+    const names = ["otherrev", "pixivrev"];
+    setExternalEngineProviders(names.map((name) => fixedReverseProvider(name, (input) => {
+      calls.push(name);
+      expect(input).toEqual({ kind: "url", url: IMG });
+      return { ok: true, latencyMs: 1, results: [imageCandidate({ title: name })] };
+    })));
+    const svc = makeSvc({ search: reverseImageSearchConfig(names, mode === "类别策略" ? {
+      routing: { categories: { search_by_image: { mode: "explicit", rotating: [id], fallback: ["searxng"] } } },
+    } : {}) });
+    const result = await svc.search({
+      query: IMG,
+      categories: mode === "限定类别" ? `${id}:search_by_image` : "search_by_image",
+      engines: mode === "显式引擎" ? id : undefined,
+    });
+    expect(result.ok, result.text).toBe(true);
+    expect(result.text).toContain("pixivrev");
+    expect(calls).toEqual(["pixivrev"]);
+    expect(stub.calls).toHaveLength(0);
+  });
+
+  it("反向图搜 provider 的 enabled()=false 应阻止调用", async () => {
     const calls: string[] = [];
     setExternalEngineProviders([
       fixedReverseProvider("disabledrev", () => {
@@ -967,7 +1001,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     expect(res.text).not.toContain("Disabled Hit");
   });
 
-  it("[接入缺口] 单个反向图搜插件抛错应隔离为源失败，不得吞掉其它源结果", async () => {
+  it("单个反向图搜插件抛错应隔离为源失败，不得吞掉其它源结果", async () => {
     setExternalEngineProviders([
       fixedReverseProvider("goodrev", () => ({
         ok: true,

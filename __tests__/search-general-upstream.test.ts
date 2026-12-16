@@ -192,6 +192,7 @@ function makeDeps(overrides: DeepPartial<Settings> = {}): SearchSettingsDeps {
     searxng: { url: baseUrl, timeout_ms: 3000 },
     search: {
       quota_enabled: false,
+      routing: { categories: { general: { resident: ["searxng", "gateway.upstream:deepseek"], order: ["searxng", "gateway.upstream:deepseek"] } } },
       deepseek: {
         enabled: true,
         mode: "raw",
@@ -452,8 +453,17 @@ describe("DeepSeek 通用上游参与条件", () => {
     await expectSkipped({ query: "explicit", engines: "mock" });
   });
 
-  it("空 query 不调用 DeepSeek", async () => {
-    await expectSkipped({ query: "" });
+  it("空 query 按 C-02 拒绝且不产生任何出站请求", async () => {
+    resetMock();
+    const svc = createSearchService(makeDeps(), domainFilter, silentLogger);
+    const r = await svc.search({ query: "" });
+    expect(r.ok).toBe(false);
+    expect(r.code).toBe("SEARCH_INVALID");
+    expect(r.text).toContain("搜索需要一个关键词");
+    expect(mock.searxngRequests).toBe(0);
+    expect(mock.configRequests).toBe(0);
+    expect(mock.rawRequests).toBe(0);
+    expect(mock.harnessRequests).toBe(0);
   });
 
   it("search.deepseek.enabled=false 不调用 DeepSeek", async () => {

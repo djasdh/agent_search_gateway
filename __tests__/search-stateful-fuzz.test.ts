@@ -266,6 +266,7 @@ function createWorld(): SearchWorld {
       max_concurrent: 2,
       max_results: 10,
       max_results_cap: 50,
+      routing: { categories: { general: { resident: ["searxng", "gateway.upstream:deepseek"], order: ["searxng", "gateway.upstream:deepseek"] } } },
       deepseek: {
         enabled: true,
         mode: "raw",

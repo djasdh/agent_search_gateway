@@ -209,7 +209,7 @@ interface GatewayUpstreamRuntime {
 3. 不是反向图搜；
 4. `query.trim() !== ""`；
 5. `categories` 为空，或规范化后只包含 `general`；
-6. 没有显式 `engines`。
+6. 类别策略或显式源选择允许本次调用。
 
 provider 的 `available()` 必须先用 `resolveSecretValue` 解析 `env:` 再判空（CLI 传入的
 可能是 `env:DEEPSEEK_API_KEY` 原文）；`enabled()` 严格要求
@@ -221,20 +221,19 @@ harness 忽略它；服务层不再对上游结果做全局 `minScore` 过滤。
 
 融合规则：
 
-- 每个源清洗后做**源内名次归一化**：第 1 名 `1.0`，第 2 名 `(n - 1) / n`，最后一名 `1 / n`；
+- 至少两个源有清洗后的有效候选时做**源内名次归一化**：第 1 名 `1.0`，第 2 名 `(n - 1) / n`，最后一名 `1 / n`；
 - 按规范化 URL 去重合并：`engines` 取并集，`content` / `title` /
   `publishedDate` 空则补齐，`score` 取较大值；
 - 最终按 `score × engine_boost` 稳定降序；`engine_boost` 先看 `engines`，再看
   `engine`。多上游分支不再调用 `rerankResults`，避免二次 boost；
 - raw 的官方 `rerank_score` 只用于源内排序与源内 `min_score`；harness 没有原始分，
   不参与 `min_score`，但同样通过名次归一化获得跨源可比的分数；
-- 失败只影响该源：结果末尾追加提示；只有 searxng 与所有通用上游都失败才报错；
+- 部分源失败时保留可用候选并提示；SearXNG 失败且其他源均无有效候选时返回错误；
 - 启用但不可用（如未配 key）或任一源失败时，本次结果**不写缓存**；
 - `SearchMetrics.generalUpstreams` 记录每个通用上游的 `id / ok / results / ms /
   error`（仅多上游分支填充）。
 
-CLI 支持 `asg engines list/enable/disable/secret`；`route` 不支持通用上游，报
-`ENGINE_NO_ROUTING`。v1 **不向第三方插件开放**该组，只允许内置 provider。
+CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg categories route` 管理。该组只允许内置 provider。
 
 新增内置通用上游需要：provider 文件、`registry.ts` 注册行、`settings/schema.ts` 的
 配置段与 `settings/secrets.ts` 的密钥段；运行期参与条件与融合逻辑由服务层统一处理。
@@ -247,16 +246,16 @@ CLI 支持 `asg engines list/enable/disable/secret`；`route` 不支持通用上
 
 - 遍历 `providersForGroup("gateway.reverse_image")` 生成记录：`id/name/kind` 直接取 provider，`enabled` 由 `search.reverse_image.sources` 决定，`available/routing/requires` 调 provider；
 - 遍历 `providersForGroup("gateway.search")` 生成记录，`enabled` / `available` / `routing` / `requires` 全部来自 provider（含 loader 施加的 `extensions` 覆盖）；
-- 遍历 `providersForGroup("gateway.upstream")` 生成记录，`enabled` 按 provider 的 `enabledPath`（内置源，如 `search.deepseek.enabled`）读取；该组不支持 `route`；
+- 遍历 `providersForGroup("gateway.upstream")` 生成记录，`enabled` 按 provider 的 `enabledPath`（内置源，如 `search.deepseek.enabled`）读取；
 - **写入仍由 store 负责**：reverse_image 增删 `sources` 数组；文本源按 `enabledPathV2`（扩展）/ `enabledPath`（内置）写布尔值，通用上游按 `enabledPath` 写。provider 不碰 YAML。
 
 ### 运行期
 
 `src/search/service.ts`：
 
-- 反向图搜：遍历 `search.reverse_image.sources`，用 `engineProvider("gateway.reverse_image", name)` 找 provider；未知源或 `available() === false` 直接跳过；`runtime.search(imageInput, ctx)` 与 searxng 并发。
-- 文本源：在请求 searxng 之前遍历 `providersForGroup("gateway.search")`，`available()` + `enabled()` + `runtime.plan(params.categories)` 命中即调用 `runtime.search()`，完全不经过 searxng。
-- 通用上游：遍历 `providersForGroup("gateway.upstream")`，按 3.2 的条件筛选后与 searxng 批次**并发**；成功结果先清洗、再做源内名次归一化，最后与 searxng 结果按 URL 合并并按 `score × engine_boost` 排序。失败只追加提示，不阻断 searxng。
+- 内置源与插件由同一注册表进入能力目录、类别计划和调度器。显式指定源时仅执行所选集合；类别配置的 `mode: explicit` 限定允许集合，集合内仍按常驻、轮换及兜底规则执行。
+- 搜图插件通过 `gateway.search` 声明原生 `images` 能力；反图插件通过 `gateway.reverse_image` 接收 URL 或本地图片字节，在 `search.reverse_image.sources` 中使用注册短名。未设置反图类别策略时，配置的反图源与 SearXNG 默认并发。仅指定插件时不调用 SearXNG。
+- 清洗后只有一个贡献源时保留原始分，另一源为空不会改变排序。反图保留原始匹配分，其他多源按名次融合。图片与反图不进行文本向量召回；文本聚合支持语义重排、语料召回和 MMR。可替换源的对照测试见 `__tests__/source-rerank-{text,image,semantic}.test.ts`。
 
 ## 5. 注册边界
 
@@ -302,7 +301,7 @@ CLI 支持 `asg engines list/enable/disable/secret`；`route` 不支持通用上
   与 `secrets.search.zhihu.api_key`。凭据也可来自 `EXA_API_KEY` / `TAVILY_API_KEY` /
   `FIRECRAWL_API_KEY` / `ZHIHU_ACCESS_SECRET`。
 - **DeepSeek**：继续使用 `gateway.upstream:deepseek`；提供 `capabilities`（general）与 `account`。
-  未配置 `search.routing.categories` 且未启用原生源时保留旧并发行为；配置类别策略后按统一路由模型参与。
+  未配置类别策略时也按统一路由模型参与。若需与 SearXNG 并发检索，在对应类别中将两者列为常驻源。
 - **SearXNG**：可选聚合源，在目录中以虚拟源 `searxng` 出现，默认 `fallback`；不探测 `/config` 除非
   请求显式依赖 SearXNG（或它实际被调度执行）。可发现内部类别但不抢占扩展自有类别。
 - **平台扩展**：`gateway.search` 扩展沿用 manifest/loader（私有配置/密钥/路由覆盖）；无歧义短名、

@@ -273,7 +273,7 @@ describe("legacy SearXNG 清洗后条数（T-09）", () => {
     });
   });
 
-  it("SearXNG 与反向图搜附加源合批清洗无法拆分时标记 cleanedCount 缺失", async () => {
+  it("反向图搜附加源与 SearXNG 按源独立清洗计数", async () => {
     const reverseProvider: EngineProvider = {
       id: "gateway.reverse_image:baidu",
       group: "gateway.reverse_image",
@@ -330,10 +330,10 @@ describe("legacy SearXNG 清洗后条数（T-09）", () => {
     expect(outcome.ok).toBe(true);
     expect(outcome.text).toContain("Searx Result 1");
     expect(outcome.text).toContain("Reverse Hit");
-    const searxng = metrics.at(-1)?.sourceMetrics?.find((item) => item.sourceId === "searxng");
-    expect(searxng).toBeDefined();
-    expect(searxng?.rawCount).toBe(2);
-    expect(searxng?.cleanedCount).toBeUndefined();
-    expect(Object.prototype.hasOwnProperty.call(searxng, "cleanedCount")).toBe(false);
+    const sourceMetrics = metrics.at(-1)?.sourceMetrics ?? [];
+    const searxng = sourceMetrics.find((item) => item.sourceId === "searxng");
+    const reverse = sourceMetrics.find((item) => item.sourceId === "gateway.reverse_image:baidu");
+    expect(searxng).toMatchObject({ called: true, rawCount: 1, cleanedCount: 1, status: "success" });
+    expect(reverse).toMatchObject({ called: true, rawCount: 1, cleanedCount: 1, status: "success" });
   });
 });

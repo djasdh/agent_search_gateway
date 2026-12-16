@@ -32,6 +32,7 @@ function makeConfig(port: number, overrides: DeepPartial<Settings> = {}): Search
           general: {
             mode: "explicit",
             rotating: ["searxng:bing", "searxng:bilibili"],
+            order: ["searxng:bing", "searxng:bilibili"],
             fanout: 1,
           },
         },
@@ -147,6 +148,7 @@ describe("createSearchService 新类别路由引擎选择 + 静默降级", () =>
               mode: "explicit",
               resident: ["searxng:duckduckgo"],
               rotating: ["searxng:bing", "searxng:bilibili"],
+              order: ["searxng:duckduckgo", "searxng:bing", "searxng:bilibili"],
               fanout: 1,
             },
           },
@@ -173,6 +175,7 @@ describe("createSearchService 新类别路由引擎选择 + 静默降级", () =>
               mode: "explicit",
               resident: ["searxng:duckduckgo"],
               rotating: ["searxng:bing"], // 无 bilibili → 轮换永不贡献
+              order: ["searxng:duckduckgo", "searxng:bing"],
               fanout: 1,
             },
           },

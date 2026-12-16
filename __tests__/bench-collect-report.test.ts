@@ -133,6 +133,7 @@ function makeService(
       cache_ttl_ms: 300000,
       max_concurrent: 2,
       max_results: 5,
+      routing: { categories: { general: { resident: ["searxng", "gateway.upstream:deepseek"], order: ["searxng", "gateway.upstream:deepseek"] } } },
       deepseek: {
         enabled: true,
         mode: "raw",

@@ -30,7 +30,6 @@ import { providersForGroup } from "../engines/registry.js";
 import {
   buildSourceCatalog,
   lookupSource,
-  sourceSupportsCategories,
   withLegacySearxngSources,
   type SourceCatalog,
 } from "../engines/source-catalog.js";
@@ -753,61 +752,6 @@ export function createSearchService(
     }
   }
 
-  /** 将输入类别对应到配置的特殊默认并发（仅未配置类别策略、未启用原生源时的通用上游）。 */
-  function effectiveRouting(
-    catalog: SourceCatalog,
-    categories: string[],
-    parsed: ReturnType<typeof parseCategories>,
-    explicit: { sourceIds: string[]; searxngEngines?: string[] } | undefined,
-    params: SearchParams,
-    reverseImage: boolean,
-  ): SearchRoutingConfig | undefined {
-    const configured = (search.routing ?? {}) as unknown as SearchRoutingConfig;
-    const configuredCategories = configured.categories ?? {};
-    const hasExplicit =
-      (explicit?.sourceIds.length ?? 0) > 0 ||
-      (explicit?.searxngEngines?.length ?? 0) > 0 ||
-      parsed.sourceFilters.length > 0 ||
-      splitList(params.engines).length > 0;
-    if (
-      reverseImage ||
-      hasExplicit ||
-      Object.keys(configuredCategories).length > 0 ||
-      configured.searxng_role !== "fallback" ||
-      configured.default_role !== "rotating"
-    ) {
-      return configured;
-    }
-    if (categories.length !== 1 || categories[0] !== "general") return configured;
-    if (params.query.trim() === "") return configured;
-    const enabledGatewaySearch = catalog.sources.some(
-      (source) =>
-        source.group === "gateway.search" &&
-        source.enabled &&
-        Boolean(source.provider?.runtime) &&
-        sourceSupportsCategories(source, categories),
-    );
-    if (enabledGatewaySearch) return configured;
-    const enabledUpstreams = catalog.sources.filter(
-      (source) =>
-        source.group === "gateway.upstream" &&
-        source.enabled &&
-        sourceSupportsCategories(source, categories),
-    );
-    if (enabledUpstreams.length === 0) return configured;
-    return {
-      ...configured,
-      categories: {
-        ...configuredCategories,
-        [categories[0]!]: {
-          mode: "auto",
-          resident: ["searxng", ...enabledUpstreams.map((source) => source.id)],
-          order: ["searxng", ...enabledUpstreams.map((source) => source.id)],
-        },
-      },
-    };
-  }
-
   function sourceGroupOf(catalog: SourceCatalog, sourceId: string): string | undefined {
     return catalog.byId.get(sourceId)?.group;
   }
@@ -962,7 +906,7 @@ export function createSearchService(
       categories,
       query: effParams.query,
       catalog,
-      routing: effectiveRouting(catalog, categories, parsed, explicit, effParams, reverseImage),
+      routing: search.routing as SearchRoutingConfig,
       ...(explicit ? { explicit } : {}),
       ...(parsed.sourceFilters.length > 0 ? { sourceFilters: parsed.sourceFilters } : {}),
       ...(reverseImageSources.length > 0 ? { reverseImageSources } : {}),
@@ -1494,22 +1438,14 @@ export function createSearchService(
       let cleaned: CleanedResult[];
       if (nonEmptySuccessful.length === 0) {
         cleaned = [];
-      } else if (reverseImage) {
-        // 反向图搜特殊合并：保留各源原始分（不做源内名次归一化），按计划顺序合并去重。
-        if (nonEmptySuccessful.length === 1) {
-          cleaned = nonEmptySuccessful[0]!.cleaned.results.slice();
-          if (rerank.enabled) cleaned = sortByWeightedScore(cleaned, rerank.engine_boost);
-        } else {
-          cleaned = mergeCleanedResults(nonEmptySuccessful.map((outcome) => outcome.cleaned.results));
-          if (rerank.enabled) cleaned = sortByWeightedScore(cleaned, rerank.engine_boost);
-        }
-      } else if (nonEmptySuccessful.length === 1) {
-        // 单源（包括同时存在正常空源时）：不改变唯一贡献源的分数与顺序；仅 rerank 开启时按权重排序。
-        cleaned = nonEmptySuccessful[0]!.cleaned.results.slice();
+      } else if (reverseImage || nonEmptySuccessful.length === 1) {
+        // 反图保留匹配分；只有一个贡献源时也不做跨源名次归一化。
+        cleaned = nonEmptySuccessful.length === 1 ? nonEmptySuccessful[0]!.cleaned.results.slice()
+          : mergeCleanedResults(nonEmptySuccessful.map((outcome) => outcome.cleaned.results));
         if (rerank.enabled) cleaned = sortByWeightedScore(cleaned, rerank.engine_boost);
       } else {
         const lists = nonEmptySuccessful.map((outcome) => rankNormalize(outcome.cleaned.results));
-        cleaned = sortByWeightedScore(mergeCleanedResults(lists), rerank.enabled ? rerank.engine_boost : {});
+        cleaned = sortByWeightedScore(mergeCleanedResults(lists), rerank.engine_boost);
       }
       const blockedCount = successful.reduce((sum, outcome) => sum + outcome.cleaned.blockedCount, 0);
       const rawCount = successful.reduce((sum, outcome) => sum + outcome.rawCount, 0);

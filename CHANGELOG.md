@@ -2,6 +2,14 @@
 
 本项目遵循语义化版本，条目按版本倒序。
 
+## 未发布
+
+### 升级注意事项
+
+- 搜索统一使用类别路由。移除 `search.engines`、`search.resident_quota_floor` 和 `search.quota_tight_threshold`。请求参数 `engines` 和类别策略中的常驻、轮换、兜底角色继续有效。
+- 旧配置请先用新版 `asg migrate search-sources` 核对选源和凭据变化，再运行 `asg migrate search-sources --apply`。回滚恢复旧格式后，需使用兼容旧配置的版本启动。
+- SearXNG 具名引擎改用 `asg categories route searxng:<name> --category <类别> <角色>` 管理路由。
+
 ## [0.4.2] - 2026-11-25
 
 ### Fixed

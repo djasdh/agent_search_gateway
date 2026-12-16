@@ -19,6 +19,7 @@ import {
   type SourceCatalog,
 } from "../../engines/source-catalog.js";
 import { normalizeCategory } from "../../search/categories.js";
+import { GATEWAY_SOURCES } from "../../settings/gateway-sources.js";
 import {
   buildRoutePlan,
   formatRoutingIssues,
@@ -177,9 +178,16 @@ async function runExplain(root: string, reporter: Reporter, args: string[]): Pro
   const definition = catalog.categoryByName.get(category);
   const search = asObject(ctx.configPlain.search);
   const routing = asObject(search.routing) as unknown as SearchRoutingConfig;
+  const reverse = asObject(search.reverse_image);
+  const reverseCategory = normalizeCategory(typeof reverse.category === "string" ? reverse.category : "search_by_image");
+  const reverseImageSources = category === reverseCategory && reverse.enabled !== false
+    ? (reverse.sources === undefined ? GATEWAY_SOURCES : stringArray(reverse.sources))
+        .map((name) => `gateway.reverse_image:${name}`).filter((id) => catalog.byId.has(id))
+    : [];
   const plan = buildRoutePlan({
     categories: [category],
     query: "*",
+    reverseImageSources,
     catalog,
     routing,
     defaultFanout: typeof search.fanout_default === "number" ? search.fanout_default : 1,
