@@ -24,7 +24,10 @@ import {
 } from "../config/engines.js";
 import { loadEngineContext } from "../engines/context.js";
 import { parseSearxngSecretRequirement } from "../engines/requirements.js";
-import { asObject, stringArray } from "../engines/shared.js";
+import {
+  asObject,
+  isRetiredCommercialSearxngEngine,
+} from "../engines/shared.js";
 import type { EngineContext } from "../engines/types.js";
 import {
   deleteYamlPath,
@@ -219,8 +222,6 @@ async function runToggle(
 
 // ---- route / secret ----
 
-const SEARXNG_ROUTES = new Set(["resident", "rotating", "none"]);
-
 function requireSingleEngine(raw: string | undefined, usageText: string): string {
   if (!raw) usage(usageText);
   return raw;
@@ -236,43 +237,12 @@ async function resolveTarget(
   return { ctx, record: resolveEngineRecord(raw, ctx) };
 }
 
-/**
- * route 的目标解析：与 enable 一致，本地没有的裸名 / searxng 名可能是 searxng
- * 默认引擎；在线时用 `/config` 确认后允许写入 resident / rotating。
- */
-async function resolveRouteTarget(
-  root: string,
-  reporter: Reporter,
-  raw: string,
-): Promise<{ ctx: EngineContext; record: EngineRecord }> {
-  try {
-    return await resolveTarget(root, reporter, raw);
-  } catch (error) {
-    if (!(error instanceof CliError) || error.code !== "ENGINE_NOT_FOUND") throw error;
-    const ref = parseEngineRef(raw);
-    if (ref.group !== undefined && ref.group !== "searxng") throw error;
-
-    const all = await listEngines(root, { all: true });
-    const known = new Set(
-      all.filter((engine) => engine.kind === "searxng").map((engine) => engine.name),
-    );
-    if (!known.has(ref.name)) throw error;
-
-    const ctx = loadEngineContext(root);
-    return { ctx, record: resolveEngineRecord(raw, ctx, known) };
-  }
-}
-
 function categoryName(raw: string | undefined, flag: string): string | undefined {
   if (raw === undefined) return undefined;
   const value = raw.trim();
   if (!value) usage(`${flag} 需要一个非空类别名`);
   if (value.includes(",")) usage(`${flag} 的类别名不能包含逗号`);
   return value;
-}
-
-function sameList(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((item, index) => item === b[index]);
 }
 
 function renderRouting(routing: readonly string[]): string {
@@ -298,48 +268,6 @@ function writeConfigText(ctx: EngineContext, reporter: Reporter, text: string): 
   });
   for (const warning of warnings) reporter.info(`警告: ${warning}`);
   writeConfigFile(ctx.paths.config, text);
-}
-
-function planSearxngRoute(
-  ctx: EngineContext,
-  record: EngineRecord,
-  route: string,
-): { changed: string[]; routing: string[]; text?: string } {
-  const residentPath = ["search", "engines", "resident"];
-  const rotatingPath = ["search", "engines", "rotating"];
-  const resident = stringArray(getYamlPath(ctx.config.doc, residentPath));
-  const rotating = stringArray(getYamlPath(ctx.config.doc, rotatingPath));
-
-  const remove = (list: string[]): string[] => list.filter((name) => name !== record.name);
-  let nextResident = [...resident];
-  let nextRotating = [...rotating];
-
-  if (route === "none") {
-    nextResident = remove(nextResident);
-    nextRotating = remove(nextRotating);
-  } else if (route === "resident") {
-    nextResident = resident.includes(record.name) ? resident : [...resident, record.name];
-    nextRotating = remove(rotating);
-  } else {
-    nextRotating = rotating.includes(record.name) ? rotating : [...rotating, record.name];
-    nextResident = remove(resident);
-  }
-
-  const changed: string[] = [];
-  if (!sameList(resident, nextResident)) {
-    setYamlPath(ctx.config.doc, residentPath, nextResident);
-    changed.push(residentPath.join("."));
-  }
-  if (!sameList(rotating, nextRotating)) {
-    setYamlPath(ctx.config.doc, rotatingPath, nextRotating);
-    changed.push(rotatingPath.join("."));
-  }
-
-  return {
-    changed,
-    routing: route === "none" ? [] : [route],
-    text: changed.length > 0 ? documentToText(ctx.config.doc) : undefined,
-  };
 }
 
 function planGatewaySearchRoute(
@@ -384,7 +312,7 @@ async function runRoute(
   args: string[],
 ): Promise<CommandResult> {
   const usageText =
-    "用法: asg engines route <engine> resident|rotating|none | --category <name> [--hot-category <name>] | --clear";
+    "用法: asg engines route <engine> --category <name> [--hot-category <name>] [<role>] | --clear";
   const [engineRaw, ...rest] = args;
   const engine = requireSingleEngine(engineRaw, usageText);
 
@@ -392,36 +320,23 @@ async function runRoute(
   const category = categoryName(takeValue(rest, "--category"), "--category");
   const hotCategory = categoryName(takeValue(rest, "--hot-category"), "--hot-category");
 
-  const { ctx, record } = await resolveRouteTarget(root, reporter, engine);
+  const { ctx, record } = await resolveTarget(root, reporter, engine);
 
   if (record.group === "searxng") {
-    if (clear || category !== undefined || hotCategory !== undefined) {
-      usage("searxng 路由只接受位置参数 resident|rotating|none");
+    if (isRetiredCommercialSearxngEngine(record.name)) {
+      throw new CliError(
+        "CONFIG_INVALID",
+        EXIT.INVALID,
+        `SearXNG 商业源 ${record.id} 已退出，不再支持路由；请改用网关原生源`,
+        { engine: record.id },
+      );
     }
-    if (rest.length !== 1 || !SEARXNG_ROUTES.has(rest[0]!)) {
-      usage("用法: asg engines route searxng:<name> resident|rotating|none");
-    }
-    const route = rest[0]!;
-    const planned = planSearxngRoute(ctx, record, route);
-    if (planned.text) writeConfigText(ctx, reporter, planned.text);
-    await restart(root, reporter);
-
-    return {
-      data: {
-        engine: record.id,
-        routing: planned.routing,
-        changed: planned.changed,
-        restart: "all",
-        restarted: true,
-      },
-      human: [
-        planned.changed.length > 0
-          ? `已设置路由: ${record.id} → ${renderRouting(planned.routing)}`
-          : `路由未变化: ${record.id} → ${renderRouting(planned.routing)}`,
-        "服务已整栈重启并通过健康检查。",
-        RESTART_NOTICE,
-      ].join("\n"),
-    };
+    throw new CliError(
+      "ENGINE_NO_ROUTING",
+      EXIT.INVALID,
+      `${record.id} 请使用 asg categories route ${record.id} --category <类别> <resident|rotating|fallback|exclude> 配置类别策略`,
+      { engine: record.id },
+    );
   }
 
   if (record.group === "gateway.upstream") {
@@ -623,6 +538,14 @@ async function runSecret(
 
   const isSearxng = dep.kind === "searxng";
   const display = isSearxng ? dep.raw : `secrets.${dep.path.join(".")}`;
+  if (isSearxng && !clear && isRetiredCommercialSearxngEngine(dep.name ?? "")) {
+    throw new CliError(
+      "CONFIG_INVALID",
+      EXIT.INVALID,
+      `SearXNG 商业源 searxng:${dep.name} 已退出，不再支持设置密钥；仅可用 --clear 清理`,
+      { engine: record.id },
+    );
+  }
 
   let value: string | undefined;
   if (!clear) {

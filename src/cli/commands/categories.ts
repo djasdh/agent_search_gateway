@@ -26,7 +26,11 @@ import {
   type CategoryRoutingPolicy,
   type SearchRoutingConfig,
 } from "../../search/routing.js";
-import { asObject, stringArray } from "../engines/shared.js";
+import {
+  asObject,
+  isRetiredCommercialSearxngEngine,
+  stringArray,
+} from "../engines/shared.js";
 import { loadEngineContext } from "../engines/context.js";
 import {
   documentToText,
@@ -245,6 +249,34 @@ export async function applyCategoryRoute(
   }
 
   const { ctx, catalog } = await loadCatalog(root, reporter);
+  const searxngEngineName = (ref: string): string | undefined => {
+    const trimmed = ref.trim();
+    if (!trimmed.startsWith("searxng:")) return undefined;
+    const name = trimmed.slice("searxng:".length).trim();
+    return name.length > 0 ? name : undefined;
+  };
+  const requestedSearxng = searxngEngineName(sourceRaw);
+  if (
+    !clear &&
+    requestedSearxng !== undefined &&
+    isRetiredCommercialSearxngEngine(requestedSearxng)
+  ) {
+    throw new CliError(
+      "CONFIG_INVALID",
+      EXIT.INVALID,
+      `SearXNG 商业源 searxng:${requestedSearxng} 已退出，不再支持类别路由；请改用网关原生源`,
+      { engine: `searxng:${requestedSearxng}` },
+    );
+  }
+  // 首次为本地 SearXNG 已有引擎写策略时，catalog 中尚无其描述；
+  // 仅按请求的具体引用补充，避免把 settings.yml 里的旧商业源一并引入。
+  if (
+    requestedSearxng !== undefined &&
+    !catalog.byId.has(`searxng:${requestedSearxng}`) &&
+    ctx.searxng.some((engine) => engine.name === requestedSearxng)
+  ) {
+    withLegacySearxngSources(catalog, [`searxng:${requestedSearxng}`]);
+  }
   const found = lookupSource(catalog, sourceRaw);
   if (!found.ok) {
     if (found.reason === "ambiguous") {
@@ -260,6 +292,18 @@ export async function applyCategoryRoute(
     });
   }
   const source = found.source;
+  if (
+    !clear &&
+    source.id.startsWith("searxng:") &&
+    isRetiredCommercialSearxngEngine(source.id.slice("searxng:".length))
+  ) {
+    throw new CliError(
+      "CONFIG_INVALID",
+      EXIT.INVALID,
+      `SearXNG 商业源 ${source.id} 已退出，不再支持类别路由；请改用网关原生源`,
+      { engine: source.id },
+    );
+  }
   if (!clear && role !== "exclude") {
     const knownCategory = catalog.categoryByName.get(category);
     if (knownCategory?.kind === "owned" && knownCategory.owner && knownCategory.owner !== source.id) {

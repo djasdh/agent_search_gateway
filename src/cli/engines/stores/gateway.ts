@@ -7,21 +7,17 @@
  */
 
 import { documentToText, setYamlPath } from "../../config/gateway.js";
-import {
-  GATEWAY_SOURCE_SPECS,
-  isGatewaySource,
-  type GatewaySource,
-} from "../../../settings/gateway-sources.js";
+import { GATEWAY_SOURCES } from "../../../settings/gateway-sources.js";
 import { engineProvider, providersForGroup } from "../../../engines/registry.js";
 import type { EngineProviderContext } from "../../../engines/provider.js";
 import { asObject, stringArray } from "../shared.js";
 import type { EngineChange, EngineContext, EngineGroup, EnginePlan, EngineRecord, EngineStore } from "../types.js";
 
-function currentSources(ctx: EngineContext): GatewaySource[] {
+function currentSources(ctx: EngineContext): string[] {
   const reverseImage = asObject(asObject(ctx.configPlain.search).reverse_image);
-  // 文件省略 sources 时按 schema 默认值（全部启用）理解。
-  if (!Array.isArray(reverseImage.sources)) return GATEWAY_SOURCE_SPECS.map((spec) => spec.name);
-  return stringArray(reverseImage.sources).filter(isGatewaySource);
+  // 文件省略 sources 时按 schema 默认值（全部内置源）理解。
+  if (!Array.isArray(reverseImage.sources)) return [...GATEWAY_SOURCES];
+  return stringArray(reverseImage.sources);
 }
 
 function missingProvider(id: string): never {
@@ -36,7 +32,7 @@ function reverseImageRecords(ctx: EngineContext, providerCtx: EngineProviderCont
       group: provider.group,
       name: provider.name,
       kind: provider.kind,
-      enabled: sources.includes(provider.name as GatewaySource),
+      enabled: sources.includes(provider.name),
       available: provider.available(providerCtx),
       routing: provider.routing(providerCtx),
     };
@@ -118,10 +114,10 @@ export class GatewayStore implements EngineStore {
       const base = currentSources(ctx);
       const next = [...base];
       for (const change of reverseChanges) {
-        const index = next.indexOf(change.name as GatewaySource);
+        const index = next.indexOf(change.name);
         if (change.enabled) {
           if (index === -1) {
-            next.push(change.name as GatewaySource);
+            next.push(change.name);
             changed.push(`gateway.reverse_image:${change.name}`);
           }
         } else if (index !== -1) {

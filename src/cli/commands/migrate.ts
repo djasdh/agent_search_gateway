@@ -29,6 +29,9 @@ function renderReport(report: MigrationReport): string {
   lines.push(`action=${report.action} dry_run=${report.dry_run}${report.id ? ` id=${report.id}` : ""}`);
   if (report.already_migrated) lines.push("已是迁移后状态（幂等跳过）");
   if (report.already_rolled_back) lines.push("该迁移已回滚（幂等跳过）");
+  if (report.action === "rollback" && !report.already_rolled_back) {
+    lines.push("rollback_compat: 旧格式配置需要兼容版本（升级前的 0.4.x 网关）才能启动；当前新运行时不再接受旧搜索配置。");
+  }
   if (report.changed_files.length > 0) lines.push(`changed_files=${report.changed_files.join(",")}`);
   for (const item of report.route_diff) {
     lines.push(

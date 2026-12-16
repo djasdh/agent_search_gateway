@@ -22,7 +22,7 @@ afterEach(() => {
   for (const root of tempRoots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function makeTempConfig(overrides: { engines?: string[]; deepseek?: boolean } = {}): { root: string; configPath: string; secretsPath: string } {
+function makeTempConfig(overrides: { deepseek?: boolean } = {}): { root: string; configPath: string; secretsPath: string } {
   const root = mkdtempSync(join(tmpdir(), "asg-bench-test-"));
   tempRoots.push(root);
   const configPath = join(root, "gateway.yaml");
@@ -57,9 +57,12 @@ function makeTempConfig(overrides: { engines?: string[]; deepseek?: boolean } = 
       "  cache_ttl_ms: 60000",
       "  max_concurrent: 2",
       "  quota_enabled: false",
-      "  engines:",
-      `    resident: ${JSON.stringify(overrides.engines ?? [])}`,
-      "    rotating: []",
+      "  routing:",
+      "    categories:",
+      "      general:",
+      "        mode: auto",
+      "      news:",
+      "        mode: auto",
       "  reverse_image:",
       "    enabled: false",
       "    sources: []",
@@ -249,7 +252,7 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     expect(resumed.records[0]!.criticalPathOrigin).toBe("metrics");
     expect(typeof resumed.records[0]!.metrics?.queueMs).toBe("number");
     expect(resumed.records[0]!.metrics?.batchTimings).toBeInstanceOf(Array);
-    expect(typeof resumed.records[0]!.metrics?.generalWaitMs).toBe("number");
+    expect(typeof resumed.records[0]!.metrics?.routeMs).toBe("number");
     const checkpointFinal = JSON.parse(readFileSync(join(outDir, "checkpoint.json"), "utf8")) as {
       completedCount: number;
       missingCount: number;
@@ -258,9 +261,11 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     expect(checkpointFinal).toMatchObject({ completedCount: 10, missingCount: 0, status: "completed" });
     const manifest = JSON.parse(readFileSync(join(outDir, "manifest.json"), "utf8")) as {
       measurementBoundary: string;
-      config: { overrides: Array<{ path: string }>; effectiveSettings: { search: { cache_ttl_ms: number; max_concurrent: number } } };
+      config: { overrides: Array<{ path: string }>; effectiveSettings: { search: { cache_ttl_ms: number; max_concurrent: number; engines?: unknown } } };
+      runtime: { dependencies: { search?: { engines?: unknown } } };
     };
     expect(manifest.measurementBoundary).toBe("service");
+    expect(manifest.runtime.dependencies.search?.engines).toBeUndefined();
     expect(manifest.config.overrides.map((item) => item.path)).toEqual(
       expect.arrayContaining(["search.cache_ttl_ms", "search.max_concurrent"]),
     );

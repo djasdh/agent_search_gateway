@@ -10,10 +10,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import YAML from "yaml";
+import YAML, { isMap, isScalar, isSeq } from "yaml";
 import { CliError, EXIT } from "../errors.js";
 import { loadEngineContext } from "../engines/context.js";
 import { asObject, stringArray } from "../engines/shared.js";
+import { isRetiredCommercialSearxngEngine } from "../../engines/searxng-policy.js";
 import {
   deleteYamlPath,
   documentToText,
@@ -24,7 +25,7 @@ import {
   writeConfigFile,
   writeFileAtomic,
 } from "../config/gateway.js";
-import { renderSearxngEngineStates, resolveSearxngApiKey } from "../config/searxng.js";
+import { resolveSearxngApiKey } from "../config/searxng.js";
 import { validateConfigTexts } from "../config/validate.js";
 import { resolveSecretValue } from "../../settings/secret-ref.js";
 import { secretEnvNameForPath } from "../../settings/secrets.js";
@@ -104,6 +105,225 @@ for (const mapping of LEGACY_SOURCE_MAPPINGS) {
   if (!MAPPING_BY_SOURCE.has(mapping.sourceId)) MAPPING_BY_SOURCE.set(mapping.sourceId, mapping);
 }
 
+function normalizeRetiredEngineName(name: string): string {
+  return name.trim().toLowerCase().replace(/[-_\s]+/g, " ");
+}
+
+const MAPPING_BY_NORMALIZED_LEGACY = new Map<string, LegacyEngineMapping>();
+for (const mapping of LEGACY_SOURCE_MAPPINGS) {
+  MAPPING_BY_NORMALIZED_LEGACY.set(normalizeRetiredEngineName(mapping.legacy), mapping);
+}
+
+function mappingForLegacyEngineName(name: string): LegacyEngineMapping | undefined {
+  return (
+    MAPPING_BY_LEGACY.get(name.trim().toLowerCase()) ??
+    MAPPING_BY_NORMALIZED_LEGACY.get(normalizeRetiredEngineName(name))
+  );
+}
+
+function mappingForRetiredEngine(
+  name: string,
+  engine: string,
+): LegacyEngineMapping | undefined {
+  for (const value of [name, engine]) {
+    if (!value.trim() || !isRetiredCommercialSearxngEngine(value)) continue;
+    const mapping = mappingForLegacyEngineName(value);
+    if (mapping) return mapping;
+  }
+  return undefined;
+}
+
+function isRetiredQuotaPluginName(name: string): boolean {
+  return /(?:^|[./_-])quota(?:[./_-]|$)|QuotaPlugin/i.test(name);
+}
+
+function scalarString(node: unknown): string | undefined {
+  if (typeof node === "string") return node;
+  if (isScalar(node) && typeof node.value === "string") return node.value;
+  return undefined;
+}
+
+interface ManagedRetiredEngineInfo {
+  name: string;
+  engine?: string;
+  enabled: boolean;
+  action: "disable" | "remove";
+  moduleMissing: boolean;
+  hadApiKey: boolean;
+  /** 仅内部用于规划凭据迁移/清理，绝不进入报告。 */
+  apiKeyRaw?: string;
+  mappedSourceKey?: string;
+  mappedSourceId?: string;
+}
+
+interface ManagedSearxngCleanupPlan {
+  exists: boolean;
+  changed: boolean;
+  nextText?: string;
+  settingsLabel: string;
+  entries: ManagedRetiredEngineInfo[];
+  pluginsRemoved: string[];
+  warnings: string[];
+}
+
+/**
+ * 项目托管本地 settings.yml 的离线清理计划：
+ * - 所有历史商业适配器（按 searxng-policy 判定，含 youcom）停用并删除本地 api_key；
+ * - 若源码树中对应自定义适配器文件已删除，则删除该引擎条目，避免 SearXNG 启动失败；
+ * - 删除已移除的旧 quota 插件条目；不改外部 SearXNG 服务。
+ */
+function planManagedSearxngCleanup(
+  root: string,
+  settingsFile: string,
+): ManagedSearxngCleanupPlan {
+  const settingsLabel = relativeFile(root, settingsFile);
+  if (!fs.existsSync(settingsFile)) {
+    return { exists: false, changed: false, settingsLabel, entries: [], pluginsRemoved: [], warnings: [] };
+  }
+  const { doc } = readYamlDocument(settingsFile);
+  let changed = false;
+  const entries: ManagedRetiredEngineInfo[] = [];
+  const sourceEnginesDir = path.join(root, "data", "deps", "searxng", "src", "searx", "engines");
+  const sourceDirExists = fs.existsSync(sourceEnginesDir);
+
+  const enginesNode = doc.get("engines", true) as unknown;
+  if (isSeq(enginesNode)) {
+    const kept: unknown[] = [];
+    for (const item of enginesNode.items) {
+      if (!isMap(item)) {
+        kept.push(item);
+        continue;
+      }
+      const rawName = item.get("name");
+      const rawEngine = item.get("engine");
+      const name = typeof rawName === "string" ? rawName.trim() : "";
+      const engineName = typeof rawEngine === "string" ? rawEngine.trim() : "";
+      const retired =
+        (name.length > 0 && isRetiredCommercialSearxngEngine(name)) ||
+        (engineName.length > 0 && isRetiredCommercialSearxngEngine(engineName));
+      if (!retired) {
+        kept.push(item);
+        continue;
+      }
+      const enabled = item.get("disabled") !== true;
+      const hadApiKey = item.has("api_key");
+      const apiKeyNode = item.get("api_key");
+      const apiKeyRaw =
+        typeof apiKeyNode === "string"
+          ? apiKeyNode
+          : apiKeyNode === undefined || apiKeyNode === null
+            ? ""
+            : String(apiKeyNode);
+      const moduleName = engineName || name;
+      const moduleMissing =
+        sourceDirExists &&
+        moduleName.length > 0 &&
+        !fs.existsSync(path.join(sourceEnginesDir, `${moduleName}.py`));
+      const mapping = mappingForRetiredEngine(name, engineName);
+      entries.push({
+        name: name || engineName,
+        ...(engineName ? { engine: engineName } : {}),
+        enabled,
+        action: moduleMissing ? "remove" : "disable",
+        moduleMissing,
+        hadApiKey,
+        ...(hadApiKey ? { apiKeyRaw } : {}),
+        ...(mapping ? { mappedSourceKey: mapping.sourceKey, mappedSourceId: mapping.sourceId } : {}),
+      });
+      if (moduleMissing) {
+        changed = true;
+        continue;
+      }
+      if (item.get("disabled") !== true) {
+        item.set("disabled", true);
+        changed = true;
+      }
+      if (hadApiKey) {
+        item.delete("api_key");
+        changed = true;
+      }
+      kept.push(item);
+    }
+    if (kept.length !== enginesNode.items.length) {
+      enginesNode.items = kept;
+      changed = true;
+    }
+  }
+
+  const pluginsRemoved: string[] = [];
+  const pluginsNode = doc.get("plugins", true) as unknown;
+  if (isMap(pluginsNode)) {
+    const keptPairs = [];
+    for (const pair of pluginsNode.items) {
+      const key = scalarString(pair.key) ?? "";
+      if (isRetiredQuotaPluginName(key)) {
+        pluginsRemoved.push(key);
+        changed = true;
+        continue;
+      }
+      keptPairs.push(pair);
+    }
+    if (keptPairs.length !== pluginsNode.items.length) pluginsNode.items = keptPairs;
+  } else if (isSeq(pluginsNode)) {
+    const keptItems = [];
+    for (const item of pluginsNode.items) {
+      const names: string[] = [];
+      const direct = scalarString(item);
+      if (direct !== undefined) names.push(direct);
+      else if (isMap(item)) {
+        for (const pair of item.items) {
+          const key = scalarString(pair.key);
+          if (key !== undefined) names.push(key);
+        }
+      }
+      if (names.some(isRetiredQuotaPluginName)) {
+        pluginsRemoved.push(...names);
+        changed = true;
+        continue;
+      }
+      keptItems.push(item);
+    }
+    if (keptItems.length !== pluginsNode.items.length) pluginsNode.items = keptItems;
+  }
+
+  const warnings: string[] = [];
+  for (const entry of entries) {
+    if (!(entry.enabled || entry.hadApiKey || entry.action === "remove")) continue;
+    const actionText =
+      entry.action === "remove" ? "删除该历史商业适配器条目" : "停用该历史商业引擎";
+    const credText = entry.hadApiKey ? "并清除其本地凭据（不输出值）" : "";
+    const mappedText = entry.mappedSourceId
+      ? `；网关原生源 ${entry.mappedSourceId} 仅在旧路由选中时迁移，不会因本地凭据自动启用或覆盖现有密钥`
+      : "";
+    warnings.push(
+      `本地 SearXNG 托管配置发现历史商业引擎 ${entry.name}${
+        entry.engine && entry.engine !== entry.name ? `（engine=${entry.engine}）` : ""
+      }：应用迁移会${actionText}${credText}${mappedText}。`,
+    );
+  }
+  if (pluginsRemoved.length > 0) {
+    warnings.push(
+      `本地 SearXNG 托管配置发现旧 quota 插件 ${[...new Set(pluginsRemoved)].join("、")}：应用迁移会移除该插件条目，避免升级后因插件文件已删除而启动失败。`,
+    );
+  }
+
+  return {
+    exists: true,
+    changed,
+    ...(changed && doc ? { nextText: documentToText(doc) } : {}),
+    settingsLabel,
+    entries,
+    pluginsRemoved,
+    warnings,
+  };
+}
+
+const LEGACY_SEARCH_THRESHOLD_KEYS = ["resident_quota_floor", "quota_tight_threshold"] as const;
+
+/** 回滚恢复旧格式配置时提示所需的兼容程序版本（不承诺新运行时可读）。 */
+const LEGACY_ROLLBACK_COMPAT_WARNING =
+  "回滚恢复的是迁移前的旧格式配置（含旧 search.engines 等已废弃键）；该格式需要兼容版本（升级前的 0.4.x 网关）才能加载，当前新运行时不再承诺兼容旧格式。";
+
 function expandHome(p: string): string {
   if (p === "~") return os.homedir();
   if (p.startsWith("~/")) return path.resolve(os.homedir(), p.slice(2));
@@ -143,11 +363,14 @@ export interface MigrationReport {
   }>;
   credentials: Array<{
     source: string;
+    source_id?: string;
     target_path: string;
     action: "copy" | "preserve" | "conflict" | "none";
     from_engine?: string;
-    value_source?: "searxng" | "env_ref" | "none";
+    value_source?: "searxng" | "env_ref" | "gateway" | "none";
     env_fallback?: string;
+    /** 是否出现在本次迁移的旧路由选择范围内；false 仅作预检报告，不启用也不改写。 */
+    authorized?: boolean;
   }>;
   route_diff: Array<{
     category: string;
@@ -158,7 +381,15 @@ export interface MigrationReport {
     warnings: string[];
   }>;
   searxng_duplicate_risk: {
-    engines: Array<{ name: string; enabled: boolean; mapped_source?: string; risk: boolean }>;
+    engines: Array<{
+      name: string;
+      enabled: boolean;
+      mapped_source?: string;
+      risk: boolean;
+      retired?: boolean;
+      action?: "disable" | "remove";
+      credential_cleared?: boolean;
+    }>;
     warnings: string[];
     affected_routes: string[];
   };
@@ -224,9 +455,33 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
   const configDoc = ctx.config.doc;
   const secretsDoc = readYamlDocument(ctx.paths.secrets);
   const search = asObject(ctx.configPlain.search);
-  const engines = asObject(search.engines);
-  const legacyResident = stringArray(engines.resident);
-  const legacyRotating = stringArray(engines.rotating);
+  const legacyEnginesRaw = search.engines;
+  const hasLegacyEnginesKey = Object.prototype.hasOwnProperty.call(search, "engines");
+  const legacyResident: string[] = [];
+  const legacyRotating: string[] = [];
+  if (Array.isArray(legacyEnginesRaw)) {
+    // 旧版平铺数组等价于「全部轮换、resident 为空」。
+    legacyRotating.push(
+      ...stringArray(legacyEnginesRaw)
+        .map((name) => name.trim())
+        .filter((name) => name.length > 0),
+    );
+  } else {
+    const engines = asObject(legacyEnginesRaw);
+    legacyResident.push(
+      ...stringArray(engines.resident)
+        .map((name) => name.trim())
+        .filter((name) => name.length > 0),
+    );
+    legacyRotating.push(
+      ...stringArray(engines.rotating)
+        .map((name) => name.trim())
+        .filter((name) => name.length > 0),
+    );
+  }
+  const presentLegacyThresholds = LEGACY_SEARCH_THRESHOLD_KEYS.filter((key) =>
+    Object.prototype.hasOwnProperty.call(search, key),
+  );
   const routing = asObject(search.routing);
   const routingCategories = asObject(routing.categories);
   const generalExisting = asObject(routingCategories.general);
@@ -234,7 +489,8 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
   const env = process.env;
   const warnings: string[] = [];
 
-  const searxngEngineByName = new Map(ctx.searxng.map((engine) => [engine.name, engine]));
+  const settingsCleanup = planManagedSearxngCleanup(root, ctx.paths.searxngSettings);
+  const cleanupByName = new Map(settingsCleanup.entries.map((entry) => [entry.name, entry]));
   const quotaLedgerPathRaw =
     typeof search.quota_ledger_path === "string" && search.quota_ledger_path
       ? search.quota_ledger_path
@@ -296,9 +552,53 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
   ];
   const legacySecretTargetPath = (sourceKey: string) => `secrets.search.${sourceKey}.api_key`;
 
-  // 支持按源分批迁移：之前以 searxng:<旧名> 保留在策略里的商业引擎，可在后续 --only/再次迁移中继续切换。
+  // 旧商业引擎若已退出且没有网关原生替代（如 youcom），拒绝保留为可用的 searxng:<name>。
+  for (const entry of legacyEntries) {
+    if (!isRetiredCommercialSearxngEngine(entry.name)) continue;
+    if (mappingForLegacyEngineName(entry.name)) continue;
+    throw new CliError(
+      "CONFIG_INVALID",
+      EXIT.INVALID,
+      `旧商业引擎 ${entry.name} 已退出 SearXNG 且没有网关原生替代；拒绝迁移为可用的 searxng:${entry.name}，请先从旧配置移除该引擎。`,
+    );
+  }
+
+  // 之前以 searxng:<旧名> 留在策略里的商业引擎，可继续切换到原生源。
   const existingResident = stringArray(generalExisting.resident);
   const existingRotating = stringArray(generalExisting.rotating);
+  const existingFallback = stringArray(generalExisting.fallback);
+  const existingOrder = stringArray(generalExisting.order);
+  for (const ref of [...existingResident, ...existingRotating, ...existingFallback, ...existingOrder]) {
+    if (!ref.startsWith("searxng:")) continue;
+    const name = ref.slice("searxng:".length);
+    if (!isRetiredCommercialSearxngEngine(name)) continue;
+    if (mappingForLegacyEngineName(name)) continue;
+    throw new CliError(
+      "CONFIG_INVALID",
+      EXIT.INVALID,
+      `旧路由仍引用已退出且无网关原生替代的商业引擎 searxng:${name}；拒绝保留为可用路径，请先从旧配置移除。`,
+    );
+  }
+  if (only) {
+    const blocked = new Set<string>();
+    for (const entry of legacyEntries) {
+      const mapping = mappingForLegacyEngineName(entry.name);
+      if (mapping && !onlyAllows(mapping)) blocked.add(entry.name);
+    }
+    for (const ref of [...existingResident, ...existingRotating]) {
+      if (!ref.startsWith("searxng:")) continue;
+      const name = ref.slice("searxng:".length);
+      const mapping = mappingForLegacyEngineName(name);
+      if (mapping && !onlyAllows(mapping)) blocked.add(name);
+    }
+    if (blocked.size > 0) {
+      throw new CliError(
+        "CONFIG_INVALID",
+        EXIT.INVALID,
+        `--only 不能继续保留商业源的旧 SearXNG 路径，本次迁移不完整：未选择的商业源 ${[...blocked].join("、")}。请将它们一并加入 --only，或去掉 --only 执行完整迁移。`,
+      );
+    }
+  }
   const pendingEntries: Array<{ role: "resident" | "rotating"; name: string; ref: string }> = [];
   for (const [role, list] of [
     ["resident", existingResident],
@@ -307,50 +607,80 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     for (const ref of list) {
       if (!ref.startsWith("searxng:")) continue;
       const name = ref.slice("searxng:".length);
-      const mapping = MAPPING_BY_LEGACY.get(name.trim().toLowerCase());
+      const mapping = mappingForLegacyEngineName(name);
       if (!mapping || !onlyAllows(mapping)) continue;
       if (pendingEntries.some((item) => item.ref === ref && item.role === role)) continue;
       pendingEntries.push({ role, name, ref });
     }
   }
 
-  // 凭据计划（与 requires 的 sourceKey 对应）。
+  // 凭据预检（与 requires 的 sourceKey 对应）：
+  // - 选中迁移的源：规划 copy/preserve/conflict；
+  // - 旧列表外（或未选中）但已配置凭据的商业源：只报告，不启用、不改写、不写 secrets。
   const credentials: MigrationReport["credentials"] = [];
   const credentialWrites: Array<{ path: string[]; value: string }> = [];
+  const allCredentialSourceKeys = [...new Set(LEGACY_SOURCE_MAPPINGS.map((m) => m.sourceKey))];
+  const sourceIdByKey = new Map<string, string>();
+  for (const mapping of LEGACY_SOURCE_MAPPINGS) {
+    if (!sourceIdByKey.has(mapping.sourceKey)) sourceIdByKey.set(mapping.sourceKey, mapping.sourceId);
+  }
+  const listedSourceKeys = new Set<string>();
   const credentialSourceKeys = new Set<string>();
   for (const entry of [...legacyEntries, ...pendingEntries]) {
-    const mapping = MAPPING_BY_LEGACY.get(entry.name.trim().toLowerCase());
+    const mapping = mappingForLegacyEngineName(entry.name);
     if (mapping) {
-      if (!onlyAllows(mapping)) continue;
-      credentialSourceKeys.add(mapping.sourceKey);
+      listedSourceKeys.add(mapping.sourceKey);
+      if (onlyAllows(mapping)) credentialSourceKeys.add(mapping.sourceKey);
     }
   }
-  // 即使旧列表为空，也检查已启用/配置了凭据的 SearXNG 引擎？
-  for (const sourceKey of credentialSourceKeys) {
+  for (const sourceKey of allCredentialSourceKeys) {
     const targetPath = ["search", sourceKey, "api_key"];
     const targetPathLabel = legacySecretTargetPath(sourceKey);
     const targetRaw = getYamlPath(secretsDoc.doc, targetPath);
-    const mappingEngines = LEGACY_SOURCE_MAPPINGS.filter((m) => m.sourceKey === sourceKey).flatMap(
-      (m) => m.searxngEngines,
-    );
     const sourcesValues: Array<{ engine: string; raw: string }> = [];
-    for (const engineName of [...new Set(mappingEngines)]) {
-      const engine = searxngEngineByName.get(engineName);
-      if (engine?.apiKey !== undefined && engine.apiKey.trim().length > 0) {
-        sourcesValues.push({ engine: engineName, raw: engine.apiKey });
-      }
+    for (const info of settingsCleanup.entries) {
+      if (info.mappedSourceKey !== sourceKey) continue;
+      if (info.apiKeyRaw === undefined || info.apiKeyRaw.trim().length === 0) continue;
+      if (sourcesValues.some((item) => item.engine === info.name)) continue;
+      sourcesValues.push({ engine: info.name, raw: info.apiKeyRaw });
     }
     const envFallbackName = secretEnvNameForPath(targetPath);
+    const sourceId = sourceIdByKey.get(sourceKey);
     const baseReport = {
       source: sourceKey,
+      ...(sourceId ? { source_id: sourceId } : {}),
       target_path: targetPathLabel,
       ...(envFallbackName ? { env_fallback: envFallbackName } : {}),
     };
+    const targetHasValue = typeof targetRaw === "string" && targetRaw.trim().length > 0;
+    if (!credentialSourceKeys.has(sourceKey)) {
+      if (sourcesValues.length === 0 && !targetHasValue) continue;
+      const first = sourcesValues[0];
+      const valueSource: "env_ref" | "searxng" | "gateway" = first
+        ? toEnvRef(first.raw).startsWith("env:")
+          ? "env_ref"
+          : "searxng"
+        : "gateway";
+      credentials.push({
+        ...baseReport,
+        action: "none",
+        ...(first ? { from_engine: first.engine } : {}),
+        value_source: valueSource,
+        authorized: false,
+      });
+      warnings.push(
+        `发现商业源 ${sourceKey} 的已配置凭据（${targetPathLabel}），但该源${
+          listedSourceKeys.has(sourceKey) ? "不在本次 --only 范围" : "不在旧 search.engines 列表中"
+        }；发现凭据不等于授权启用，迁移不会启用、加入路由或改写该源凭据。`,
+      );
+      continue;
+    }
     if (sourcesValues.length === 0) {
       credentials.push({
         ...baseReport,
         action: "none",
         value_source: "none",
+        authorized: true,
       });
       continue;
     }
@@ -363,6 +693,7 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
         action: "conflict",
         from_engine: first.engine,
         value_source: "searxng",
+        authorized: true,
       });
       warnings.push(
         `SearXNG 引擎 ${first.engine} 与 ${differing.engine} 的凭据不一致；${targetPathLabel} 不会自动选择其一，请人工确认。`,
@@ -371,13 +702,14 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     }
     const migratedRef = toEnvRef(first.raw);
     const isEnvRef = migratedRef.startsWith("env:");
-    if (typeof targetRaw === "string" && targetRaw.trim().length > 0) {
+    if (targetHasValue) {
       if (resolvedEqual(targetRaw, first.raw, env)) {
         credentials.push({
           ...baseReport,
           action: "preserve",
           from_engine: first.engine,
           value_source: isEnvRef ? "env_ref" : "searxng",
+          authorized: true,
         });
       } else {
         credentials.push({
@@ -385,6 +717,7 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
           action: "conflict",
           from_engine: first.engine,
           value_source: isEnvRef ? "env_ref" : "searxng",
+          authorized: true,
         });
         warnings.push(
           `${targetPathLabel} 已存在不同有效值，未覆盖；保留现有网关密钥。`,
@@ -397,8 +730,33 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
         action: "copy",
         from_engine: first.engine,
         value_source: isEnvRef ? "env_ref" : "searxng",
+        authorized: true,
       });
     }
+  }
+  // 无网关原生替代的历史商业适配器（如 youcom）：仅在托管 settings.yml 中预检并清除本地凭据，
+  // 不映射到任何网关源，也不写 secrets.yaml。
+  const reportedSettingsCredentialSources = new Set<string>();
+  for (const info of settingsCleanup.entries) {
+    if (info.mappedSourceKey) continue;
+    if (info.apiKeyRaw === undefined || info.apiKeyRaw.trim().length === 0) continue;
+    const sourceLabel =
+      info.engine && isRetiredCommercialSearxngEngine(info.engine)
+        ? normalizeRetiredEngineName(info.engine)
+        : normalizeRetiredEngineName(info.name);
+    if (reportedSettingsCredentialSources.has(sourceLabel)) continue;
+    reportedSettingsCredentialSources.add(sourceLabel);
+    credentials.push({
+      source: sourceLabel,
+      target_path: `${settingsCleanup.settingsLabel}#engines.${info.name}.api_key`,
+      action: "none",
+      from_engine: info.name,
+      value_source: toEnvRef(info.apiKeyRaw).startsWith("env:") ? "env_ref" : "searxng",
+      authorized: false,
+    });
+    warnings.push(
+      `托管本地 SearXNG 配置中发现历史商业源 ${sourceLabel} 的凭据（${settingsCleanup.settingsLabel} 的引擎 ${info.name}）；迁移只清除本地适配器凭据，不会启用网关源或改写 secrets.yaml。`,
+    );
   }
 
   // 路由计划：旧 engines 列表 → search.routing.categories.general（D-07 显式，保留原范围）。
@@ -418,25 +776,14 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     ...pendingEntries.map((entry) => ({ role: entry.role, name: entry.name })),
   ];
   for (const entry of workEntries) {
-    const mapping = MAPPING_BY_LEGACY.get(entry.name.trim().toLowerCase());
+    const mapping = mappingForLegacyEngineName(entry.name);
     if (mapping && !onlyAllows(mapping)) {
-      const preserved = `searxng:${entry.name}`;
-      routeMappingEntries.push({
-        role: entry.role,
-        legacy: entry.name,
-        target: preserved,
-        mapped: false,
-        ...(mapping ? { mapping } : {}),
-      });
-      sourceReports.push({
-        source: entry.name,
-        source_id: mapping.sourceId,
-        legacy_engines: [entry.name],
-        status: "filtered",
-        role: entry.role,
-        warnings: [`不在本次 --only 范围，保留旧 SearXNG 路径 ${preserved}`],
-      });
-      continue;
+      // 上面已拒绝保留商业 SearXNG 路径；这里仅作防御，避免静默扩大或保留旧路径。
+      throw new CliError(
+        "CONFIG_INVALID",
+        EXIT.INVALID,
+        `--only 不能继续保留商业源的旧 SearXNG 路径，本次迁移不完整：${entry.name} 未被选中。`,
+      );
     }
     if (mapping) {
       const existingRole = seenSourceRoles.get(mapping.sourceId);
@@ -483,8 +830,11 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     }
   }
 
-  const alreadyMigrated = legacyEntries.length === 0 && pendingEntries.length === 0;
-  const shouldWriteConfig = legacyEntries.length > 0 || pendingEntries.length > 0;
+  const needsRouteWrite = legacyEntries.length > 0 || pendingEntries.length > 0;
+  const needsLegacyCleanup = hasLegacyEnginesKey || presentLegacyThresholds.length > 0;
+  const alreadyMigrated =
+    !needsRouteWrite && !needsLegacyCleanup && !settingsCleanup.changed;
+  const shouldWriteConfig = needsRouteWrite || needsLegacyCleanup;
 
   const resident = routeMappingEntries
     .filter((entry) => entry.role === "resident")
@@ -503,27 +853,26 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     rotating: legacyRotating.length > 0 ? [...legacyRotating] : [...existingRotating],
     fanout: typeof search.fanout_default === "number" ? search.fanout_default : 1,
   };
-  const existingFallback = stringArray(generalExisting.fallback);
   const existingExclude = stringArray(generalExisting.exclude);
   const migratedExistingRefs = new Set<string>();
   for (const ref of [...existingResident, ...existingRotating]) {
     if (!ref.startsWith("searxng:")) continue;
     const name = ref.slice("searxng:".length);
-    const mapping = MAPPING_BY_LEGACY.get(name.trim().toLowerCase());
+    const mapping = mappingForLegacyEngineName(name);
     if (mapping && onlyAllows(mapping)) migratedExistingRefs.add(ref);
   }
-  const finalResident = shouldWriteConfig
+  const finalResident = needsRouteWrite
     ? existingResident.filter((item) => !migratedExistingRefs.has(item))
     : [...existingResident];
-  if (shouldWriteConfig) for (const item of resident) if (!finalResident.includes(item)) finalResident.push(item);
-  const finalRotating = shouldWriteConfig
+  if (needsRouteWrite) for (const item of resident) if (!finalResident.includes(item)) finalResident.push(item);
+  const finalRotating = needsRouteWrite
     ? existingRotating.filter((item) => !migratedExistingRefs.has(item))
     : [...existingRotating];
-  if (shouldWriteConfig) for (const item of rotating) if (!finalRotating.includes(item)) finalRotating.push(item);
-  const finalOrder = shouldWriteConfig
-    ? stringArray(generalExisting.order).filter((item) => !migratedExistingRefs.has(item))
-    : stringArray(generalExisting.order);
-  if (shouldWriteConfig) for (const item of order) if (!finalOrder.includes(item)) finalOrder.push(item);
+  if (needsRouteWrite) for (const item of rotating) if (!finalRotating.includes(item)) finalRotating.push(item);
+  const finalOrder = needsRouteWrite
+    ? existingOrder.filter((item) => !migratedExistingRefs.has(item))
+    : [...existingOrder];
+  if (needsRouteWrite) for (const item of order) if (!finalOrder.includes(item)) finalOrder.push(item);
 
   const afterRoute = {
     mode: "explicit",
@@ -536,7 +885,7 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
   const afterSet = new Set([...finalResident, ...finalRotating]);
   const mappedTargetOf = (item: string): string | undefined => {
     const legacyName = item.startsWith("searxng:") ? item.slice("searxng:".length) : item;
-    return MAPPING_BY_LEGACY.get(legacyName.trim().toLowerCase())?.sourceId;
+    return mappingForLegacyEngineName(legacyName)?.sourceId;
   };
   const routeDiff: MigrationReport["route_diff"] = [
     {
@@ -555,33 +904,51 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     },
   ];
 
-  // SearXNG 重复计费风险检查。
+  // SearXNG 重复计费 / 历史商业适配器清理检查。
   const searxngDuplicateEngines: MigrationReport["searxng_duplicate_risk"]["engines"] = [];
   const duplicateWarnings: string[] = [];
   const affectedRoutes: string[] = [];
-  const settingsFileExists = fs.existsSync(ctx.paths.searxngSettings);
   for (const engine of ctx.searxng) {
-    const mapping = MAPPING_BY_LEGACY.get(engine.name.toLowerCase());
-    const mappedSource = mapping?.sourceId;
-    const willMigrate = mapping
-      ? routeMappingEntries.some((entry) => entry.mapped && entry.mapping?.sourceId === mapping.sourceId)
+    const info = cleanupByName.get(engine.name);
+    const mapping =
+      mappingForLegacyEngineName(engine.name) ??
+      (info?.engine ? mappingForLegacyEngineName(info.engine) : undefined);
+    const mappedSource = mapping?.sourceId ?? info?.mappedSourceId;
+    const retired = info !== undefined || isRetiredCommercialSearxngEngine(engine.name);
+    const willMigrate = mappedSource
+      ? routeMappingEntries.some(
+          (entry) => entry.mapped && entry.mapping?.sourceId === mappedSource,
+        )
       : false;
-    if (!mappedSource && !willMigrate) continue;
-    const risk = engine.enabled && willMigrate;
+    if (!mappedSource && !willMigrate && !retired) continue;
+    const risk = engine.enabled && (willMigrate || retired || Boolean(mappedSource));
     searxngDuplicateEngines.push({
       name: engine.name,
       enabled: engine.enabled,
       ...(mappedSource ? { mapped_source: mappedSource } : {}),
       risk,
+      ...(retired ? { retired: true } : {}),
+      ...(info ? { action: info.action, credential_cleared: info.hadApiKey } : {}),
     });
-    if (risk) {
+    if (willMigrate && engine.enabled) {
+      const actionText =
+        info?.action === "remove" ? "删除该历史商业适配器条目" : "停用该重复引擎";
+      const credText = info?.hadApiKey ? "并清除其本地凭据" : "";
       duplicateWarnings.push(
-        `本地 SearXNG 引擎 ${engine.name} 仍处于启用状态，而网关已迁移到 ${mappedSource}；应用迁移会停用该重复引擎。`,
+        `本地 SearXNG 引擎 ${engine.name} 仍处于启用状态，而网关已迁移到 ${mappedSource}；应用迁移会${actionText}${credText}。`,
+      );
+      if (!affectedRoutes.includes("general")) affectedRoutes.push("general");
+    } else if (retired && info && (engine.enabled || info.hadApiKey || info.action === "remove")) {
+      const actionText =
+        info.action === "remove" ? "删除该历史商业适配器条目" : "停用该历史商业引擎";
+      const credText = info.hadApiKey ? "并清除其本地凭据" : "";
+      duplicateWarnings.push(
+        `本地 SearXNG 历史商业引擎 ${engine.name} 将在迁移中${actionText}${credText}。`,
       );
       if (!affectedRoutes.includes("general")) affectedRoutes.push("general");
     }
   }
-  if (!settingsFileExists && routeMappingEntries.some((entry) => entry.mapped)) {
+  if (!settingsCleanup.exists && routeMappingEntries.some((entry) => entry.mapped)) {
     duplicateWarnings.push(
       "未能读取本地 SearXNG 配置（settings.yml 不存在），无法确认外部 SearXNG 是否仍启用商业引擎；请检查受影响路由 general 的重复调用风险。",
     );
@@ -591,20 +958,23 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
   // 构建候选 config / secrets / searxng 文本。
   const nextConfigDoc = YAML.parseDocument(ctx.config.text) as typeof configDoc;
   if (shouldWriteConfig) {
-    // 仅当旧列表/待迁移引用非空时写入新的 general 显式策略（合并已有 general 配置）。
-    setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "mode"], "explicit");
-    setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "resident"], finalResident);
-    setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "rotating"], finalRotating);
-    setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "fallback"], existingFallback);
-    setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "exclude"], existingExclude);
-    setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "order"], finalOrder);
-    // 启用迁移后的原生源（保留原有 searxng 名称不映射）。
-    for (const entry of routeMappingEntries) {
-      if (!entry.mapped || !entry.mapping?.enabledPath) continue;
-      setYamlPath(nextConfigDoc, [...entry.mapping.enabledPath], true);
+    if (needsRouteWrite) {
+      // 仅当旧列表/待迁移引用非空时写入新的 general 显式策略（合并已有 general 配置）。
+      setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "mode"], "explicit");
+      setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "resident"], finalResident);
+      setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "rotating"], finalRotating);
+      setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "fallback"], existingFallback);
+      setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "exclude"], existingExclude);
+      setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "order"], finalOrder);
+      // 启用本次已选迁移的原生源；旧列表外仅发现凭据的商业源不会被隐式启用。
+      for (const entry of routeMappingEntries) {
+        if (!entry.mapped || !entry.mapping?.enabledPath) continue;
+        setYamlPath(nextConfigDoc, [...entry.mapping.enabledPath], true);
+      }
     }
-    setYamlPath(nextConfigDoc, ["search", "engines", "resident"], []);
-    setYamlPath(nextConfigDoc, ["search", "engines", "rotating"], []);
+    // 删除旧路由键与旧专用阈值键，而不是清空后留壳。
+    if (hasLegacyEnginesKey) deleteYamlPath(nextConfigDoc, ["search", "engines"]);
+    for (const key of presentLegacyThresholds) deleteYamlPath(nextConfigDoc, ["search", key]);
   }
   const nextConfigText = shouldWriteConfig ? documentToText(nextConfigDoc) : undefined;
 
@@ -613,28 +983,13 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
   const nextSecretsText =
     credentialWrites.length > 0 ? documentToText(nextSecretsDoc) : undefined;
 
-  // 停用本地 SearXNG 中已迁移商业引擎（仅 apply 时写；预览也展示计划）。
-  let nextSearxngSettingsText: string | undefined;
-  if (settingsFileExists && routeMappingEntries.some((entry) => entry.mapped)) {
-    const disableNames = new Set<string>();
-    for (const entry of routeMappingEntries) {
-      if (!entry.mapped || !entry.mapping) continue;
-      for (const engineName of entry.mapping.searxngEngines) {
-        const engine = searxngEngineByName.get(engineName);
-        if (engine && engine.enabled) disableNames.add(engineName);
-      }
-    }
-    if (disableNames.size > 0) {
-      const rendered = renderSearxngEngineStates(
-        ctx.paths.searxngSettings,
-        [...disableNames].map((name) => ({ name, enabled: false })),
-      );
-      if (rendered.text !== undefined) nextSearxngSettingsText = rendered.text;
-    }
-  }
+  // 清理项目托管本地 SearXNG：停用/删除历史商业适配器、清除本地凭据与旧 quota 插件。
+  const nextSearxngSettingsText = settingsCleanup.changed
+    ? settingsCleanup.nextText
+    : undefined;
 
   const configChanges: MigrationReport["config_changes"] = [];
-  if (shouldWriteConfig) {
+  if (needsRouteWrite) {
     configChanges.push({
       path: "search.routing.categories.general",
       action: "set",
@@ -649,10 +1004,19 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
         });
       }
     }
+  }
+  if (hasLegacyEnginesKey) {
     configChanges.push({
-      path: "search.engines.resident/rotating",
-      action: "clear",
-      description: "旧引擎列表已迁移，清空避免重复调度",
+      path: "search.engines",
+      action: "delete",
+      description: "删除旧 search.engines 键，避免新运行时隐式读取已废弃路由",
+    });
+  }
+  for (const key of presentLegacyThresholds) {
+    configChanges.push({
+      path: `search.${key}`,
+      action: "delete",
+      description: `删除旧路由专用阈值 ${key}`,
     });
   }
   for (const write of credentialWrites) {
@@ -663,15 +1027,22 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     });
   }
   if (nextSearxngSettingsText !== undefined) {
+    const retiredNames = [...new Set(settingsCleanup.entries.map((entry) => entry.name))];
+    const pluginNote =
+      settingsCleanup.pluginsRemoved.length > 0
+        ? `，旧 quota 插件：${[...new Set(settingsCleanup.pluginsRemoved)].join("、")}`
+        : "";
     configChanges.push({
       path: relativeFile(root, ctx.paths.searxngSettings),
       action: "disable_duplicate_engines",
-      description: "停用本地 SearXNG 中与原生源重复的商业引擎",
+      description:
+        `清理本地 SearXNG 历史商业适配器与旧插件（停用/删除并清除本地凭据，不输出密钥值）` +
+        `${retiredNames.length > 0 ? `；引擎：${retiredNames.join("、")}` : ""}${pluginNote}`,
     });
   }
-  if (shouldWriteConfig) {
+  if (needsRouteWrite) {
     for (const entry of routeMappingEntries) {
-      if (entry.mapping) {
+      if (entry.mapped && entry.mapping) {
         configChanges.push({
           path: `search.routing.categories.general.${entry.role}`,
           action: "add",
@@ -696,7 +1067,7 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
       affected_routes: affectedRoutes,
     },
     quota,
-    warnings: [...warnings, ...routeWarnings],
+    warnings: [...settingsCleanup.warnings, ...warnings, ...routeWarnings],
   };
 
   if (alreadyMigrated) {
@@ -790,14 +1161,14 @@ export function rollbackSearchSourceMigration(
     return {
       ...report,
       dry_run: true,
-      warnings: ["预演回滚：将恢复迁移前配置/凭据/SearXNG 配置。"],
+      warnings: [
+        LEGACY_ROLLBACK_COMPAT_WARNING,
+        "预演回滚：将恢复迁移前配置/凭据/SearXNG 配置。",
+      ],
     };
   }
-  // 恢复备份：先校验配置/凭据，再写回。
-  validateConfigTexts({
-    configText: state.before.config_text,
-    secretsText: state.before.secrets_exists ? state.before.secrets_text : undefined,
-  });
+  // 旧格式配置不由当前 schema 校验（新运行时可能已拒绝旧键）；直接恢复快照，
+  // 并通过 warning 明确需要升级前的兼容版本才能读取。
   writeFileAtomic(ctx.paths.config, state.before.config_text);
   if (state.before.secrets_exists) {
     writeSecureFile(ctx.paths.secrets, state.before.secrets_text, 0o600);
@@ -816,7 +1187,14 @@ export function rollbackSearchSourceMigration(
     ...(state.before.secrets_exists || fs.existsSync(ctx.paths.secrets) ? [relativeFile(root, ctx.paths.secrets)] : []),
     ...(state.before.searxng_settings_exists ? [relativeFile(root, ctx.paths.searxngSettings)] : []),
   ];
-  return { ...report, changed_files: changed };
+  return {
+    ...report,
+    changed_files: changed,
+    warnings: [
+      LEGACY_ROLLBACK_COMPAT_WARNING,
+      "已回滚迁移前的旧配置；若要在当前版本继续使用旧格式，请换用兼容版本或重新执行迁移。",
+    ],
+  };
 }
 
 export function applySearchSourceMigration(

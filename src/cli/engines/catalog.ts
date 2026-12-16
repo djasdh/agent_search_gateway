@@ -11,7 +11,7 @@ import { CliError, EXIT } from "../errors.js";
 import { readTextIfExists, writeConfigFile, writeFileAtomic } from "../config/gateway.js";
 import { validateConfigTexts } from "../config/validate.js";
 import { loadEngineContext } from "./context.js";
-import { dig } from "./shared.js";
+import { dig, isRetiredCommercialSearxngEngine } from "./shared.js";
 import { isSecretRequirement, parseSearxngSecretRequirement } from "./requirements.js";
 import { resolveSearxngApiKey } from "../config/searxng.js";
 import { resolveSecretValue } from "../../settings/secret-ref.js";
@@ -244,7 +244,21 @@ export function setEngines(
   const knownSearxng = new Set(options.knownSearxng ?? []);
   const records = resolveRecords(requested, local, knownSearxng);
 
-  if (enabled) checkRequirements(records, ctx);
+  if (enabled) {
+    const retired = records.find(
+      (record) =>
+        record.group === "searxng" && isRetiredCommercialSearxngEngine(record.name),
+    );
+    if (retired) {
+      throw new CliError(
+        "CONFIG_INVALID",
+        EXIT.INVALID,
+        `SearXNG 商业源 ${retired.id} 已退出，不再支持启用；请改用网关原生源`,
+        { engine: retired.id },
+      );
+    }
+    checkRequirements(records, ctx);
+  }
 
   const changes: EngineChange[] = records.map((record) => ({
     group: record.group,

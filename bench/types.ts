@@ -54,6 +54,7 @@ export interface DependencyStatus {
     maxConcurrent?: number;
     cacheTtlMs?: number;
     fanoutDefault?: number;
+    /** 历史报告兼容字段（旧 `search.engines`）；新运行不再写入，仅保留读取。 */
     engines?: { resident: string[]; rotating: string[] };
   };
   embedding?: {

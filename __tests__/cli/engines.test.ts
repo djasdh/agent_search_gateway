@@ -18,6 +18,10 @@ import {
   setRestartForTests,
   setStdinReaderForTests,
 } from "../../src/cli/commands/engines.js";
+import {
+  run as categoriesRun,
+  setCategoriesRestartForTests,
+} from "../../src/cli/commands/categories.js";
 
 const reporter = new Reporter({ json: true, jsonl: false });
 const dirs: string[] = [];
@@ -57,9 +61,11 @@ function gatewayConfig(searxngUrl: string, extra: string[] = []): string {
     "searxng:",
     `  url: ${searxngUrl}`,
     "search:",
-    "  engines:",
-    "    resident: [bilibili]",
-    "    rotating: [tavily]",
+    "  routing:",
+    "    categories:",
+    "      general:",
+    "        resident: [searxng:bilibili]",
+    "        rotating: [searxng:tavily]",
     ...extra,
     "  reverse_image:",
     "    sources: [tracemoe, baidu]",
@@ -168,6 +174,41 @@ function writeSearchExtension(
   fs.writeFileSync(path.join(dir, "index.mjs"), lines.join("\n"), "utf8");
 }
 
+/** 安装一个最小反向图搜扩展，用于 CLI 发现/启停插件源。 */
+function writeReverseImageExtension(root: string, dir: string, name: string): void {
+  const target = path.join(root, "data", "extensions", dir);
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(
+    path.join(target, "asg-extension.json"),
+    JSON.stringify({
+      id: dir,
+      name,
+      version: "1.0.0",
+      api_version: 2,
+      provides: ["search"],
+      entry: "index.mjs",
+    }),
+    "utf8",
+  );
+  const entry = [
+    "export const engine = {",
+    `  id: ${JSON.stringify(`gateway.reverse_image:${name}`)},`,
+    '  group: "gateway.reverse_image",',
+    `  name: ${JSON.stringify(name)},`,
+    '  kind: "gateway",',
+    `  displayName: ${JSON.stringify(name)},`,
+    '  routing: () => ["source"],',
+    "  available: () => true,",
+    "  runtime: {",
+    '    kind: "reverse_image",',
+    "    search: async () => ({ ok: true, latencyMs: 0, results: [] }),",
+    "  },",
+    "};",
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(target, "index.mjs"), entry, "utf8");
+}
+
 function read(root: string, relative: string): string {
   return fs.readFileSync(path.join(root, relative), "utf8");
 }
@@ -214,6 +255,9 @@ beforeEach(() => {
   setRestartForTests(async (root) => {
     restartCalls.push(root);
   });
+  setCategoriesRestartForTests(async (root) => {
+    restartCalls.push(root);
+  });
   for (const key of SECRET_ENV_KEYS) {
     savedSecretEnv.set(key, process.env[key]);
     delete process.env[key];
@@ -223,6 +267,7 @@ beforeEach(() => {
 afterEach(() => {
   setRestartForTests(null);
   setStdinReaderForTests(null);
+  setCategoriesRestartForTests(null);
   for (const key of SECRET_ENV_KEYS) {
     const value = savedSecretEnv.get(key);
     if (value === undefined) delete process.env[key];
@@ -321,9 +366,9 @@ describe("searxng 密钥依赖", () => {
   it("settings.yml 的 api_key 字段生成 require，并影响 available", () => {
     const root = makeRoot();
     writeSettings(root, [
-      "  - name: exaapi",
+      "  - name: mojeek",
       '    api_key: ""',
-      "  - name: firecrawl",
+      "  - name: duckduckgo",
       '    api_key: ""',
       "    about:",
       "      require_api_key: false",
@@ -332,13 +377,13 @@ describe("searxng 密钥依赖", () => {
     ]);
 
     const engines = readLocalEngines(root);
-    const exa = engines.find((engine) => engine.id === "searxng:exaapi")!;
-    expect(exa.requires).toEqual(["searxng.engines.exaapi.api_key"]);
-    expect(exa.available).toBe(false);
+    const keyed = engines.find((engine) => engine.id === "searxng:mojeek")!;
+    expect(keyed.requires).toEqual(["searxng.engines.mojeek.api_key"]);
+    expect(keyed.available).toBe(false);
 
-    const firecrawl = engines.find((engine) => engine.id === "searxng:firecrawl")!;
-    expect(firecrawl.requires).toBeUndefined();
-    expect(firecrawl.available).toBe(true);
+    const duckduckgo = engines.find((engine) => engine.id === "searxng:duckduckgo")!;
+    expect(duckduckgo.requires).toBeUndefined();
+    expect(duckduckgo.available).toBe(true);
 
     const bilibili = engines.find((engine) => engine.id === "searxng:bilibili")!;
     expect(bilibili.requires).toBeUndefined();
@@ -346,18 +391,18 @@ describe("searxng 密钥依赖", () => {
 
   it("api_key 为空时 enable 报 MISSING_SECRET，且不写文件、不重启", async () => {
     const root = makeRoot();
-    writeSettings(root, ["  - name: exaapi", '    api_key: ""']);
+    writeSettings(root, ["  - name: mojeek", '    api_key: ""']);
     const settingsBefore = read(root, SETTINGS_PATH);
     const configBefore = read(root, "gateway.yaml");
 
     await expect(
-      enginesRun({ root, reporter, rest: ["enable", "searxng:exaapi"] }),
+      enginesRun({ root, reporter, rest: ["enable", "searxng:mojeek"] }),
     ).rejects.toMatchObject({
       code: "MISSING_SECRET",
       exitCode: 4,
       details: {
         missing: [
-          { engine: "searxng:exaapi", requires: ["searxng.engines.exaapi.api_key"] },
+          { engine: "searxng:mojeek", requires: ["searxng.engines.mojeek.api_key"] },
         ],
       },
     });
@@ -369,38 +414,38 @@ describe("searxng 密钥依赖", () => {
 
   it("api_key 非空时允许 enable", async () => {
     const root = makeRoot();
-    writeSettings(root, ["  - name: exaapi", "    api_key: exa-key"]);
+    writeSettings(root, ["  - name: mojeek", "    api_key: exa-key"]);
 
     await expect(
-      enginesRun({ root, reporter, rest: ["enable", "searxng:exaapi"] }),
-    ).resolves.toMatchObject({ data: { changed: ["searxng:exaapi"] } });
+      enginesRun({ root, reporter, rest: ["enable", "searxng:mojeek"] }),
+    ).resolves.toMatchObject({ data: { changed: ["searxng:mojeek"] } });
 
     const doc = parse(root, SETTINGS_PATH) as {
       engines: Array<{ name: string; disabled?: boolean }>;
     };
-    expect(doc.engines.find((engine) => engine.name === "exaapi")!.disabled).toBe(false);
+    expect(doc.engines.find((engine) => engine.name === "mojeek")!.disabled).toBe(false);
     expect(restartCalls).toHaveLength(1);
   });
 
   it("api_key 支持 env:NAME 与 ${VAR} 占位符", async () => {
     const root = makeRoot();
     process.env.ASG_TEST_SEARXNG_KEY = "from-env";
-    writeSettings(root, ["  - name: exaapi", "    api_key: env:ASG_TEST_SEARXNG_KEY"]);
+    writeSettings(root, ["  - name: mojeek", "    api_key: env:ASG_TEST_SEARXNG_KEY"]);
     await expect(
-      enginesRun({ root, reporter, rest: ["enable", "searxng:exaapi"] }),
-    ).resolves.toMatchObject({ data: { changed: ["searxng:exaapi"] } });
+      enginesRun({ root, reporter, rest: ["enable", "searxng:mojeek"] }),
+    ).resolves.toMatchObject({ data: { changed: ["searxng:mojeek"] } });
 
     const root2 = makeRoot();
-    writeSettings(root2, ["  - name: exaapi", '    api_key: "${ASG_TEST_SEARXNG_KEY}"']);
+    writeSettings(root2, ["  - name: mojeek", '    api_key: "${ASG_TEST_SEARXNG_KEY}"']);
     await expect(
-      enginesRun({ root: root2, reporter, rest: ["enable", "searxng:exaapi"] }),
-    ).resolves.toMatchObject({ data: { changed: ["searxng:exaapi"] } });
+      enginesRun({ root: root2, reporter, rest: ["enable", "searxng:mojeek"] }),
+    ).resolves.toMatchObject({ data: { changed: ["searxng:mojeek"] } });
 
     delete process.env.ASG_TEST_SEARXNG_KEY;
     const root3 = makeRoot();
-    writeSettings(root3, ["  - name: exaapi", '    api_key: "${ASG_TEST_SEARXNG_KEY}"']);
+    writeSettings(root3, ["  - name: mojeek", '    api_key: "${ASG_TEST_SEARXNG_KEY}"']);
     await expect(
-      enginesRun({ root: root3, reporter, rest: ["enable", "searxng:exaapi"] }),
+      enginesRun({ root: root3, reporter, rest: ["enable", "searxng:mojeek"] }),
     ).rejects.toMatchObject({ code: "MISSING_SECRET" });
   });
 });
@@ -530,12 +575,12 @@ describe("engines enable/disable", () => {
 
   it("本地 settings.yml 没有的引擎追加最小条目", async () => {
     const root = makeRoot();
-    // resident 里引用 newengine，但 settings.yml 没有
+    // routing.categories 里引用 newengine，但 settings.yml 没有
     write(
       path.join(root, "gateway.yaml"),
       gatewayConfig("http://127.0.0.1:1").replace(
-        "resident: [bilibili]",
-        "resident: [bilibili, newengine]",
+        "resident: [searxng:bilibili]",
+        "resident: [searxng:bilibili, searxng:newengine]",
       ),
     );
 
@@ -670,6 +715,45 @@ describe("限定名写入", () => {
   });
 });
 
+describe("gateway.reverse_image 插件接入", () => {
+  it("已加载的反图插件可经 CLI list / enable / disable", async () => {
+    const root = makeRoot();
+    writeReverseImageExtension(root, "pixivrev", "pixivrev");
+
+    const listed = await enginesRun({ root, reporter, rest: ["list"] });
+    const plugin = (
+      listed.data as { engines: Array<{ id: string; enabled: boolean; pluginId?: string }> }
+    ).engines.find((engine) => engine.id === "gateway.reverse_image:pixivrev")!;
+    expect(plugin).toMatchObject({ enabled: false, pluginId: "pixivrev" });
+
+    const enabled = await enginesRun({
+      root,
+      reporter,
+      rest: ["enable", "gateway.reverse_image:pixivrev"],
+    });
+    expect(enabled.data).toMatchObject({
+      changed: ["gateway.reverse_image:pixivrev"],
+      restarted: true,
+    });
+    let config = parse(root, "gateway.yaml") as {
+      search: { reverse_image: { sources: string[] } };
+    };
+    expect(config.search.reverse_image.sources).toEqual(["tracemoe", "baidu", "pixivrev"]);
+
+    const disabled = await enginesRun({
+      root,
+      reporter,
+      rest: ["disable", "gateway.reverse_image:pixivrev"],
+    });
+    expect(disabled.data).toMatchObject({ changed: ["gateway.reverse_image:pixivrev"] });
+    config = parse(root, "gateway.yaml") as {
+      search: { reverse_image: { sources: string[] } };
+    };
+    expect(config.search.reverse_image.sources).toEqual(["tracemoe", "baidu"]);
+    expect(restartCalls).toHaveLength(2);
+  });
+});
+
 describe("同名冲突", () => {
   it("裸名 baidu 报 ENGINE_AMBIGUOUS", async () => {
     const root = makeRoot();
@@ -783,41 +867,101 @@ describe("组合与失败处理", () => {
 });
 
 describe("engines route", () => {
-  it("searxng resident / rotating 互斥写入", async () => {
-    const root = makeRoot();
-
-    await enginesRun({ root, reporter, rest: ["route", "searxng:bilibili", "rotating"] });
-
-    const config = parse(root, "gateway.yaml") as {
-      search: { engines: { resident: string[]; rotating: string[] } };
-    };
-    expect(config.search.engines.resident).toEqual([]);
-    expect(config.search.engines.rotating).toEqual(["tavily", "bilibili"]);
-    expect(restartCalls).toEqual([root]);
-  });
-
-  it("searxng none 从两个列表移除", async () => {
-    const root = makeRoot();
-
-    await enginesRun({ root, reporter, rest: ["route", "searxng:tavily", "none"] });
-
-    const config = parse(root, "gateway.yaml") as {
-      search: { engines: { resident: string[]; rotating: string[] } };
-    };
-    expect(config.search.engines.resident).toEqual(["bilibili"]);
-    expect(config.search.engines.rotating).toEqual([]);
-  });
-
-  it("searxng 位置策略不能与类别参数混用", async () => {
+  it("searxng 旧 route 不再写入 search.engines，并指引改用 categories route", async () => {
     const root = makeRoot();
     const before = read(root, "gateway.yaml");
 
     await expect(
+      enginesRun({ root, reporter, rest: ["route", "searxng:bilibili", "rotating"] }),
+    ).rejects.toMatchObject({
+      code: "ENGINE_NO_ROUTING",
+      exitCode: 4,
+      message: expect.stringContaining("asg categories route"),
+    });
+
+    await expect(
       enginesRun({ root, reporter, rest: ["route", "bilibili", "resident", "--category", "news"] }),
-    ).rejects.toMatchObject({ code: "UNEXPECTED", exitCode: 2 });
+    ).rejects.toMatchObject({
+      code: "ENGINE_NO_ROUTING",
+      exitCode: 4,
+      message: expect.stringContaining("asg categories route"),
+    });
 
     expect(read(root, "gateway.yaml")).toBe(before);
     expect(restartCalls).toHaveLength(0);
+  });
+
+  it("首次为本地已有的具名 SearXNG 免费源写入类别策略，不引入旧商业源", async () => {
+    const root = makeRoot();
+    writeSettings(root, [
+      "  - name: google",
+      "    disabled: true",
+      "  - name: exaapi",
+      "    disabled: false",
+    ]);
+
+    await categoriesRun({
+      root,
+      reporter,
+      rest: ["route", "searxng:google", "--category", "general", "rotating"],
+    });
+
+    const config = parse(root, "gateway.yaml") as {
+      search: {
+        engines?: unknown;
+        routing: { categories: Record<string, { resident?: string[]; rotating?: string[] }> };
+      };
+    };
+    expect(config.search.engines).toBeUndefined();
+    expect(config.search.routing.categories.general!.resident).toEqual(["searxng:bilibili"]);
+    expect(config.search.routing.categories.general!.rotating).toEqual([
+      "searxng:tavily",
+      "searxng:google",
+    ]);
+    expect(read(root, "gateway.yaml")).not.toContain("exaapi");
+    expect(restartCalls).toEqual([root]);
+
+    const cleared = await categoriesRun({
+      root,
+      reporter,
+      rest: ["clear", "searxng:google", "--category", "general"],
+    });
+    expect(cleared.data).toMatchObject({ source: "searxng:google", routing: [] });
+    const after = parse(root, "gateway.yaml") as {
+      search: { routing: { categories: Record<string, { rotating?: string[] }> } };
+    };
+    expect(after.search.routing.categories.general!.rotating).toEqual(["searxng:tavily"]);
+    expect(restartCalls).toHaveLength(2);
+  });
+
+  it("已退出的 SearXNG 商业源禁止路由，但允许清理已有策略引用", async () => {
+    const root = makeRoot({
+      config: gatewayConfig("http://127.0.0.1:1").replace(
+        "rotating: [searxng:tavily]",
+        "rotating: [searxng:exaapi]",
+      ),
+    });
+
+    await expect(
+      categoriesRun({
+        root,
+        reporter,
+        rest: ["route", "searxng:exaapi", "--category", "general", "resident"],
+      }),
+    ).rejects.toMatchObject({ code: "CONFIG_INVALID", exitCode: 4 });
+    expect(restartCalls).toHaveLength(0);
+
+    const cleared = await categoriesRun({
+      root,
+      reporter,
+      rest: ["clear", "searxng:exaapi", "--category", "general"],
+    });
+    expect(cleared.data).toMatchObject({ source: "searxng:exaapi", routing: [] });
+    const config = parse(root, "gateway.yaml") as {
+      search: { routing: { categories: Record<string, { rotating?: string[] }> } };
+    };
+    expect(config.search.routing.categories.general!.rotating).toEqual([]);
+    expect(restartCalls).toHaveLength(1);
   });
 
   it("gateway.search 写类别并能在 list 中看到", async () => {
@@ -916,27 +1060,27 @@ describe("engines route", () => {
     ).rejects.toMatchObject({ code: "ENGINE_AMBIGUOUS", exitCode: 4 });
   });
 
-  it("searxng 远端默认引擎在线确认后可设置路由", async () => {
-    const url = await listenConfig({ engines: [{ name: "bing", enabled: true }] });
-    const root = makeRoot({ searxngUrl: url });
+  it("searxng 旧 route 不再为远端默认引擎做在线确认", async () => {
+    const root = makeRoot();
 
-    await enginesRun({ root, reporter, rest: ["route", "bing", "resident"] });
-
-    const config = parse(root, "gateway.yaml") as {
-      search: { engines: { resident: string[]; rotating: string[] } };
-    };
-    expect(config.search.engines.resident).toEqual(["bilibili", "bing"]);
-    expect(config.search.engines.rotating).toEqual(["tavily"]);
+    await expect(
+      enginesRun({ root, reporter, rest: ["route", "bing", "resident"] }),
+    ).rejects.toMatchObject({ code: "ENGINE_NOT_FOUND", exitCode: 4 });
+    expect(restartCalls).toHaveLength(0);
   });
 
-  it("校验失败不写文件", async () => {
+  it("类别路由校验失败不写文件", async () => {
     const root = makeRoot({
       config: gatewayConfig("http://127.0.0.1:1", ["  weibo:", "    enabled: true", "    bogus: 1"]),
     });
     const before = read(root, "gateway.yaml");
 
     await expect(
-      enginesRun({ root, reporter, rest: ["route", "bilibili", "rotating"] }),
+      categoriesRun({
+        root,
+        reporter,
+        rest: ["route", "searxng:bilibili", "--category", "general", "rotating"],
+      }),
     ).rejects.toMatchObject({ code: "CONFIG_INVALID", exitCode: 4 });
 
     expect(read(root, "gateway.yaml")).toBe(before);
@@ -1125,35 +1269,35 @@ describe("engines secret", () => {
 
   it("searxng 密钥写入 settings.yml，--clear 清空但保留字段", async () => {
     const root = makeRoot();
-    writeSettings(root, ["  - name: exaapi", '    api_key: ""', "    shortcut: exa"]);
-    setStdinReaderForTests(async () => "exa-key\n");
+    writeSettings(root, ["  - name: mojeek", '    api_key: ""', "    shortcut: mojeek"]);
+    setStdinReaderForTests(async () => "free-key\n");
 
     const result = await enginesRun({
       root,
       reporter,
-      rest: ["secret", "searxng:exaapi", "--stdin"],
+      rest: ["secret", "searxng:mojeek", "--stdin"],
     });
 
     type SettingsDoc = {
       engines: Array<{ name: string; api_key?: string; shortcut?: string }>;
     };
     let doc = parse(root, SETTINGS_PATH) as SettingsDoc;
-    let entry = doc.engines.find((engine) => engine.name === "exaapi")!;
-    expect(entry.api_key).toBe("exa-key");
-    expect(entry.shortcut).toBe("exa");
+    let entry = doc.engines.find((engine) => engine.name === "mojeek")!;
+    expect(entry.api_key).toBe("free-key");
+    expect(entry.shortcut).toBe("mojeek");
     expect(result.data).toMatchObject({
-      secret: "searxng.engines.exaapi.api_key",
-      changed: ["searxng.engines.exaapi.api_key"],
+      secret: "searxng.engines.mojeek.api_key",
+      changed: ["searxng.engines.mojeek.api_key"],
     });
-    expect(readLocalEngines(root).find((engine) => engine.id === "searxng:exaapi")!.available).toBe(
+    expect(readLocalEngines(root).find((engine) => engine.id === "searxng:mojeek")!.available).toBe(
       true,
     );
 
-    await enginesRun({ root, reporter, rest: ["secret", "searxng:exaapi", "--clear"] });
+    await enginesRun({ root, reporter, rest: ["secret", "searxng:mojeek", "--clear"] });
     doc = parse(root, SETTINGS_PATH) as SettingsDoc;
-    entry = doc.engines.find((engine) => engine.name === "exaapi")!;
+    entry = doc.engines.find((engine) => engine.name === "mojeek")!;
     expect(entry.api_key).toBe("");
-    expect(readLocalEngines(root).find((engine) => engine.id === "searxng:exaapi")!.available).toBe(
+    expect(readLocalEngines(root).find((engine) => engine.id === "searxng:mojeek")!.available).toBe(
       false,
     );
     expect(restartCalls).toHaveLength(2);
@@ -1305,6 +1449,60 @@ describe("engines secret", () => {
       after.data as { engines: Array<{ id: string; available: boolean }> }
     ).engines.find((engine) => engine.id === "gateway.search:demo")!;
     expect(afterEngine.available).toBe(true);
+  });
+});
+
+describe("已退出的 SearXNG 商业源", () => {
+  it("禁止 enable，保留 disable", async () => {
+    const root = makeRoot();
+    writeSettings(root, [
+      "  - name: exaapi",
+      "    disabled: true",
+      "  - name: youcom",
+      "    disabled: false",
+    ]);
+
+    for (const id of ["searxng:exaapi", "searxng:youcom"]) {
+      await expect(
+        enginesRun({ root, reporter, rest: ["enable", id] }),
+      ).rejects.toMatchObject({ code: "CONFIG_INVALID", exitCode: 4 });
+    }
+    expect(restartCalls).toHaveLength(0);
+
+    const disabled = await enginesRun({
+      root,
+      reporter,
+      rest: ["disable", "searxng:youcom"],
+    });
+    expect(disabled.data).toMatchObject({ changed: ["searxng:youcom"], restarted: true });
+    const doc = parse(root, SETTINGS_PATH) as {
+      engines: Array<{ name: string; disabled: boolean }>;
+    };
+    expect(doc.engines.find((engine) => engine.name === "youcom")!.disabled).toBe(true);
+    expect(doc.engines.find((engine) => engine.name === "exaapi")!.disabled).toBe(true);
+    expect(restartCalls).toHaveLength(1);
+  });
+
+  it("禁止设置密钥，保留 --clear 清理", async () => {
+    const root = makeRoot();
+    writeSettings(root, ["  - name: exaapi", '    api_key: "old-key"']);
+    setStdinReaderForTests(async () => "new-key\n");
+
+    await expect(
+      enginesRun({ root, reporter, rest: ["secret", "searxng:exaapi", "--stdin"] }),
+    ).rejects.toMatchObject({ code: "CONFIG_INVALID", exitCode: 4 });
+    let doc = parse(root, SETTINGS_PATH) as {
+      engines: Array<{ name: string; api_key?: string }>;
+    };
+    expect(doc.engines.find((engine) => engine.name === "exaapi")!.api_key).toBe("old-key");
+    expect(restartCalls).toHaveLength(0);
+
+    await enginesRun({ root, reporter, rest: ["secret", "searxng:exaapi", "--clear"] });
+    doc = parse(root, SETTINGS_PATH) as {
+      engines: Array<{ name: string; api_key?: string }>;
+    };
+    expect(doc.engines.find((engine) => engine.name === "exaapi")!.api_key).toBe("");
+    expect(restartCalls).toHaveLength(1);
   });
 });
 

@@ -11,7 +11,7 @@ import {
   searxngApiKeyRequirement,
   type SearxngEngineState,
 } from "../../config/searxng.js";
-import { routingFor, stringArray, asObject } from "../shared.js";
+import { routingFor, searxngRoutingEngineNames } from "../shared.js";
 import { isAbortLikeError, startTimeout } from "../../../utils/timeout.js";
 import type { EngineChange, EngineContext, EngineGroup, EnginePlan, EngineRecord, EngineStore } from "../types.js";
 
@@ -106,8 +106,7 @@ function localRecords(ctx: EngineContext): EngineRecord[] {
     result.push(searxngRecord(engine, ctx));
   }
 
-  const engines = asObject(asObject(ctx.configPlain.search).engines);
-  for (const name of [...stringArray(engines.resident), ...stringArray(engines.rotating)]) {
+  for (const name of searxngRoutingEngineNames(ctx.configPlain)) {
     if (seen.has(name)) continue;
     seen.add(name);
     result.push({

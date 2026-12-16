@@ -174,16 +174,24 @@ function providerContext(settings: Settings, secrets: Secrets, logger?: Logger):
   };
 }
 
+function searxngPolicyRefs(settings: Settings): string[] {
+  const refs = new Set<string>();
+  for (const policy of Object.values(settings.search.routing?.categories ?? {})) {
+    for (const key of ["resident", "rotating", "fallback", "exclude", "order"] as const) {
+      for (const ref of policy[key] ?? []) {
+        if (ref.startsWith("searxng:")) refs.add(ref);
+      }
+    }
+  }
+  return [...refs];
+}
+
 function catalogFor(settings: Settings, secrets: Secrets) {
   const ctx = providerContext(settings, secrets);
   const catalog = buildSourceCatalog(ctx, {
     reverseCategory: settings.search.reverse_image.category,
   });
-  const refs = new Set<string>([
-    ...(settings.search.engines.resident ?? []),
-    ...(settings.search.engines.rotating ?? []),
-  ]);
-  return withLegacySearxngSources(catalog, refs);
+  return withLegacySearxngSources(catalog, searxngPolicyRefs(settings));
 }
 
 function buildSources(catalog: ReturnType<typeof catalogFor>): SourceDescriptor[] {
@@ -327,10 +335,6 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
       maxConcurrent: settings.search.max_concurrent,
       cacheTtlMs: settings.search.cache_ttl_ms,
       fanoutDefault: settings.search.fanout_default,
-      engines: {
-        resident: [...(settings.search.engines.resident ?? [])],
-        rotating: [...(settings.search.engines.rotating ?? [])],
-      },
     },
     embedding: {
       enabledRequested: settings.embedding.enabled,

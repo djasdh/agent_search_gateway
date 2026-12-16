@@ -7,10 +7,16 @@
 
 export const GATEWAY_SOURCES = ["tracemoe", "saucenao", "baidu"] as const;
 
-export type GatewaySource = (typeof GATEWAY_SOURCES)[number];
+export type BuiltinGatewaySource = (typeof GATEWAY_SOURCES)[number];
+
+/**
+ * 反向图搜源名：内置源，或已加载的 `gateway.reverse_image` 插件 provider 名。
+ * 插件名由 `providersForGroup("gateway.reverse_image")` / CLI 扩展加载发现，不在此硬编码。
+ */
+export type GatewaySource = BuiltinGatewaySource | (string & {});
 
 export interface GatewaySourceSpec {
-  name: GatewaySource;
+  name: BuiltinGatewaySource;
   /**
    * 启用该源所需的 secrets.yaml 路径（点号写法，`secrets.` 前缀保持与 CLI 一致）。
    * 缺失时 `asg engines enable` 直接拒绝（MISSING_SECRET）。
@@ -32,7 +38,7 @@ export function gatewaySourceSpec(name: string): GatewaySourceSpec | undefined {
   return GATEWAY_SOURCE_SPECS.find((spec) => spec.name === name);
 }
 
-/** 源是否属于网关原生源。 */
-export function isGatewaySource(name: string): name is GatewaySource {
+/** 内置反向图搜源（默认清单/依赖声明使用；插件源需显式配置）。 */
+export function isGatewaySource(name: string): name is BuiltinGatewaySource {
   return (GATEWAY_SOURCES as readonly string[]).includes(name);
 }
