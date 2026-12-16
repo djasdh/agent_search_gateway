@@ -795,6 +795,15 @@ export function createSearchService(
     rawFullSecrets.search && typeof rawFullSecrets.search === "object"
       ? (rawFullSecrets.search as Record<string, unknown>)
       : {};
+  const secretSearchKey = (source: string, explicit: string | undefined): string => {
+    if (explicit !== undefined) return explicit;
+    const raw = rawSecretSearch[source];
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const key = (raw as Record<string, unknown>).api_key;
+      if (typeof key === "string") return key;
+    }
+    return "";
+  };
   const providerCtx: EngineProviderContext = {
     config: { search: search as unknown },
     secrets: {
@@ -803,10 +812,10 @@ export function createSearchService(
         ...rawSecretSearch,
         reverse_image: { saucenao: { api_key: saucenao_api_key } },
         deepseek: { api_key: deepseek_api_key },
-        exa: { api_key: deps.exa_api_key ?? "" },
-        tavily: { api_key: deps.tavily_api_key ?? "" },
-        firecrawl: { api_key: deps.firecrawl_api_key ?? "" },
-        zhihu: { api_key: deps.zhihu_api_key ?? "" },
+        exa: { api_key: secretSearchKey("exa", deps.exa_api_key) },
+        tavily: { api_key: secretSearchKey("tavily", deps.tavily_api_key) },
+        firecrawl: { api_key: secretSearchKey("firecrawl", deps.firecrawl_api_key) },
+        zhihu: { api_key: secretSearchKey("zhihu", deps.zhihu_api_key) },
       },
     },
     logger,

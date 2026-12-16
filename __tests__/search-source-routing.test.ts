@@ -866,6 +866,43 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(missing.text).toContain("Exa");
   });
 
+  it("D-02：secrets 整段传入即可提供原生源密钥（缺省显式 key 字段时不丢失）", async () => {
+    const calls = stubFetch(nativeFetchHandler());
+    const settings = makeSettings({
+      searxng: { url: "http://searxng.test", timeout_ms: 200 },
+      rerank: { enabled: false, engine_boost: {} },
+      search: {
+        quota_enabled: false,
+        cache_ttl_ms: 600000,
+        max_concurrent: 2,
+        request_timeout_ms: 500,
+        exa: { enabled: true },
+      },
+    });
+    const svc = createSearchService(
+      {
+        search: settings.search,
+        rerank: settings.rerank,
+        searxng: settings.searxng,
+        saucenao_api_key: "",
+        deepseek_api_key: "",
+        secrets: NATIVE_SECRETS as unknown as Record<string, unknown>,
+      },
+      domainFilter,
+      silentLogger,
+    );
+    const res = await svc.search({
+      query: "secrets fallback",
+      categories: "general",
+      engines: "gateway.search:exa",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("Exa Hit");
+    expect(calls.find((call) => call.url.startsWith("https://api.exa.ai"))?.headers["x-api-key"]).toBe(
+      "exa-test-key",
+    );
+  });
+
   it("D-02：searxng:<类别> 限定名转发时去掉源前缀并保留类别语义", async () => {
     const calls = stubFetch((call) => {
       if (call.url.startsWith("http://searxng.test/")) {
