@@ -876,6 +876,8 @@ export function createSearchService(
     params: SearchParams;
     extra: Partial<SearchMetrics>;
     emitted: boolean;
+    /** legacy 路径实际对被采用的 SearXNG 批次执行 cleanResults 后的条数；无法分辨时保持 undefined（标记缺失）。 */
+    legacySearxngCleanedCount?: number;
   }
 
   function emitMetricsSafe(ctx: RequestMetricContext, partial: Partial<SearchMetrics>): void {
@@ -944,7 +946,9 @@ export function createSearchService(
           startedAtMs: legacyStart,
           endedAtMs: legacyStart + legacyUpstream,
           rawCount: base.upstreamRaw ?? 0,
-          cleanedCount: base.finalCount ?? base.upstreamRaw ?? 0,
+          ...(typeof ctx.legacySearxngCleanedCount === "number"
+            ? { cleanedCount: ctx.legacySearxngCleanedCount }
+            : {}),
           billing: {
             calls: Math.max(1, base.upstreamBatches ?? 1),
             billingKnown: false,
@@ -2399,6 +2403,8 @@ export function createSearchService(
       const upstreamProvided = cleanedUpstreams.some((x) => x.clean.results.length > 0);
 
       if (!lastData && reverseCount === 0 && !upstreamProvided) {
+        // 上游失败：没有可被清洗的 SearXNG 批次，清洗后条数确定为 0。
+        metricsCtx.legacySearxngCleanedCount = 0;
         // 上游失败：报错但尽量附语料召回结果
         const e = lastError ?? { kind: "network" as const, message: "no engine available" };
         // 通用上游失败（ADR-0023）：auth 优先映射为 SEARCH_AUTH_REQUIRED
@@ -2520,6 +2526,7 @@ export function createSearchService(
           minScore: params.minScore,
           shouldBlock,
         });
+        metricsCtx.legacySearxngCleanedCount = searxngClean.results.length;
         const sourceLists: CleanedResult[][] = [rankNormalize(searxngClean.results)];
         blockedCount = searxngClean.blockedCount;
 
@@ -2559,6 +2566,18 @@ export function createSearchService(
           minScore: params.minScore,
           shouldBlock,
         });
+        const reverseCandidateContributed = sourceResults.some(
+          ({ result }) => result.ok && result.results.length > 0,
+        );
+        if (!reverseCandidateContributed) {
+          metricsCtx.legacySearxngCleanedCount = cleanOut.results.length;
+        } else if (data.results.length === 0) {
+          // 合并候选全部来自网关侧附加源，SearXNG 洁净条数为 0。
+          metricsCtx.legacySearxngCleanedCount = 0;
+        } else {
+          // SearXNG 与反向图搜附加源在同一批 cleanResults 中合并去重，无法拆分归属：标记缺失，不估算。
+          metricsCtx.legacySearxngCleanedCount = undefined;
+        }
         cleaned = cleanOut.results;
         blockedCount = cleanOut.blockedCount;
       }
@@ -2615,10 +2634,17 @@ export function createSearchService(
 
       const totalMs = performance.now() - tStart;
       const legacySources = new Set<string>();
-      if (upstreamBatches > 0 && lastData !== undefined) legacySources.add("searxng");
+      const searxngCleanedCount = metricsCtx.legacySearxngCleanedCount;
+      const searxngContributed =
+        searxngCleanedCount !== undefined
+          ? searxngCleanedCount > 0
+          : lastData !== undefined && lastData.results.length > 0;
+      if (upstreamBatches > 0 && searxngContributed) legacySources.add("searxng");
       if (upstreamProvided) {
-        if (lastData !== undefined) legacySources.add("searxng");
-        for (const item of cleanedUpstreams) legacySources.add(item.provider.id);
+        if (searxngContributed) legacySources.add("searxng");
+        for (const item of cleanedUpstreams) {
+          if (item.clean.results.length > 0) legacySources.add(item.provider.id);
+        }
       }
       for (const { name, result } of sourceResults) {
         if (result.ok && result.results.length > 0) legacySources.add(name);

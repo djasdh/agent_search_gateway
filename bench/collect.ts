@@ -68,7 +68,6 @@ function legacySourceMetrics(metrics: SearchMetrics): SourceExecutionMetric[] {
       startedAtMs: legacyStart,
       endedAtMs: legacyStart + legacyUpstream,
       rawCount: metrics.upstreamRaw ?? 0,
-      cleanedCount: metrics.finalCount ?? metrics.upstreamRaw ?? 0,
       billing: {
         calls: Math.max(1, metrics.upstreamBatches ?? 1),
         billingKnown: false,
@@ -89,7 +88,6 @@ function legacySourceMetrics(metrics: SearchMetrics): SourceExecutionMetric[] {
         startedAtMs: legacyStart,
         endedAtMs: legacyStart + legacyUpstream + Math.max(0, legacyGeneralWait),
         rawCount: item.results,
-        cleanedCount: item.results,
         billing: { calls: 1, billingKnown: false },
         ...(item.error ? { error: { kind: item.error, message: item.error } } : {}),
       });
@@ -109,7 +107,6 @@ function legacySourceMetrics(metrics: SearchMetrics): SourceExecutionMetric[] {
         startedAtMs: legacyStart,
         endedAtMs: legacyStart + reverseMs,
         rawCount: item.results,
-        cleanedCount: item.results,
         ...(item.error ? { error: { kind: item.error, message: item.error } } : {}),
       });
     }
@@ -326,7 +323,13 @@ export function collectRequestRecord(input: CollectRequestInput): RequestRecord 
   if (!upstreamInvoked) {
     realtimeUpstreamHit = false;
   } else if (cleanedKnown) {
-    realtimeUpstreamHit = calledSources.some((source) => (source.cleanedCount ?? 0) > 0);
+    realtimeUpstreamHit = calledSources.some(
+      (source) =>
+        source.status !== "failed" &&
+        source.status !== "timeout" &&
+        source.status !== "cancelled" &&
+        (source.cleanedCount ?? 0) > 0,
+    );
   } else if (finalCount !== undefined) {
     realtimeUpstreamHit = finalCount - parsed.localRecallCount > 0;
     derived.push("realtimeUpstreamHit=finalCount-vs-localRecall");

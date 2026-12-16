@@ -841,7 +841,6 @@ describe("主线条目 sourceMetrics/criticalPath 的统计与报告（T-02/T-03
         startedAtMs: 2,
         endedAtMs: 7,
         rawCount: 1,
-        cleanedCount: 1,
         billing: { calls: 1, billingKnown: false },
       },
     ]);
@@ -900,7 +899,11 @@ describe("主线条目 sourceMetrics/criticalPath 的统计与报告（T-02/T-03
       semantic: null,
       degraded: false,
     });
-    expect(record.derivation).toEqual(["finalCount=rendered-text", "localOnly=rendered-text"]);
+    expect(record.derivation).toEqual([
+      "finalCount=rendered-text",
+      "localOnly=rendered-text",
+      "realtimeUpstreamHit=finalCount-vs-localRecall",
+    ]);
     const manifest = makeManifest([record]);
     const summary = computeSummary(manifest, [record]);
     expect(summary.overall.missingMetrics).toEqual([
@@ -936,6 +939,7 @@ describe("主线条目 sourceMetrics/criticalPath 的统计与报告（T-02/T-03
     ]);
     expect(summary.criticalPathSummary.legacyOriginCount).toBe(1);
     expect(summary.criticalPathSummary.metricsOriginCount).toBe(0);
+    expect(summary.bySource.searxng?.missingMetrics).toContain("cleanedCount");
     expect(renderReport(manifest, summary)).toContain("缺失指标");
   });
 });
