@@ -2,6 +2,12 @@ interface CacheEntry {
   value: string;
   expiresAt: number;
   freq: number;
+  meta?: unknown;
+}
+
+export interface StringCacheEntry<T = unknown> {
+  value: string;
+  meta?: T;
 }
 
 /**
@@ -18,7 +24,7 @@ export class StringCache {
     this.defaultTtlMs = defaultTtlMs;
   }
 
-  get(key: string): string | undefined {
+  getEntry<T = unknown>(key: string): StringCacheEntry<T> | undefined {
     const entry = this.map.get(key);
     if (!entry) return undefined;
     if (Date.now() > entry.expiresAt) {
@@ -26,7 +32,22 @@ export class StringCache {
       return undefined;
     }
     entry.freq += 1;
-    return entry.value;
+    return {
+      value: entry.value,
+      ...(entry.meta !== undefined ? { meta: entry.meta as T } : {}),
+    };
+  }
+
+  get(key: string): string | undefined {
+    return this.getEntry(key)?.value;
+  }
+
+  setEntry<T = unknown>(key: string, value: string, meta: T, ttlMs?: number): void {
+    const ttl = ttlMs ?? this.defaultTtlMs;
+    if (this.map.size >= this.maxEntries) {
+      this.evict();
+    }
+    this.map.set(key, { value, expiresAt: Date.now() + ttl, freq: 1, ...(meta !== undefined ? { meta } : {}) });
   }
 
   set(key: string, value: string, ttlMs?: number): void {

@@ -598,6 +598,13 @@ export interface SearchMetrics {
   criticalPath?: CriticalPathMetric;
 }
 
+/** 缓存文本同时保存终态观测所需的摘要字段（T-02）。 */
+interface SearchCacheMeta {
+  finalCount: number;
+  resultSources: string[];
+  localOnly: boolean;
+}
+
 /** 构造稳定缓存键（搜索参数 + 选中引擎批次 + 参与的通用上游 + 语料命名空间一致）。 */
 function cacheKey(params: SearchParams, batches: string[], semanticTag = "", upstreamTag = ""): string {
   return JSON.stringify([
@@ -1270,10 +1277,19 @@ export function createSearchService(
 
     // 缓存键包含路由签名（类别/策略/源集合/能力），避免复用不相容结果（C-06）。
     const key = cacheKey(effParams, [plan.signature], corpus?.namespace ?? "", "");
-    const cached = cacheable ? cache.get(key) : undefined;
+    const cached = cacheable ? cache.getEntry<SearchCacheMeta>(key) : undefined;
     if (cached !== undefined) {
       metricsCtx.extra.cacheStatus = "hit";
       metricsCtx.extra.outcome = "cache_hit";
+      metricsCtx.extra.queueMs = 0;
+      metricsCtx.extra.filterMs = 0;
+      metricsCtx.extra.fusionMs = 0;
+      metricsCtx.extra.semanticMs = 0;
+      metricsCtx.extra.semanticStatus = "disabled";
+      metricsCtx.extra.incomplete = false;
+      metricsCtx.extra.finalCount = cached.meta?.finalCount ?? 0;
+      metricsCtx.extra.resultSources = cached.meta ? [...cached.meta.resultSources] : [];
+      metricsCtx.extra.localOnly = cached.meta?.localOnly ?? false;
       metricsCtx.extra.sourceMetrics = plan.candidates.map((candidate) => ({
         sourceId: candidate.sourceId,
         role: candidate.role === "explicit" ? "explicit" : candidate.role,
@@ -1285,7 +1301,7 @@ export function createSearchService(
         selectedReason: candidate.reason,
       }));
       logger.debug(`search cache hit: "${params.query}"`);
-      return { ok: true, text: cached, cacheHit: true };
+      return { ok: true, text: cached.value, cacheHit: true };
     }
 
     const budget = new RequestBudget(
@@ -1778,7 +1794,13 @@ export function createSearchService(
               }))
           : undefined;
 
-      if (cacheable && !incomplete) cache.set(key, text);
+      if (cacheable && !incomplete) {
+        cache.setEntry<SearchCacheMeta>(key, text, {
+          finalCount: ranked.length,
+          resultSources: ranked.length > 0 ? [...resultSources] : [],
+          localOnly,
+        });
+      }
       logger.debug(
         `search done (scheduled): "${displayQuery}" (${ranked.length}/${rawCount} results, ${blockedCount} blocked)`,
       );
@@ -2053,16 +2075,21 @@ export function createSearchService(
       .sort()
       .join(",");
     const key = cacheKey(effParams, batches.map((b) => b.engines), corpus?.namespace ?? "", upstreamTag);
-    const cached = cacheable ? cache.get(key) : undefined;
+    const cached = cacheable ? cache.getEntry<SearchCacheMeta>(key) : undefined;
     if (cached !== undefined) {
+      const meta = cached.meta;
       logger.debug(`search cache hit: "${params.query}"`);
+      metricsCtx.extra.resultLimit = limit;
+      metricsCtx.extra.queueMs = 0;
       metricsCtx.extra.routeMs = 0;
       metricsCtx.extra.filterMs = 0;
       metricsCtx.extra.fusionMs = 0;
       metricsCtx.extra.semanticMs = 0;
       metricsCtx.extra.semanticStatus = "disabled";
-      metricsCtx.extra.finalCount = 0;
-      metricsCtx.extra.resultSources = [];
+      metricsCtx.extra.finalCount = meta?.finalCount ?? 0;
+      metricsCtx.extra.resultSources = meta ? [...meta.resultSources] : [];
+      metricsCtx.extra.localOnly = meta?.localOnly ?? false;
+      metricsCtx.extra.incomplete = false;
       metricsCtx.extra.cacheStatus = "hit";
       metricsCtx.extra.outcome = "cache_hit";
       emitMetrics(metricsCtx, {
@@ -2081,7 +2108,7 @@ export function createSearchService(
         semantic: null,
         degraded: false,
       });
-      return { ok: true, text: cached, cacheHit: true };
+      return { ok: true, text: cached.value, cacheHit: true };
     }
 
     // 本地图片：读取 + 三重校验（常规文件 / 大小 / magic bytes 是图片），
@@ -2556,8 +2583,10 @@ export function createSearchService(
             : degraded
               ? "degraded"
               : "ok";
+      metricsCtx.extra.resultLimit = limit;
       metricsCtx.extra.finalCount = ranked.length;
-      metricsCtx.extra.resultSources = [...legacySources].sort();
+      const sortedLegacySources = [...legacySources].sort();
+      metricsCtx.extra.resultSources = sortedLegacySources;
       metricsCtx.extra.cacheStatus = search.cache_ttl_ms <= 0 ? "disabled" : "miss";
       metricsCtx.extra.incomplete =
         unavailableUpstreams.length > 0 ||
@@ -2631,7 +2660,15 @@ export function createSearchService(
         unavailableUpstreams.length > 0 ||
         generalResults.some((r) => !r.result.ok) ||
         (generalTasks.length > 0 && lastData === undefined);
-      if (cacheable && !upstreamDegraded) cache.set(key, text);
+      if (cacheable && !upstreamDegraded) {
+        cache.setEntry<SearchCacheMeta>(key, text, {
+          finalCount: ranked.length,
+          resultSources: [...sortedLegacySources],
+          localOnly:
+            sortedLegacySources.length > 0 &&
+            sortedLegacySources.every((source) => source === "corpus"),
+        });
+      }
       logger.debug(`search done: "${displayQuery}" (${ranked.length}/${rawCount} results, ${blockedCount} blocked)`);
       return { ok: true, text, cacheHit: false };
     } finally {
@@ -2681,6 +2718,10 @@ export function createSearchService(
           : outcomeForCode(outcome.code);
       }
       if (outcome.code && !metricsCtx.extra.errorCode) metricsCtx.extra.errorCode = outcome.code;
+      if (!outcome.ok) {
+        if (metricsCtx.extra.finalCount === undefined) metricsCtx.extra.finalCount = 0;
+        if (metricsCtx.extra.resultSources === undefined) metricsCtx.extra.resultSources = [];
+      }
       const totalMs = performance.now() - metricsCtx.tStart;
       const partial: Partial<SearchMetrics> = {
         ...metricsCtx.extra,
