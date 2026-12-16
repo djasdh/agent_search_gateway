@@ -8,7 +8,7 @@ import type { Logger } from "../logger.js";
 import { ErrorCodes, withCode } from "../utils/errors.js";
 import { Semaphore } from "../utils/semaphore.js";
 import { StringCache } from "./cache.js";
-import { cleanResults, resultEngines, type CleanResult, type CleanedResult } from "./clean.js";
+import { cleanResults, normalizeUrlKey, resultEngines, type CleanResult, type CleanedResult } from "./clean.js";
 import type { EmbeddingProvider } from "./embedding/provider.js";
 import { mmrSelect, registeredDomainOfUrl } from "./embedding/diversity.js";
 import { mergeAndRank, type SemanticTimings } from "./embedding/semantic.js";
@@ -1561,10 +1561,8 @@ export function createSearchService(
       const byKey = new Map<string, Set<string>>();
       for (const outcome of successful) {
         for (const result of outcome.cleaned.results) {
-          const keyUrl = result.url
-            .replace(/#.*$/, "")
-            .replace(/([?&])utm_(?:source|medium|campaign|term|content)=[^&]*&?/g, "$1")
-            .replace(/[?&]$/, "");
+          // 与正式跨源合流/清洗保持同一去重键，避免独立贡献统计口径漂移。
+          const keyUrl = normalizeUrlKey(result.url);
           let set = byKey.get(keyUrl);
           if (!set) {
             set = new Set<string>();

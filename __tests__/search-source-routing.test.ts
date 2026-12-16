@@ -631,6 +631,64 @@ describe("S-01..S-04 调度语义与源级观测", () => {
     expect(calls).toEqual(["emptyA", "emptyB", "fallbackB"]);
   });
 
+  it("T-03/T-09：独立贡献与共享候选按正式去重规则统计（连续 utm 参数同键）", async () => {
+    setExternalEngineProviders([
+      fakeProvider("dupA", async () => ({
+        ok: true,
+        latencyMs: 1,
+        results: [
+          {
+            url: "https://dup.example/p?utm_source=a&utm_medium=b",
+            title: "Dup A",
+            content: "a",
+            engine: "fake",
+            score: 0.8,
+          },
+        ],
+      })),
+      fakeProvider("dupB", async () => ({
+        ok: true,
+        latencyMs: 1,
+        results: [
+          {
+            url: "https://dup.example/p",
+            title: "Dup B",
+            content: "b",
+            engine: "fake",
+            score: 0.8,
+          },
+        ],
+      })),
+    ]);
+    const metrics: SearchMetrics[] = [];
+    const { svc } = makeSvc(
+      {
+        search: {
+          routing: {
+            categories: {
+              general: {
+                mode: "auto",
+                rotating: ["gateway.search:dupA", "gateway.search:dupB"],
+                exclude: ["searxng"],
+                fanout: 2,
+              },
+            },
+          },
+        },
+      },
+      makeSecrets(),
+      (m) => metrics.push(m),
+    );
+    const res = await svc.search({ query: "shared candidates", categories: "general" });
+    expect(res.ok).toBe(true);
+    const m = metrics.at(-1)!;
+    for (const id of ["gateway.search:dupA", "gateway.search:dupB"]) {
+      const source = m.sourceMetrics?.find((item) => item.sourceId === id);
+      expect(source?.independentContribution).toBe(0);
+      expect(source?.sharedCandidates).toBe(1);
+    }
+  });
+
   it("R-03/R-05：角色冲突、纳入与排除冲突、不支持类别报告配置路径与原因", () => {
     const catalog = buildSourceCatalog(
       {
