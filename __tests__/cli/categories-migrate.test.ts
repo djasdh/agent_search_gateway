@@ -479,6 +479,33 @@ describe("CLI migrate search-sources：可重复、可回滚、不泄露密钥",
     expect(diff2.removed_sources).not.toContain("searxng:tavily");
   });
 
+  it("类别路由写入复用已有大小写变体类别键，避免配置重复且运行期不可见", async () => {
+    const root = tempRoot();
+    write(
+      path.join(root, "gateway.yaml"),
+      gatewayConfig(
+        [
+          "  exa:",
+          "    enabled: true",
+          "  routing:",
+          "    categories:",
+          "      News:",
+          "        mode: auto",
+          "        resident: []",
+        ].join("\n"),
+      ),
+    );
+    const routed = await categoriesRun({
+      root,
+      reporter,
+      rest: ["route", "gateway.search:exa", "--category", "news", "resident"],
+    });
+    expect((routed.data as any).restarted).toBe(true);
+    const config = YAML.parse(read(root, "gateway.yaml")) as any;
+    expect(config.search.routing.categories.News.resident).toEqual(["gateway.search:exa"]);
+    expect(config.search.routing.categories.news).toBeUndefined();
+  });
+
   it("参数校验：--check 与 --apply 互斥、未知子命令报用法", async () => {
     const root = tempRoot();
     write(path.join(root, "gateway.yaml"), gatewayConfig());

@@ -282,7 +282,12 @@ export async function applyCategoryRoute(
   }
 
   const categories = routingCategories(ctx.config.doc);
-  const current: CategoryRoutingPolicy = { ...(categories[category] ?? {}) };
+  // 复用已存在的大小写变体类别键，避免写入重复键后被运行期先命中的旧键遮蔽。
+  const existingKey = Object.keys(categories).find(
+    (key) => normalizeCategory(key) === category,
+  );
+  const storageCategory = existingKey ?? category;
+  const current: CategoryRoutingPolicy = { ...(existingKey ? categories[existingKey]! : {}) };
   const lists: Record<"resident" | "rotating" | "fallback" | "exclude", string[]> = {
     resident: stringArray(current.resident),
     rotating: stringArray(current.rotating),
@@ -341,7 +346,7 @@ export async function applyCategoryRoute(
       issues,
     });
   }
-  const base = ["search", "routing", "categories", category] as const;
+  const base = ["search", "routing", "categories", storageCategory] as const;
   setYamlPath(ctx.config.doc, [...base, "resident"], lists.resident);
   setYamlPath(ctx.config.doc, [...base, "rotating"], lists.rotating);
   setYamlPath(ctx.config.doc, [...base, "fallback"], lists.fallback);
