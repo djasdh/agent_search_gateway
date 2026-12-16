@@ -451,7 +451,8 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
     const searxngEngines = input.explicit?.searxngEngines ?? [];
     if (searxngEngines.length > 0) {
       const searxng = sourceById.get("searxng");
-      if (searxng) {
+      if (searxng && !requestedIds.has(searxng.id)) {
+        requestedIds.add(searxng.id);
         candidates.push(makeCandidate(searxng, "explicit", 1, candidates.length, "显式 SearXNG 引擎"));
       }
     } else if (sourceFilters.length === 0 && explicitSourceIds.length > 0 && refs.length === 0) {

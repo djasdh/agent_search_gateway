@@ -1167,6 +1167,46 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(imageUrl.searchParams.get("categories")).toBe("images");
   });
 
+  it("显式 engines 同时给 searxng 与具名引擎时只产生一个 SearXNG 候选与源记录", async () => {
+    const calls = stubFetch((call) => {
+      if (call.url === "http://searxng.test/config") {
+        return jsonResponse({ engines: [{ name: "bing", enabled: true }], categories: ["general"] });
+      }
+      if (call.url.startsWith("http://searxng.test/search")) {
+        return jsonResponse({
+          results: [
+            {
+              url: "https://searxng.example/dup",
+              title: "Searx Once",
+              content: "once",
+              engine: "bing",
+              score: 0.8,
+            },
+          ],
+        });
+      }
+      throw new Error(`unexpected fetch: ${call.url}`);
+    });
+    const metrics: SearchMetrics[] = [];
+    const { svc } = makeSvc({}, makeSecrets(), (m) => metrics.push(m));
+    const res = await svc.search({
+      query: "explicit searxng plus engine",
+      categories: "general",
+      engines: "searxng,bing",
+    });
+    expect(res.ok, res.text).toBe(true);
+    expect(res.text).toContain("Searx Once");
+    expect(calls.filter((call) => call.url.includes("/search?"))).toHaveLength(1);
+    const metric = metrics.at(-1)!;
+    expect(metric.routePlan?.candidates.map((candidate) => candidate.sourceId)).toEqual(["searxng"]);
+    expect(metric.sourceMetrics).toHaveLength(1);
+    expect(metric.sourceMetrics?.[0]).toMatchObject({
+      sourceId: "searxng",
+      called: true,
+      status: "success",
+    });
+  });
+
   it("C-02：自有热榜类别直接调用所属源且允许空关键词；不可用时不得静默改通用搜索", async () => {
     let received: { query: string; hot: boolean } | undefined;
     const hotProvider: EngineProvider = {
