@@ -124,6 +124,33 @@ function outcomeForCode(code: string | undefined): NonNullable<SearchMetrics["ou
   }
 }
 
+function skipReasonText(reason: string | undefined): string {
+  switch (reason) {
+    case "missing_credentials":
+      return "未配置凭据";
+    case "rate_limited":
+      return "限流冷却中";
+    case "quota_exhausted":
+      return "额度已耗尽";
+    case "disabled":
+      return "已禁用";
+    case "excluded":
+      return "被路由策略排除";
+    case "not_allowed":
+      return "不在显式允许源中";
+    case "no_free_engine":
+      return "没有符合本次请求的非商业 SearXNG 引擎";
+    case "no_runtime":
+      return "源未提供执行实现";
+    case "config_timeout":
+      return "配置探测超时";
+    case "image_not_published":
+      return "本地图片未发布到公网图床，tineye 未参与";
+    default:
+      return "不可用";
+  }
+}
+
 function toRoutePlanMetric(plan: RoutePlan): RoutePlanMetric {
   return {
     category: plan.category,
@@ -1233,6 +1260,9 @@ export function createSearchService(
           ) &&
           sourceGroupOf(catalog, metric.sourceId) !== "gateway.reverse_image",
       );
+      const timedOutUncalled = sourceMetrics.filter(
+        (metric) => !metric.called && metric.status === "timeout" && metric.skipReason !== "not_triggered",
+      );
       const usable = successful.some((outcome) => outcome.cleaned.results.length > 0);
       const searxngOutcome = scheduled.outcomes.find(
         (outcome) => catalog.byId.get(outcome.sourceId)?.isSearxng || outcome.sourceId === "searxng",
@@ -1314,13 +1344,12 @@ export function createSearchService(
         const authFailed =
           failed.some((outcome) => outcome.error?.kind === "auth") ||
           (failed.length === 0 &&
+            timedOutUncalled.length === 0 &&
             skippedRelevant.length > 0 &&
             skippedRelevant.every((metric) => metric.skipReason === "missing_credentials"));
         const allTimeout =
           (failed.length > 0 && failed.every((outcome) => outcome.error?.kind === "timeout")) ||
-          (failed.length === 0 &&
-            skippedRelevant.length > 0 &&
-            skippedRelevant.every((metric) => metric.skipReason === "budget_exhausted"));
+          (failed.length === 0 && timedOutUncalled.length > 0);
         const code = authFailed
           ? ErrorCodes.SEARCH_AUTH_REQUIRED
           : searxngFailure
@@ -1346,28 +1375,6 @@ export function createSearchService(
             `${outcome.displayName}（${err.kind}${err.status ? ` ${err.status}` : ""}${wait}）：${err.message}${hint}`,
           );
         }
-        const skipReasonText = (reason: string | undefined): string => {
-          switch (reason) {
-            case "missing_credentials":
-              return "未配置凭据";
-            case "rate_limited":
-              return "限流冷却中";
-            case "quota_exhausted":
-              return "额度已耗尽";
-            case "disabled":
-              return "已禁用";
-            case "excluded":
-              return "被路由策略排除";
-            case "not_allowed":
-              return "不在显式允许源中";
-            case "no_free_engine":
-              return "没有符合本次请求的非商业 SearXNG 引擎";
-            case "no_runtime":
-              return "源未提供执行实现";
-            default:
-              return "不可用";
-          }
-        };
         const allSkipped = sourceMetrics.filter(
           (metric) => !metric.called && metric.status === "skipped" && metric.skipReason !== "not_triggered",
         );
@@ -1376,8 +1383,14 @@ export function createSearchService(
           const label = source?.displayName ?? metric.sourceId;
           reasons.push(`${label}：${skipReasonText(metric.skipReason)}（已跳过）`);
         }
+        for (const metric of timedOutUncalled) {
+          const source = catalog.byId.get(metric.sourceId);
+          const label = source?.displayName ?? metric.sourceId;
+          reasons.push(`${label}：${skipReasonText(metric.skipReason)}（已跳过）`);
+        }
         if (reasons.length === 0) reasons.push("没有可用的搜索源");
-        const noScheduledSource = failed.length === 0 && calledMetrics.length === 0;
+        const noScheduledSource =
+          failed.length === 0 && calledMetrics.length === 0 && timedOutUncalled.length === 0;
         metricsCtx.extra.outcome = noScheduledSource ? "no_source" : outcomeForCode(code);
         metricsCtx.extra.errorCode = code;
         metricsCtx.extra.incomplete = true;
@@ -1571,15 +1584,15 @@ export function createSearchService(
           continue;
         }
         const label = source?.displayName ?? metric.sourceId;
-        const reasonText =
-          metric.skipReason === "missing_credentials"
-            ? "未配置凭据"
-            : metric.skipReason === "rate_limited"
-              ? "限流冷却中"
-              : metric.skipReason === "quota_exhausted"
-                ? "额度已耗尽"
-                : "不可用";
+        const reasonText = skipReasonText(metric.skipReason);
         notes.push(`${label} 未参与本次搜索（${reasonText}）；以下结果不含 ${label}。`);
+      }
+      for (const metric of timedOutUncalled) {
+        const source = catalog.byId.get(metric.sourceId);
+        const label = source?.displayName ?? metric.sourceId;
+        notes.push(
+          `${label} 未参与本次搜索（${skipReasonText(metric.skipReason)}）；以下结果不含 ${label}。`,
+        );
       }
       if (searxngOutcome && !searxngOutcome.ok) {
         const upstreamProvided = successful.some(
@@ -1675,7 +1688,8 @@ export function createSearchService(
       const renderMs = performance.now() - tRender;
       metricsCtx.extra.renderMs = renderMs;
 
-      const incomplete = failed.length > 0 || skippedRelevant.length > 0 || scheduled.timedOut;
+      const incomplete =
+        failed.length > 0 || skippedRelevant.length > 0 || timedOutUncalled.length > 0 || scheduled.timedOut;
       const upstreamHadResults = cleaned.length > 0;
       const rankedSourceSet = new Set<string>();
       for (const result of ranked) {

@@ -440,6 +440,25 @@ describe("原生源类别契约与网关调度", () => {
     expect(metrics.at(-1)?.sourceMetrics?.[0]?.skipReason).toBe("rate_limited");
   });
 
+  it("SearXNG /config 探测超时按 SEARCH_TIMEOUT 返回并说明原因", async () => {
+    stubFetch((call, signal) => {
+      if (call.url.startsWith("http://searxng.test/config")) return hangUntilAbort(signal);
+      return jsonResponse({ results: [] });
+    });
+    const metrics: SearchMetrics[] = [];
+    const { svc } = makeSvc(
+      { searxng: { url: "http://searxng.test", timeout_ms: 20 }, search: { request_timeout_ms: 500 } },
+      makeSecrets(),
+      (m) => metrics.push(m),
+    );
+    const res = await svc.search({ query: "config timeout", categories: "general" });
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe(ErrorCodes.SEARCH_TIMEOUT);
+    expect(res.text).toContain("SearXNG");
+    expect(res.text).toContain("配置探测超时");
+    expect(metrics.at(-1)?.outcome).toBe("timeout");
+  });
+
   it("A-10/S-05：请求预算超时与取消不发起新调用、释放槽位且只产生一条终态记录", async () => {
     let calls = 0;
     let releaseFirst: (() => void) | undefined;
