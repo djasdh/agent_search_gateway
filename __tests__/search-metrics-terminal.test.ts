@@ -26,7 +26,7 @@ function json(body: unknown, status = 200): Response {
 }
 
 describe("请求终态观测指标（T-02）", () => {
-  it("legacy 缓存命中保留真实最终条数、来源、有效上限与阶段零值", async () => {
+  it("SearXNG 缓存命中保留真实最终条数、来源、有效上限与阶段零值", async () => {
     const stub = makeFetchStub((url) => {
       const parsed = new URL(url);
       if (parsed.pathname === "/config") {
@@ -50,6 +50,11 @@ describe("请求终态观测指标（T-02）", () => {
         max_results: 5,
         max_results_cap: 2,
         quota_enabled: false,
+        routing: {
+          categories: {
+            general: { mode: "explicit", rotating: ["searxng"], fanout: 1 },
+          },
+        },
       },
     });
     const svc = createSearchService(

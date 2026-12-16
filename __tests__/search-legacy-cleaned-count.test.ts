@@ -44,7 +44,16 @@ function legacySettings(extraSearch: Record<string, unknown> = {}) {
   return makeSettings({
     searxng: { url: "http://searxng.test", timeout_ms: 200 },
     rerank: { enabled: false, engine_boost: {} },
-    search: { quota_enabled: false, cache_ttl_ms: 60_000, ...extraSearch },
+    search: {
+      quota_enabled: false,
+      cache_ttl_ms: 60_000,
+      routing: {
+        categories: {
+          general: { mode: "explicit", rotating: ["searxng"], fanout: 1 },
+        },
+      },
+      ...extraSearch,
+    },
   });
 }
 
@@ -237,6 +246,15 @@ describe("legacy SearXNG 清洗后条数（T-09）", () => {
         mode: "raw",
         limit: 5,
         api: { base_url: "http://deepseek.test/v1/tools", timeout_ms: 200 },
+      },
+      routing: {
+        categories: {
+          general: {
+            mode: "explicit",
+            rotating: ["gateway.upstream:deepseek", "searxng"],
+            fanout: 2,
+          },
+        },
       },
     });
     const svc = makeSvc(settings, {

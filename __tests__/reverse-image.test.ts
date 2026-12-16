@@ -310,12 +310,9 @@ function makeConfig(
       cache_ttl_ms: 0,
       cache_max_entries: 0,
       max_concurrent: 2,
-      engines: { rotating: ["exaapi"], resident: [] },
       fanout_default: 1,
       quota_enabled: false,
       quota_ledger_path: "",
-      quota_tight_threshold: 0.1,
-      resident_quota_floor: 0.2,
       category_timeout_ms: {},
       reverse_image: {
         enabled: true,
@@ -362,7 +359,7 @@ beforeAll(async () => {
     const url = new URL(req.url ?? "/", "http://localhost");
     res.setHeader("Content-Type", "application/json");
     if (url.pathname === "/config") {
-      res.end(JSON.stringify({ engines: [{ name: "exaapi", enabled: true }] }));
+      res.end(JSON.stringify({ engines: [{ name: "tineye", enabled: true }], categories: ["search_by_image"] }));
       return;
     }
     searxQueries.push(url.searchParams.get("q") ?? "");

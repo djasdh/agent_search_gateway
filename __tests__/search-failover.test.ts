@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
 import type { Logger } from "../src/logger.js";
-import { createSearchService, rotatingContributed } from "../src/search/service.js";
+import { createSearchService } from "../src/search/service.js";
 import type { SearchSettingsDeps } from "../src/search/service.js";
 import type { Settings } from "../src/settings/index.js";
 import { deepMerge, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
@@ -18,7 +18,7 @@ const silentLogger: Logger = {
 
 const domainFilter: DomainFilter = { enabled: false, blocked: new Set(), allowlist: new Set(), count: 0 };
 
-// 记录每次 /search 收到的 engines 参数，用于断言引擎选择顺序
+// 记录每次 /search 收到的 engines 参数；新调度器按源调用，每次只点名一个免费 SearXNG 引擎
 let engineParams: string[] = [];
 
 function makeConfig(port: number, overrides: DeepPartial<Settings> = {}): SearchSettingsDeps {
@@ -26,15 +26,24 @@ function makeConfig(port: number, overrides: DeepPartial<Settings> = {}): Search
     searxng: { url: `http://127.0.0.1:${port}`, timeout_ms: 3000 },
     search: {
       cache_ttl_ms: 60000,
-      engines: { rotating: ["youcom", "exaapi", "tavily"], resident: [] },
       fanout_default: 1,
+      routing: {
+        categories: {
+          general: {
+            mode: "explicit",
+            rotating: ["searxng:bing", "searxng:bilibili"],
+            fanout: 1,
+          },
+        },
+      },
     },
     rerank: { enabled: false, engine_boost: {} },
   };
   return searchServiceDeps(makeSettings(deepMerge(base, overrides)));
 }
 
-// mock searxng：youcom disabled；exaapi 返回空；tavily 返回一条结果 + unresponsive 噪声
+// mock searxng：bing 返回空；bilibili 返回一条结果 + unresponsive 噪声；
+// duckduckgo 作为常驻源始终贡献结果
 let mockServer: ReturnType<typeof createHttpServer>;
 let mockPort = 0;
 
@@ -46,11 +55,11 @@ beforeAll(async () => {
       res.end(
         JSON.stringify({
           engines: [
-            { name: "youcom", enabled: false },
-            { name: "exaapi", enabled: true },
-            { name: "tavily", enabled: true },
-            { name: "zhihu", enabled: true },
+            { name: "bilibili", enabled: true },
+            { name: "bing", enabled: true },
+            { name: "duckduckgo", enabled: true },
           ],
+          categories: ["general"],
         }),
       );
       return;
@@ -58,14 +67,25 @@ beforeAll(async () => {
     const engines = url.searchParams.get("engines") ?? "";
     engineParams.push(engines);
     const results: Array<Record<string, unknown>> = [];
-    // 常住引擎 zhihu：只要被点名就贡献结果（模拟「resident 恒有结果」）
-    if (engines.includes("zhihu")) {
-      results.push({ url: "https://zhihu.example/q", title: "Resident Zhihu", content: "resident", engine: "zhihu", score: 0.9 });
+    if (engines.includes("duckduckgo")) {
+      results.push({
+        url: "https://resident.example/q",
+        title: "Resident DuckDuckGo Hit",
+        content: "resident",
+        engine: "duckduckgo",
+        score: 0.9,
+      });
     }
-    if (engines.includes("tavily")) {
-      results.push({ url: "https://ok.example/x", title: "Tavily Hit", content: "hit", engine: "tavily", score: 0.8 });
+    if (engines.includes("bilibili")) {
+      results.push({
+        url: "https://ok.example/x",
+        title: "Bilibili Free Hit",
+        content: "hit",
+        engine: "bilibili",
+        score: 0.8,
+      });
     }
-    res.end(JSON.stringify({ results, unresponsive_engines: [["exaapi", "engine timeout"]] }));
+    res.end(JSON.stringify({ results, unresponsive_engines: [["bing", "engine timeout"]] }));
   });
   await new Promise<void>((r) => mockServer.listen(0, "127.0.0.1", r));
   mockPort = (mockServer.address() as AddressInfo).port;
@@ -75,17 +95,16 @@ afterAll(() => {
   mockServer.close();
 });
 
-describe("createSearchService 引擎选择 + 静默降级", () => {
-  it("跳过 disabled 引擎，首个批次选 exaapi；exaapi 空结果时静默换 tavily", async () => {
+describe("createSearchService 新类别路由引擎选择 + 静默降级", () => {
+  it("首个轮换源空结果时静默换下一批；每个源只调用一次，降级噪声不暴露", async () => {
     engineParams = [];
     const svc = createSearchService(makeConfig(mockPort), domainFilter, silentLogger);
     const r = await svc.search({ query: "failover" });
     expect(r.ok).toBe(true);
-    // 跳过 youcom（enabled:false）→ 首批 exaapi → 空 → 换 tavily
-    expect(engineParams).toEqual(["exaapi", "tavily"]);
-    expect(r.text).toContain("Tavily Hit");
+    // 轮换批次：bing 空 → 换 bilibili；不重复调用
+    expect(engineParams).toEqual(["bing", "bilibili"]);
+    expect(r.text).toContain("Bilibili Free Hit");
     // 降级过程与 unresponsive 噪声都不暴露
-    expect(r.text).not.toContain("exaapi");
     expect(r.text).not.toContain("部分引擎暂不可用");
     expect(r.text).not.toContain("不可用");
   });
@@ -93,19 +112,20 @@ describe("createSearchService 引擎选择 + 静默降级", () => {
   it("显式 engines → 严格按该集合，不降级到集合外", async () => {
     engineParams = [];
     const svc = createSearchService(makeConfig(mockPort), domainFilter, silentLogger);
-    const r = await svc.search({ query: "strict", engines: "exaapi" });
+    const r = await svc.search({ query: "strict", engines: "bing" });
     expect(r.ok).toBe(true);
-    expect(engineParams).toEqual(["exaapi"]);
+    expect(engineParams).toEqual(["bing"]);
     expect(r.text).toContain("没有找到结果");
   });
 
-  it("fanout=2 → 单次查询两家（exaapi,tavily）", async () => {
+  it("fanout=2 → 按源并发调用两家（各一次），不合并成重复批次", async () => {
     engineParams = [];
     const svc = createSearchService(makeConfig(mockPort), domainFilter, silentLogger);
     const r = await svc.search({ query: "fanout", fanout: 2 });
     expect(r.ok).toBe(true);
-    expect(engineParams).toEqual(["exaapi,tavily"]);
-    expect(r.text).toContain("Tavily Hit");
+    expect(engineParams).toHaveLength(2);
+    expect([...engineParams].sort()).toEqual(["bilibili", "bing"]);
+    expect(r.text).toContain("Bilibili Free Hit");
   });
 
   it("fanout 写入缓存键：fanout=1 与 fanout=2 不互相命中", async () => {
@@ -117,37 +137,52 @@ describe("createSearchService 引擎选择 + 静默降级", () => {
     expect(r2.cacheHit).toBe(false);
   });
 
-  it("resident 有结果但 rotating 空 → 仍换下一个 rotating 候选", async () => {
+  it("常驻源有结果但首批轮换空 → 仍换下一个轮换候选，且常驻源只调用一次", async () => {
     engineParams = [];
     const cfg = makeConfig(mockPort, {
-      search: { engines: { resident: ["zhihu"], rotating: ["exaapi", "tavily"] } },
+      search: {
+        routing: {
+          categories: {
+            general: {
+              mode: "explicit",
+              resident: ["searxng:duckduckgo"],
+              rotating: ["searxng:bing", "searxng:bilibili"],
+              fanout: 1,
+            },
+          },
+        },
+      },
     });
     const svc = createSearchService(cfg, domainFilter, silentLogger);
     const r = await svc.search({ query: "resident-masks-rotating" });
     expect(r.ok).toBe(true);
-    // 首批 zhihu,exaapi：只有 resident(zhihu) 有结果 → rotating(exaapi) 空 → 必须换下一批
-    // 次批 zhihu,tavily：tavily 贡献结果 → 止
-    expect(engineParams).toEqual(["zhihu,exaapi", "zhihu,tavily"]);
-    expect(r.text).toContain("Tavily Hit");
-    expect(r.text).toContain("Resident Zhihu");
+    // 首批 resident=duckduckgo 与 rotating=bing 并发；bing 空 → 次批 bilibili 贡献
+    expect([...engineParams].sort()).toEqual(["bilibili", "bing", "duckduckgo"]);
+    expect(engineParams.filter((name) => name === "duckduckgo")).toHaveLength(1);
+    expect(r.text).toContain("Bilibili Free Hit");
+    expect(r.text).toContain("Resident DuckDuckGo Hit");
   });
 
-  it("resident 有结果但全部 rotating 候选都空 → 仍返回 resident 结果（不报错）", async () => {
+  it("常驻源有结果但全部轮换候选都空 → 仍返回常驻源结果（不报错）", async () => {
     engineParams = [];
     const cfg = makeConfig(mockPort, {
-      search: { engines: { resident: ["zhihu"], rotating: ["exaapi"] } }, // 无 tavily → rotating 永不贡献
+      search: {
+        routing: {
+          categories: {
+            general: {
+              mode: "explicit",
+              resident: ["searxng:duckduckgo"],
+              rotating: ["searxng:bing"], // 无 bilibili → 轮换永不贡献
+              fanout: 1,
+            },
+          },
+        },
+      },
     });
     const svc = createSearchService(cfg, domainFilter, silentLogger);
     const r = await svc.search({ query: "resident-only" });
     expect(r.ok).toBe(true);
-    expect(engineParams).toEqual(["zhihu,exaapi"]);
-    expect(r.text).toContain("Resident Zhihu");
-  });
-
-  it("rotatingContributed：按结果的 engine / engines[] 判定", () => {
-    expect(rotatingContributed([{ engine: "tavily" }], ["tavily"])).toBe(true);
-    expect(rotatingContributed([{ engines: ["exaapi", "tavily"] }], ["tavily"])).toBe(true);
-    expect(rotatingContributed([{ engine: "zhihu" }], ["tavily"])).toBe(false);
-    expect(rotatingContributed([{ engine: "zhihu" }], [])).toBe(true); // 无 rotating → 旧语义
+    expect([...engineParams].sort()).toEqual(["bing", "duckduckgo"]);
+    expect(r.text).toContain("Resident DuckDuckGo Hit");
   });
 });

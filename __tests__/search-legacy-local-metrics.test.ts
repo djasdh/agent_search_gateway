@@ -18,7 +18,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("legacy 路径仅本地语料召回的观测口径（E-03/T-09）", () => {
+describe("SearXNG 空结果仅本地语料召回的观测口径（E-03/T-09）", () => {
   it("不把本地召回计入 SearXNG 清洗条数或实时上游有结果率", async () => {
     vi.stubGlobal(
       "fetch",
@@ -47,7 +47,15 @@ describe("legacy 路径仅本地语料召回的观测口径（E-03/T-09）", () 
     const settings = makeSettings({
       searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
-      search: { quota_enabled: false, cache_ttl_ms: 60_000 },
+      search: {
+        quota_enabled: false,
+        cache_ttl_ms: 60_000,
+        routing: {
+          categories: {
+            general: { mode: "explicit", rotating: ["searxng"], fanout: 1 },
+          },
+        },
+      },
     });
     const metrics: SearchMetrics[] = [];
     const svc = createSearchService(
