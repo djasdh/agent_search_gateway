@@ -934,6 +934,29 @@ describe("engines route", () => {
     expect(restartCalls).toHaveLength(2);
   });
 
+  it("categories route 允许具名 SearXNG 引擎写入非通用类别", async () => {
+    const root = makeRoot();
+    writeSettings(root, [
+      "  - name: google",
+      "    disabled: true",
+    ]);
+    const routed = await categoriesRun({
+      root,
+      reporter,
+      rest: ["route", "searxng:google", "--category", "news", "rotating"],
+    });
+    expect(routed.data).toMatchObject({
+      source: "searxng:google",
+      category: "news",
+      routing: ["rotating"],
+      restarted: true,
+    });
+    const config = parse(root, "gateway.yaml") as {
+      search: { routing: { categories: Record<string, { rotating?: string[] }> } };
+    };
+    expect(config.search.routing.categories.news!.rotating).toEqual(["searxng:google"]);
+  });
+
   it("已退出的 SearXNG 商业源禁止路由，但允许清理已有策略引用", async () => {
     const root = makeRoot({
       config: gatewayConfig("http://127.0.0.1:1").replace(

@@ -927,6 +927,42 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(missing.text).toContain("Exa");
   });
 
+  it("SearXNG 具名引擎可路由到原生非通用类别并实际调用该引擎", async () => {
+    const calls = stubFetch((call) => {
+      if (call.url.startsWith("http://searxng.test/config")) {
+        return jsonResponse({
+          engines: [{ name: "google", enabled: true, categories: ["news"] }],
+          categories: ["news"],
+        });
+      }
+      return jsonResponse({
+        results: [
+          {
+            url: "https://news.example/google",
+            title: "Google News Hit",
+            content: "news",
+            engine: "google",
+            score: 0.7,
+          },
+        ],
+      });
+    });
+    const { svc } = makeSvc({
+      search: {
+        routing: {
+          categories: {
+            news: { mode: "auto", resident: ["searxng:google"] },
+          },
+        },
+      },
+    });
+    const res = await svc.search({ query: "latest", categories: "news" });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("Google News Hit");
+    const searchCall = calls.find((call) => call.url.includes("/search?"));
+    expect(new URL(searchCall!.url).searchParams.get("engines")).toBe("google");
+  });
+
   it("A-08/P-06：配额台账恢复（窗口重置）后解除台账导致的共享账户额度耗尽", async () => {
     vi.useFakeTimers();
     const dir = mkdtempSync(join(tmpdir(), "asg-quota-"));

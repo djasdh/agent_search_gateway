@@ -323,7 +323,7 @@ export async function applyCategoryRoute(
     }
     if (
       !sourceSupportsCategories(source, [category]) &&
-      !(source.isSearxng && !knownCategory)
+      !(source.isSearxng && (source.searxngEngine !== undefined || !knownCategory))
     ) {
       throw new CliError(
         "CONFIG_INVALID",

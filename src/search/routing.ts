@@ -149,14 +149,17 @@ export function validateCategoryPolicy(
   const excludeEntries = resolveRefs(asArray(p.exclude), catalog, category, "exclude", issues);
   const orderEntries = resolveRefs(asArray(p.order), catalog, category, "order", issues);
 
+  const searxngCategoryAllowed = (source: SourceDescriptor): boolean =>
+    Boolean(source.isSearxng) &&
+    (source.searxngEngine !== undefined || !catalog.categoryByName.has(category));
+
   // 已知源不支持的类别：报告位置和原因。
   for (const role of ["resident", "rotating", "fallback"] as const) {
-    const list = asArray(p[role]);
     roleEntries[role].forEach((entry, idx) => {
       const source = catalog.byId.get(entry.id)!;
-      if (!sourceSupportsCategories(source, [category]) && !(source.isSearxng && !catalog.categoryByName.has(category))) {
+      if (!sourceSupportsCategories(source, [category]) && !searxngCategoryAllowed(source)) {
         issues.push({
-          path: `search.routing.categories.${category}.${role}[${asArray(p[role]).indexOf(list[idx]!)}]`,
+          path: `search.routing.categories.${category}.${role}[${idx}]`,
           category,
           source: entry.id,
           reason: "unsupported_category",
@@ -168,7 +171,7 @@ export function validateCategoryPolicy(
   for (let i = 0; i < orderEntries.length; i += 1) {
     const entry = orderEntries[i]!;
     const source = catalog.byId.get(entry.id)!;
-    if (!sourceSupportsCategories(source, [category]) && !(source.isSearxng && !catalog.categoryByName.has(category))) {
+    if (!sourceSupportsCategories(source, [category]) && !searxngCategoryAllowed(source)) {
       issues.push({
         path: `search.routing.categories.${category}.order[${i}]`,
         category,
@@ -483,7 +486,9 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
     if (source.group === "gateway.reverse_image" && !input.reverseImageSources?.includes(source.id)) continue;
     if (restrictToOwner && source.id !== restrictToOwner) continue;
     if (ownedEntry?.kind === "owned" && !restrictToOwner) continue;
-    if (!supports(source, categories)) continue;
+    const namedSearxngAssigned =
+      Boolean(source.isSearxng && source.searxngEngine) && policy.roles[source.id] !== undefined;
+    if (!supports(source, categories) && !namedSearxngAssigned) continue;
     eligibleSources.push(source);
   }
 
