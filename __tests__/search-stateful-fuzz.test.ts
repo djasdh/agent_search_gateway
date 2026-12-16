@@ -9,7 +9,7 @@ import {
   type SearchService,
 } from "../src/search/service.js";
 import { ErrorCodes } from "../src/utils/errors.js";
-import { isFuzzPropertyEnabled } from "./helpers/fuzz.js";
+import { isFuzzPropertyEnabled, loadFuzzConfig } from "./helpers/fuzz.js";
 import {
   buildDeepseekFaultResponse,
   buildSearxngFaultResponse,
@@ -20,41 +20,8 @@ import { makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings
 const PROPERTY_ID = "search.stateful";
 const ACTIVE = isFuzzPropertyEnabled(PROPERTY_ID);
 
-function parseEnvInt(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (!raw) return fallback;
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value < 0) {
-    throw new Error(`${name} 必须是非负整数，收到：${raw}`);
-  }
-  return value;
-}
-
-const FUZZ_SEED = parseEnvInt("FUZZ_SEED", Math.floor(Math.random() * 0xffffffff));
-const FUZZ_RUNS = parseEnvInt("FUZZ_RUNS", 50);
-const FUZZ_PATH = process.env.FUZZ_PATH;
-const FUZZ_REPLAY_PATH = process.env.FUZZ_REPLAY_PATH;
-if (ACTIVE && FUZZ_PATH && !process.env.FUZZ_SEED) {
-  throw new Error("设置 FUZZ_PATH 重放时必须同时设置 FUZZ_SEED");
-}
-if (ACTIVE && FUZZ_REPLAY_PATH && !FUZZ_PATH) {
-  throw new Error("设置 FUZZ_REPLAY_PATH 重放时必须同时设置 FUZZ_PATH 与 FUZZ_SEED");
-}
-if (ACTIVE && FUZZ_RUNS <= 0) {
-  throw new Error("FUZZ_RUNS 必须大于 0");
-}
-
-const fuzzOptions = {
-  seed: FUZZ_SEED,
-  numRuns: FUZZ_RUNS,
-  ...(FUZZ_PATH ? { path: FUZZ_PATH } : {}),
-};
-
-if (ACTIVE) {
-  console.log(
-    `[fuzz] property=${PROPERTY_ID} seed=${FUZZ_SEED} numRuns=${FUZZ_RUNS}${FUZZ_PATH ? ` path=${FUZZ_PATH}` : ""}${FUZZ_REPLAY_PATH ? ` replayPath=${FUZZ_REPLAY_PATH}` : ""}`,
-  );
-}
+const FUZZ = loadFuzzConfig(PROPERTY_ID, ACTIVE);
+const fuzzOptions = FUZZ.options;
 
 const SEARXNG_URL = "http://searx.test";
 const DEEPSEEK_URL = "http://deepseek.test/v1/tools";
@@ -509,7 +476,7 @@ const commandsArb = fc.commands(
   {
     maxCommands: 16,
     size: "max",
-    ...(FUZZ_REPLAY_PATH ? { replayPath: FUZZ_REPLAY_PATH } : {}),
+    ...(FUZZ.replayPath ? { replayPath: FUZZ.replayPath } : {}),
   },
 );
 
