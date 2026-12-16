@@ -1614,10 +1614,15 @@ export function createSearchService(
 
       // ---- 结果融合（S-07）：每源先清洗；多源时源内名次归一化 + URL 去重 + 权重排序 ----
       const tLocal = performance.now();
+      for (const outcome of scheduled.outcomes) {
+        if (!outcome.metric.called) continue;
+        outcome.metric.independentContribution = 0;
+        outcome.metric.sharedCandidates = 0;
+      }
       const byKey = new Map<string, Set<string>>();
       for (const outcome of successful) {
         for (const result of outcome.cleaned.results) {
-          // 与正式跨源合流/清洗保持同一去重键，避免独立贡献统计口径漂移。
+          // 与正式跨源去重（mergeCleanedResults）使用同一 URL 归一化规则（T-09）。
           const keyUrl = normalizeUrlKey(result.url);
           let set = byKey.get(keyUrl);
           if (!set) {

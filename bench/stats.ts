@@ -330,7 +330,10 @@ export function computeSourceStats(
     sourceIds.add(source.sourceId);
     counterIncrement(statusCounts, source.status);
     if (source.error) counterIncrement(errorKinds, source.error.kind);
-    if (source.independentContribution !== undefined || source.sharedCandidates !== undefined) {
+    if (
+      source.called &&
+      (source.independentContribution !== undefined || source.sharedCandidates !== undefined)
+    ) {
       withContribution += 1;
       independentTotal += source.independentContribution ?? 0;
       sharedTotal += source.sharedCandidates ?? 0;
@@ -343,8 +346,11 @@ export function computeSourceStats(
     if (source.called && source.queueMs === undefined) missing.add("queueMs");
   }
   const sources = entries.map((entry) => entry.source);
-  if (sources.length > 0 && withContribution < sources.length) missing.add("independentContribution");
-  const missingCount = sources.length - withContribution;
+  const calledSources = sources.filter((source) => source.called);
+  if (calledSources.length > 0 && withContribution < calledSources.length) {
+    missing.add("independentContribution");
+  }
+  const missingCount = calledSources.length - withContribution;
   return {
     group,
     sampleCount: sources.length,
@@ -368,7 +374,7 @@ export function computeSourceStats(
     cleanedCount: numericStats(sources.map((s) => s.cleanedCount)),
     errorKinds,
     contribution: {
-      known: sources.length > 0 && withContribution === sources.length,
+      known: calledSources.length > 0 && withContribution === calledSources.length,
       independentTotal,
       sharedTotal,
       observationsWithContribution: withContribution,

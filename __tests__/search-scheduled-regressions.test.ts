@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
+import type { EngineProvider } from "../src/engines/provider.js";
+import {
+  resetExternalEngineProvidersForTests,
+  setExternalEngineProviders,
+} from "../src/engines/registry.js";
 import { Logger } from "../src/logger.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
 import { makeFetchStub } from "./helpers/network.js";
@@ -15,6 +20,7 @@ const domainFilter: DomainFilter = { enabled: false, blocked: new Set(), allowli
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
 afterEach(() => {
+  resetExternalEngineProvidersForTests();
   vi.unstubAllGlobals();
 });
 
@@ -61,5 +67,94 @@ describe("新调度器结果处理回归", () => {
     expect(res.text.indexOf("Bing Boosted")).toBeGreaterThan(0);
     expect(res.text.indexOf("Bing Boosted")).toBeLessThan(res.text.indexOf("Mock First"));
     expect(metrics.at(-1)?.resultSources).toEqual(["searxng"]);
+  });
+});
+
+function fakeProvider(
+  name: string,
+  search: NonNullable<Extract<EngineProvider["runtime"], { kind: "search" }>>["search"],
+): EngineProvider {
+  return {
+    id: `gateway.search:${name}`,
+    group: "gateway.search",
+    name,
+    kind: "gateway",
+    displayName: `Fake ${name}`,
+    routing: () => ["general"],
+    capabilities: () => [{ category: "general", requiresQuery: true }],
+    available: () => true,
+    enabled: () => true,
+    runtime: {
+      kind: "search",
+      plan: (categories) => (String(categories ?? "").includes("general") ? { hot: false } : undefined),
+      search,
+    },
+  };
+}
+
+describe("新调度器独立贡献统计（T-03/T-09）", () => {
+  it("共享候选按正式 URL 归一化去重，未产出源贡献记 0", async () => {
+    setExternalEngineProviders([
+      fakeProvider("urlA", async () => ({
+        ok: true,
+        latencyMs: 1,
+        results: [
+          {
+            url: "https://Example.COM/a?utm_source=x&b=1#frag",
+            title: "Shared A",
+            content: "a",
+            engine: "urlA",
+            score: 0.9,
+          },
+        ],
+      })),
+      fakeProvider("urlB", async () => ({
+        ok: true,
+        latencyMs: 1,
+        results: [
+          {
+            url: "https://example.com/a?b=1",
+            title: "Shared B",
+            content: "b",
+            engine: "urlB",
+            score: 0.8,
+          },
+        ],
+      })),
+      fakeProvider("emptyC", async () => ({ ok: true, latencyMs: 1, results: [] })),
+    ]);
+    const settings = makeSettings({
+      searxng: { url: "http://searxng.test", timeout_ms: 200 },
+      rerank: { enabled: false, engine_boost: {} },
+      search: {
+        quota_enabled: false,
+        cache_ttl_ms: 60_000,
+        routing: {
+          categories: {
+            general: {
+              mode: "explicit",
+              rotating: ["gateway.search:urlA", "gateway.search:urlB", "gateway.search:emptyC"],
+              fanout: 3,
+            },
+          },
+        },
+      },
+    });
+    const metrics: SearchMetrics[] = [];
+    const svc = createSearchService(
+      searchServiceDeps(settings, makeSecrets()),
+      domainFilter,
+      silentLogger,
+      { metricsSink: (m) => metrics.push(m) },
+    );
+    const res = await svc.search({ query: "contribution", categories: "general" });
+    expect(res.ok).toBe(true);
+    const sourceMetrics = metrics.at(-1)?.sourceMetrics ?? [];
+    const a = sourceMetrics.find((item) => item.sourceId === "gateway.search:urlA");
+    const b = sourceMetrics.find((item) => item.sourceId === "gateway.search:urlB");
+    const c = sourceMetrics.find((item) => item.sourceId === "gateway.search:emptyC");
+    expect(a).toMatchObject({ status: "success", independentContribution: 0, sharedCandidates: 1 });
+    expect(b).toMatchObject({ status: "success", independentContribution: 0, sharedCandidates: 1 });
+    expect(c).toMatchObject({ status: "empty", called: true, independentContribution: 0, sharedCandidates: 0 });
   });
 });
