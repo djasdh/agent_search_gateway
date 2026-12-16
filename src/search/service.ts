@@ -789,6 +789,18 @@ export interface SearchSettingsDeps {
   secrets?: Record<string, unknown>;
 }
 
+function recordOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/** 显式切片字段非空时优先（旧调用兼容），否则回退到完整 secrets 中对应键。 */
+function preferSecret(explicit: string | undefined, nested: unknown): string {
+  if (typeof explicit === "string" && explicit.trim().length > 0) return explicit;
+  return typeof nested === "string" ? nested : (explicit ?? "");
+}
+
 export function createSearchService(
   deps: SearchSettingsDeps,
   domainFilter: DomainFilterSource,
@@ -798,31 +810,38 @@ export function createSearchService(
   const { search, rerank, searxng, saucenao_api_key, deepseek_api_key } = deps;
   const rawFullSecrets =
     deps.secrets && typeof deps.secrets === "object" ? deps.secrets : {};
-  const rawSecretSearch =
-    rawFullSecrets.search && typeof rawFullSecrets.search === "object"
-      ? (rawFullSecrets.search as Record<string, unknown>)
-      : {};
-  const secretSearchKey = (source: string, explicit: string | undefined): string => {
-    if (explicit !== undefined) return explicit;
-    const raw = rawSecretSearch[source];
-    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-      const key = (raw as Record<string, unknown>).api_key;
-      if (typeof key === "string") return key;
-    }
-    return "";
-  };
+  const rawSecretSearch = recordOf(rawFullSecrets.search);
+  const rawReverseImage = recordOf(rawSecretSearch.reverse_image);
+  const rawSaucenao = recordOf(rawReverseImage.saucenao);
+  const rawDeepseek = recordOf(rawSecretSearch.deepseek);
+  const rawExa = recordOf(rawSecretSearch.exa);
+  const rawTavily = recordOf(rawSecretSearch.tavily);
+  const rawFirecrawl = recordOf(rawSecretSearch.firecrawl);
+  const rawZhihu = recordOf(rawSecretSearch.zhihu);
   const providerCtx: EngineProviderContext = {
     config: { search: search as unknown },
     secrets: {
       ...rawFullSecrets,
       search: {
         ...rawSecretSearch,
-        reverse_image: { saucenao: { api_key: saucenao_api_key } },
-        deepseek: { api_key: deepseek_api_key },
-        exa: { api_key: secretSearchKey("exa", deps.exa_api_key) },
-        tavily: { api_key: secretSearchKey("tavily", deps.tavily_api_key) },
-        firecrawl: { api_key: secretSearchKey("firecrawl", deps.firecrawl_api_key) },
-        zhihu: { api_key: secretSearchKey("zhihu", deps.zhihu_api_key) },
+        reverse_image: {
+          ...rawReverseImage,
+          saucenao: {
+            ...rawSaucenao,
+            api_key: preferSecret(saucenao_api_key, rawSaucenao.api_key),
+          },
+        },
+        deepseek: {
+          ...rawDeepseek,
+          api_key: preferSecret(deepseek_api_key, rawDeepseek.api_key),
+        },
+        exa: { ...rawExa, api_key: preferSecret(deps.exa_api_key, rawExa.api_key) },
+        tavily: { ...rawTavily, api_key: preferSecret(deps.tavily_api_key, rawTavily.api_key) },
+        firecrawl: {
+          ...rawFirecrawl,
+          api_key: preferSecret(deps.firecrawl_api_key, rawFirecrawl.api_key),
+        },
+        zhihu: { ...rawZhihu, api_key: preferSecret(deps.zhihu_api_key, rawZhihu.api_key) },
       },
     },
     logger,
