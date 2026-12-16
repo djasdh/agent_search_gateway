@@ -10,7 +10,11 @@ import {
 } from "../src/search/service.js";
 import { ErrorCodes } from "../src/utils/errors.js";
 import { isFuzzPropertyEnabled } from "./helpers/fuzz.js";
-import { delayWithSignal, hangUntilAbort, makeFetchStub, responseWithStream } from "./helpers/network.js";
+import {
+  buildDeepseekFaultResponse,
+  buildSearxngFaultResponse,
+  makeFetchStub,
+} from "./helpers/network.js";
 import { makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
 
 const PROPERTY_ID = "search.stateful";
@@ -235,118 +239,6 @@ function noteConfigFetch(model: SearchModel): void {
   model.configAt = model.now;
 }
 
-function buildResponses(mode: SearxngMode | DeepseekMode, target: "searxng" | "deepseek", query: string, signal: AbortSignal | null): Response | Promise<Response> {
-  const jsonHeaders = JSON_HEADERS;
-  if (target === "searxng") {
-    const m = mode as SearxngMode;
-    switch (m) {
-      case "ok":
-        return delayWithSignal(
-          5,
-          () =>
-            new Response(
-              JSON.stringify({
-                results: [
-                  {
-                    url: `https://searx.example/${query}`,
-                    title: `SearxngHit:${query}`,
-                    content: "searx content",
-                    engine: "mock",
-                    score: 0.9,
-                  },
-                ],
-              }),
-              { status: 200, headers: jsonHeaders },
-            ),
-          signal,
-        );
-      case "empty":
-        return delayWithSignal(4, () => new Response(JSON.stringify({ results: [] }), { status: 200, headers: jsonHeaders }), signal);
-      case "http500":
-        return delayWithSignal(3, () => new Response("searxng failure", { status: 500, headers: jsonHeaders }), signal);
-      case "timeout":
-        return hangUntilAbort(signal);
-      case "body_hang":
-        return Promise.resolve(
-          responseWithStream(signal, {
-            headers: jsonHeaders,
-            chunks: [{ text: '{"results":[' }],
-            hang: true,
-          }),
-        );
-      case "network":
-        return delayWithSignal(
-          3,
-          () => {
-            throw new Error("searxng network down");
-          },
-          signal,
-        );
-      case "invalid_json":
-        return delayWithSignal(3, () => new Response("<not-json>", { status: 200, headers: jsonHeaders }), signal);
-    }
-  }
-
-  const m = mode as DeepseekMode;
-  switch (m) {
-    case "ok": {
-      const title = `DeepHit:${query}`;
-      return delayWithSignal(
-        5,
-        () =>
-          new Response(
-            JSON.stringify({
-              results: [
-                {
-                  url: `https://deep.example/${query}`,
-                  title,
-                  summary: "deep content",
-                  rerank_score: 2.4,
-                },
-              ],
-            }),
-            { status: 200, headers: jsonHeaders },
-          ),
-        signal,
-      );
-    }
-    case "empty":
-      return delayWithSignal(4, () => new Response(JSON.stringify({ results: [] }), { status: 200, headers: jsonHeaders }), signal);
-    case "api":
-      return delayWithSignal(
-        3,
-        () => new Response(JSON.stringify({ error: { message: "deep api fail" } }), { status: 500, headers: jsonHeaders }),
-        signal,
-      );
-    case "auth":
-      return delayWithSignal(
-        3,
-        () => new Response(JSON.stringify({ error: { message: "unauthorized" } }), { status: 401, headers: jsonHeaders }),
-        signal,
-      );
-    case "timeout":
-      return hangUntilAbort(signal);
-    case "body_hang":
-      return Promise.resolve(
-        responseWithStream(signal, {
-          headers: jsonHeaders,
-          chunks: [{ text: '{"results":[' }],
-          hang: true,
-        }),
-      );
-    case "network":
-      return delayWithSignal(
-        3,
-        () => {
-          throw new Error("deepseek network down");
-        },
-        signal,
-      );
-    case "invalid":
-      return delayWithSignal(3, () => new Response("<not-json>", { status: 200, headers: jsonHeaders }), signal);
-  }
-}
-
 function createWorld(): SearchWorld {
   vi.useFakeTimers();
   vi.setSystemTime(BASE_TIME_MS);
@@ -381,12 +273,14 @@ function createWorld(): SearchWorld {
       if (url.startsWith(`${SEARXNG_URL}/search`)) {
         world.calls.searxng += 1;
         const query = new URL(url).searchParams.get("q") ?? "";
-        return done(Promise.resolve(buildResponses(world.state.searxngMode, "searxng", query, signal)));
+        return done(Promise.resolve(buildSearxngFaultResponse(world.state.searxngMode, query, signal)));
       }
       if (url.startsWith(`${DEEPSEEK_URL}/search`)) {
         world.calls.deepseek += 1;
         const body = JSON.parse(String(init.body ?? "{}")) as { query?: string };
-        return done(Promise.resolve(buildResponses(world.state.deepseekMode, "deepseek", String(body.query ?? ""), signal)));
+        return done(
+            Promise.resolve(buildDeepseekFaultResponse(world.state.deepseekMode, String(body.query ?? ""), signal)),
+          );
       }
       throw new Error(`意外网络请求：${url}`);
     } catch (err) {

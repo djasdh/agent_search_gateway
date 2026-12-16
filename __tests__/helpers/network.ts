@@ -171,3 +171,243 @@ export function makeFetchStub(
   };
   return { fetch, calls };
 }
+
+/** 搜索上游网络故障夹具：与 SearchService 虚拟时钟测试共用的响应模式与延迟。 */
+const SEARCH_JSON_HEADERS = { "Content-Type": "application/json" };
+
+export type SearxngFaultMode =
+  | "ok"
+  | "empty"
+  | "http500"
+  | "timeout"
+  | "body_hang"
+  | "network"
+  | "invalid_json"
+  | "cancelled";
+
+export type DeepseekFaultMode =
+  | "ok"
+  | "empty"
+  | "api"
+  | "auth"
+  | "timeout"
+  | "body_hang"
+  | "network"
+  | "invalid"
+  | "cancelled";
+
+/** 默认配置下的响应/超时边界延迟（ms）：SearXNG 超时 20ms，DeepSeek 超时 15ms。 */
+export const SEARXNG_FAULT_DELAY: Record<SearxngFaultMode, number> = {
+  ok: 5,
+  empty: 4,
+  http500: 3,
+  timeout: 20,
+  body_hang: 20,
+  network: 3,
+  invalid_json: 3,
+  cancelled: 2,
+};
+
+export const DEEPSEEK_FAULT_DELAY: Record<DeepseekFaultMode, number> = {
+  ok: 5,
+  empty: 4,
+  api: 3,
+  auth: 3,
+  timeout: 15,
+  body_hang: 15,
+  network: 3,
+  invalid: 3,
+  cancelled: 2,
+};
+
+export interface SearxngFaultOptions {
+  /** HTTP 错误响应体被消费方取消时回调（验证取消路径）。 */
+  onBodyCancel?: () => void;
+}
+
+export function buildSearxngFaultResponse(
+  mode: SearxngFaultMode,
+  query: string,
+  signal: AbortSignal | null,
+  options: SearxngFaultOptions = {},
+): Response | Promise<Response> {
+  switch (mode) {
+    case "ok":
+      return delayWithSignal(
+        SEARXNG_FAULT_DELAY.ok,
+        () =>
+          new Response(
+            JSON.stringify({
+              results: [
+                {
+                  url: `https://searx.example/${query}`,
+                  title: `SearxngHit:${query}`,
+                  content: "searx content",
+                  engine: "mock",
+                  score: 0.9,
+                },
+              ],
+            }),
+            { status: 200, headers: SEARCH_JSON_HEADERS },
+          ),
+        signal,
+      );
+    case "empty":
+      return delayWithSignal(
+        SEARXNG_FAULT_DELAY.empty,
+        () =>
+          new Response(JSON.stringify({ results: [] }), {
+            status: 200,
+            headers: SEARCH_JSON_HEADERS,
+          }),
+        signal,
+      );
+    case "http500":
+      return delayWithSignal(
+        SEARXNG_FAULT_DELAY.http500,
+        () =>
+          responseWithStream(signal, {
+            status: 500,
+            headers: SEARCH_JSON_HEADERS,
+            chunks: [{ text: "searxng failure" }],
+            hang: true,
+            onCancel: () => options.onBodyCancel?.(),
+          }),
+        signal,
+      );
+    case "timeout":
+      return hangUntilAbort(signal);
+    case "body_hang":
+      return Promise.resolve(
+        responseWithStream(signal, {
+          headers: SEARCH_JSON_HEADERS,
+          chunks: [{ text: '{"results":[' }],
+          hang: true,
+        }),
+      );
+    case "network":
+      return delayWithSignal(
+        SEARXNG_FAULT_DELAY.network,
+        () => {
+          throw new Error("searxng network down");
+        },
+        signal,
+      );
+    case "invalid_json":
+      return delayWithSignal(
+        SEARXNG_FAULT_DELAY.invalid_json,
+        () =>
+          new Response("<not-json>", {
+            status: 200,
+            headers: SEARCH_JSON_HEADERS,
+          }),
+        signal,
+      );
+    case "cancelled":
+      return delayWithSignal(
+        SEARXNG_FAULT_DELAY.cancelled,
+        () => {
+          const err = new Error("searxng request cancelled");
+          err.name = "AbortError";
+          throw err;
+        },
+        signal,
+      );
+  }
+}
+
+export function buildDeepseekFaultResponse(
+  mode: DeepseekFaultMode,
+  query: string,
+  signal: AbortSignal | null,
+): Response | Promise<Response> {
+  switch (mode) {
+    case "ok":
+      return delayWithSignal(
+        DEEPSEEK_FAULT_DELAY.ok,
+        () =>
+          new Response(
+            JSON.stringify({
+              results: [
+                {
+                  url: `https://deep.example/${query}`,
+                  title: `DeepHit:${query}`,
+                  summary: "deep content",
+                  rerank_score: 2.4,
+                },
+              ],
+            }),
+            { status: 200, headers: SEARCH_JSON_HEADERS },
+          ),
+        signal,
+      );
+    case "empty":
+      return delayWithSignal(
+        DEEPSEEK_FAULT_DELAY.empty,
+        () =>
+          new Response(JSON.stringify({ results: [] }), {
+            status: 200,
+            headers: SEARCH_JSON_HEADERS,
+          }),
+        signal,
+      );
+    case "api":
+      return delayWithSignal(
+        DEEPSEEK_FAULT_DELAY.api,
+        () =>
+          new Response(JSON.stringify({ error: { message: "deep api fail" } }), {
+            status: 500,
+            headers: SEARCH_JSON_HEADERS,
+          }),
+        signal,
+      );
+    case "auth":
+      return delayWithSignal(
+        DEEPSEEK_FAULT_DELAY.auth,
+        () =>
+          new Response(JSON.stringify({ error: { message: "unauthorized" } }), {
+            status: 401,
+            headers: SEARCH_JSON_HEADERS,
+          }),
+        signal,
+      );
+    case "timeout":
+      return hangUntilAbort(signal);
+    case "body_hang":
+      return Promise.resolve(
+        responseWithStream(signal, {
+          headers: SEARCH_JSON_HEADERS,
+          chunks: [{ text: '{"results":[' }],
+          hang: true,
+        }),
+      );
+    case "network":
+      return delayWithSignal(
+        DEEPSEEK_FAULT_DELAY.network,
+        () => {
+          throw new Error("deepseek network down");
+        },
+        signal,
+      );
+    case "invalid":
+      return delayWithSignal(
+        DEEPSEEK_FAULT_DELAY.invalid,
+        () =>
+          new Response("<not-json>", {
+            status: 200,
+            headers: SEARCH_JSON_HEADERS,
+          }),
+        signal,
+      );
+    case "cancelled":
+      return delayWithSignal(
+        DEEPSEEK_FAULT_DELAY.cancelled,
+        () => {
+          const err = new Error("deepseek request cancelled");
+          err.name = "AbortError";
+          throw err;
+        },
+        signal,
+      );
+  }
+}

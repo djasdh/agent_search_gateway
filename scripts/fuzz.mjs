@@ -18,6 +18,7 @@ const PROPERTY_FILES = {
   'network.direct': '__tests__/network-fuzz.test.ts',
   'network.flaresolverr': '__tests__/network-fuzz.test.ts',
   'search.stateful': '__tests__/search-stateful-fuzz.test.ts',
+  'search.connection': '__tests__/search-connection-fuzz.test.ts',
   'flaresolverr.stateful': '__tests__/flaresolverr-stateful-fuzz.test.ts',
 };
 const ALL_FILES = [...new Set(Object.values(PROPERTY_FILES))];
