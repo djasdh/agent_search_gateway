@@ -6,45 +6,30 @@ import {
   type NativeSearchSource,
 } from "../src/engines/native-clients.js";
 import type { GatewaySearchResult } from "../src/engines/provider.js";
-import { delayWithSignal } from "./helpers/network.js";
+import {
+  delayWithSignal,
+  hangUntilAbort,
+  makeFetchStub,
+  type FetchCall,
+} from "./helpers/network.js";
 
-interface FetchCall {
-  url: string;
-  method: string;
-  headers: Record<string, string>;
-  body?: Record<string, unknown>;
-  signal?: AbortSignal | null;
-  redirect?: RequestRedirect;
+function installFetchStub(
+  handler: (url: string, init: RequestInit) => Response | Promise<Response>,
+) {
+  const stub = makeFetchStub(handler);
+  vi.stubGlobal("fetch", stub.fetch);
+  return stub;
 }
 
-function stubFetch(
-  responder: (call: FetchCall) => Response | Promise<Response>,
-): FetchCall[] {
-  const calls: FetchCall[] = [];
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (input: string | URL | Request, init: RequestInit = {}) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      const rawHeaders = (init.headers ?? {}) as Record<string, string>;
-      const headers: Record<string, string> = {};
-      for (const [key, value] of Object.entries(rawHeaders)) headers[key.toLowerCase()] = String(value);
-      const body =
-        typeof init.body === "string" && init.body.length > 0
-          ? (JSON.parse(init.body) as Record<string, unknown>)
-          : undefined;
-      const call: FetchCall = {
-        url,
-        method: init.method ?? "GET",
-        headers,
-        body,
-        signal: init.signal,
-        redirect: init.redirect,
-      };
-      calls.push(call);
-      return await responder(call);
-    }),
-  );
-  return calls;
+function headersOf(call: FetchCall): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const raw = (call.init.headers ?? {}) as Record<string, string>;
+  for (const [key, value] of Object.entries(raw)) headers[key.toLowerCase()] = String(value);
+  return headers;
+}
+
+function bodyOf(call: FetchCall): Record<string, unknown> {
+  return call.init.body ? (JSON.parse(String(call.init.body)) as Record<string, unknown>) : {};
 }
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -78,7 +63,7 @@ function expectSuccess(result: GatewaySearchResult) {
 }
 
 function authHeader(call: FetchCall): string | undefined {
-  return call.headers.authorization;
+  return headersOf(call).authorization;
 }
 
 afterEach(() => {
@@ -88,41 +73,41 @@ afterEach(() => {
 
 describe("Exa 官方协议契约", () => {
   it("general 请求：POST /search、x-api-key、official body 与 limit 上限", async () => {
-    const calls = stubFetch(() => jsonResponse({ results: [] }));
+    const { calls } = installFetchStub(() => jsonResponse({ results: [] }));
     const res = await nativeSearch("exa", "hello world", options({ limit: 150 }));
     expectSuccess(res);
 
     expect(calls).toHaveLength(1);
     const call = calls[0];
-    expect(call.method).toBe("POST");
+    expect(call.init.method).toBe("POST");
     expect(call.url).toBe("https://api.exa.ai/search");
-    expect(call.redirect).toBe("error");
-    expect(call.headers["x-api-key"]).toBe("test-secret-key");
-    expect(call.headers["content-type"]).toBe("application/json");
-    expect(call.body).toMatchObject({
+    expect(call.init.redirect).toBe("error");
+    expect(headersOf(call)["x-api-key"]).toBe("test-secret-key");
+    expect(headersOf(call)["content-type"]).toBe("application/json");
+    expect(bodyOf(call)).toMatchObject({
       query: "hello world",
       type: "auto",
       numResults: 100,
       contents: { highlights: true },
     });
-    expect(call.body).not.toHaveProperty("category");
+    expect(bodyOf(call)).not.toHaveProperty("category");
   });
 
   it("news 使用 category=news，finance 使用官方 category=financial report", async () => {
-    const calls = stubFetch(() => jsonResponse({ results: [] }));
+    const { calls } = installFetchStub(() => jsonResponse({ results: [] }));
     await nativeSearch("exa", "election", options({ category: "news", limit: 3 }));
     await nativeSearch("exa", "NVDA earnings", options({ category: "finance", limit: 4 }));
 
-    expect(calls[0].body).toMatchObject({ category: "news", numResults: 3 });
-    expect(calls[1].body).toMatchObject({ category: "financial report", numResults: 4 });
-    expect(calls[0].body?.query).toBe("election");
-    expect(calls[1].body?.query).toBe("NVDA earnings");
+    expect(bodyOf(calls[0])).toMatchObject({ category: "news", numResults: 3 });
+    expect(bodyOf(calls[1])).toMatchObject({ category: "financial report", numResults: 4 });
+    expect(bodyOf(calls[0])?.query).toBe("election");
+    expect(bodyOf(calls[1])?.query).toBe("NVDA earnings");
   });
 
   it("safeSearch 映射官方 moderation，未知类别不发起请求", async () => {
-    const calls = stubFetch(() => jsonResponse({ results: [] }));
+    const { calls } = installFetchStub(() => jsonResponse({ results: [] }));
     await nativeSearch("exa", "q", options({ safeSearch: "2" }));
-    expect(calls[0].body).toMatchObject({ moderation: true });
+    expect(bodyOf(calls[0])).toMatchObject({ moderation: true });
 
     const res = await nativeSearch("exa", "q", options({ category: "images" }));
     expect(expectFailure(res).kind).toBe("invalid");
@@ -130,7 +115,7 @@ describe("Exa 官方协议契约", () => {
   });
 
   it("解析 results：highlights/summary/text 回退、标题回退、跳过无 URL 项并截断", async () => {
-    stubFetch(() =>
+    installFetchStub(() =>
       jsonResponse({
         results: [
           {
@@ -173,65 +158,65 @@ describe("Exa 官方协议契约", () => {
   });
 
   it("空 results 成功；非 JSON 与畸形结构为 invalid", async () => {
-    stubFetch(() => jsonResponse({ results: [] }));
+    installFetchStub(() => jsonResponse({ results: [] }));
     const empty = expectSuccess(await nativeSearch("exa", "q", options()));
     expect(empty.results).toEqual([]);
 
-    stubFetch(() => new Response("<html>not json</html>", { status: 200 }));
+    installFetchStub(() => new Response("<html>not json</html>", { status: 200 }));
     expect(expectFailure(await nativeSearch("exa", "q", options())).kind).toBe("invalid");
 
-    stubFetch(() => jsonResponse({ results: "oops" }));
+    installFetchStub(() => jsonResponse({ results: "oops" }));
     expect(expectFailure(await nativeSearch("exa", "q", options())).kind).toBe("invalid");
   });
 });
 
 describe("Tavily 官方协议契约", () => {
   it("general/news/finance 使用官方 topic 与 max_results 上限", async () => {
-    const calls = stubFetch(() => jsonResponse({ results: [] }));
+    const { calls } = installFetchStub(() => jsonResponse({ results: [] }));
     await nativeSearch("tavily", "hello", options({ category: "general", limit: 1 }));
     await nativeSearch("tavily", "latest", options({ category: "news", limit: 99 }));
     await nativeSearch("tavily", "stocks", options({ category: "finance", limit: 7 }));
 
-    expect(calls[0].method).toBe("POST");
+    expect(calls[0].init.method).toBe("POST");
     expect(calls[0].url).toBe("https://api.tavily.com/search");
-    expect(calls[0].redirect).toBe("error");
+    expect(calls[0].init.redirect).toBe("error");
     expect(authHeader(calls[0])).toBe("Bearer test-secret-key");
-    expect(calls[0].headers["content-type"]).toBe("application/json");
-    expect(calls[0].body).toMatchObject({
+    expect(headersOf(calls[0])["content-type"]).toBe("application/json");
+    expect(bodyOf(calls[0])).toMatchObject({
       query: "hello",
       topic: "general",
       max_results: 1,
       search_depth: "basic",
     });
-    expect(calls[1].body).toMatchObject({ topic: "news", max_results: 20 });
-    expect(calls[2].body).toMatchObject({ topic: "finance", max_results: 7 });
+    expect(bodyOf(calls[1])).toMatchObject({ topic: "news", max_results: 20 });
+    expect(bodyOf(calls[2])).toMatchObject({ topic: "finance", max_results: 7 });
     // 密钥只在 Authorization 头，不进入 body/URL。
-    expect(JSON.stringify(calls[0].body)).not.toContain("test-secret-key");
+    expect(JSON.stringify(bodyOf(calls[0]))).not.toContain("test-secret-key");
     expect(calls[0].url).not.toContain("test-secret-key");
   });
 
   it("language / safeSearch 映射官方参数，query 不做拼接", async () => {
-    const calls = stubFetch(() => jsonResponse({ results: [] }));
+    const { calls } = installFetchStub(() => jsonResponse({ results: [] }));
     await nativeSearch(
       "tavily",
       "univers",
       options({ language: "zh-CN", safeSearch: "1" }),
     );
-    expect(calls[0].body).toMatchObject({
+    expect(bodyOf(calls[0])).toMatchObject({
       query: "univers",
       language: "zh-CN",
       safe_search: true,
     });
-    expect(String(calls[0].body?.query)).not.toContain("新闻");
+    expect(String(bodyOf(calls[0])?.query)).not.toContain("新闻");
 
     await nativeSearch("tavily", "q", options({ safeSearch: "0" }));
-    expect(calls[1].body).toMatchObject({ safe_search: false });
+    expect(bodyOf(calls[1])).toMatchObject({ safe_search: false });
     await nativeSearch("tavily", "q", options({ language: "all" }));
-    expect(calls[2].body).not.toHaveProperty("language");
+    expect(bodyOf(calls[2])).not.toHaveProperty("language");
   });
 
   it("解析 results：字段映射、score、published_date、favicon、空结果", async () => {
-    stubFetch(() =>
+    installFetchStub(() =>
       jsonResponse({
         results: [
           {
@@ -270,17 +255,17 @@ describe("Tavily 官方协议契约", () => {
       content: "raw fallback",
     });
 
-    stubFetch(() => jsonResponse({ results: [] }));
+    installFetchStub(() => jsonResponse({ results: [] }));
     expect(expectSuccess(await nativeSearch("tavily", "q", options())).results).toEqual([]);
   });
 
   it("错误体 detail.error 与校验错误 detail[] 可解析", async () => {
-    stubFetch(() => jsonResponse({ detail: { error: "Invalid topic" } }, 400));
+    installFetchStub(() => jsonResponse({ detail: { error: "Invalid topic" } }, 400));
     const first = expectFailure(await nativeSearch("tavily", "q", options()));
     expect(first).toMatchObject({ kind: "api", status: 400, retryable: false });
     expect(first.message).toContain("Invalid topic");
 
-    stubFetch(() =>
+    installFetchStub(() =>
       jsonResponse({ detail: [{ loc: ["body", "query"], msg: "Input should be a valid string" }] }, 422),
     );
     const second = expectFailure(await nativeSearch("tavily", "q", options()));
@@ -291,21 +276,21 @@ describe("Tavily 官方协议契约", () => {
 
 describe("Firecrawl 官方协议契约", () => {
   it("general 使用 sources=['web']，news 使用 sources=['news']，limit 上限 100", async () => {
-    const calls = stubFetch(() => jsonResponse({ success: true, data: { web: [], news: [] } }));
+    const { calls } = installFetchStub(() => jsonResponse({ success: true, data: { web: [], news: [] } }));
     await nativeSearch("firecrawl", "hello", options({ category: "general", limit: 200 }));
     await nativeSearch("firecrawl", "breaking", options({ category: "news", limit: 4 }));
 
-    expect(calls[0].method).toBe("POST");
+    expect(calls[0].init.method).toBe("POST");
     expect(calls[0].url).toBe("https://api.firecrawl.dev/v2/search");
-    expect(calls[0].redirect).toBe("error");
+    expect(calls[0].init.redirect).toBe("error");
     expect(authHeader(calls[0])).toBe("Bearer test-secret-key");
-    expect(calls[0].headers["content-type"]).toBe("application/json");
-    expect(calls[0].body).toMatchObject({
+    expect(headersOf(calls[0])["content-type"]).toBe("application/json");
+    expect(bodyOf(calls[0])).toMatchObject({
       query: "hello",
       limit: 100,
       sources: ["web"],
     });
-    expect(calls[1].body).toMatchObject({
+    expect(bodyOf(calls[1])).toMatchObject({
       query: "breaking",
       limit: 4,
       sources: ["news"],
@@ -313,22 +298,22 @@ describe("Firecrawl 官方协议契约", () => {
   });
 
   it("finance 官方无原生能力：返回 invalid 且不发起请求", async () => {
-    const calls = stubFetch(() => jsonResponse({ success: true, data: {} }));
+    const { calls } = installFetchStub(() => jsonResponse({ success: true, data: {} }));
     const res = await nativeSearch("firecrawl", "stocks", options({ category: "finance" }));
     expect(expectFailure(res).kind).toBe("invalid");
     expect(calls).toHaveLength(0);
   });
 
   it("safe 映射 safeSearch", async () => {
-    const calls = stubFetch(() => jsonResponse({ success: true, data: { web: [] } }));
+    const { calls } = installFetchStub(() => jsonResponse({ success: true, data: { web: [] } }));
     await nativeSearch("firecrawl", "q", options({ safeSearch: "2" }));
-    expect(calls[0].body).toMatchObject({ safe: true });
+    expect(bodyOf(calls[0])).toMatchObject({ safe: true });
     await nativeSearch("firecrawl", "q", options({ safeSearch: "0" }));
-    expect(calls[1].body).toMatchObject({ safe: false });
+    expect(bodyOf(calls[1])).toMatchObject({ safe: false });
   });
 
   it("解析 data.web 与 data.news，保留日期/图片等官方字段", async () => {
-    stubFetch(() =>
+    installFetchStub(() =>
       jsonResponse({
         success: true,
         data: {
@@ -362,7 +347,7 @@ describe("Firecrawl 官方协议契约", () => {
       content: "# fallback markdown",
     });
 
-    stubFetch(() =>
+    installFetchStub(() =>
       jsonResponse({
         success: true,
         data: {
@@ -392,7 +377,7 @@ describe("Firecrawl 官方协议契约", () => {
   });
 
   it("success=false 与 HTTP 错误、非 JSON 结构", async () => {
-    stubFetch(() =>
+    installFetchStub(() =>
       jsonResponse({ success: false, code: "UNKNOWN_ERROR", error: "server exploded" }, 500),
     );
     const failed = expectFailure(await nativeSearch("firecrawl", "q", options()));
@@ -404,15 +389,15 @@ describe("Firecrawl 官方协议契约", () => {
     });
     expect(failed.message).toContain("server exploded");
 
-    stubFetch(() => jsonResponse({ success: false, code: "BAD_REQUEST", error: "bad query" }, 200));
+    installFetchStub(() => jsonResponse({ success: false, code: "BAD_REQUEST", error: "bad query" }, 200));
     const bodyFailed = expectFailure(await nativeSearch("firecrawl", "q", options()));
     expect(bodyFailed).toMatchObject({ kind: "api", status: 200, upstreamCode: "BAD_REQUEST" });
     expect(bodyFailed.message).toContain("bad query");
 
-    stubFetch(() => jsonResponse({ success: true, data: "oops" }));
+    installFetchStub(() => jsonResponse({ success: true, data: "oops" }));
     expect(expectFailure(await nativeSearch("firecrawl", "q", options())).kind).toBe("invalid");
 
-    stubFetch(() => new Response("not json", { status: 200 }));
+    installFetchStub(() => new Response("not json", { status: 200 }));
     expect(expectFailure(await nativeSearch("firecrawl", "q", options())).kind).toBe("invalid");
   });
 });
@@ -421,18 +406,18 @@ describe("知乎站内与全网官方协议契约", () => {
   it("zhihu 站内：GET zhihu_search、Bearer + 秒级时间戳、Count 上限 10、无 SearchDB", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-01-02T03:04:05.000Z"));
-    const calls = stubFetch(() => jsonResponse({ Code: 0, Data: { Items: [] } }));
+    const { calls } = installFetchStub(() => jsonResponse({ Code: 0, Data: { Items: [] } }));
 
     const res = await nativeSearch("zhihu", "RAG 评测", options({ limit: 50 }));
     expectSuccess(res);
 
     expect(calls).toHaveLength(1);
     const call = calls[0];
-    expect(call.method).toBe("GET");
-    expect(call.redirect).toBe("error");
+    expect(call.init.method).toBe("GET");
+    expect(call.init.redirect).toBe("error");
     expect(authHeader(call)).toBe("Bearer test-secret-key");
-    expect(call.headers["x-request-timestamp"]).toBe("1767323045");
-    expect(call.headers["content-type"]).toBe("application/json");
+    expect(headersOf(call)["x-request-timestamp"]).toBe("1767323045");
+    expect(headersOf(call)["content-type"]).toBe("application/json");
     const url = new URL(call.url);
     expect(url.origin + url.pathname).toBe("https://developer.zhihu.com/api/v1/content/zhihu_search");
     expect(url.searchParams.get("Query")).toBe("RAG 评测");
@@ -441,12 +426,12 @@ describe("知乎站内与全网官方协议契约", () => {
   });
 
   it("zhihu-web 全网：GET global_search、SearchDB=all、Count 上限 20", async () => {
-    const calls = stubFetch(() => jsonResponse({ Code: 0, Data: { Items: [] } }));
+    const { calls } = installFetchStub(() => jsonResponse({ Code: 0, Data: { Items: [] } }));
     const res = await nativeSearch("zhihu-web", "人工智能", options({ limit: 99 }));
     expectSuccess(res);
 
     const url = new URL(calls[0].url);
-    expect(calls[0].method).toBe("GET");
+    expect(calls[0].init.method).toBe("GET");
     expect(url.origin + url.pathname).toBe("https://developer.zhihu.com/api/v1/content/global_search");
     expect(url.searchParams.get("Query")).toBe("人工智能");
     expect(url.searchParams.get("Count")).toBe("20");
@@ -454,7 +439,7 @@ describe("知乎站内与全网官方协议契约", () => {
   });
 
   it("知乎只支持 general；news/finance 不发起请求", async () => {
-    const calls = stubFetch(() => jsonResponse({ Code: 0, Data: { Items: [] } }));
+    const { calls } = installFetchStub(() => jsonResponse({ Code: 0, Data: { Items: [] } }));
     for (const source of ["zhihu", "zhihu-web"] as const) {
       for (const category of ["news", "finance"]) {
         const res = await nativeSearch(source, "q", options({ category }));
@@ -466,7 +451,7 @@ describe("知乎站内与全网官方协议契约", () => {
 
   it("解析 Items：去 utm、HTML 转文本、EditTime ISO、作者、500 字截断与空 URL 过滤", async () => {
     const longText = `<p>${"字".repeat(600)}</p>`;
-    stubFetch(() =>
+    installFetchStub(() =>
       jsonResponse({
         Code: 0,
         Data: {
@@ -507,12 +492,12 @@ describe("知乎站内与全网官方协议契约", () => {
     expect(res.results[1].content?.endsWith("…")).toBe(true);
     expect(res.results[1]).not.toHaveProperty("publishedDate");
 
-    stubFetch(() => jsonResponse({ Code: 0, Data: { Items: [] } }));
+    installFetchStub(() => jsonResponse({ Code: 0, Data: { Items: [] } }));
     expect(expectSuccess(await nativeSearch("zhihu-web", "q", options())).results).toEqual([]);
   });
 
   it("知乎业务错误码：20001 auth、30001 限流、30002 额度耗尽、10001 参数错误", async () => {
-    stubFetch(() => jsonResponse({ Code: 20001, Message: "Authentication failed" }, 200));
+    installFetchStub(() => jsonResponse({ Code: 20001, Message: "Authentication failed" }, 200));
     expect(expectFailure(await nativeSearch("zhihu", "q", options()))).toMatchObject({
       kind: "auth",
       status: 200,
@@ -520,14 +505,14 @@ describe("知乎站内与全网官方协议契约", () => {
       retryable: false,
     });
 
-    stubFetch(() => jsonResponse({ Code: 30001, Message: "too many requests" }, 200));
+    installFetchStub(() => jsonResponse({ Code: 30001, Message: "too many requests" }, 200));
     expect(expectFailure(await nativeSearch("zhihu", "q", options()))).toMatchObject({
       kind: "api",
       upstreamCode: "30001",
       retryable: true,
     });
 
-    stubFetch(() => jsonResponse({ Code: 30002, Message: "quota exhausted" }, 200));
+    installFetchStub(() => jsonResponse({ Code: 30002, Message: "quota exhausted" }, 200));
     expect(expectFailure(await nativeSearch("zhihu", "q", options()))).toMatchObject({
       kind: "api",
       upstreamCode: "30002",
@@ -535,7 +520,7 @@ describe("知乎站内与全网官方协议契约", () => {
       retryable: false,
     });
 
-    stubFetch(() => jsonResponse({ Code: 10001, Message: "bad params" }, 200));
+    installFetchStub(() => jsonResponse({ Code: 10001, Message: "bad params" }, 200));
     expect(expectFailure(await nativeSearch("zhihu", "q", options()))).toMatchObject({
       kind: "invalid",
       upstreamCode: "10001",
@@ -546,7 +531,7 @@ describe("知乎站内与全网官方协议契约", () => {
 
 describe("通用错误、限流、超时、取消与安全脱敏", () => {
   it("缺少 apiKey → auth；空 query / 非法 limit → invalid，均不发请求", async () => {
-    const calls = stubFetch(() => jsonResponse({ results: [] }));
+    const { calls } = installFetchStub(() => jsonResponse({ results: [] }));
     expect(expectFailure(await nativeSearch("exa", "q", options({ apiKey: "   " }))).kind).toBe("auth");
     expect(expectFailure(await nativeSearch("exa", "  ", options())).kind).toBe("invalid");
     expect(expectFailure(await nativeSearch("exa", "q", options({ limit: 0 }))).kind).toBe("invalid");
@@ -555,7 +540,7 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
   });
 
   it("不读取环境变量中的密钥", async () => {
-    const calls = stubFetch(() => jsonResponse({ results: [] }));
+    const { calls } = installFetchStub(() => jsonResponse({ results: [] }));
     const old = process.env.EXA_API_KEY;
     process.env.EXA_API_KEY = "env-secret-should-not-be-used";
     try {
@@ -570,7 +555,7 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
 
   it("HTTP 401/403 → auth，status/retryable 字段兼容", async () => {
     for (const status of [401, 403]) {
-      stubFetch(() => jsonResponse({ error: "denied", tag: "INVALID_API_KEY" }, status));
+      installFetchStub(() => jsonResponse({ error: "denied", tag: "INVALID_API_KEY" }, status));
       const err = expectFailure(await nativeSearch("exa", "q", options()));
       expect(err).toMatchObject({
         kind: "auth",
@@ -583,7 +568,7 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
   });
 
   it("429 → api 限流，解析 Retry-After 秒数且不推断 quotaExhausted", async () => {
-    stubFetch(() =>
+    installFetchStub(() =>
       jsonResponse({ error: "rate limited", tag: "RATE_LIMIT_EXCEEDED" }, 429, {
         "Retry-After": "5",
       }),
@@ -598,7 +583,7 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
     expect(err.quotaExhausted).not.toBe(true);
     expect(err.message).toContain("限流");
 
-    stubFetch(() =>
+    installFetchStub(() =>
       jsonResponse({ detail: { error: "Your request has been blocked due to excessive requests." } }, 429, {
         "Retry-After": "2",
       }),
@@ -617,13 +602,13 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-01-02T00:00:00.000Z"));
     const retryAt = new Date(Date.now() + 3000).toUTCString();
-    stubFetch(() => jsonResponse({ error: "slow down" }, 429, { "Retry-After": retryAt }));
+    installFetchStub(() => jsonResponse({ error: "slow down" }, 429, { "Retry-After": retryAt }));
     const err = expectFailure(await nativeSearch("exa", "q", options()));
     expect(err.retryAfterMs).toBe(3000);
   });
 
   it("明确额度/支付耗尽 → quotaExhausted（Exa 402 / Tavily 432 / Firecrawl 402）", async () => {
-    stubFetch(() =>
+    installFetchStub(() =>
       jsonResponse({ error: "No more credits", tag: "NO_MORE_CREDITS" }, 402),
     );
     expect(expectFailure(await nativeSearch("exa", "q", options()))).toMatchObject({
@@ -634,7 +619,7 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
       retryable: false,
     });
 
-    stubFetch(() => jsonResponse({ detail: { error: "plan usage limit exceeded" } }, 432));
+    installFetchStub(() => jsonResponse({ detail: { error: "plan usage limit exceeded" } }, 432));
     expect(expectFailure(await nativeSearch("tavily", "q", options()))).toMatchObject({
       kind: "api",
       status: 432,
@@ -642,7 +627,7 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
       retryable: false,
     });
 
-    stubFetch(() => jsonResponse({ success: false, code: "INSUFFICIENT_CREDITS", error: "no credits" }, 402));
+    installFetchStub(() => jsonResponse({ success: false, code: "INSUFFICIENT_CREDITS", error: "no credits" }, 402));
     expect(expectFailure(await nativeSearch("firecrawl", "q", options()))).toMatchObject({
       kind: "api",
       status: 402,
@@ -652,27 +637,55 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
     });
   });
 
-  it("超时：内部超时返回 timeout 且释放计时器/取消监听", async () => {
-    const calls = stubFetch((call) => delayWithSignal(10_000, () => jsonResponse({ results: [] }), call.signal));
-    const res = await nativeSearch("exa", "q", options({ timeoutMs: 20 }));
-    const err = expectFailure(res);
+  it("超时：虚拟时钟推进到边界前挂起，到点返回 timeout 且释放计时器", async () => {
+    vi.useFakeTimers();
+    const { calls } = installFetchStub((_url, init) => hangUntilAbort(init.signal));
+    const pending = nativeSearch("exa", "q", options({ timeoutMs: 100 }));
+    expect(calls).toHaveLength(1);
+
+    let settled = false;
+    void pending.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await vi.advanceTimersByTimeAsync(99);
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const err = expectFailure(await pending);
     expect(err.kind).toBe("timeout");
     expect(err.retryable).toBe(true);
     expect(err.message).toContain("超时");
     expect(calls).toHaveLength(1);
-    expect(calls[0].signal?.aborted).toBe(true);
+    expect(calls[0].init.signal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("调用方取消：立即以 timeout 结构返回取消，且不再等待上游", async () => {
+  it("调用方取消：虚拟时钟下立即返回取消，已取消信号不再发请求且清理计时器", async () => {
+    vi.useFakeTimers();
     const controller = new AbortController();
-    const calls = stubFetch((call) => delayWithSignal(10_000, () => jsonResponse({ results: [] }), call.signal));
-    const pending = nativeSearch("tavily", "q", options({ signal: controller.signal }));
-    setTimeout(() => controller.abort(), 5);
+    const { calls } = installFetchStub((_url, init) =>
+      delayWithSignal(10_000, () => jsonResponse({ results: [] }), init.signal),
+    );
+    const pending = nativeSearch(
+      "tavily",
+      "q",
+      options({ signal: controller.signal, timeoutMs: 5000 }),
+    );
+    expect(calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(5);
+    controller.abort();
+
     const err = expectFailure(await pending);
     expect(err.kind).toBe("timeout");
     expect(err.retryable).toBe(false);
     expect(err.message).toContain("取消");
-    expect(calls[0].signal?.aborted).toBe(true);
+    expect(calls[0].init.signal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
 
     // 已取消的信号不应再发起新请求。
     const aborted = new AbortController();
@@ -683,26 +696,24 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
     );
     expect(err2.kind).toBe("timeout");
     expect(calls).toHaveLength(before);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("网络异常 → network，非 JSON → invalid", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => {
-        throw new TypeError("fetch failed: ECONNRESET");
-      }),
-    );
+    installFetchStub(() => {
+      throw new TypeError("fetch failed: ECONNRESET");
+    });
     const network = expectFailure(await nativeSearch("exa", "q", options()));
     expect(network).toMatchObject({ kind: "network", retryable: true });
     expect(network.message).toContain("ECONNRESET");
 
-    stubFetch(() => new Response("oops", { status: 200 }));
+    installFetchStub(() => new Response("oops", { status: 200 }));
     expect(expectFailure(await nativeSearch("tavily", "q", options())).kind).toBe("invalid");
   });
 
   it("安全脱敏：上游错误体或网络异常中回显的密钥不会泄露", async () => {
     const secret = "tvly-super-secret-key-123";
-    stubFetch(() =>
+    installFetchStub(() =>
       jsonResponse(
         {
           detail: {
@@ -718,12 +729,9 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
     expect(JSON.stringify(res)).not.toContain(secret);
     expect(err.message).toContain("[REDACTED]");
 
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => {
-        throw new Error(`network with key ${secret}`);
-      }),
-    );
+    installFetchStub(() => {
+      throw new Error(`network with key ${secret}`);
+    });
     const netRes = await nativeSearch("exa", "q", options({ apiKey: secret }));
     const netErr = expectFailure(netRes);
     expect(netErr.kind).toBe("network");
@@ -731,12 +739,12 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
   });
 
   it("成功结果带非负 latencyMs；知乎 HTTP 429 仍解析 Retry-After", async () => {
-    stubFetch(() => jsonResponse({ results: [] }));
+    installFetchStub(() => jsonResponse({ results: [] }));
     const ok = expectSuccess(await nativeSearch("exa", "q", options()));
     expect(ok.latencyMs).toBeGreaterThanOrEqual(0);
     expect(typeof ok.latencyMs).toBe("number");
 
-    stubFetch(() => jsonResponse({ Code: 30001 }, 429, { "Retry-After": "3" }));
+    installFetchStub(() => jsonResponse({ Code: 30001 }, 429, { "Retry-After": "3" }));
     const err = expectFailure(await nativeSearch("zhihu", "q", options()));
     expect(err).toMatchObject({
       kind: "api",
