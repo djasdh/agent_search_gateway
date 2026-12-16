@@ -223,38 +223,23 @@ function routingCategories(doc: ReturnType<typeof loadEngineContext>["config"]["
   return asObject(routing.categories) as Record<string, CategoryRoutingPolicy>;
 }
 
-async function mutateCategoryRoute(
+/** 供 categories 与 engines route 共用的类别路由写入逻辑。 */
+export async function applyCategoryRoute(
   root: string,
   reporter: Reporter,
-  args: string[],
+  sourceRaw: string,
+  categoryRaw: string,
+  role: string | undefined,
   clear: boolean,
+  restartFn: RestartFn = restart,
 ): Promise<CommandResult> {
   const usageText = clear
     ? "用法: asg categories clear <source> --category <category>"
     : "用法: asg categories route <source> --category <category> <resident|rotating|fallback|exclude>";
-  const [sourceRaw, ...rest] = args;
-  if (!sourceRaw) throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
-  const categoryRaw = takeValue(rest, "--category");
-  let role: string | undefined;
-  if (!clear) {
-    const roleFlag = takeValue(rest, "--role");
-    if (roleFlag !== undefined) {
-      if (rest.length > 0) throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
-      role = roleFlag;
-    } else if (rest.length === 1) {
-      role = rest[0];
-    } else if (rest.length > 1) {
-      throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
-    }
-    if (!role || !CATEGORY_ROLES.has(role)) {
-      throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
-    }
+  if (!clear && (!role || !CATEGORY_ROLES.has(role))) {
+    throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
   }
-  if (!categoryRaw || !categoryRaw.trim()) {
-    throw new CliError("UNEXPECTED", EXIT.USAGE, `${usageText}（需要 --category）`);
-  }
-  if (clear && rest.length > 0) throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
-  const category = normalizeCategory(categoryRaw);
+  const category = normalizeCategory(categoryRaw ?? "");
   if (!category || category.includes(",")) {
     throw new CliError("UNEXPECTED", EXIT.USAGE, "--category 需要一个有效类别名");
   }
@@ -368,7 +353,7 @@ async function mutateCategoryRoute(
   });
   for (const warning of warnings) reporter.info(`警告: ${warning}`);
   writeConfigFile(ctx.paths.config, text);
-  await restart(root, reporter);
+  await restartFn(root, reporter);
   const routing = clear ? [] : [role!];
   return {
     data: {
@@ -387,6 +372,40 @@ async function mutateCategoryRoute(
       "整栈重启会断开所有 MCP 连接。",
     ].join("\n"),
   };
+}
+
+async function mutateCategoryRoute(
+  root: string,
+  reporter: Reporter,
+  args: string[],
+  clear: boolean,
+): Promise<CommandResult> {
+  const usageText = clear
+    ? "用法: asg categories clear <source> --category <category>"
+    : "用法: asg categories route <source> --category <category> <resident|rotating|fallback|exclude>";
+  const [sourceRaw, ...rest] = args;
+  if (!sourceRaw) throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
+  const categoryRaw = takeValue(rest, "--category");
+  let role: string | undefined;
+  if (!clear) {
+    const roleFlag = takeValue(rest, "--role");
+    if (roleFlag !== undefined) {
+      if (rest.length > 0) throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
+      role = roleFlag;
+    } else if (rest.length === 1) {
+      role = rest[0];
+    } else if (rest.length > 1) {
+      throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
+    }
+    if (!role || !CATEGORY_ROLES.has(role)) {
+      throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
+    }
+  }
+  if (!categoryRaw || !categoryRaw.trim()) {
+    throw new CliError("UNEXPECTED", EXIT.USAGE, `${usageText}（需要 --category）`);
+  }
+  if (clear && rest.length > 0) throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
+  return applyCategoryRoute(root, reporter, sourceRaw, categoryRaw, role, clear, restart);
 }
 
 export const run: CommandFn = async ({ root, reporter, rest }) => {

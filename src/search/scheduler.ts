@@ -307,7 +307,12 @@ export async function executeRoutePlan(
             : provider.timeoutMs?.(providerCtx) ?? settings.request_timeout_ms;
         const callTimeout = Math.max(1, Math.min(configuredTimeout, budget.remainingMs()));
         const callChild = budget.child(callTimeout);
-        const expectedHot = req.hot ?? req.query.trim().length === 0;
+        const categoryCapability = catalog.byId
+          .get(sourceId)
+          ?.capabilities.find((cap) => cap.category === req.category);
+        const expectedHot =
+          req.hot ??
+          (req.query.trim().length === 0 || categoryCapability?.requiresQuery === false);
 
         state.beginCall(source.account, source.id, Date.now());
         calledIds.add(sourceId);

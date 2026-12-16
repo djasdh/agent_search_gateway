@@ -28,7 +28,12 @@ import {
   type SearxngResponse,
 } from "./searxng.js";
 import { engineProvider, providersForGroup } from "../engines/registry.js";
-import { buildSourceCatalog, lookupSource, withLegacySearxngSources } from "../engines/source-catalog.js";
+import {
+  buildSourceCatalog,
+  lookupSource,
+  sourceSupportsCategories,
+  withLegacySearxngSources,
+} from "../engines/source-catalog.js";
 import { parseCategories, normalizeCategory } from "./categories.js";
 import {
   buildRoutePlan,
@@ -562,6 +567,8 @@ export interface SearchMetrics {
   fusionMs?: number;
   /** 语义处理阶段墙钟。 */
   semanticMs?: number;
+  /** 上游并行等待跨度（与 upstreamMs 同口径，供新消费方使用）。 */
+  upstreamWaitMs?: number;
   /** 语义层关闭与执行失败必须可区分（T-02）。 */
   semanticStatus?: "disabled" | "ok" | "degraded" | "failed";
   finalCount?: number;
@@ -569,6 +576,7 @@ export interface SearchMetrics {
   outcome?:
     | "success"
     | "empty"
+    | "filtered_empty"
     | "partial_empty"
     | "local_only"
     | "cache_hit"
@@ -883,6 +891,9 @@ export function createSearchService(
     }
     if (!base.sourceMetrics) {
       const legacyMetrics: SourceExecutionMetric[] = [];
+      const legacyStart = base.preMs ?? 0;
+      const legacyUpstream = base.upstreamMs ?? 0;
+      const legacyGeneralWait = base.generalWaitMs ?? 0;
       if (base.batchTimings && base.batchTimings.length > 0) {
         const lastError = base.batchTimings.find((batch) => batch.error)?.error;
         const anyResults = base.batchTimings.some((batch) => batch.results > 0);
@@ -893,8 +904,16 @@ export function createSearchService(
           planned: true,
           called: (base.upstreamBatches ?? 0) > 0,
           status: lastError && !anyResults ? (lastError === "timeout" ? "timeout" : "failed") : anyResults ? "success" : "empty",
-          callMs: Math.round((base.upstreamMs ?? 0) * 100) / 100,
+          queueMs: 0,
+          callMs: Math.round(legacyUpstream * 100) / 100,
+          startedAtMs: legacyStart,
+          endedAtMs: legacyStart + legacyUpstream,
           rawCount: base.upstreamRaw ?? 0,
+          cleanedCount: base.finalCount ?? base.upstreamRaw ?? 0,
+          billing: {
+            calls: Math.max(1, base.upstreamBatches ?? 1),
+            billingKnown: false,
+          },
           ...(lastError ? { error: { kind: lastError, message: `searxng ${lastError}` } } : {}),
         });
       }
@@ -906,14 +925,19 @@ export function createSearchService(
             planned: true,
             called: true,
             status: item.ok ? (item.results > 0 ? "success" : "empty") : "failed",
+            queueMs: 0,
             callMs: Math.round(item.ms * 100) / 100,
+            startedAtMs: legacyStart,
+            endedAtMs: legacyStart + legacyUpstream + Math.max(0, legacyGeneralWait),
             rawCount: item.results,
             cleanedCount: item.results,
+            billing: { calls: 1, billingKnown: false },
             ...(item.error ? { error: { kind: item.error, message: item.error } } : {}),
           });
         }
       }
       if (base.reverseImage?.sources) {
+        const reverseMs = base.reverseImage.ms ?? 0;
         for (const item of base.reverseImage.sources) {
           legacyMetrics.push({
             sourceId: item.name,
@@ -921,7 +945,10 @@ export function createSearchService(
             planned: true,
             called: true,
             status: item.ok ? (item.results > 0 ? "success" : "empty") : "failed",
+            queueMs: 0,
             callMs: Math.round(item.ms * 100) / 100,
+            startedAtMs: legacyStart,
+            endedAtMs: legacyStart + reverseMs,
             rawCount: item.results,
             cleanedCount: item.results,
             ...(item.error ? { error: { kind: item.error, message: item.error } } : {}),
@@ -1193,6 +1220,30 @@ export function createSearchService(
     }
     lastGoodPlanByCategory.set(category, plan);
 
+    // 自有类别可声明无需关键词（如热榜）；其它类别保持关键词必填校验（C-02）。
+    if (effParams.query.trim().length === 0) {
+      const allowsEmpty = categories.some(
+        (requested) =>
+          catalog.categoryByName.get(requested)?.requiresQuery === false ||
+          catalog.sources.some((source) =>
+            source.capabilities.some(
+              (cap) => cap.category === requested && cap.requiresQuery === false,
+            ),
+          ),
+      );
+      if (!allowsEmpty) {
+        metricsCtx.extra.outcome = "invalid";
+        metricsCtx.extra.errorCode = ErrorCodes.SEARCH_INVALID;
+        metricsCtx.extra.finalCount = 0;
+        metricsCtx.extra.resultSources = [];
+        return {
+          ok: false,
+          code: ErrorCodes.SEARCH_INVALID,
+          text: withCode(ErrorCodes.SEARCH_INVALID, "搜索需要一个关键词。"),
+        };
+      }
+    }
+
     // 显式 SearXNG 引擎沿用既有 /config 校验（仅在请求确实依赖 SearXNG 时探测，P-04）。
     if (explicit?.searxngEngines && explicit.searxngEngines.length > 0) {
       const searxngConfig = await getSearxngConfig();
@@ -1369,6 +1420,7 @@ export function createSearchService(
               Math.min(...calledMetrics.map((metric) => metric.startedAtMs ?? 0)),
           )
         : 0;
+      metricsCtx.extra.upstreamWaitMs = metricsCtx.extra.upstreamMs;
       metricsCtx.extra.batchTimings = scheduled.outcomes.map((outcome) => ({
         engines: outcome.sourceId,
         ms: outcome.metric.callMs ?? 0,
@@ -1411,8 +1463,16 @@ export function createSearchService(
         const reasons: string[] = [];
         for (const outcome of failed) {
           const err = outcome.error!;
+          const wait =
+            err.retryAfterMs !== undefined
+              ? `，建议约 ${Math.max(1, Math.ceil(err.retryAfterMs / 1000))}s 后重试`
+              : "";
+          const hint =
+            err.kind === "auth" && catalog.byId.get(outcome.sourceId)?.authHint
+              ? ` 处理：${catalog.byId.get(outcome.sourceId)?.authHint}`
+              : "";
           reasons.push(
-            `${outcome.displayName}（${err.kind}${err.status ? ` ${err.status}` : ""}）：${err.message}`,
+            `${outcome.displayName}（${err.kind}${err.status ? ` ${err.status}` : ""}${wait}）：${err.message}${hint}`,
           );
         }
         const skipReasonText = (reason: string | undefined): string => {
@@ -1444,7 +1504,8 @@ export function createSearchService(
           reasons.push(`${label}：${skipReasonText(metric.skipReason)}（已跳过）`);
         }
         if (reasons.length === 0) reasons.push("没有可用的搜索源");
-        metricsCtx.extra.outcome = outcomeForCode(code);
+        const noScheduledSource = failed.length === 0 && calledMetrics.length === 0;
+        metricsCtx.extra.outcome = noScheduledSource ? "no_source" : outcomeForCode(code);
         metricsCtx.extra.errorCode = code;
         metricsCtx.extra.incomplete = true;
         metricsCtx.extra.finalCount = 0;
@@ -1574,10 +1635,10 @@ export function createSearchService(
             queryEmbed,
           });
           ranked = merged.results;
-          semanticTimings = merged.timings ?? null;
+          semanticStatus = !provider || !corpus ? "disabled" : merged.degraded ? "degraded" : "ok";
+          semanticTimings = semanticStatus === "disabled" ? null : merged.timings ?? null;
           degraded = merged.degraded;
           candidateCount = merged.total;
-          semanticStatus = !provider || !corpus ? "disabled" : degraded ? "degraded" : "ok";
         } catch (err) {
           logger.warn(`语义重排失败，回退引擎分顺序: ${String(err)}`);
           ranked = cleaned.slice(0, limit);
@@ -1599,8 +1660,12 @@ export function createSearchService(
           err.kind === "auth" && catalog.byId.get(outcome.sourceId)?.authHint
             ? ` 处理：${catalog.byId.get(outcome.sourceId)?.authHint}`
             : "";
+        const wait =
+          err.retryAfterMs !== undefined
+            ? `（建议约 ${Math.max(1, Math.ceil(err.retryAfterMs / 1000))}s 后重试）`
+            : "";
         notes.push(
-          `${outcome.displayName} 搜索失败（${err.kind}${err.status ? ` ${err.status}` : ""}）——${err.message}；以下结果不含 ${outcome.displayName}。${hint}`,
+          `${outcome.displayName} 搜索失败（${err.kind}${err.status ? ` ${err.status}` : ""}${wait}）——${err.message}；以下结果不含 ${outcome.displayName}。${hint}`,
         );
       }
       for (const metric of skippedRelevant) {
@@ -1619,7 +1684,17 @@ export function createSearchService(
       if (scheduled.timedOut) notes.push("请求预算已耗尽，结果可能不完整。");
 
       const tRender = performance.now();
-      const displayQuery = effParams.query;
+      const hotCandidate = plan.candidates.find((candidate) => {
+        const source = catalog.byId.get(candidate.sourceId);
+        return source?.capabilities.some(
+          (cap) => categories.includes(cap.category) && cap.requiresQuery === false,
+        );
+      });
+      const displayQuery =
+        effParams.query.trim().length === 0 && hotCandidate
+          ? `${hotCandidate.displayName}热搜`
+          : effParams.query;
+      metricsCtx.extra.query = displayQuery;
       const rendered = renderSearchMarkdown({
         query: displayQuery,
         raw: rawData,
@@ -1644,6 +1719,11 @@ export function createSearchService(
       }
       const resultSources = [...rankedSourceSet].sort();
       const localOnly = !upstreamHadResults && ranked.some((result) => result.origin === "corpus");
+      const allFiltered =
+        ranked.length === 0 &&
+        successful.length > 0 &&
+        successful.every((outcome) => outcome.cleaned.results.length === 0) &&
+        successful.some((outcome) => outcome.rawCount > 0);
       metricsCtx.extra.finalCount = ranked.length;
       metricsCtx.extra.localOnly = localOnly;
       metricsCtx.extra.resultSources = ranked.length > 0 ? resultSources : [];
@@ -1652,9 +1732,11 @@ export function createSearchService(
         ? "local_only"
         : ranked.length > 0
           ? "success"
-          : incomplete
-            ? "partial_empty"
-            : "empty";
+          : allFiltered
+            ? "filtered_empty"
+            : incomplete
+              ? "partial_empty"
+              : "empty";
       metricsCtx.extra.errorCode = undefined;
       metricsCtx.extra.generalUpstreams =
         scheduled.outcomes.some((outcome) => catalog.byId.get(outcome.sourceId)?.runtimeKind === "upstream")
@@ -1732,10 +1814,12 @@ export function createSearchService(
         };
       }
     }
-    // 新调度器（能力/路由/运行状态）：配置了类别策略、启用了内置原生源、
+    // 新调度器（能力/路由/运行状态）：配置了类别策略、启用了原生/扩展文本源、
     // 使用限定类别或显式指定网关源时启用；否则保持旧路径兼容既有配置。
+    let legacyCatalog: ReturnType<typeof buildSourceCatalog> | undefined;
     if (!reverseImage) {
       const catalog = buildSourceCatalog(providerCtx, { reverseCategory });
+      legacyCatalog = catalog;
       const legacyEngineRefs: string[] = [];
       for (const rawPolicy of Object.values(search.routing?.categories ?? {})) {
         const policy = rawPolicy as Record<string, unknown>;
@@ -1791,13 +1875,27 @@ export function createSearchService(
       const nativeEnabled = catalog.sources.some(
         (source) => builtinNativeIds.has(source.id) && source.enabled,
       );
+      // A-01：安装/启用并声明能力的新扩展源在自动模式下无需改路由即可参与当前类别；
+      // gateway.upstream（DeepSeek）在未配置策略时保持旧并发兼容路径。
+      const requestedCategories =
+        parsedCategories.normalized.length > 0 ? parsedCategories.normalized : ["general"];
+      const extensionSearchEnabled = catalog.sources.some(
+        (source) =>
+          source.group === "gateway.search" &&
+          !builtinNativeIds.has(source.id) &&
+          source.enabled &&
+          Boolean(source.provider?.runtime) &&
+          sourceSupportsCategories(source, requestedCategories),
+      );
       const useScheduled =
         hasPolicies ||
         nativeEnabled ||
+        extensionSearchEnabled ||
         parsedCategories.sourceFilters.length > 0 ||
         explicitSourceIds.length > 0 ||
         params.signal !== undefined ||
-        params.timeoutMs !== undefined;
+        params.timeoutMs !== undefined ||
+        search.request_timeout_ms < searxng.timeout_ms;
       if (useScheduled) {
         const explicit =
           rawEngineRefs.length > 0
@@ -1831,6 +1929,65 @@ export function createSearchService(
         const plan = runtime.plan(params.categories, providerCtx);
         if (!plan) continue;
         return searchGatewaySource(p, runtime, effParams, plan, tStart, metricsCtx);
+      }
+      // C-02：已注册自有类别的所属源（含运行期实现）即使在禁用/不可用时也不得
+      // 静默降级成 SearXNG 通用搜索；仅无运行期实现的纯元数据 provider 保留旧兼容行为。
+      const ownedCatalog = legacyCatalog;
+      if (ownedCatalog && effParams.categories) {
+        const parsedOwned = parseCategories(
+          effParams.categories,
+          ownedCatalog.sources.map((source) => source.id),
+        );
+        const owned = parsedOwned.normalized
+          .map((category) => ownedCatalog.categoryByName.get(category))
+          .filter((entry): entry is NonNullable<typeof entry> => entry?.kind === "owned" && Boolean(entry.owner))
+          .filter((entry) => {
+            const owner = ownedCatalog.byId.get(entry.owner!);
+            return Boolean(owner?.provider?.runtime);
+          });
+        if (owned.length > 0) {
+          const entry = owned[0]!;
+          const owner = ownedCatalog.byId.get(entry.owner!)!;
+          const reason = owner.skipReason ?? (owner.enabled ? "unavailable" : "disabled");
+          const code =
+            reason === "missing_credentials" || reason === "unavailable"
+              ? ErrorCodes.SEARCH_AUTH_REQUIRED
+              : ErrorCodes.SEARCH_UPSTREAM;
+          const reasonText =
+            reason === "missing_credentials"
+              ? "未配置凭据"
+              : reason === "disabled"
+                ? "已禁用"
+                : "不可用";
+          metricsCtx.extra.category = entry.name;
+          metricsCtx.extra.categories = parsedOwned.normalized;
+          metricsCtx.extra.resultLimit = Math.min(
+            effParams.numResults ?? search.max_results,
+            search.max_results_cap,
+          );
+          metricsCtx.extra.sourceMetrics = [
+            {
+              sourceId: owner.id,
+              role: "explicit",
+              planned: true,
+              called: false,
+              status: "skipped",
+              skipReason: reason,
+            },
+          ];
+          metricsCtx.extra.outcome = outcomeForCode(code);
+          metricsCtx.extra.errorCode = code;
+          metricsCtx.extra.finalCount = 0;
+          metricsCtx.extra.resultSources = [];
+          return {
+            ok: false,
+            code,
+            text: withCode(
+              code,
+              `搜索失败：${owner.displayName} 是类别 ${entry.name} 的所属源，但当前${reasonText}；不会改用通用搜索。`,
+            ),
+          };
+        }
       }
     }
 
@@ -1872,6 +2029,15 @@ export function createSearchService(
     const cached = cacheable ? cache.get(key) : undefined;
     if (cached !== undefined) {
       logger.debug(`search cache hit: "${params.query}"`);
+      metricsCtx.extra.routeMs = 0;
+      metricsCtx.extra.filterMs = 0;
+      metricsCtx.extra.fusionMs = 0;
+      metricsCtx.extra.semanticMs = 0;
+      metricsCtx.extra.semanticStatus = "disabled";
+      metricsCtx.extra.finalCount = 0;
+      metricsCtx.extra.resultSources = [];
+      metricsCtx.extra.cacheStatus = "hit";
+      metricsCtx.extra.outcome = "cache_hit";
       emitMetrics(metricsCtx, {
         query: params.query,
         cacheHit: true,
@@ -2138,7 +2304,9 @@ export function createSearchService(
         const code = anyAuth
           ? ErrorCodes.SEARCH_AUTH_REQUIRED
           : errorCodeForKind(lastError?.kind ?? failedGeneral[0]?.error.kind ?? e.kind);
-        let errText = `搜索失败（${e.kind}${e.status ? ` ${e.status}` : ""}）：${e.message}\n\n请稍后重试，或更换关键词。`;
+        let errText = lastError
+          ? `搜索失败（searxng ${e.kind}${e.status ? ` ${e.status}` : ""}）：${e.message}\n\n请稍后重试，或更换关键词。`
+          : `搜索失败（${e.kind}${e.status ? ` ${e.status}` : ""}）：${e.message}\n\n请稍后重试，或更换关键词。`;
         if (generalTasks.length > 0) {
           // 多上游：错误文本同时点明 searxng 与各通用上游的原因
           const reasons: string[] = [];
@@ -2162,11 +2330,18 @@ export function createSearchService(
 
         metricsCtx.extra.preMs = preMs;
         metricsCtx.extra.queueMs = queueMs;
+        metricsCtx.extra.routeMs = 0;
+        metricsCtx.extra.filterMs = 0;
+        metricsCtx.extra.fusionMs = 0;
+        metricsCtx.extra.semanticMs = 0;
+        metricsCtx.extra.semanticStatus = !provider || !corpus || imageQuery ? "disabled" : "failed";
         metricsCtx.extra.batchTimings = batchTimings;
         metricsCtx.extra.upstreamBatches = upstreamBatches;
         metricsCtx.extra.upstreamMs = upstreamMs;
+        metricsCtx.extra.upstreamWaitMs = upstreamMs;
         metricsCtx.extra.upstreamRaw = 0;
         metricsCtx.extra.resultLimit = limit;
+        metricsCtx.extra.cacheStatus = search.cache_ttl_ms <= 0 ? "disabled" : "miss";
         metricsCtx.extra.outcome = outcomeForCode(code);
         metricsCtx.extra.errorCode = code;
         metricsCtx.extra.incomplete = true;
@@ -2287,6 +2462,7 @@ export function createSearchService(
       let ranked: CleanedResult[];
       let semanticTimings: SemanticTimings | null = null;
       let degraded = false;
+      let semanticFailed = false;
       // 截断前的候选总数（默认=清洗后候选；语义层返回合并去重后的总数）
       let candidateCount = cleaned.length;
       const tMerge = performance.now();
@@ -2304,6 +2480,7 @@ export function createSearchService(
           logger.warn(`语义重排失败，回退引擎分顺序: ${String(err)}`);
           ranked = cleaned.slice(0, limit);
           degraded = true;
+          semanticFailed = true;
         }
       }
       const mergeMs = performance.now() - tMerge;
@@ -2330,6 +2507,52 @@ export function createSearchService(
       const renderMs = performance.now() - tRender;
 
       const totalMs = performance.now() - tStart;
+      const legacySources = new Set<string>();
+      if (upstreamBatches > 0 && lastData !== undefined) legacySources.add("searxng");
+      if (upstreamProvided) {
+        if (lastData !== undefined) legacySources.add("searxng");
+        for (const item of cleanedUpstreams) legacySources.add(item.provider.id);
+      }
+      for (const { name, result } of sourceResults) {
+        if (result.ok && result.results.length > 0) legacySources.add(name);
+      }
+      if (ranked.some((result) => result.origin === "corpus")) legacySources.add("corpus");
+      metricsCtx.extra.routeMs = 0;
+      metricsCtx.extra.filterMs = localMs;
+      metricsCtx.extra.fusionMs = upstreamProvided ? localMs : 0;
+      metricsCtx.extra.semanticMs = mergeMs;
+      metricsCtx.extra.semanticStatus =
+        imageQuery || !provider || !corpus
+          ? "disabled"
+          : semanticFailed
+            ? "failed"
+            : degraded
+              ? "degraded"
+              : "ok";
+      metricsCtx.extra.finalCount = ranked.length;
+      metricsCtx.extra.resultSources = [...legacySources].sort();
+      metricsCtx.extra.cacheStatus = search.cache_ttl_ms <= 0 ? "disabled" : "miss";
+      metricsCtx.extra.incomplete =
+        unavailableUpstreams.length > 0 ||
+        generalResults.some((r) => !r.result.ok) ||
+        (generalTasks.length > 0 && lastData === undefined);
+      const legacyAllFiltered =
+        ranked.length === 0 &&
+        cleaned.length === 0 &&
+        (rawCount > 0 || blockedCount > 0);
+      metricsCtx.extra.outcome =
+        ranked.length > 0
+          ? !legacySources.size || [...legacySources].every((item) => item === "corpus")
+            ? "local_only"
+            : "success"
+          : legacyAllFiltered
+            ? "filtered_empty"
+            : metricsCtx.extra.incomplete
+              ? "partial_empty"
+              : "empty";
+      if ([...legacySources].length > 0 && [...legacySources].every((item) => item === "corpus")) {
+        metricsCtx.extra.localOnly = true;
+      }
       emitMetrics(metricsCtx, {
         query: params.query,
         cacheHit: false,
@@ -2346,7 +2569,7 @@ export function createSearchService(
         mergeMs,
         renderMs,
         residualMs: totalMs - preMs - upstreamMs - localMs - mergeMs - renderMs,
-        semantic: semanticTimings,
+        semantic: imageQuery || !provider || !corpus ? null : semanticTimings,
         degraded,
         reverseImage:
           sourceResults.length > 0

@@ -241,11 +241,12 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     expect(resumed.manifest.resumeInfo).toMatchObject({ attempts: 1, previousStatus: "interrupted" });
     expect(resumed.manifest.missingRequestIds).toEqual([]);
     expect(resumed.summary.sampleCounts).toMatchObject({ planned: 10, completed: 10, missing: 0, unfinished: 0 });
-    expect(resumed.summary.missingMetrics).toEqual(expect.arrayContaining(["sourceMetrics", "criticalPath"]));
+    expect(resumed.summary.missingMetrics).toEqual([]);
     expect(resumed.summary.overall.latency.wallMs.count).toBe(10);
     expect(resumed.summary.overall.successRate.rate).toBe(1);
     expect(resumed.summary.overall.finalNonEmptyRate.rate).toBe(1);
-    expect(resumed.records[0]!.sourceMetricsOrigin).toBe("legacy");
+    expect(resumed.records[0]!.sourceMetricsOrigin).toBe("metrics");
+    expect(resumed.records[0]!.criticalPathOrigin).toBe("metrics");
     expect(typeof resumed.records[0]!.metrics?.queueMs).toBe("number");
     expect(resumed.records[0]!.metrics?.batchTimings).toBeInstanceOf(Array);
     expect(typeof resumed.records[0]!.metrics?.generalWaitMs).toBe("number");

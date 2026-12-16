@@ -205,19 +205,22 @@ describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）",
     expect(record.localOnly).toBe(false);
     expect(record.upstreamInvoked).toBe(true);
     expect(record.realtimeUpstreamHit).toBe(true);
-    expect(record.sourceMetricsOrigin).toBe("legacy");
+    // 主线已提供 T-02/T-03/T-04 增量字段：直接消费 metrics，不再回退 legacy。
+    expect(record.sourceMetricsOrigin).toBe("metrics");
     expect(record.sourceMetrics.some((s) => s.sourceId === "gateway.upstream:deepseek")).toBe(true);
     expect(record.sourceMetrics.some((s) => s.role === "searxng")).toBe(true);
     expect(record.metrics?.queueMs).toEqual(expect.any(Number));
     expect(record.metrics?.batchTimings).toBeInstanceOf(Array);
     expect(record.metrics?.generalWaitMs).toEqual(expect.any(Number));
     expect(record.metrics?.query).toBeUndefined();
-    expect(record.metricsMissing).toEqual(expect.arrayContaining(["sourceMetrics", "criticalPath"]));
-    expect(record.criticalPathOrigin).toBe("legacy");
-    expect(record.criticalPathMissing).toEqual(
-      expect.arrayContaining(["criticalPath", "upstreamSpanMs", "concurrencyPeak", "sourceIntervals"]),
+    expect(record.metricsMissing).toEqual([]);
+    expect(record.criticalPathOrigin).toBe("metrics");
+    expect(record.criticalPathMissing).toEqual([]);
+    expect(record.metrics?.finalCount).toBe(2);
+    expect(record.metrics?.resultSources).toEqual(
+      expect.arrayContaining(["searxng", "gateway.upstream:deepseek"]),
     );
-    expect(record.derivation).toContain("finalCount=rendered-text");
+    expect(record.derivation).not.toContain("finalCount=rendered-text");
   });
 
   it("空结果：成功且候选为空不当作上游故障", async () => {

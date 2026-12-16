@@ -29,13 +29,54 @@ search:
   max_result_chars: 500
   cache_ttl_ms: 300000    # 5 分钟
   cache_max_entries: 200
-  max_concurrent: 2       # 搜索并发信号量
-  # 引擎分档：
-  #   resident 每次查询都叠加（额度接近耗尽才移出）；rotating 按 fanout 轮换、失败静默换下一家。
+  max_concurrent: 2       # 搜索请求并发信号量（全局）
+  source_max_concurrent: 2  # 单源并发上限（与请求并发分开计数/排队）
+  source_concurrency: {}    # 可选按源覆盖并发上限；键为源 id / 账户 / 名称，如 {"gateway.search:exa": 1}
+  request_timeout_ms: 60000 # 请求级统一时间预算（全局排队+源队列+上游+轮换+兜底共享）
+  # 旧版引擎分档（兼容保留）：resident/rotating 写 SearXNG 内部引擎名。
+  # 新配置建议用 search.routing 按类别配置源角色；`asg migrate search-sources` 可迁移旧列表并回滚。
   engines:
     resident: [zhihu, "zhihu web", bilibili]
     rotating: [exaapi, tavily, firecrawl]
-  fanout_default: 1       # 默认扇出 1 家；选中引擎无结果/不可用时自动换下一家（仅作用于 rotating）
+  fanout_default: 1       # 默认扇出 1 家；仅作用于轮换批次宽度（也可在类别策略里覆盖）
+  # 类别路由策略（M-04）：categories 非空时启用网关新调度器；只引用稳定源标识。
+  # - 普通源自动发现默认进入 rotating；SearXNG 默认 fallback（见 routing.searxng_role）。
+  # - mode: explicit 表示只选择显式列出的源；order 只调整优先级，不是允许名单。
+  # - 同一类别下一个源只能有一个角色；同时纳入和排除、或要求已知源不支持的类别会在校验时报错。
+  routing:
+    default_role: rotating
+    searxng_role: fallback
+    categories:
+      general:
+        mode: auto
+        resident: []
+        rotating: []
+        fallback: []
+        exclude: []
+        order: []
+        # fanout: 1
+  # 原生商业搜索源（直连官方接口，默认关闭；凭据在 secrets.yaml 或对应环境变量）。
+  exa:
+    enabled: false
+    limit: 10
+    timeout_ms: 15000
+  tavily:
+    enabled: false
+    limit: 10
+    timeout_ms: 15000
+  firecrawl:
+    enabled: false
+    limit: 10
+    timeout_ms: 15000
+  # 知乎站内与全网是两个可独立调度的源（共用 search.zhihu.api_key 与计费账户）。
+  zhihu:
+    timeout_ms: 15000
+    site:
+      enabled: false
+      limit: 10
+    web:
+      enabled: false
+      limit: 20
   # §9 配额台账（searxng quota 插件写入，网关消费）：
   #   剔除已耗尽引擎；fanout>1 时按剩余额度降序取前 N；整体余额紧张时扇出压回 1
   quota_enabled: true

@@ -35,6 +35,18 @@ interface EngineProvider {
   enabledPathV2?: string[]; // 0.4.0 优先：扩展引擎写回 extensions.<id>.config 的布尔路径
   runtime?: EngineRuntime;
   authHint?: string;
+
+  // 搜索源能力/路由/运行状态（0.5+，全部可选，旧扩展缺省时按 routing() 兼容推导）
+  capabilities?(ctx): Array<{
+    category: string;
+    own?: boolean;          // 自有类别；false/缺省认领原生类别
+    requiresQuery?: boolean;// 热榜等自有类别可为 false
+    options?: readonly string[];
+    multiCategory?: boolean;// 是否能一次调用满足多个类别
+  }>;
+  account?: string;         // 共享计费/额度账户（如知乎站内/全网共用 zhihu）
+  aliases?: readonly string[]; // 旧 SearXNG 引擎别名（迁移与防重复计费）
+  timeoutMs?(ctx): number | undefined; // 源默认超时，服务层再与请求剩余预算取最小
 }
 ```
 
@@ -260,9 +272,76 @@ CLI 支持 `asg engines list/enable/disable/secret`；`route` 不支持通用上
 
 当前已知边界：
 
-- `service.ts` 的文本源 `limit` 取请求值与 `search.max_results_cap`，不再有平台独立上限；新增需要独立上限的文本源时，要扩展 `GatewaySearchPlan` / `GatewaySearchOptions`。
 - 新文本源如果带独立配置段，**内置 provider** 仍需同步 `settings/schema.ts`；
   第三方扩展改用 manifest 的 `config_schema` + `extensions.<id>.config`，不再改核心 schema。
 - 通用上游（`gateway.upstream`）v1 只内置：`extensions/loader.ts` 不把该组加入第三方
   allowlist；新增内置源需同时改 `settings/schema.ts` 与 `settings/secrets.ts`。
 - 以图搜图源仍需同步 `GATEWAY_SOURCES` / `GATEWAY_SOURCE_SPECS`，schema 枚举才能接受新名字。
+
+## 6. 能力目录、类别路由与调度（搜索源组件化）
+
+### 6.1 模型分工
+
+| 模型 | 实现位置 | 说明 |
+|---|---|---|
+| 类别定义（M-01） | `src/search/categories.ts` | 原生类别清单（`general/news/finance/images/science/academic/...`）；自有类别来自源能力声明 |
+| 搜索源定义（M-02） | `EngineProvider` + `src/engines/registry.ts` | 沿用现有注册入口，无平行注册体系 |
+| 能力声明（M-03） | `EngineProvider.capabilities?()` | 缺省时从 `routing()` + `runtime.plan()` 兼容推导；扩展旧写法继续可用 |
+| 生效类别/源索引（C-04） | `src/engines/source-catalog.ts` | 每次请求/CLI 查询现建；冲突声明被拒绝并报告冲突类别与涉及源 |
+| 路由策略（M-04） | `gateway.yaml → search.routing` | 只保存源标识/模式/角色/顺序/排除/扇出，不保存实例/凭据/健康/结果 |
+| 运行状态（M-05） | `src/search/source-state.ts` | 共享账户额度、限流冷却、并发占用、健康；临时故障不改写能力/偏好/角色 |
+| 请求执行计划（M-06） | `src/search/routing.ts → buildRoutePlan` | 每次请求生成候选、角色、批次、预算与跳过原因；可复现签名进缓存键 |
+| 执行记录（M-07/T-02..04） | `SearchMetrics.sourceMetrics / routePlan / criticalPath` | 测试与正式请求共用同一执行路径与回调 |
+
+### 6.2 内置来源
+
+- **原生商业源（`gateway.search`）**：`exa`、`tavily`、`firecrawl`、`zhihu`（站内）、`zhihu_web`（全网）。
+  协议请求与解析在 `src/engines/native-clients.ts` / `src/engines/native/`；provider 元数据/配置/凭据在
+  `src/engines/providers/native.ts`。Exa/Tavily 支持 `general/news/finance`（官方 `category`/`topic`），
+  Firecrawl 支持 `general/news`（`sources`），知乎两入口支持 `general` 且共享 `account: "zhihu"`
+  与 `secrets.search.zhihu.api_key`。凭据也可来自 `EXA_API_KEY` / `TAVILY_API_KEY` /
+  `FIRECRAWL_API_KEY` / `ZHIHU_ACCESS_SECRET`。
+- **DeepSeek**：继续使用 `gateway.upstream:deepseek`；提供 `capabilities`（general）与 `account`。
+  未配置 `search.routing.categories` 且未启用原生源时保留旧并发行为；配置类别策略后按统一路由模型参与。
+- **SearXNG**：可选聚合源，在目录中以虚拟源 `searxng` 出现，默认 `fallback`；不探测 `/config` 除非
+  请求显式依赖 SearXNG（或它实际被调度执行）。可发现内部类别但不抢占扩展自有类别。
+- **平台扩展**：`gateway.search` 扩展沿用 manifest/loader（私有配置/密钥/路由覆盖）；无歧义短名、
+  旧 `routing()` 与 `runtime.plan()` 兼容路径保留。
+
+### 6.3 调度语义
+
+- 常驻源与首批轮换并发启动；常驻源结果整个请求复用，不因轮换失败/空结果重复调用。
+- 轮换按优先级与扇出分批；以**清洗后非空**判定本批贡献（D-04）；贡献后不再触发后续批次；
+  独立贡献另行统计（共享 URL 不计独立贡献）。
+- 兜底仅在无任何可用结果且预算允许时按顺序启动；已可用结果时绝不提前发送；每源每请求最多一次。
+- 请求级统一预算 `search.request_timeout_ms`（或 `SearchParams.timeoutMs`）共享于全局排队、源级排队、
+  上游调用、轮换与兜底；源级并发 `source_max_concurrent` / `source_concurrency` 与请求并发分开排队。
+- 取消（`SearchParams.signal`）或预算耗尽后不发起新调用；释放信号量；迟到结果被忽略。
+- 错误沿用 `GatewaySearchResult` / `GatewaySearchError`，支持可选 `source/status/upstreamCode/retryable/
+  retryAfterMs/quotaExhausted`；对外沿用 `SEARCH_*` 码。`429` 只进入限流冷却；上游明确额度耗尽时按
+  `account` 共享到后续请求。空结果成功不伪装成上游故障；部分失败保留失败源信息并标记不完整。
+
+### 6.4 配置、迁移与 CLI
+
+```yaml
+search:
+  routing:
+    default_role: rotating
+    searxng_role: fallback
+    categories:
+      news:
+        mode: auto                 # auto | explicit
+        resident: [gateway.search:exa]
+        rotating: [gateway.search:tavily, gateway.search:firecrawl]
+        fallback: [searxng]
+        exclude: []
+        order: [gateway.search:exa, gateway.search:tavily]
+        fanout: 1
+```
+
+- `asg categories list|explain|route|clear` 与运行期共用 `buildSourceCatalog` / `buildRoutePlan`；
+  冲突（同源多角色、纳入并排除、已知源不支持类别、未知/歧义源）报告配置路径与原因。
+- `asg migrate search-sources` 检查/应用/回滚旧 `search.engines` 列表与 SearXNG 商业凭据：保留原选择范围
+  （显式模式）、无法映射旧引擎保留为 `searxng:<name>` 并告警、不同现有密钥不覆盖、幂等、备份文件 0600、
+  报告不输出密钥；应用时启用原生源并停用本地 SearXNG 重复商业引擎；回滚恢复原配置且额度台账不动。
+- 运行期/bench 统一用 `src/search/runtime-service.ts → createRuntimeSearchService` 创建服务。

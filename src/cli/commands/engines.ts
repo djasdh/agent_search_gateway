@@ -38,6 +38,7 @@ import {
 } from "../config/gateway.js";
 import { renderSearxngEngineApiKey } from "../config/searxng.js";
 import { validateConfigTexts } from "../config/validate.js";
+import { applyCategoryRoute } from "./categories.js";
 
 const RESTART_NOTICE = "整栈重启会断开所有 MCP 连接。";
 
@@ -424,12 +425,33 @@ async function runRoute(
   }
 
   if (record.group === "gateway.upstream") {
+    const upstreamRole = rest.length === 1 ? rest[0]! : undefined;
+    const hasUpstreamRole = upstreamRole !== undefined && ["resident", "rotating", "fallback", "exclude"].includes(upstreamRole);
+    if (category !== undefined && (hasUpstreamRole || (clear && rest.length === 0))) {
+      if (hotCategory !== undefined) usage("gateway.upstream 不支持 --hot-category");
+      if (!clear && !hasUpstreamRole) usage("用法: asg engines route <upstream> --category <类别> resident|rotating|fallback|exclude");
+      return applyCategoryRoute(root, reporter, record.id, category, upstreamRole, clear, restart);
+    }
     throw new CliError(
       "ENGINE_NO_ROUTING",
       EXIT.INVALID,
       `${record.id} 不支持类别路由；请使用 asg engines enable/disable 控制`,
       { engine: record.id },
     );
+  }
+
+  if (record.group === "gateway.search" && !record.pluginId) {
+    // 内置原生搜索源：类别角色策略（--category <类别> <角色> / --clear）
+    if (hotCategory !== undefined) usage("内置搜索源不支持 --hot-category");
+    if (category === undefined) {
+      usage("用法: asg engines route <原生生> --category <类别> resident|rotating|fallback|exclude");
+    }
+    const role = rest.length === 1 ? rest[0] : undefined;
+    if (!clear && rest.length !== 1) {
+      usage("用法: asg engines route <原生源> --category <类别> resident|rotating|fallback|exclude");
+    }
+    if (clear && rest.length > 0) usage("--clear 不能与角色同时使用");
+    return applyCategoryRoute(root, reporter, record.id, category, role, clear, restart);
   }
 
   if (record.group === "gateway.search") {

@@ -11,6 +11,7 @@ import { createSearchService, type SearchMetrics } from "../src/search/service.j
 import { buildRoutePlan } from "../src/search/routing.js";
 import { ErrorCodes } from "../src/utils/errors.js";
 import { delayWithSignal, hangUntilAbort } from "./helpers/network.js";
+import { FakeCorpusStore, FakeEmbeddingProvider } from "./helpers/fakes.js";
 import { deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
 import type { Settings } from "../src/settings/index.js";
 
@@ -770,5 +771,336 @@ describe("S-01..S-04 调度语义与源级观测", () => {
     const slowMetric = m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:slow")!;
     expect(fast.startedAtMs!).toBeLessThan(slowMetric.endedAtMs!);
     expect(slowMetric.startedAtMs!).toBeLessThan(fast.endedAtMs!);
+  });
+});
+
+describe("类别限定、自有类别、错误语义与观测边界", () => {
+  it("D-02：已注册完整源标识可限定类别，且不绕过启用/凭据检查", async () => {
+    const calls = stubFetch(nativeFetchHandler());
+    const { svc } = makeSvc(
+      { search: { exa: { enabled: true } } },
+      NATIVE_SECRETS,
+    );
+    const qualified = await svc.search({ query: "qualified news", categories: "gateway.search:exa:news" });
+    expect(qualified.ok).toBe(true);
+    expect(qualified.text).toContain("Exa Hit");
+    const exaCall = calls.find((call) => call.url.startsWith("https://api.exa.ai"));
+    expect(exaCall?.body).toMatchObject({ category: "news" });
+    expect(calls.some((call) => call.url.startsWith("http://searxng.test"))).toBe(false);
+
+    // 未启用/无凭据的源：限定名不放宽检查，也不会静默转通用搜索
+    const disabledSvc = makeSvc({ search: { exa: { enabled: false } } }, NATIVE_SECRETS).svc;
+    const disabled = await disabledSvc.search({
+      query: "qualified disabled",
+      categories: "gateway.search:exa:news",
+    });
+    expect(disabled.ok).toBe(false);
+    expect(disabled.text).toContain("Exa");
+    expect(disabled.text).toContain("已禁用");
+
+    const noKey = makeSvc({ search: { exa: { enabled: true } } }, makeSecrets()).svc;
+    const missing = await noKey.search({
+      query: "qualified missing key",
+      categories: "gateway.search:exa:news",
+    });
+    expect(missing.ok).toBe(false);
+    expect(missing.code).toBe(ErrorCodes.SEARCH_AUTH_REQUIRED);
+    expect(missing.text).toContain("Exa");
+  });
+
+  it("C-02：自有热榜类别直接调用所属源且允许空关键词；不可用时不得静默改通用搜索", async () => {
+    let received: { query: string; hot: boolean } | undefined;
+    const hotProvider: EngineProvider = {
+      id: "gateway.search:hotowner",
+      group: "gateway.search",
+      name: "hotowner",
+      kind: "gateway",
+      displayName: "Hot Owner",
+      routing: () => ["category:hot_cat"],
+      capabilities: () => [{ category: "hot_cat", own: true, requiresQuery: false }],
+      available: () => true,
+      enabled: () => true,
+      runtime: {
+        kind: "search",
+        plan: () => ({ hot: true }),
+        search: async (query, options) => {
+          received = { query, hot: options.hot };
+          return okResult("Hot Hit", "https://hot.example/one");
+        },
+      },
+    };
+    setExternalEngineProviders([hotProvider]);
+    const { settings, svc } = makeSvc({
+      search: {
+        routing: { categories: { hot_cat: { mode: "auto" } } },
+      },
+    });
+    const ok = await svc.search({ query: "", categories: "hot_cat" });
+    expect(ok.ok).toBe(true);
+    expect(ok.text).toContain("Hot Hit");
+    expect(received).toEqual({ query: "", hot: true });
+
+    // 同类别换到禁用源后直接报错，不调用 SearXNG
+    const calls = stubFetch(() => jsonResponse({ results: [] }));
+    setExternalEngineProviders([{ ...hotProvider, enabled: () => false }]);
+    const disabledSvc = makeSvc({
+      search: {
+        routing: { categories: { hot_cat: { mode: "auto" } } },
+      },
+    }).svc;
+    const failed = await disabledSvc.search({ query: "", categories: "hot_cat" });
+    expect(failed.ok).toBe(false);
+    expect(failed.text).toContain("Hot Owner");
+    expect(calls.some((call) => call.url.includes("searxng"))).toBe(false);
+    void settings;
+  });
+
+  it("E-03/T-02：仅本地语料召回时标记 local_only，不计为实时上游结果", async () => {
+    stubFetch(
+      nativeFetchHandler({
+        exa: () => jsonResponse({ results: [] }),
+      }),
+    );
+    const provider = new FakeEmbeddingProvider(4);
+    const corpus = new FakeCorpusStore();
+    const query = "local recall only";
+    corpus.put([
+      {
+        url: "https://local.example/hit",
+        title: "Local Recall Hit",
+        content: "local content",
+        fetchedAt: Date.now(),
+        vec: provider.vecFor(query),
+      },
+    ]);
+    const metrics: SearchMetrics[] = [];
+    const settings = makeSettings({
+      searxng: { url: "http://searxng.test", timeout_ms: 200 },
+      rerank: { enabled: false, engine_boost: {} },
+      search: {
+        quota_enabled: false,
+        cache_ttl_ms: 600000,
+        max_concurrent: 2,
+        request_timeout_ms: 500,
+        exa: { enabled: true },
+      },
+    });
+    const svc = createSearchService(searchServiceDeps(settings, NATIVE_SECRETS), domainFilter, silentLogger, {
+      embeddingProvider: provider,
+      corpus,
+      recallK: 5,
+      metricsSink: (m) => metrics.push(m),
+    });
+    const res = await svc.search({ query, categories: "general", engines: "gateway.search:exa" });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("Local Recall Hit");
+    expect(res.text).toContain("本地缓存");
+    const m = metrics.at(-1)!;
+    expect(m.outcome).toBe("local_only");
+    expect(m.localOnly).toBe(true);
+    expect(m.resultSources).toEqual(["corpus"]);
+  });
+
+  it("D-06：部分源空结果、部分源失败且最终为空时保留失败信息并标记不完整", async () => {
+    setExternalEngineProviders([
+      fakeProvider("partialEmpty", async () => ({ ok: true, latencyMs: 1, results: [] })),
+      fakeProvider("partialFail", async () => ({
+        ok: false,
+        latencyMs: 1,
+        error: { kind: "network", message: "boom network" },
+      })),
+    ]);
+    const metrics: SearchMetrics[] = [];
+    const { svc } = makeSvc(
+      {
+        search: {
+          routing: {
+            categories: {
+              general: {
+                mode: "auto",
+                rotating: ["gateway.search:partialEmpty", "gateway.search:partialFail"],
+                exclude: ["searxng"],
+                fanout: 1,
+              },
+            },
+          },
+        },
+      },
+      makeSecrets(),
+      (m) => metrics.push(m),
+    );
+    const res = await svc.search({ query: "partial", categories: "general" });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("没有找到结果");
+    expect(res.text).toContain("Fake partialFail");
+    expect(res.text).toContain("boom network");
+    const m = metrics.at(-1)!;
+    expect(m.outcome).toBe("partial_empty");
+    expect(m.incomplete).toBe(true);
+    expect(m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:partialEmpty")?.status).toBe("empty");
+    expect(m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:partialFail")?.status).toBe("failed");
+  });
+
+  it("A-14/T-01：新调度路径下观测回调抛错不改变结果；语义关闭标记 disabled 且不调用向量", async () => {
+    stubFetch(nativeFetchHandler());
+    const throwingSink = () => {
+      throw new Error("new scheduler metrics sink boom");
+    };
+    const metrics: SearchMetrics[] = [];
+    let sinkShouldThrow = true;
+    const { svc } = makeSvc(
+      {
+        search: {
+          exa: { enabled: true },
+          max_concurrent: 1,
+          routing: {
+            categories: {
+              general: { mode: "auto", rotating: ["gateway.search:exa"], exclude: ["searxng"] },
+            },
+          },
+        },
+      },
+      NATIVE_SECRETS,
+      (m) => {
+        if (sinkShouldThrow) throwingSink();
+        metrics.push(m);
+      },
+    );
+    const first = await svc.search({ query: "sink throw 1", categories: "general" });
+    expect(first.ok).toBe(true);
+    expect(first.text).toContain("Exa Hit");
+    sinkShouldThrow = false;
+    const second = await svc.search({ query: "sink throw 2", categories: "general" });
+    expect(second.ok).toBe(true);
+    expect(metrics).toHaveLength(1);
+    expect(metrics[0]?.semanticStatus).toBe("disabled");
+    expect(metrics[0]?.semantic).toBeNull();
+  });
+
+  it("S-06：源级并发上限与请求并发上限分别排队并记录 queueMs", async () => {
+    let active = 0;
+    let maxActive = 0;
+    stubFetch((call) => {
+      if (call.url.startsWith("https://api.exa.ai/search")) {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => {
+            active -= 1;
+            resolve(
+              jsonResponse({
+                results: [{ url: `https://exa.example/${call.body?.query}`, title: "Exa Queued", highlights: ["q"] }],
+              }),
+            );
+          }, 25);
+        });
+      }
+      return nativeFetchHandler()(call);
+    });
+    const metrics: SearchMetrics[] = [];
+    const { svc } = makeSvc(
+      {
+        search: {
+          exa: { enabled: true },
+          max_concurrent: 2,
+          source_concurrency: { "gateway.search:exa": 1 },
+          routing: {
+            categories: {
+              general: { mode: "auto", rotating: ["gateway.search:exa"], exclude: ["searxng"] },
+            },
+          },
+        },
+      },
+      NATIVE_SECRETS,
+      (m) => metrics.push(m),
+    );
+    const [a, b] = await Promise.all([
+      svc.search({ query: "src conc a", categories: "general" }),
+      svc.search({ query: "src conc b", categories: "general" }),
+    ]);
+    expect(a.ok && b.ok).toBe(true);
+    expect(maxActive).toBe(1);
+    const exaMetrics = metrics
+      .map((m) => m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:exa"))
+      .filter(Boolean) as NonNullable<SearchMetrics["sourceMetrics"]>;
+    expect(exaMetrics).toHaveLength(2);
+    expect(Math.max(...exaMetrics.map((m) => m!.queueMs ?? 0))).toBeGreaterThan(0);
+  });
+
+  it("DeepSeek 通过统一能力/路由模型参与新调度器并保留旧指标字段", async () => {
+    const calls = stubFetch((call) => {
+      if (call.url.startsWith("https://api.deepseek.com/v1/tools/search")) {
+        return jsonResponse({
+          results: [{ url: "https://deep.example/new", title: "DeepSeek New Scheduler", summary: "ds", rerank_score: 3 }],
+        });
+      }
+      throw new Error(`unexpected ${call.url}`);
+    });
+    const secrets = makeSecrets({ search: { deepseek: { api_key: "deepseek-test-key" } } });
+    const metrics: SearchMetrics[] = [];
+    const { settings, svc } = makeSvc(
+      {
+        search: {
+          deepseek: { enabled: true, mode: "raw" },
+          routing: {
+            categories: {
+              general: {
+                mode: "auto",
+                resident: ["gateway.upstream:deepseek"],
+                exclude: ["searxng"],
+              },
+            },
+          },
+        },
+      },
+      secrets,
+      (m) => metrics.push(m),
+    );
+    expect(settings.search.routing.categories.general?.resident).toEqual(["gateway.upstream:deepseek"]);
+    const res = await svc.search({ query: "deepseek new route", categories: "general" });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("DeepSeek New Scheduler");
+    expect(calls).toHaveLength(1);
+    const m = metrics.at(-1)!;
+    expect(m.sourceMetrics?.find((s) => s.sourceId === "gateway.upstream:deepseek")).toMatchObject({
+      role: "resident",
+      called: true,
+      status: "success",
+    });
+    expect(m.generalUpstreams?.[0]).toMatchObject({ id: "gateway.upstream:deepseek", ok: true, results: 1 });
+  });
+
+  it("P-05：已迁移原生源启用时，过滤 SearXNG 返回的对应商业引擎结果", async () => {
+    stubFetch((call) => {
+      if (call.url.startsWith("https://api.exa.ai/search")) {
+        return jsonResponse({ results: [] });
+      }
+      if (call.url.startsWith("http://searxng.test/")) {
+        return jsonResponse({
+          results: [
+            {
+              url: "https://dup.example/exaapi",
+              title: "Duplicate Exaapi",
+              content: "should be dropped",
+              engine: "exaapi",
+              score: 0.9,
+            },
+            {
+              url: "https://ok.example/searx",
+              title: "Clean Searx Hit",
+              content: "keep",
+              engine: "mock",
+              score: 0.8,
+            },
+          ],
+        });
+      }
+      throw new Error(`unexpected ${call.url}`);
+    });
+    const { svc } = makeSvc({ search: { exa: { enabled: true } } }, NATIVE_SECRETS);
+    const res = await svc.search({ query: "duplicate guard", categories: "general" });
+    expect(res.ok).toBe(true);
+    expect(res.text).not.toContain("Duplicate Exaapi");
+    expect(res.text).toContain("Clean Searx Hit");
   });
 });

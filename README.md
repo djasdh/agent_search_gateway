@@ -300,6 +300,49 @@ search:
 - 两边都失败才报错；任一方鉴权失败优先返回 `SEARCH_AUTH_REQUIRED`。
 - 发生降级时不写搜索缓存，避免把临时故障固化。
 
+## 原生商业搜索源与类别路由
+
+Exa、Tavily、Firecrawl、知乎开放平台（站内 + 全网）由网关组件直接访问官方接口，**不依赖 SearXNG**；
+SearXNG 保留为可选聚合源，继续提供免费引擎、图片、学术与长尾检索。原生源默认关闭，凭据放在
+`secrets.yaml`（或 `EXA_API_KEY` / `TAVILY_API_KEY` / `FIRECRAWL_API_KEY` / `ZHIHU_ACCESS_SECRET`）：
+
+```yaml
+search:
+  exa: { enabled: true, limit: 10, timeout_ms: 15000 }
+  tavily: { enabled: true, limit: 10, timeout_ms: 15000 }
+  firecrawl: { enabled: true, limit: 10, timeout_ms: 15000 }
+  zhihu:
+    timeout_ms: 15000
+    site: { enabled: true, limit: 10 }   # gateway.search:zhihu（站内）
+    web: { enabled: true, limit: 20 }    # gateway.search:zhihu_web（全网，共享 zhihu 密钥/账户）
+```
+
+- **能力与类别**：原生源声明支持类别（Exa/Tavily：`general/news/finance`；Firecrawl：`general/news`；
+  知乎两入口：`general`）。扩展插件可声明原生能力或自有类别；自有类别唯一所有者，冲突声明被拒绝并报告。
+  可用 `asg categories list` / `asg categories explain <类别>` 查看与运行期同一份生效索引；支持用完整源标识
+  限定类别（如 `categories=gateway.search:exa:news`），仍受启用/凭据检查约束。
+- **路由与调度**：`search.routing.categories.<类别>` 配置 `mode: auto|explicit`、`resident/rotating/fallback`
+  角色、`exclude`、`order` 与 `fanout`。自动模式下普通源默认轮换、SearXNG 默认兜底；`mode: explicit`
+  只使用显式列出的源。`order` 只是优先级，不是允许名单。常驻源与首批轮换并发且结果复用；轮换按批次
+  贡献（清洗后非空）推进；仅当前置源都没有可用结果时才调用兜底。同一请求每个源最多执行一次。
+- **预算与并发**：`search.request_timeout_ms` 为统一时间预算（全局排队、源级排队、上游、轮换、兜底共享）；
+  `max_concurrent` 是请求并发，`source_max_concurrent` / `source_concurrency` 是源级并发，分别记录排队时间。
+  取消/超时释放并发槽，迟到结果被忽略。
+- **时延与失败语义**：沿用 `SEARCH_*` 错误码与文本前缀；429 标记限流冷却（不推断月度额度），上游明确
+  额度耗尽时共享账户后续请求跳过该源（例：知乎站内/全网共用账户）。部分源失败仍返回可用结果并标注不完整。
+- **旧配置迁移**：`asg migrate search-sources` 预览迁移前后路由差异；`--apply` 幂等迁移凭据、启用原生源、
+  停用本地 SearXNG 重复商业引擎并保存可回滚快照；`--rollback [--id <id>]` 恢复。报告/日志不输出密钥值，
+  无法映射的旧引擎名保留并显式告警，不会静默丢弃或改调其他商业源。
+- **CLI 管理**：`asg categories route <source> --category <类别> resident|rotating|fallback|exclude`、
+  `asg categories clear ...`；`asg engines list/enable/disable/secret` 同样支持新源 id
+  （`gateway.search:exa` 等），`asg engines route <原生源> --category <类别> <角色>` 可用。
+- **观测**：`SearchMetrics` 每个请求（含缓存、参数错误、无源、取消、超时、异常）输出一条终态记录，新增
+  `requestId/category/cacheStatus/resultLimit/totalBudgetMs/routeMs/.../outcome/errorCode/sourceMetrics/routePlan/criticalPath`
+  等字段；`sourceMetrics` 区分计划入选、实际调用、未触发、跳过、空结果、失败、超时与取消，并记录源级排队、
+  原始/清洗条数、独立贡献与计费信息（未知保持未知）；观测回调异常不影响搜索结果与并发槽。
+- **测试设施**：`src/search/runtime-service.ts` 导出复用正式配置/凭据/源注册的 `createRuntimeSearchService`；
+  性能运行器消费同一 `SearchMetrics`（不改现有字段）。自动化测试不依赖商业密钥，真实联网测试需显式启动。
+
 ## 一键安装（推荐）
 
 > **0.3.4 起不再支持 Docker 部署，请使用原生安装。**
@@ -573,9 +616,10 @@ corpus:         # enabled/store_path/ttl_ms/recall_k/sweep_interval_ms
 - settings.yml 是独立配置文件，**不要放 `/tmp`**（重启会丢）
 - `settings.yml` 由一键安装器从 `searxng-ext/settings.template.yml` 渲染；手改后重装会被覆盖，改模板或改生成后的文件并重启
 - 引擎开关用 `asg engines enable/disable <name|group:name>`；searxng 引擎写 settings.yml，网关源写 gateway.yaml，然后整栈重启（会断开 MCP 连接）
-- 引擎路由用 `asg engines route`：searxng 引擎设 `resident` / `rotating` / `none`，文本源设 `--category` / `--hot-category`；密钥用 `asg engines secret <engine> --stdin`（值只从 stdin 读）；searxng 引擎的 `api_key` 由该命令写入 settings.yml，也可继续用 `env:` / `${VAR}` 占位符
-- 通用上游 `gateway.upstream:deepseek` 只支持 `list` / `enable` / `disable` / `secret`，**不支持 `route`**；启用后写 `search.deepseek.enabled`
-- 裸名冲突时用限定名区分：`searxng:baidu` / `gateway.reverse_image:baidu`；扩展搜索源用完整 id（如 `gateway.search:weibo`，需安装对应扩展并开启其配置）；DeepSeek 用 `gateway.upstream:deepseek`
+- 引擎路由用 `asg engines route`：searxng 引擎设 `resident` / `rotating` / `none`，扩展文本源设 `--category` / `--hot-category`，内核原生源/DeepSeek 用 `--category <类别> <resident|rotating|fallback|exclude>`；类别路由也可用 `asg categories route/clear`；密钥用 `asg engines secret <engine> --stdin`（值只从 stdin 读）；searxng 引擎的 `api_key` 由该命令写入 settings.yml，也可继续用 `env:` / `${VAR}` 占位符
+- 通用上游 `gateway.upstream:deepseek` 在未配置类别策略时保持旧并发行为；配置 `search.routing` 后按统一能力/角色模型参与。`asg engines route <engine>` 的旧位置语法仍报 `ENGINE_NO_ROUTING`，类别角色用 `--category <类别> <角色>`
+- 旧配置迁移：`asg migrate search-sources`（检查）/ `--apply` / `--rollback`；重复执行幂等，报告不包含密钥值
+- 裸名冲突时用限定名区分：`searxng:baidu` / `gateway.reverse_image:baidu` / `gateway.search:tavily`（原生 Tavily 与 SearXNG 内部引擎同名）；扩展搜索源用完整 id（如 `gateway.search:weibo`，需安装对应扩展并开启其配置）；DeepSeek 用 `gateway.upstream:deepseek`
 
 ### 广告过滤（StevenBlack hosts）
 
@@ -692,6 +736,8 @@ asg config get|set|validate
 asg engines list [--all] | enable <name|group:name> | disable <name|group:name>
 asg engines route <engine> resident|rotating|none | --category <name> [--hot-category <name>] | --clear
 asg engines secret <engine> [--name <name>] --stdin | --clear
+asg categories list | explain <category> | route <source> --category <name> <role> | clear <source> --category <name>
+asg migrate search-sources [--check] [--apply] [--rollback [--id <id>]] [--only <sources>]
 asg extensions search|install|setup|list|remove|config|secret
 asg browser status|install [--full]
 asg adlist update

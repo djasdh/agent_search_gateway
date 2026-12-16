@@ -282,18 +282,40 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     ...legacyResident.map((name) => ({ role: "resident" as const, name })),
     ...legacyRotating.map((name) => ({ role: "rotating" as const, name })),
   ];
-
   const legacySecretTargetPath = (sourceKey: string) => `secrets.search.${sourceKey}.api_key`;
   const only = onlySources && onlySources.length > 0 ? new Set(onlySources) : undefined;
+  const onlyAllows = (mapping: LegacyEngineMapping | undefined): boolean => {
+    if (!mapping) return true;
+    if (!only) return true;
+    return only.has(mapping.sourceId) || only.has(mapping.sourceKey);
+  };
+
+  // 支持按源分批迁移：之前以 searxng:<旧名> 保留在策略里的商业引擎，可在后续 --only/再次迁移中继续切换。
+  const existingResident = stringArray(generalExisting.resident);
+  const existingRotating = stringArray(generalExisting.rotating);
+  const pendingEntries: Array<{ role: "resident" | "rotating"; name: string; ref: string }> = [];
+  for (const [role, list] of [
+    ["resident", existingResident],
+    ["rotating", existingRotating],
+  ] as const) {
+    for (const ref of list) {
+      if (!ref.startsWith("searxng:")) continue;
+      const name = ref.slice("searxng:".length);
+      const mapping = MAPPING_BY_LEGACY.get(name.trim().toLowerCase());
+      if (!mapping || !onlyAllows(mapping)) continue;
+      if (pendingEntries.some((item) => item.ref === ref && item.role === role)) continue;
+      pendingEntries.push({ role, name, ref });
+    }
+  }
 
   // 凭据计划（与 requires 的 sourceKey 对应）。
   const credentials: MigrationReport["credentials"] = [];
   const credentialWrites: Array<{ path: string[]; value: string }> = [];
   const credentialSourceKeys = new Set<string>();
-  for (const entry of legacyEntries) {
+  for (const entry of [...legacyEntries, ...pendingEntries]) {
     const mapping = MAPPING_BY_LEGACY.get(entry.name.trim().toLowerCase());
     if (mapping) {
-      if (only && !only.has(mapping.sourceId) && !only.has(mapping.sourceKey)) continue;
+      if (!onlyAllows(mapping)) continue;
       credentialSourceKeys.add(mapping.sourceKey);
     }
   }
@@ -385,13 +407,18 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
   const routeWarnings: string[] = [];
   const seenSourceRoles = new Map<string, string>();
 
-  for (const entry of legacyEntries) {
+  const workEntries = [
+    ...legacyEntries,
+    ...pendingEntries.map((entry) => ({ role: entry.role, name: entry.name })),
+  ];
+  for (const entry of workEntries) {
     const mapping = MAPPING_BY_LEGACY.get(entry.name.trim().toLowerCase());
-    if (mapping && only && !only.has(mapping.sourceId) && !only.has(mapping.sourceKey)) {
+    if (mapping && !onlyAllows(mapping)) {
+      const preserved = `searxng:${entry.name}`;
       routeMappingEntries.push({
         role: entry.role,
         legacy: entry.name,
-        target: entry.name,
+        target: preserved,
         mapped: false,
         ...(mapping ? { mapping } : {}),
       });
@@ -401,7 +428,7 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
         legacy_engines: [entry.name],
         status: "filtered",
         role: entry.role,
-        warnings: [],
+        warnings: [`不在本次 --only 范围，保留旧 SearXNG 路径 ${preserved}`],
       });
       continue;
     }
@@ -450,9 +477,8 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     }
   }
 
-  const alreadyMigrated =
-    legacyEntries.length === 0 && (hasExistingPolicies || Object.keys(asObject(routingCategories)).length > 0);
-  const shouldWriteConfig = legacyEntries.length > 0;
+  const alreadyMigrated = legacyEntries.length === 0 && pendingEntries.length === 0;
+  const shouldWriteConfig = legacyEntries.length > 0 || pendingEntries.length > 0;
 
   const resident = routeMappingEntries
     .filter((entry) => entry.role === "resident")
@@ -466,9 +492,9 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
   ].filter((value, index, list) => list.indexOf(value) === index);
 
   const beforeRoute = {
-    mode: "legacy",
-    resident: [...legacyResident],
-    rotating: [...legacyRotating],
+    mode: legacyResident.length > 0 || legacyRotating.length > 0 ? "legacy" : "explicit",
+    resident: legacyResident.length > 0 ? [...legacyResident] : [...existingResident],
+    rotating: legacyRotating.length > 0 ? [...legacyRotating] : [...existingRotating],
     fanout: typeof search.fanout_default === "number" ? search.fanout_default : 1,
   };
   const afterRoute = {
@@ -531,16 +557,21 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
   // 构建候选 config / secrets / searxng 文本。
   const nextConfigDoc = YAML.parseDocument(ctx.config.text) as typeof configDoc;
   if (shouldWriteConfig) {
-    // 仅当旧列表非空时写入新的 general 显式策略（合并已有 general 配置）。
-    const existingResident = stringArray(generalExisting.resident);
-    const existingRotating = stringArray(generalExisting.rotating);
+    // 仅当旧列表/待迁移引用非空时写入新的 general 显式策略（合并已有 general 配置）。
     const existingFallback = stringArray(generalExisting.fallback);
     const existingExclude = stringArray(generalExisting.exclude);
-    const mergedResident = [...existingResident];
+    const migratedExistingRefs = new Set<string>();
+    for (const ref of [...existingResident, ...existingRotating]) {
+      if (!ref.startsWith("searxng:")) continue;
+      const name = ref.slice("searxng:".length);
+      const mapping = MAPPING_BY_LEGACY.get(name.trim().toLowerCase());
+      if (mapping && onlyAllows(mapping)) migratedExistingRefs.add(ref);
+    }
+    const mergedResident = existingResident.filter((item) => !migratedExistingRefs.has(item));
     for (const item of resident) if (!mergedResident.includes(item)) mergedResident.push(item);
-    const mergedRotating = [...existingRotating];
+    const mergedRotating = existingRotating.filter((item) => !migratedExistingRefs.has(item));
     for (const item of rotating) if (!mergedRotating.includes(item)) mergedRotating.push(item);
-    const mergedOrder = [...stringArray(generalExisting.order)];
+    const mergedOrder = stringArray(generalExisting.order).filter((item) => !migratedExistingRefs.has(item));
     for (const item of order) if (!mergedOrder.includes(item)) mergedOrder.push(item);
     setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "mode"], "explicit");
     setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "resident"], mergedResident);

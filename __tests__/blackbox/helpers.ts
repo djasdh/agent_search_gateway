@@ -77,7 +77,14 @@ async function waitForGateway(baseUrl: string, child: ChildProcess, output: () =
   throw new Error(`gateway did not become healthy in time:\n${output()}`);
 }
 
-export async function startBlackboxGateway(): Promise<BlackboxEnv> {
+export interface BlackboxGatewayOptions {
+  /** 追加到临时 gateway.yaml 的 search 段（已经是 YAML 缩进后的多行）。 */
+  extraSearchYaml?: string[];
+  /** 追加到临时 gateway.yaml 顶层的扩展段（如 extensions 配置）。 */
+  extraConfigLines?: string[];
+}
+
+export async function startBlackboxGateway(options: BlackboxGatewayOptions = {}): Promise<BlackboxEnv> {
   const searxngRequests: SearxngObservation[] = [];
   let searxngConfigCalls = 0;
   const searxngServer = createServer(async (req, res) => {
@@ -147,50 +154,53 @@ export async function startBlackboxGateway(): Promise<BlackboxEnv> {
   mkdirSync(path.dirname(extensionDir), { recursive: true });
   cpSync(FIXTURE_DIR, extensionDir, { recursive: true });
 
-  const port = await freePort();
-  writeFileSync(
-    path.join(root, "gateway.yaml"),
-    [
-      "gateway:",
-      "  host: 127.0.0.1",
-      `  port: ${port}`,
-      "logging:",
-      "  level: error",
-      "  file: \"\"",
-      "searxng:",
-      `  url: ${searxngUrl}`,
-      "  timeout_ms: 3000",
-      "flaresolverr:",
-      "  enabled: false",
-      "search:",
-      "  max_results: 5",
-      "  cache_ttl_ms: 60000",
-      "  engines:",
-      "    resident: []",
-      "    rotating: []",
-      "  reverse_image:",
-      "    enabled: false",
-      "    sources: []",
-      "rerank:",
-      "  enabled: false",
-      "ad_filter:",
-      "  enabled: false",
-      "  level: off",
-      "browser:",
-      "  enabled: false",
-      "embedding:",
-      "  enabled: false",
-      "corpus:",
-      "  enabled: false",
-      "extensions:",
-      "  bb-search:",
-      "    config:",
-      "      enabled: true",
-      "      prefix: \"cfg\"",
-      "",
-    ].join("\n"),
-    "utf8",
-  );
+  const writeConfig = (port: number): void => {
+    writeFileSync(
+      path.join(root, "gateway.yaml"),
+      [
+        "gateway:",
+        "  host: 127.0.0.1",
+        `  port: ${port}`,
+        "logging:",
+        "  level: error",
+        "  file: \"\"",
+        "searxng:",
+        `  url: ${searxngUrl}`,
+        "  timeout_ms: 3000",
+        "flaresolverr:",
+        "  enabled: false",
+        "search:",
+        "  max_results: 5",
+        "  cache_ttl_ms: 60000",
+        "  engines:",
+        "    resident: []",
+        "    rotating: []",
+        ...(options.extraSearchYaml ?? []),
+        "  reverse_image:",
+        "    enabled: false",
+        "    sources: []",
+        "rerank:",
+        "  enabled: false",
+        "ad_filter:",
+        "  enabled: false",
+        "  level: off",
+        "browser:",
+        "  enabled: false",
+        "embedding:",
+        "  enabled: false",
+        "corpus:",
+        "  enabled: false",
+        "extensions:",
+        "  bb-search:",
+        "    config:",
+        "      enabled: true",
+        "      prefix: \"cfg\"",
+        ...(options.extraConfigLines ?? []),
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+  };
   writeFileSync(
     path.join(root, "secrets.yaml"),
     [
@@ -202,31 +212,49 @@ export async function startBlackboxGateway(): Promise<BlackboxEnv> {
     { encoding: "utf8", mode: 0o600 },
   );
 
+  let port = 0;
+  let child: ChildProcess | undefined;
   let output = "";
-  const child = spawn(process.execPath, [TSX_CLI, SERVER_ENTRY], {
-    cwd: root,
-    env: {
-      ...process.env,
-      GATEWAY_CONFIG_FILE: path.join(root, "gateway.yaml"),
-      GATEWAY_SECRETS_FILE: path.join(root, "secrets.yaml"),
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  child.stdout?.on("data", (chunk) => {
-    output += String(chunk);
-  });
-  child.stderr?.on("data", (chunk) => {
-    output += String(chunk);
-  });
-  const baseUrl = `http://127.0.0.1:${port}`;
-  try {
-    await waitForGateway(baseUrl, child, () => output);
-  } catch (err) {
-    child.kill("SIGKILL");
+  let baseUrl = "";
+  let lastError: unknown;
+  // 并行运行的多个黑盒文件可能同时选中同一空闲端口；遇到 EADDRINUSE 有限重试。
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    port = await freePort();
+    writeConfig(port);
+    output = "";
+    const candidate = spawn(process.execPath, [TSX_CLI, SERVER_ENTRY], {
+      cwd: root,
+      env: {
+        ...process.env,
+        GATEWAY_CONFIG_FILE: path.join(root, "gateway.yaml"),
+        GATEWAY_SECRETS_FILE: path.join(root, "secrets.yaml"),
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    candidate.stdout?.on("data", (chunk) => {
+      output += String(chunk);
+    });
+    candidate.stderr?.on("data", (chunk) => {
+      output += String(chunk);
+    });
+    baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      await waitForGateway(baseUrl, candidate, () => output);
+      child = candidate;
+      lastError = undefined;
+      break;
+    } catch (err) {
+      lastError = err;
+      candidate.kill("SIGKILL");
+      if (!/EADDRINUSE/.test(output)) break;
+    }
+  }
+  if (!child) {
     searxngServer.close();
     rmSync(root, { recursive: true, force: true });
-    throw err;
+    throw lastError ?? new Error("gateway failed to start");
   }
+  const childRef = child;
 
   return {
     root,
@@ -236,14 +264,14 @@ export async function startBlackboxGateway(): Promise<BlackboxEnv> {
     searxngRequests,
     childOutput: () => output,
     close: async () => {
-      if (child.exitCode === null) {
-        child.kill("SIGTERM");
+      if (childRef.exitCode === null) {
+        childRef.kill("SIGTERM");
         await new Promise<void>((resolve) => {
           const timer = setTimeout(() => {
-            child.kill("SIGKILL");
+            childRef.kill("SIGKILL");
             resolve();
           }, 3000);
-          child.once("exit", () => {
+          childRef.once("exit", () => {
             clearTimeout(timer);
             resolve();
           });

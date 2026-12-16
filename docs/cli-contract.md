@@ -468,6 +468,32 @@ extensions:
 
 网关原生引擎的元数据与运行期实现由 `src/engines/registry.ts` 的 provider 注册表提供；新增源只需加 provider 文件与注册行，不改 CLI 层。
 
+### 5.5.1 类别与迁移（搜索源组件化）
+
+```text
+asg categories list
+asg categories explain <category>
+asg categories route <source> --category <category> resident|rotating|fallback|exclude
+asg categories clear <source> --category <category>
+
+asg migrate search-sources [--check] [--apply] [--rollback [--id <id>]] [--only <sources>]
+```
+
+- `categories` 使用与运行期相同的源目录/能力索引/路由计划：`list` 展示原生与自有类别、来源与冲突；
+  `explain` 展示某个类别当前生效策略、候选角色/批次/跳过原因与校验 issue；`route` / `clear` 写
+  `gateway.yaml → search.routing.categories.<category>`，写前按正式 schema 与路由冲突规则校验，成功后整栈重启。
+- `engines` 新增内置源 id：`gateway.search:exa` / `gateway.search:tavily` / `gateway.search:firecrawl` /
+  `gateway.search:zhihu`（站内）/ `gateway.search:zhihu_web`（全网）；`gateway.search` 原生生与
+  `gateway.upstream:deepseek` 支持 `route <engine> --category <category> <role>`（旧位置语法
+  `gateway.upstream:deepseek resident` 仍按旧契约报 `ENGINE_NO_ROUTING`）。原生源密钥依赖分别为
+  `secrets.search.{exa,tavily,firecrawl,zhihu}.api_key`；知乎两入口共用 `zhihu` 密钥与账户。
+- `migrate search-sources` 默认 `--check` 预览：输出路由前后差异、凭据动作（copy/preserve/conflict/none，
+  不含密钥值）、无法映射旧引擎名告警、SearXNG 重复调用风险与受影响路由、配额台账映射（不改台账）。
+  `--apply` 幂等写入配置/凭据（secrets 0600）/停用本地 SearXNG 重复商业引擎，并在
+  `data/migrations/search-sources/<id>.json` 保存 0600 回滚快照（包含原始文件文本用于回滚，不进入报告/日志）；
+  首次迁移旧列表采用 `explicit` 模式保留原选择范围（D-07），已存在不同有效密钥时保留现值并报告冲突。
+  `--rollback [--id]` 恢复原始配置/凭据/SearXNG 配置；已迁移/已回滚状态幂等跳过。
+
 ### 5.6 插件后端（0.4.1 起已删除）
 
 > **0.4.1 变更**：`asg plugins`、`scripts/backends/` 与 `data/backends` 默认读取已删除。

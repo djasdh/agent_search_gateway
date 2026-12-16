@@ -7,6 +7,7 @@ import { Reporter } from "../../src/cli/output.js";
 import { CliError } from "../../src/cli/errors.js";
 import { run as categoriesRun, setCategoriesRestartForTests } from "../../src/cli/commands/categories.js";
 import { run as migrateRun, setMigrateRestartForTests } from "../../src/cli/commands/migrate.js";
+import { run as enginesRun, setRestartForTests as setEnginesRestart } from "../../src/cli/commands/engines.js";
 import { resetExternalEngineProvidersForTests } from "../../src/engines/registry.js";
 import { loadSettingsFrom } from "../../src/settings/load.js";
 
@@ -104,12 +105,16 @@ beforeEach(() => {
   setMigrateRestartForTests(async (root) => {
     restartCalls.push(`migrate:${root}`);
   });
+  setEnginesRestart(async (root) => {
+    restartCalls.push(`engines:${root}`);
+  });
 });
 
 afterEach(() => {
   resetExternalEngineProvidersForTests();
   setCategoriesRestartForTests(null);
   setMigrateRestartForTests(null);
+  setEnginesRestart(null);
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -214,6 +219,32 @@ describe("CLI categories：共用能力索引与类别路由管理", () => {
     await expect(
       categoriesRun({ root, reporter, rest: ["route", "missing-source", "--category", "news", "resident"] }),
     ).rejects.toMatchObject({ code: "ENGINE_NOT_FOUND" });
+
+    // engines route 对内置原生源与 DeepSeek 走同一类别策略写入
+    const viaEngines = await enginesRun({
+      root,
+      reporter,
+      rest: ["route", "gateway.search:exa", "--category", "news", "resident"],
+    });
+    expect((viaEngines.data as any)).toMatchObject({
+      source: "gateway.search:exa",
+      category: "news",
+      routing: ["resident"],
+      restarted: true,
+    });
+    const viaUpstream = await enginesRun({
+      root,
+      reporter,
+      rest: ["route", "gateway.upstream:deepseek", "--category", "general", "fallback"],
+    });
+    expect((viaUpstream.data as any)).toMatchObject({
+      source: "gateway.upstream:deepseek",
+      category: "general",
+      routing: ["fallback"],
+    });
+    config = YAML.parse(read(root, "gateway.yaml")) as any;
+    expect(config.search.routing.categories.news.resident).toEqual(["gateway.search:exa"]);
+    expect(config.search.routing.categories.general.fallback).toEqual(["gateway.upstream:deepseek"]);
   });
 });
 
@@ -399,6 +430,38 @@ describe("CLI migrate search-sources：可重复、可回滚、不泄露密钥",
     await migrateRun({ root, reporter, rest: ["search-sources", "--apply"] });
     const secrets = YAML.parse(read(root, "secrets.yaml")) as any;
     expect(secrets.search.tavily.api_key).toBe("existing-gateway-key");
+  });
+
+  it("K-04：--only 按源切换，未选中的商业源保留旧 SearXNG 路径，后续可继续迁移", async () => {
+    const { root } = writeLegacyRoot();
+    const first = await migrateRun({ root, reporter, rest: ["search-sources", "--apply", "--only", "exa"] });
+    expect((first.data as any).action).toBe("apply");
+    const config1 = YAML.parse(read(root, "gateway.yaml")) as any;
+    expect(config1.search.routing.categories.general.rotating).toContain("gateway.search:exa");
+    expect(config1.search.routing.categories.general.rotating).toContain("searxng:tavily");
+    expect(config1.search.routing.categories.general.rotating).toContain("searxng:firecrawl");
+    expect(config1.search.routing.categories.general.rotating).not.toContain("gateway.search:tavily");
+    expect(config1.search.exa.enabled).toBe(true);
+    expect(config1.search.tavily?.enabled).not.toBe(true);
+    const secrets1 = YAML.parse(read(root, "secrets.yaml")) as any;
+    expect(secrets1.search.exa.api_key).toBe("env:EXA_API_KEY");
+    expect(secrets1.search.tavily).toBeUndefined();
+    const settings1 = YAML.parse(read(root, "data/deps/searxng/settings.yml")) as any;
+    expect(settings1.engines.find((e: any) => e.name === "exaapi").disabled).toBe(true);
+    expect(settings1.engines.find((e: any) => e.name === "tavily").disabled).toBe(false);
+
+    const second = await migrateRun({ root, reporter, rest: ["search-sources", "--apply"] });
+    expect((second.data as any).action).toBe("apply");
+    const config2 = YAML.parse(read(root, "gateway.yaml")) as any;
+    expect(config2.search.routing.categories.general.rotating).toContain("gateway.search:tavily");
+    expect(config2.search.routing.categories.general.rotating).not.toContain("searxng:tavily");
+    expect(config2.search.routing.categories.general.rotating).toContain("gateway.search:exa");
+    expect(new Set(config2.search.routing.categories.general.rotating).size).toBe(
+      config2.search.routing.categories.general.rotating.length,
+    );
+    const settings2 = YAML.parse(read(root, "data/deps/searxng/settings.yml")) as any;
+    expect(settings2.engines.find((e: any) => e.name === "tavily").disabled).toBe(true);
+    expect(settings2.engines.find((e: any) => e.name === "bilibili").disabled).toBe(false);
   });
 
   it("参数校验：--check 与 --apply 互斥、未知子命令报用法", async () => {
