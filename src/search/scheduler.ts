@@ -245,16 +245,25 @@ export async function executeRoutePlan(
         return undefined;
       }
 
-      const concurrencyLimit =
-        settings.source_concurrency?.[sourceId] ??
-        settings.source_concurrency?.[source.account] ??
-        settings.source_concurrency?.[source.name] ??
-        settings.source_max_concurrent ??
-        2;
-      let sem = deps.sourceSemaphores.get(sourceId);
+      let concurrencyLimit = settings.source_max_concurrent ?? 2;
+      let semaphoreKey = `source:${sourceId}`;
+      const configuredById = settings.source_concurrency?.[sourceId];
+      const configuredByAccount = settings.source_concurrency?.[source.account];
+      const configuredByName = settings.source_concurrency?.[source.name];
+      if (configuredById !== undefined) {
+        concurrencyLimit = configuredById;
+      } else if (configuredByAccount !== undefined) {
+        concurrencyLimit = configuredByAccount;
+        // 账户级覆盖由共享该账户的多个入口共同持有，避免各自获得完整并发。
+        semaphoreKey = `account:${source.account}`;
+      } else if (configuredByName !== undefined) {
+        concurrencyLimit = configuredByName;
+        semaphoreKey = `name:${source.name}`;
+      }
+      let sem = deps.sourceSemaphores.get(semaphoreKey);
       if (!sem) {
         sem = new Semaphore(concurrencyLimit);
-        deps.sourceSemaphores.set(sourceId, sem);
+        deps.sourceSemaphores.set(semaphoreKey, sem);
       }
 
       const tQueue = performance.now();

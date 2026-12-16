@@ -73,6 +73,7 @@ describe("新调度器结果处理回归", () => {
 function fakeProvider(
   name: string,
   search: NonNullable<Extract<EngineProvider["runtime"], { kind: "search" }>>["search"],
+  options: { account?: string } = {},
 ): EngineProvider {
   return {
     id: `gateway.search:${name}`,
@@ -80,6 +81,7 @@ function fakeProvider(
     name,
     kind: "gateway",
     displayName: `Fake ${name}`,
+    ...(options.account ? { account: options.account } : {}),
     routing: () => ["general"],
     capabilities: () => [{ category: "general", requiresQuery: true }],
     available: () => true,
@@ -156,5 +158,67 @@ describe("新调度器独立贡献统计（T-03/T-09）", () => {
     expect(a).toMatchObject({ status: "success", independentContribution: 0, sharedCandidates: 1 });
     expect(b).toMatchObject({ status: "success", independentContribution: 0, sharedCandidates: 1 });
     expect(c).toMatchObject({ status: "empty", called: true, independentContribution: 0, sharedCandidates: 0 });
+  });
+});
+
+describe("源级并发上限按账户覆盖共享（S-06/P-06）", () => {
+  it("source_concurrency 使用共享账户键时，同账户多入口合计不超过上限", async () => {
+    let active = 0;
+    let maxActive = 0;
+    const slow = (title: string) => async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      active -= 1;
+      return {
+        ok: true as const,
+        latencyMs: 20,
+        results: [
+          {
+            url: `https://share.example/${title}`,
+            title,
+            content: title,
+            engine: "fake",
+            score: 0.8,
+          },
+        ],
+      };
+    };
+    setExternalEngineProviders([
+      fakeProvider("accountA", slow("Account A"), { account: "shared-acct" }),
+      fakeProvider("accountB", slow("Account B"), { account: "shared-acct" }),
+    ]);
+    const settings = makeSettings({
+      searxng: { url: "http://searxng.test", timeout_ms: 200 },
+      rerank: { enabled: false, engine_boost: {} },
+      search: {
+        quota_enabled: false,
+        cache_ttl_ms: 60_000,
+        max_concurrent: 4,
+        source_concurrency: { "shared-acct": 1 },
+        routing: {
+          categories: {
+            general: {
+              mode: "explicit",
+              rotating: ["gateway.search:accountA", "gateway.search:accountB"],
+              fanout: 2,
+            },
+          },
+        },
+      },
+    });
+    const metrics: SearchMetrics[] = [];
+    const svc = createSearchService(
+      searchServiceDeps(settings, makeSecrets()),
+      domainFilter,
+      silentLogger,
+      { metricsSink: (m) => metrics.push(m) },
+    );
+    const res = await svc.search({ query: "account concurrency", categories: "general" });
+    expect(res.ok).toBe(true);
+    expect(maxActive).toBe(1);
+    const sourceMetrics = metrics.at(-1)?.sourceMetrics ?? [];
+    expect(sourceMetrics.filter((item) => item.called)).toHaveLength(2);
+    expect(Math.max(...sourceMetrics.map((item) => item.queueMs ?? 0))).toBeGreaterThan(0);
   });
 });
