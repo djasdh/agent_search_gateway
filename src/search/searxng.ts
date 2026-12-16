@@ -1,4 +1,5 @@
 import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
+import { isRetiredCommercialSearxngEngine } from "../engines/searxng-policy.js";
 
 export interface SearxngResult {
   url?: string;
@@ -58,7 +59,7 @@ export interface SearchRequest {
 }
 
 export interface SearchCallError {
-  kind: "timeout" | "http" | "network" | "invalid_json";
+  kind: "timeout" | "http" | "network" | "invalid_json" | "invalid";
   status?: number;
   message: string;
 }
@@ -87,6 +88,9 @@ export async function searchSearxng(
   req: SearchRequest,
   externalSignal?: AbortSignal,
 ): Promise<SearchCallResult> {
+  if (req.engines?.split(",").some(isRetiredCommercialSearxngEngine)) {
+    return { ok: false, error: { kind: "invalid", message: "商业引擎已退出 SearXNG，请改用网关原生搜索源" } };
+  }
   const params = new URLSearchParams();
   params.set("q", req.query);
   params.set("format", "json");

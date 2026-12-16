@@ -20,7 +20,7 @@ const silentLogger: Logger = {
 
 const domainFilter: DomainFilter = { enabled: false, blocked: new Set(), allowlist: new Set(), count: 0 };
 
-const AVAILABLE_ENGINES = ["zhihu", "bilibili", "firecrawl", "tavily", "exaapi"];
+const AVAILABLE_ENGINES = ["bing", "bilibili", "duckduckgo"];
 
 /** 模拟官方 weibo 扩展注册的 gateway.search provider（无 runtime → 不接管搜索）。 */
 const fakeWeiboProvider: EngineProvider = {
@@ -77,7 +77,7 @@ beforeAll(async () => {
     const results =
       q === "empty"
         ? []
-        : [{ url: "https://ok.example/1", title: "Hit", content: "hit", engine: "zhihu", score: 0.9 }];
+        : [{ url: "https://ok.example/1", title: "Hit", content: "hit", engine: "bing", score: 0.9 }];
     res.end(JSON.stringify({ results, unresponsive_engines: [] }));
   });
   await new Promise<void>((r) => mockServer.listen(0, "127.0.0.1", r));
@@ -103,7 +103,7 @@ describe("显式 engines 校验（复用 searxng /config）", () => {
     expect(r.text).toContain("指定引擎不可用");
     expect(r.text).toContain("google");
     expect(r.text).toContain("当前可用");
-    expect(r.text).toContain("zhihu");
+    expect(r.text).toContain("bing");
     // 未被认作可用 → 不应打到 /search
     expect(searchCalls).toHaveLength(0);
   });
@@ -111,10 +111,10 @@ describe("显式 engines 校验（复用 searxng /config）", () => {
   it("显式可用引擎 → 正常搜索（严格按该引擎）", async () => {
     searchCalls = [];
     const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
-    const r = await svc.search({ query: "good-engine", engines: "zhihu" });
+    const r = await svc.search({ query: "good-engine", engines: "bing" });
     expect(r.ok).toBe(true);
     expect(r.text).toContain("Hit");
-    expect(searchCalls).toEqual([{ engines: "zhihu", categories: "" }]);
+    expect(searchCalls).toEqual([{ engines: "bing", categories: "" }]);
   });
 });
 
@@ -229,10 +229,10 @@ describe("/config 取不到时回退旧行为", () => {
 describe("0 结果 + 显式过滤的提示", () => {
   it("显式 engines/categories 且 0 结果 → 文末追加过滤提示", async () => {
     const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
-    const r = await svc.search({ query: "empty", engines: "zhihu", categories: "general" });
+    const r = await svc.search({ query: "empty", engines: "bing", categories: "general" });
     expect(r.ok).toBe(true);
     expect(r.text).toContain("没有找到结果");
-    expect(r.text).toContain("注：已按 engines=zhihu / categories=general 过滤");
+    expect(r.text).toContain("注：已按 engines=bing / categories=general 过滤");
     expect(r.text).toContain("0 结果可能是该来源未启用或无匹配");
   });
 

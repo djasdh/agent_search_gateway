@@ -148,7 +148,6 @@ function resolveProviderCapabilities(
         const name = normalizeCategory(trimmed);
         if (!name) continue;
         const plan = safePlanHot(provider, name, ctx);
-        if (!plan.matched) continue;
         raw.push({ category: name, requiresQuery: !plan.hot });
       }
     }

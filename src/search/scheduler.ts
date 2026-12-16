@@ -16,6 +16,7 @@ import type { CleanResult } from "./clean.js";
 import { RequestBudget } from "./budget.js";
 import { billingMetric, SourceRuntimeState } from "./source-state.js";
 import { searchSearxng } from "./searxng.js";
+import { restrictSearxngRequest, type SearxngScope } from "../engines/searxng-policy.js";
 import type { SearxngResponse } from "./searxng.js";
 import type { RoutePlan, PlanCandidate } from "./routing.js";
 import type { SourceExecutionMetric } from "./metrics.js";
@@ -80,7 +81,7 @@ export interface SchedulerDeps {
   sourceSemaphores: Map<string, Semaphore>;
   clean: (sourceId: string, results: NonNullable<Extract<GatewaySearchResult, { ok: true }>["results"]>) => CleanResult;
   /** 仅在 SearXNG 实际被调度前调用（用于配置探测/校验；纯原生请求不触发）。 */
-  prepareSearxng?: () => Promise<unknown>;
+  prepareSearxng?: () => Promise<SearxngScope | undefined>;
 }
 
 function abortError(timeout: boolean): Error {
@@ -148,7 +149,7 @@ function mapSearxngFailure(err: { kind: string; status?: number; message: string
   if (err.kind === "timeout") {
     return { kind: "timeout", message, retryable: true };
   }
-  if (err.kind === "invalid_json") {
+  if (err.kind === "invalid_json" || err.kind === "invalid") {
     return { kind: "invalid", message, retryable: false };
   }
   if (err.kind === "http") {
@@ -362,6 +363,25 @@ export async function executeRoutePlan(
           req.hot ??
           (req.query.trim().length === 0 || categoryCapability?.requiresQuery === false);
 
+        let scope: ReturnType<typeof restrictSearxngRequest>;
+        if (source.isSearxng) {
+          try {
+            const config = deps.prepareSearxng && await raceWithAbort(deps.prepareSearxng(), callChild.signal);
+            scope = restrictSearxngRequest(config, source.searxngEngine ?? plan.searxngEngines?.join(","),
+              source.searxngEngine ? undefined : req.searxngCategories);
+          } catch {
+            callChild.dispose();
+            metric.status = budget.canceled ? "cancelled" : "timeout";
+            metric.skipReason = budget.canceled ? "cancelled" : "config_timeout";
+            return undefined;
+          }
+          if (!scope) {
+            callChild.dispose();
+            metric.status = "skipped";
+            metric.skipReason = "no_free_engine";
+            return undefined;
+          }
+        }
         state.beginCall(source.account, source.id, Date.now());
         calledIds.add(sourceId);
         metric.called = true;
@@ -375,9 +395,7 @@ export async function executeRoutePlan(
         try {
           let callPromise: Promise<GatewaySearchResult>;
           if (source.isSearxng) {
-            const legacyEngine = source.searxngEngine;
             callPromise = (async (): Promise<GatewaySearchResult> => {
-              if (deps.prepareSearxng) await deps.prepareSearxng();
               const res = await searchSearxng(
                 searxng.url,
                 callTimeout,
@@ -385,8 +403,7 @@ export async function executeRoutePlan(
                   query: req.queryForSearxng ?? req.query,
                   language: req.language,
                   safeSearch: req.safeSearch,
-                  categories: legacyEngine ? undefined : req.searxngCategories,
-                  engines: legacyEngine ?? (plan.searxngEngines?.join(",") || undefined),
+                  ...scope,
                 },
                 callChild.signal,
               );
@@ -568,32 +585,8 @@ export async function executeRoutePlan(
     return task;
   };
 
-  // ---- 反向图搜：附加源独立于类别角色，与 SearXNG 并发同批执行 ----
-  if (plan.reverseSources && plan.reverseSources.length > 0) {
-    await Promise.all(
-      plan.candidates
-        .filter((candidate) => !candidate.skipReason)
-        .map((candidate) => executeSource(candidate.sourceId, candidate.role, candidate.batch)),
-    );
-    for (const metric of metricOrder) {
-      if (!metric.called && metric.status === "not_triggered") {
-        metric.skipReason = budget.canceled ? "cancelled" : budget.exhausted ? "budget_exhausted" : "not_called";
-      }
-    }
-    const ordered = orderOutcomesByPlan(outcomes, plan);
-    const usable = ordered.some((outcome) => outcome.ok && outcome.cleaned.results.length > 0);
-    return {
-      plan,
-      outcomes: ordered,
-      sourceMetrics: metricOrder,
-      canceled: budget.canceled,
-      timedOut: budget.timedOut,
-      usable,
-    };
-  }
-
   // ---- 显式源：严格集合、并发一次执行完 ----
-  if (plan.mode === "explicit") {
+  if (plan.candidates.some((candidate) => candidate.role === "explicit")) {
     await Promise.all(
       plan.candidates
         .filter((candidate) => !candidate.skipReason)

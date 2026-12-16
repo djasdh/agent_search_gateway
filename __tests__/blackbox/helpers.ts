@@ -101,12 +101,7 @@ export async function startBlackboxGateway(options: BlackboxGatewayOptions = {})
       searxngConfigCalls += 1;
       sendJson(res, {
         engines: [
-          { name: "mock", enabled: true },
-          { name: "exaapi", enabled: true },
-          { name: "tavily", enabled: true },
-          { name: "firecrawl", enabled: true },
-          { name: "zhihu", enabled: true },
-          { name: "zhihu web", enabled: true },
+          { name: "mock", enabled: true, categories: ["general", "images"] },
         ],
         categories: ["general", "news", "images", "science", "videos", "files"],
       });

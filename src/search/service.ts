@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { startTimeout } from "../utils/timeout.js";
 import type { RerankSettings, SearchSettings, SearxngSettings } from "../settings/index.js";
 import type { DomainFilter } from "../filter/domain-filter.js";
+import { isRetiredCommercialSearxngEngine } from "../engines/searxng-policy.js";
 import { isBlocked } from "../filter/domain-filter.js";
 import { readFileSync } from "node:fs";
 import type { Logger } from "../logger.js";
@@ -443,12 +444,17 @@ function createSearxngConfigLoader(searxngUrl: string, logger: Logger) {
       }
       const text = await res.text();
       const data = JSON.parse(text) as {
-        engines?: Array<{ name?: string; enabled?: boolean }>;
+        engines?: Array<{ name?: string; enabled?: boolean; categories?: unknown }>;
         categories?: unknown;
       };
       const engines = new Set<string>();
+      const engineCategories = new Map<string, string[]>();
       for (const e of data.engines ?? []) {
-        if (e.name && e.enabled) engines.add(e.name);
+        if (typeof e.name !== "string" || !e.name || !e.enabled) continue;
+        engines.add(e.name);
+        if (Array.isArray(e.categories)) {
+          engineCategories.set(e.name, e.categories.filter((c): c is string => typeof c === "string"));
+        }
       }
       const categories = new Set<string>();
       if (Array.isArray(data.categories)) {
@@ -456,7 +462,7 @@ function createSearxngConfigLoader(searxngUrl: string, logger: Logger) {
           if (typeof c === "string" && c.length > 0) categories.add(c);
         }
       }
-      const config: SearxngConfigSnapshot = { engines, categories };
+      const config: SearxngConfigSnapshot = { engines, categories, engineCategories };
       cached = { at: now, config };
       return config;
     } catch (err) {
@@ -491,6 +497,7 @@ function createQuotaLoader(search: SearchSettings, logger: Logger) {
 
 /** searxng `/config` 里与参数校验相关的部分。 */
 export interface SearxngConfigSnapshot {
+  engineCategories?: Map<string, string[]>;
   engines: Set<string>;
   categories: Set<string>;
 }
@@ -829,15 +836,26 @@ export function createSearchService(
 
     // 反向图搜输入校验（顺序与文案保持既有契约）：图来自 query 里的 URL 或 image_path，互斥。
     const reverseCategory = search.reverse_image.category;
-    const reverseImage = Boolean(
-      search.reverse_image.enabled && isReverseImageQuery(params.categories, reverseCategory),
-    );
+    const catalog = buildSourceCatalog(providerCtx, { reverseCategory });
+    const namedEngines: string[] = [];
+    for (const policy of Object.values(search.routing?.categories ?? {})) {
+      for (const key of ["resident", "rotating", "fallback", "exclude", "order"] as const) {
+        for (const ref of policy[key] ?? []) {
+          if (ref.startsWith("searxng:")) namedEngines.push(ref);
+        }
+      }
+    }
+    withLegacySearxngSources(catalog, namedEngines);
+    const parsed = parseCategories(params.categories, catalog.sources.map((source) => source.id));
+    const normalized = parsed.normalized.join(",");
+    const reverseIntent = isReverseImageQuery(normalized, reverseCategory);
+    const reverseImage = search.reverse_image.enabled && reverseIntent;
     const categoriesRaw = reverseImage
       ? canonicalizeCategories(params.categories, reverseCategory)
       : params.categories;
     const effParams: SearchParams =
       categoriesRaw === params.categories ? params : { ...params, categories: categoriesRaw };
-    const imageQuery = isImageQuery(effParams.categories, reverseImage ? [reverseCategory] : []);
+    const imageQuery = isImageQuery(normalized, reverseImage ? [reverseCategory] : []);
     const imageUrl = reverseImage ? extractImageUrl(effParams.query) : undefined;
     const imagePath = reverseImage ? effParams.imagePath : undefined;
     if (reverseImage && imageUrl && imagePath) {
@@ -857,7 +875,6 @@ export function createSearchService(
         ),
       };
     }
-    const reverseIntent = reverseImage || isReverseImageQuery(effParams.categories, reverseCategory);
     if (reverseIntent && !imagePath) {
       const queryText = (effParams.query ?? "").trim();
       if (queryText !== "" && !isHttpUrl(imageUrl ?? queryText)) {
@@ -885,18 +902,6 @@ export function createSearchService(
       logger.debug(`反向图搜：本地图片 ${localImage.filename} ${localImage.mime} ${localImage.size}B`);
     }
 
-    // 生效源目录：统一纳入 gateway.search / gateway.upstream / gateway.reverse_image。
-    const catalog = buildSourceCatalog(providerCtx, { reverseCategory });
-    const legacyEngineRefs: string[] = [];
-    for (const rawPolicy of Object.values(search.routing?.categories ?? {})) {
-      const policy = rawPolicy as Record<string, unknown>;
-      for (const key of ["resident", "rotating", "fallback", "exclude", "order"]) {
-        for (const item of Array.isArray(policy[key]) ? policy[key] : []) {
-          if (typeof item === "string" && item.startsWith("searxng:")) legacyEngineRefs.push(item);
-        }
-      }
-    }
-    withLegacySearxngSources(catalog, legacyEngineRefs);
     for (const warning of catalog.warnings) {
       if (!loggedCatalogWarnings.has(warning)) {
         loggedCatalogWarnings.add(warning);
@@ -911,7 +916,6 @@ export function createSearchService(
       }
     }
 
-    const parsed = parseCategories(effParams.categories, catalog.sources.map((source) => source.id));
     const categories = parsed.normalized.length > 0 ? parsed.normalized : ["general"];
     const category = categories[0]!;
     metricsCtx.extra.category = category;
@@ -924,16 +928,16 @@ export function createSearchService(
     const explicitSearxngEngines: string[] = [];
     for (const ref of rawEngineRefs) {
       const found = lookupSource(catalog, ref);
-      if (found.ok && found.source.isSearxng && ref === "searxng") {
+      if (found.ok && found.source.isSearxng) {
         explicitSourceIds.push(found.source.id);
       } else if (found.ok && !found.source.isSearxng) {
-        if (found.source.id === ref || found.source.enabled) {
+        if (found.source.id === ref || found.source.enabled || isRetiredCommercialSearxngEngine(ref)) {
           explicitSourceIds.push(found.source.id);
         } else {
           explicitSearxngEngines.push(ref);
         }
       } else {
-        explicitSearxngEngines.push(ref);
+        explicitSearxngEngines.push(ref.replace(/^searxng:/i, ""));
       }
     }
     const explicit =
@@ -1130,7 +1134,7 @@ export function createSearchService(
       // 本地图片公网发布（仅 image_path + publish.enabled）：只用于给 SearXNG tineye 一个公网 URL。
       let publish: PublishResult | undefined;
       let publishMs = 0;
-      if (localImage && search.reverse_image.publish.enabled) {
+      if (localImage && search.reverse_image.publish.enabled && plan.candidates.some((c) => c.isSearxng && !c.skipReason)) {
         if (budget.canceled) return canceledOutcome("cancelled");
         if (budget.exhausted) return canceledOutcome("budget");
         const tPublish = performance.now();
@@ -1170,29 +1174,10 @@ export function createSearchService(
         const started = performance.now();
         try {
           let candidates = results;
-          // P-05：已迁移且启用的原生商业源，防止经 SearXNG 内部引擎重复计费/展示。
-          if (sourceId === "searxng") {
-            const migratedEngines = new Map<string, string>();
-            for (const item of catalog.sources) {
-              if (item.isSearxng || !item.enabled) continue;
-              const names = new Set<string>([item.name, ...item.aliases]);
-              for (const alias of names) migratedEngines.set(alias.toLowerCase(), item.displayName);
-            }
-            if (migratedEngines.size > 0) {
-              candidates = results.filter((result) => {
-                const labels = [
-                  ...(typeof result.engine === "string" ? [result.engine] : []),
-                  ...(Array.isArray(result.engines) ? result.engines : []),
-                ];
-                const duplicate = labels.some((label) => migratedEngines.has(label.toLowerCase()));
-                if (duplicate) {
-                  logger.warn(
-                    `SearXNG 返回了已迁移商业引擎结果（${labels.join(",")}），已忽略以避免重复计费；请停用 SearXNG 中对应商业引擎。`,
-                  );
-                }
-                return !duplicate;
-              });
-            }
+          if (source?.isSearxng) {
+            candidates = results.filter((result) => ![result.engine, ...(Array.isArray(result.engines) ? result.engines : [])]
+              .some((label) => typeof label === "string" && isRetiredCommercialSearxngEngine(label)));
+            if (candidates.length !== results.length) logger.warn("SearXNG 返回了已退出的商业引擎结果，请检查实例配置。");
           }
           return cleanResults(candidates, {
             maxResultChars: search.max_result_chars,
@@ -1241,6 +1226,7 @@ export function createSearchService(
         clean,
         prepareSearxng: async () => {
           searxngConfigSnapshot = await getSearxngConfig();
+          return searxngConfigSnapshot;
         },
       });
 
@@ -1250,12 +1236,7 @@ export function createSearchService(
       const distinctBatches = new Set(
         calledMetrics.map((metric) => (metric.batch && metric.batch > 0 ? metric.batch : 1)),
       ).size;
-      metricsCtx.extra.upstreamBatches =
-        calledMetrics.length === 0
-          ? 0
-          : plan.reverseSources && plan.reverseSources.length > 0
-            ? 1
-            : Math.max(1, distinctBatches);
+      metricsCtx.extra.upstreamBatches = distinctBatches;
       metricsCtx.extra.upstreamRaw = scheduled.outcomes.reduce((sum, outcome) => sum + outcome.rawCount, 0);
       metricsCtx.extra.upstreamMs = calledMetrics.length
         ? Math.max(
@@ -1280,7 +1261,7 @@ export function createSearchService(
         (metric) =>
           !metric.called &&
           metric.status === "skipped" &&
-          ["missing_credentials", "unavailable", "rate_limited", "quota_exhausted"].includes(
+          ["missing_credentials", "unavailable", "rate_limited", "quota_exhausted", "no_free_engine"].includes(
             metric.skipReason ?? "",
           ) &&
           sourceGroupOf(catalog, metric.sourceId) !== "gateway.reverse_image",
@@ -1401,6 +1382,8 @@ export function createSearchService(
               return "被路由策略排除";
             case "not_allowed":
               return "不在显式允许源中";
+            case "no_free_engine":
+              return "没有符合本次请求的非商业 SearXNG 引擎";
             case "no_runtime":
               return "源未提供执行实现";
             default:
@@ -1522,7 +1505,7 @@ export function createSearchService(
         if (rerank.enabled) cleaned = sortByWeightedScore(cleaned, rerank.engine_boost);
       } else {
         const lists = nonEmptySuccessful.map((outcome) => rankNormalize(outcome.cleaned.results));
-        cleaned = sortByWeightedScore(mergeCleanedResults(lists), rerank.engine_boost);
+        cleaned = sortByWeightedScore(mergeCleanedResults(lists), rerank.enabled ? rerank.engine_boost : {});
       }
       const blockedCount = successful.reduce((sum, outcome) => sum + outcome.cleaned.blockedCount, 0);
       const rawCount = successful.reduce((sum, outcome) => sum + outcome.rawCount, 0);

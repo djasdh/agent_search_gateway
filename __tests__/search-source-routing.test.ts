@@ -1130,12 +1130,14 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     const news = await svc.search({ query: "qualified searx news", categories: "searxng:News" });
     expect(news.ok).toBe(true);
     expect(news.text).toContain("Qualified Searx Hit");
-    const newsUrl = new URL(calls[0]!.url);
+    const newsUrl = new URL(calls.find((call) => call.url.includes("/search?"))!.url);
     expect(newsUrl.searchParams.get("categories")).toBe("News");
 
     const images = await svc.search({ query: "qualified searx images", categories: "searxng:images" });
     expect(images.ok).toBe(true);
-    const imageUrl = new URL(calls[1]!.url);
+    const searches = calls.filter((call) => call.url.includes("/search?"));
+    expect(searches).toHaveLength(2);
+    const imageUrl = new URL(searches[1]!.url);
     expect(imageUrl.searchParams.get("categories")).toBe("images");
   });
 
@@ -1418,10 +1420,17 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(m.generalUpstreams?.[0]).toMatchObject({ id: "gateway.upstream:deepseek", ok: true, results: 1 });
   });
 
-  it("P-05：已迁移原生源启用时，过滤 SearXNG 返回的对应商业引擎结果", async () => {
-    stubFetch((call) => {
+  it("P-05：混合实例在请求前限制为本类别免费引擎，忽略意外返回的商业结果", async () => {
+    const calls = stubFetch((call) => {
       if (call.url.startsWith("https://api.exa.ai/search")) {
         return jsonResponse({ results: [] });
+      }
+      if (call.url === "http://searxng.test/config") {
+        return jsonResponse({ engines: [
+          { name: "exaapi", enabled: true, categories: ["general"] },
+          { name: "mock", enabled: true, categories: ["general"] },
+          { name: "pictures", enabled: true, categories: ["images"] },
+        ] });
       }
       if (call.url.startsWith("http://searxng.test/")) {
         return jsonResponse({
@@ -1450,5 +1459,23 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(res.ok).toBe(true);
     expect(res.text).not.toContain("Duplicate Exaapi");
     expect(res.text).toContain("Clean Searx Hit");
+    const outgoing = calls.filter((c) => c.url.startsWith("http://searxng.test/search"));
+    expect(outgoing).toHaveLength(1);
+    const params = new URL(outgoing[0]!.url).searchParams;
+    expect(params.get("engines")).toBe("mock");
+    expect(params.has("categories")).toBe(false);
+  });
+
+  it("混合实例无对应免费源时不发送空引擎列表触发默认搜索", async () => {
+    const calls = stubFetch((call) => call.url.endsWith("/config")
+      ? jsonResponse({ engines: [{ name: "tavily", enabled: true, categories: ["general"] }] })
+      : jsonResponse({ results: [] }));
+    const metrics: SearchMetrics[] = [];
+    const { svc } = makeSvc({ search: { exa: { enabled: true } } }, NATIVE_SECRETS, (m) => metrics.push(m));
+    await svc.search({ query: "no free source" });
+    expect(calls.some((c) => c.url.startsWith("http://searxng.test/search"))).toBe(false);
+    expect(metrics.at(-1)?.sourceMetrics?.find((m) => m.sourceId === "searxng")).toMatchObject({
+      called: false, status: "skipped", skipReason: "no_free_engine",
+    });
   });
 });

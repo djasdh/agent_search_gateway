@@ -95,13 +95,22 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
     record("mcp.plugin.hot", { text: res.text, searxngDelta: env.searxngRequests.length - before }, env);
   });
 
-  it("显式 engines + 非 general 类别按原协议转发 searxng", async () => {
+  it("历史快照中的商业引擎不再经 SearXNG 调用", async () => {
     const before = env.searxngRequests.length;
     const res = await mcpCall(env.baseUrl, "search", {
       query: "baseline images",
       categories: "images",
       engines: "exaapi",
       num_results: 2,
+    });
+    expect(res.isError).toBe(true);
+    expect(env.searxngRequests.slice(before).filter((c) => c.path === "/search")).toHaveLength(0);
+  });
+
+  it("显式免费引擎仍能搜索图片并返回图片元数据", async () => {
+    const before = env.searxngRequests.length;
+    const res = await mcpCall(env.baseUrl, "search", {
+      query: "baseline images", categories: "images", engines: "mock", num_results: 2,
     });
     expect(res.isError).toBe(false);
     const calls = env.searxngRequests.slice(before);
@@ -110,9 +119,10 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
     expect(searchCalls[0]).toMatchObject({
       q: "baseline images",
       categories: "images",
-      engines: "exaapi",
+      engines: "mock",
     });
-    record("mcp.explicit.engines.images", { text: res.text, searxng: calls }, env);
+    expect(res.text).toContain("![Baseline Image](https://img.example/one.jpg)");
+    expect(res.text).toContain("800 x 600 · jpg · example");
   });
 
   it("未知类别保持提示语义而非参数错误", async () => {
