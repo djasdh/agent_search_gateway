@@ -961,6 +961,117 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     }
   });
 
+  it("C-04/E-04：新调度路径仅在 /config 确认 SearXNG 未声明时保留未知类别提示", async () => {
+    let configCalls = 0;
+    const calls = stubFetch((call) => {
+      if (call.url.startsWith("http://searxng.test/config")) {
+        configCalls += 1;
+        return jsonResponse({ engines: [{ name: "mock", enabled: true }], categories: ["general"] });
+      }
+      if (call.url.startsWith("http://searxng.test/search")) {
+        return jsonResponse({
+          results: [
+            {
+              url: "https://searxng.example/mystery",
+              title: "Mystery Hit",
+              content: "mystery",
+              engine: "mock",
+              score: 0.8,
+            },
+          ],
+        });
+      }
+      throw new Error(`unexpected fetch: ${call.url}`);
+    });
+    const { svc } = makeSvc(
+      { search: { exa: { enabled: true } } },
+      NATIVE_SECRETS,
+    );
+    const res = await svc.search({ query: "mystery query", categories: "mystery" });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("Mystery Hit");
+    expect(res.text).toContain("类别 mystery 未被 searxng 声明");
+    expect(configCalls).toBe(1);
+    expect(calls.some((call) => call.url.startsWith("http://searxng.test/search"))).toBe(true);
+  });
+
+  it("C-04/E-04：SearXNG /config 声明的长尾类别不误报未声明", async () => {
+    let configCalls = 0;
+    stubFetch((call) => {
+      if (call.url.startsWith("http://searxng.test/config")) {
+        configCalls += 1;
+        return jsonResponse({ engines: [{ name: "mock", enabled: true }], categories: ["general", "longtail"] });
+      }
+      if (call.url.startsWith("http://searxng.test/search")) {
+        return jsonResponse({
+          results: [
+            {
+              url: "https://searxng.example/longtail",
+              title: "Longtail Hit",
+              content: "longtail",
+              engine: "mock",
+              score: 0.8,
+            },
+          ],
+        });
+      }
+      throw new Error(`unexpected fetch: ${call.url}`);
+    });
+    const { svc } = makeSvc(
+      { search: { exa: { enabled: true } } },
+      NATIVE_SECRETS,
+    );
+    const res = await svc.search({ query: "longtail query", categories: "longtail" });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("Longtail Hit");
+    expect(res.text).not.toContain("未被 searxng 声明");
+    expect(configCalls).toBe(1);
+  });
+
+  it("C-04/E-04：SearXNG /config 不可用时无法确认类别，不谎报未声明", async () => {
+    stubFetch((call) => {
+      if (call.url.startsWith("http://searxng.test/config")) {
+        return jsonResponse({}, 500);
+      }
+      if (call.url.startsWith("http://searxng.test/search")) {
+        return jsonResponse({
+          results: [
+            {
+              url: "https://searxng.example/unconfirmed",
+              title: "Unconfirmed Hit",
+              content: "unconfirmed",
+              engine: "mock",
+              score: 0.8,
+            },
+          ],
+        });
+      }
+      throw new Error(`unexpected fetch: ${call.url}`);
+    });
+    const { svc } = makeSvc(
+      { search: { exa: { enabled: true } } },
+      NATIVE_SECRETS,
+    );
+    const res = await svc.search({ query: "unconfirmed query", categories: "unconfirmed" });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("Unconfirmed Hit");
+    expect(res.text).not.toContain("未被 searxng 声明");
+  });
+
+  it("P-04：纯原生请求不触发 SearXNG /config 探测", async () => {
+    const calls = stubFetch(nativeFetchHandler());
+    const { svc } = makeSvc(
+      { search: { exa: { enabled: true } } },
+      NATIVE_SECRETS,
+    );
+    const res = await svc.search({ query: "native only", categories: "general" });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("Exa Hit");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url.startsWith("https://api.exa.ai/search")).toBe(true);
+    expect(calls.some((call) => call.url.includes("/config"))).toBe(false);
+  });
+
   it("D-02：secrets 整段传入即可提供原生源密钥（缺省显式 key 字段时不丢失）", async () => {
     const calls = stubFetch(nativeFetchHandler());
     const settings = makeSettings({

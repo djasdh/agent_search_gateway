@@ -1280,8 +1280,10 @@ export function createSearchService(
     }
 
     // 显式 SearXNG 引擎沿用既有 /config 校验（仅在请求确实依赖 SearXNG 时探测，P-04）。
+    let searxngConfigSnapshot: SearxngConfigSnapshot | undefined;
     if (explicit?.searxngEngines && explicit.searxngEngines.length > 0) {
       const searxngConfig = await getSearxngConfig();
+      searxngConfigSnapshot = searxngConfig;
       const invalidSearxng = validateExplicitFilters(
         { ...effParams, engines: explicit.searxngEngines.join(",") },
         searxngConfig,
@@ -1750,7 +1752,6 @@ export function createSearchService(
       }
       if (scheduled.timedOut) notes.push("请求预算已耗尽，结果可能不完整。");
 
-      const tRender = performance.now();
       const hotCandidate = plan.candidates.find((candidate) => {
         const source = catalog.byId.get(candidate.sourceId);
         return source?.capabilities.some(
@@ -1762,6 +1763,33 @@ export function createSearchService(
           ? `${hotCandidate.displayName}热搜`
           : effParams.query;
       metricsCtx.extra.query = displayQuery;
+      // 旧语义只在 SearXNG /config 确认未声明该类别时才追加提示；新调度路径不得仅凭
+      // 本地目录缺失就宣称 SearXNG 未声明。仅在本次确实调用 SearXNG 且存在目录未知类别时
+      // 才复读/探测 /config（纯原生请求不增加探测，P-04），配置不可用时无法确认则不提示。
+      let confirmedCategoryNote: string | undefined;
+      const unknownScheduled = categories.filter((item) => !catalog.categoryByName.has(item));
+      const searxngCalled = scheduled.outcomes.some(
+        (outcome) => outcome.sourceId === "searxng" || Boolean(catalog.byId.get(outcome.sourceId)?.isSearxng),
+      );
+      if (unknownScheduled.length > 0 && searxngCalled) {
+        if (searxngConfigSnapshot === undefined) {
+          searxngConfigSnapshot = await getSearxngConfig();
+        }
+        if (searxngConfigSnapshot) {
+          const gatewayCategories = collectGatewayCategories(search, providerCtx, logger);
+          const noteCategories = parsed.tokens
+            .map((token) =>
+              token.sourceId ? token.raw.slice(token.sourceId.length + 1) : token.raw,
+            )
+            .join(",");
+          confirmedCategoryNote = unknownCategoryNote(
+            { ...effParams, categories: noteCategories || effParams.categories },
+            searxngConfigSnapshot,
+            gatewayCategories,
+          );
+        }
+      }
+      const tRender = performance.now();
       const rendered = renderSearchMarkdown({
         query: displayQuery,
         raw: rawData,
@@ -1774,6 +1802,7 @@ export function createSearchService(
       let text = notes.length > 0 ? `${rendered}\n\n${notes.map((note) => `> ${note}`).join("\n>\n")}` : rendered;
       const filterNote = ranked.length === 0 ? zeroResultFilterNote(effParams) : undefined;
       if (filterNote) text = `${text}\n\n${filterNote}`;
+      if (confirmedCategoryNote) text = `${text}\n\n${confirmedCategoryNote}`;
       const renderMs = performance.now() - tRender;
       metricsCtx.extra.renderMs = renderMs;
 
