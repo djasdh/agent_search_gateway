@@ -12,11 +12,13 @@ import { tracemoeProvider } from "./providers/tracemoe.js";
 import { saucenaoProvider } from "./providers/saucenao.js";
 import { baiduProvider } from "./providers/baidu.js";
 import { deepseekProvider } from "./providers/deepseek.js";
+import { NATIVE_SEARCH_PROVIDERS } from "./providers/native.js";
 
 export const ENGINE_PROVIDERS: readonly EngineProvider[] = [
   tracemoeProvider,
   saucenaoProvider,
   baiduProvider,
+  ...NATIVE_SEARCH_PROVIDERS,
   deepseekProvider,
 ];
 

@@ -19,6 +19,8 @@ const USAGE = `用法: asg <命令> [选项]
   logs [service...] [-f]      日志；默认合并 gateway + supervisor
   config get|set|validate      gateway.yaml / secrets.yaml
   engines list|enable|disable|route|secret  搜索引擎（searxng + 网关原生源）
+  categories list|explain|route|clear   类别索引与类别路由策略
+  migrate search-sources [--apply|--rollback]  旧路由/凭据迁移与回滚
   extensions search|install|setup|list|remove|config|secret  第三方插件
   browser status|install       Playwright 浏览器
   adlist update               广告过滤列表
@@ -46,6 +48,8 @@ const COMMANDS: Record<string, Loader> = {
   logs: () => import("./commands/logs.js").then((m) => m.run),
   config: () => import("./commands/config.js").then((m) => m.run),
   engines: () => import("./commands/engines.js").then((m) => m.run),
+  categories: () => import("./commands/categories.js").then((m) => m.run),
+  migrate: () => import("./commands/migrate.js").then((m) => m.run),
   extensions: () => import("./commands/extensions.js").then((m) => m.run),
   browser: () => import("./commands/browser.js").then((m) => m.run),
   adlist: () => import("./commands/adlist.js").then((m) => m.run),
@@ -93,6 +97,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   const SUBCOMMANDS = new Set([
     "config",
     "engines",
+    "categories",
+    "migrate",
     "extensions",
     "browser",
     "adlist",

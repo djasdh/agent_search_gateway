@@ -9,3 +9,15 @@ export function hasCategory(categories: string | undefined, name: string): boole
     .map((c) => c.trim().toLowerCase())
     .some((c) => c === want);
 }
+
+export {
+  NATIVE_CATEGORIES,
+  isNativeCategory,
+  nativeCategoryDefinition,
+  normalizeCategory,
+  parseCategories,
+  splitCategoryList,
+  type NativeCategoryDefinition,
+  type ParsedCategories,
+  type ParsedCategoryToken,
+} from "./categories.js";

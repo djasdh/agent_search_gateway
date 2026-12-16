@@ -28,7 +28,11 @@ export function mergeCleanedResults(lists: readonly CleanedResult[][]): CleanedR
       const existing = byKey.get(key);
       if (!existing) {
         // 复制一份，避免后续并集/补齐修改调用方传入的对象。
-        const copy: CleanedResult = { ...result, engines: [...result.engines] };
+        const copy: CleanedResult = {
+          ...result,
+          engines: [...result.engines],
+          ...(result.sources ? { sources: [...result.sources] } : {}),
+        };
         byKey.set(key, copy);
         out.push(copy);
         continue;
@@ -36,6 +40,10 @@ export function mergeCleanedResults(lists: readonly CleanedResult[][]): CleanedR
 
       for (const engine of result.engines) {
         if (!existing.engines.includes(engine)) existing.engines.push(engine);
+      }
+      if (result.sources && result.sources.length > 0) {
+        const mergedSources = new Set([...(existing.sources ?? []), ...result.sources]);
+        existing.sources = [...mergedSources];
       }
       if (!existing.content && result.content) existing.content = result.content;
       if (!existing.title && result.title) existing.title = result.title;

@@ -18,6 +18,31 @@ const enginesSchema = z
   })
   .strict();
 
+const routingRoleSchema = z.enum(["resident", "rotating", "fallback"]);
+const categoryRoleSchema = z.enum(["resident", "rotating", "fallback", "exclude"]);
+
+/** 类别路由策略（M-04）：只引用源标识，不保存组件实例/凭据/健康状态/候选结果。 */
+const categoryRoutingPolicySchema = z
+  .object({
+    mode: z.enum(["auto", "explicit"]).default("auto"),
+    default_role: routingRoleSchema.optional(),
+    resident: z.array(z.string()).default([]),
+    rotating: z.array(z.string()).default([]),
+    fallback: z.array(z.string()).default([]),
+    exclude: z.array(z.string()).default([]),
+    order: z.array(z.string()).default([]),
+    fanout: z.number().int().min(1).max(8).optional(),
+  })
+  .strict();
+
+const searchRoutingSchema = z
+  .object({
+    default_role: routingRoleSchema.default("rotating"),
+    searxng_role: categoryRoleSchema.default("fallback"),
+    categories: z.record(z.string(), categoryRoutingPolicySchema).default({}),
+  })
+  .strict();
+
 export const gatewaySchema = z
   .object({
     host: z.string().default("127.0.0.1"),
@@ -127,6 +152,36 @@ const searchDeepseekSchema = z
   })
   .strict();
 
+/** 原生商业搜索源（直连，不经过 SearXNG；默认关闭）。 */
+const nativeSearchSourceSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    limit: z.number().int().positive().max(100).default(10),
+    timeout_ms: z.number().int().positive().default(15000),
+  })
+  .strict();
+
+/** 知乎开放平台：站内与全网两个可独立调度入口共享组件与计费账户。 */
+const searchZhihuSchema = z
+  .object({
+    timeout_ms: z.number().int().positive().default(15000),
+    site: z
+      .object({
+        enabled: z.boolean().default(false),
+        limit: z.number().int().positive().max(10).default(10),
+      })
+      .strict()
+      .default(() => ({ enabled: false, limit: 10 })),
+    web: z
+      .object({
+        enabled: z.boolean().default(false),
+        limit: z.number().int().positive().max(20).default(20),
+      })
+      .strict()
+      .default(() => ({ enabled: false, limit: 20 })),
+  })
+  .strict();
+
 export const searchSchema = z
   .object({
     max_results: z.number().int().positive().max(50).default(10),
@@ -136,7 +191,15 @@ export const searchSchema = z
     cache_ttl_ms: z.number().int().positive().default(300000),
     cache_max_entries: z.number().int().positive().default(200),
     max_concurrent: z.number().int().positive().max(16).default(2),
+    /** 单源并发上限（与请求并发 max_concurrent 分开计数/排队）。 */
+    source_max_concurrent: z.number().int().positive().max(32).default(2),
+    /** 按源覆盖并发上限；键为源 id（或账户/短名），缺省回退 source_max_concurrent。 */
+    source_concurrency: z.record(z.string(), z.number().int().positive().max(32)).default({}),
+    /** 请求级统一时间预算（全局排队/源队列/上游/轮换/兜底共享）。 */
+    request_timeout_ms: z.number().int().positive().default(60000),
     engines: enginesSchema.default(() => enginesSchema.parse({})),
+    /** 类别路由策略；categories 非空时启用新调度器。 */
+    routing: searchRoutingSchema.default(() => searchRoutingSchema.parse({})),
     fanout_default: z.number().int().min(1).max(8).default(1),
     quota_enabled: z.boolean().default(true),
     quota_ledger_path: z.string().default("~/.config/agent-search/quota.json"),
@@ -146,6 +209,10 @@ export const searchSchema = z
     category_timeout_ms: z.record(z.string(), z.number().int().positive()).default({}),
     reverse_image: reverseImageSchema.default(() => reverseImageSchema.parse({})),
     deepseek: searchDeepseekSchema.default(() => searchDeepseekSchema.parse({})),
+    exa: nativeSearchSourceSchema.default(() => nativeSearchSourceSchema.parse({})),
+    tavily: nativeSearchSourceSchema.default(() => nativeSearchSourceSchema.parse({})),
+    firecrawl: nativeSearchSourceSchema.default(() => nativeSearchSourceSchema.parse({})),
+    zhihu: searchZhihuSchema.default(() => searchZhihuSchema.parse({})),
   })
   .strict();
 

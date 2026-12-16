@@ -6,6 +6,8 @@ export interface SearxngResult {
   content?: string;
   engine?: string;
   engines?: string[];
+  /** 网关侧贡献源标识（合并后保留全部贡献源，可追溯）。 */
+  sources?: string[];
   category?: string;
   publishedDate?: string | null;
   score?: number;
@@ -83,6 +85,7 @@ export async function searchSearxng(
   baseUrl: string,
   timeoutMs: number,
   req: SearchRequest,
+  externalSignal?: AbortSignal,
 ): Promise<SearchCallResult> {
   const params = new URLSearchParams();
   params.set("q", req.query);
@@ -98,10 +101,26 @@ export async function searchSearxng(
 
   const url = `${baseUrl}/search?${params.toString()}`;
   const timeout = startTimeout(timeoutMs);
+  const controller = new AbortController();
+  let externallyAborted = false;
+  const onExternalAbort = (): void => {
+    externallyAborted = true;
+    if (!controller.signal.aborted) controller.abort();
+  };
+  if (externalSignal?.aborted) onExternalAbort();
+  else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+  const onTimeoutAbort = (): void => {
+    if (!controller.signal.aborted) controller.abort();
+  };
+  timeout.signal.addEventListener("abort", onTimeoutAbort, { once: true });
+  if (timeout.signal.aborted) onTimeoutAbort();
   const start = Date.now();
 
   try {
-    const res = await fetch(url, { signal: timeout.signal, redirect: "follow" });
+    if (controller.signal.aborted) {
+      return { ok: false, error: { kind: "timeout", message: `searxng 请求已取消/超时` } };
+    }
+    const res = await fetch(url, { signal: controller.signal, redirect: "follow" });
     const latencyMs = Date.now() - start;
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
@@ -123,14 +142,25 @@ export async function searchSearxng(
     return { ok: true, data, latencyMs };
   } catch (err) {
     const latencyMs = Date.now() - start;
-    const aborted = timeout.timedOut() || isAbortLikeError(err);
+    const aborted =
+      timeout.timedOut() ||
+      externallyAborted ||
+      isAbortLikeError(err) ||
+      (controller.signal.aborted && (timeout.timedOut() || externallyAborted));
     return {
       ok: false,
       error: aborted
-        ? { kind: "timeout", message: `searxng 请求超时 (>${timeoutMs}ms)` }
+        ? {
+            kind: "timeout",
+            message: externallyAborted
+              ? "searxng 请求已取消/超时"
+              : `searxng 请求超时 (>${timeoutMs}ms)`,
+          }
         : { kind: "network", message: err instanceof Error ? err.message : String(err) },
     };
   } finally {
     timeout.dispose();
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+    timeout.signal.removeEventListener("abort", onTimeoutAbort);
   }
 }

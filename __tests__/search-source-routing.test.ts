@@ -1,0 +1,774 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { EngineProvider } from "../src/engines/provider.js";
+import {
+  resetExternalEngineProvidersForTests,
+  setExternalEngineProviders,
+} from "../src/engines/registry.js";
+import { buildSourceCatalog } from "../src/engines/source-catalog.js";
+import type { DomainFilter } from "../src/filter/domain-filter.js";
+import { Logger } from "../src/logger.js";
+import { createSearchService, type SearchMetrics } from "../src/search/service.js";
+import { buildRoutePlan } from "../src/search/routing.js";
+import { ErrorCodes } from "../src/utils/errors.js";
+import { delayWithSignal, hangUntilAbort } from "./helpers/network.js";
+import { deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
+import type { Settings } from "../src/settings/index.js";
+
+const silentLogger = new Logger("error");
+silentLogger.debug = () => {};
+silentLogger.info = () => {};
+silentLogger.warn = () => {};
+silentLogger.error = () => {};
+
+const domainFilter: DomainFilter = { enabled: false, blocked: new Set(), allowlist: new Set(), count: 0 };
+
+interface RecordedCall {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown> | undefined;
+}
+
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", ...headers },
+  });
+}
+
+function stubFetch(
+  handler: (call: RecordedCall, signal?: AbortSignal) => Response | Promise<Response>,
+): RecordedCall[] {
+  const calls: RecordedCall[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL | Request, init: RequestInit = {}) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers: Record<string, string> = {};
+      const rawHeaders = (init.headers ?? {}) as Record<string, string>;
+      for (const [key, value] of Object.entries(rawHeaders)) headers[key.toLowerCase()] = String(value);
+      const body =
+        typeof init.body === "string" && init.body.length > 0
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : undefined;
+      const call: RecordedCall = { url, method: init.method ?? "GET", headers, body };
+      calls.push(call);
+      return await handler(call, init.signal ?? undefined);
+    }),
+  );
+  return calls;
+}
+
+function makeSvc(
+  overrides: DeepPartial<Settings> = {},
+  secrets = makeSecrets(),
+  metricsSink?: (metrics: SearchMetrics) => void,
+) {
+  const base: DeepPartial<Settings> = {
+    searxng: { url: "http://searxng.test", timeout_ms: 200 },
+    rerank: { enabled: false, engine_boost: {} },
+    search: {
+      quota_enabled: false,
+      cache_ttl_ms: 600000,
+      max_concurrent: 2,
+      request_timeout_ms: 500,
+    },
+  };
+  const settings = makeSettings(deepMerge(base, overrides));
+  return {
+    settings,
+    svc: createSearchService(searchServiceDeps(settings, secrets), domainFilter, silentLogger, {
+      ...(metricsSink ? { metricsSink } : {}),
+    }),
+  };
+}
+
+function nativeFetchHandler(
+  overrides: Partial<Record<"exa" | "tavily" | "firecrawl" | "zhihu", (call: RecordedCall) => Response | Promise<Response>>> = {},
+) {
+  return (call: RecordedCall, signal?: AbortSignal): Response | Promise<Response> => {
+    if (call.url.startsWith("https://api.exa.ai/search")) {
+      if (overrides.exa) return overrides.exa(call);
+      return jsonResponse({
+        results: [{ url: "https://exa.example/hit", title: "Exa Hit", highlights: ["exa content"] }],
+      });
+    }
+    if (call.url.startsWith("https://api.tavily.com/search")) {
+      if (overrides.tavily) return overrides.tavily(call);
+      return jsonResponse({
+        results: [{ url: "https://tavily.example/hit", title: "Tavily Hit", content: "tavily content" }],
+      });
+    }
+    if (call.url.startsWith("https://api.firecrawl.dev/v2/search")) {
+      if (overrides.firecrawl) return overrides.firecrawl(call);
+      const news = Array.isArray(call.body?.sources) && call.body.sources.includes("news");
+      return jsonResponse({
+        success: true,
+        data: news
+          ? { news: [{ url: "https://firecrawl.example/news", title: "Firecrawl News", snippet: "news" }] }
+          : { web: [{ url: "https://firecrawl.example/web", title: "Firecrawl Web", description: "web" }] },
+      });
+    }
+    if (call.url.startsWith("https://developer.zhihu.com/api/v1/content/zhihu_search")) {
+      if (overrides.zhihu) return overrides.zhihu(call);
+      return jsonResponse({
+        Code: 0,
+        Data: {
+          Items: [
+            {
+              Url: "https://zhuanlan.zhihu.com/p/1",
+              Title: "Zhihu Site Hit",
+              ContentText: "site content",
+              EditTime: 1700000000,
+            },
+          ],
+        },
+      });
+    }
+    if (call.url.startsWith("https://developer.zhihu.com/api/v1/content/global_search")) {
+      if (overrides.zhihu) return overrides.zhihu(call);
+      return jsonResponse({
+        Code: 0,
+        Data: {
+          Items: [
+            {
+              Url: "https://example.com/zhihu-web",
+              Title: "Zhihu Web Hit",
+              ContentText: "web content",
+              EditTime: 1700000000,
+            },
+          ],
+        },
+      });
+    }
+    if (call.url.startsWith("http://searxng.test/")) {
+      if (overrides.exa) return jsonResponse({ results: [] });
+      return jsonResponse({
+        results: [
+          {
+            url: "https://searxng.example/hit",
+            title: "Searxng Fallback Hit",
+            content: "fallback",
+            engine: "mock",
+            score: 0.8,
+          },
+        ],
+      });
+    }
+    throw new Error(`unexpected fetch: ${call.url}`);
+  };
+}
+
+const NATIVE_SECRETS = makeSecrets({
+  search: {
+    exa: { api_key: "exa-test-key" },
+    tavily: { api_key: "tavily-test-key" },
+    firecrawl: { api_key: "firecrawl-test-key" },
+    zhihu: { api_key: "zhihu-test-key" },
+  },
+});
+
+afterEach(() => {
+  resetExternalEngineProvidersForTests();
+  vi.unstubAllGlobals();
+  vi.clearAllTimers();
+  vi.useRealTimers();
+});
+
+describe("原生源类别契约与网关调度", () => {
+  it("A-07：显式 Exa/Tavily 新闻请求使用官方新闻参数且不调用 SearXNG 通用路径", async () => {
+    const calls = stubFetch(nativeFetchHandler());
+    const { svc } = makeSvc(
+      { search: { exa: { enabled: true }, tavily: { enabled: true } } },
+      NATIVE_SECRETS,
+    );
+    const exaRes = await svc.search({
+      query: "exa election",
+      categories: "news",
+      engines: "gateway.search:exa",
+    });
+    expect(exaRes.ok).toBe(true);
+    expect(exaRes.text).toContain("Exa Hit");
+    const exaCall = calls.find((call) => call.url.startsWith("https://api.exa.ai"));
+    expect(exaCall?.body).toMatchObject({ category: "news", query: "exa election" });
+    expect(exaCall?.headers["x-api-key"]).toBe("exa-test-key");
+
+    const tavilyRes = await svc.search({
+      query: "tavily latest",
+      categories: "news",
+      engines: "gateway.search:tavily",
+    });
+    expect(tavilyRes.ok).toBe(true);
+    expect(tavilyRes.text).toContain("Tavily Hit");
+    const tavilyCall = calls.find((call) => call.url.startsWith("https://api.tavily.com"));
+    expect(tavilyCall?.body).toMatchObject({ topic: "news", query: "tavily latest" });
+    expect(tavilyCall?.body).not.toMatchObject({ topic: "general" });
+    expect(calls.some((call) => call.url.startsWith("http://searxng.test"))).toBe(false);
+  });
+
+  it("Firecrawl 新闻/通用与知乎站内/全网原生组件分别走独立入口并共享账户", async () => {
+    const calls = stubFetch(nativeFetchHandler());
+    const { svc } = makeSvc(
+      {
+        search: {
+          firecrawl: { enabled: true },
+          zhihu: { site: { enabled: true }, web: { enabled: true } },
+        },
+      },
+      NATIVE_SECRETS,
+    );
+    const fcNews = await svc.search({
+      query: "fc news",
+      categories: "news",
+      engines: "gateway.search:firecrawl",
+    });
+    expect(fcNews.ok).toBe(true);
+    expect(fcNews.text).toContain("Firecrawl News");
+    expect(calls.find((call) => call.url.includes("firecrawl.dev"))?.body).toMatchObject({
+      sources: ["news"],
+    });
+
+    const site = await svc.search({
+      query: "zhihu site",
+      categories: "general",
+      engines: "gateway.search:zhihu",
+    });
+    expect(site.ok).toBe(true);
+    expect(site.text).toContain("Zhihu Site Hit");
+    const web = await svc.search({
+      query: "zhihu web",
+      categories: "general",
+      engines: "gateway.search:zhihu_web",
+    });
+    expect(web.ok).toBe(true);
+    expect(web.text).toContain("Zhihu Web Hit");
+    const zhihuCalls = calls.filter((call) => call.url.includes("developer.zhihu.com"));
+    expect(zhihuCalls).toHaveLength(2);
+    expect(zhihuCalls.some((call) => call.url.includes("zhihu_search"))).toBe(true);
+    expect(zhihuCalls.some((call) => call.url.includes("global_search") && call.url.includes("SearchDB=all"))).toBe(
+      true,
+    );
+    for (const call of zhihuCalls) {
+      expect(call.headers.authorization).toBe("Bearer zhihu-test-key");
+      expect(call.headers["x-request-timestamp"]).toBeTruthy();
+    }
+  });
+
+  it("D-03：单个源不能在一次调用满足互斥的 general+news 组合，显式组合返回参数错误", async () => {
+    stubFetch(nativeFetchHandler());
+    const { svc } = makeSvc(
+      { search: { exa: { enabled: true } } },
+      NATIVE_SECRETS,
+    );
+    const res = await svc.search({
+      query: "combo",
+      categories: "general,news",
+      engines: "gateway.search:exa",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe(ErrorCodes.SEARCH_INVALID);
+    expect(res.text).toContain("gateway.search:exa");
+  });
+
+  it("A-01/A-02/R-01/R-02：自动发现、显式模式与按类别角色互不影响", async () => {
+    const calls = stubFetch(nativeFetchHandler());
+    const { settings, svc } = makeSvc(
+      { search: { exa: { enabled: true }, tavily: { enabled: true } } },
+      NATIVE_SECRETS,
+    );
+    const general = await svc.search({ query: "auto general", categories: "general" });
+    expect(general.ok).toBe(true);
+    expect(general.text).toContain("Exa Hit");
+    expect(calls.some((call) => call.url.startsWith("http://searxng.test"))).toBe(false);
+
+    // 路由计划：general 默认普通源轮换、SearXNG 兜底；news 把 exa 改常驻不改 general。
+    const secrets = NATIVE_SECRETS;
+    const ctx = {
+      config: { search: settings.search as unknown },
+      secrets: secrets as unknown as Record<string, unknown>,
+    };
+    const catalog = buildSourceCatalog(ctx);
+    const routing = {
+      categories: {
+        news: {
+          mode: "auto" as const,
+          resident: ["gateway.search:exa"],
+          rotating: ["gateway.search:tavily"],
+          fallback: ["searxng"],
+          fanout: 1,
+        },
+      },
+    };
+    const generalPlan = buildRoutePlan({
+      categories: ["general"],
+      query: "q",
+      catalog,
+      routing,
+      defaultFanout: 1,
+      allowUnknownPassthrough: true,
+    });
+    expect(generalPlan.candidates.find((c) => c.sourceId === "gateway.search:exa")?.role).toBe("rotating");
+    expect(generalPlan.candidates.find((c) => c.sourceId === "searxng")?.role).toBe("fallback");
+
+    const newsPlan = buildRoutePlan({
+      categories: ["news"],
+      query: "q",
+      catalog,
+      routing,
+      defaultFanout: 1,
+      allowUnknownPassthrough: true,
+    });
+    expect(newsPlan.resident).toEqual(["gateway.search:exa"]);
+    const newsRotating = newsPlan.rotatingBatches.flatMap((batch) => batch.sources);
+    expect(newsRotating[0]).toBe("gateway.search:tavily");
+    // 优先顺序/角色覆盖不是允许名单：未列出的新源仍进入候选集合（R-01）。
+    expect(newsRotating).toContain("gateway.search:firecrawl");
+    expect(newsPlan.fallback).toEqual(["searxng"]);
+
+    const explicitPlan = buildRoutePlan({
+      categories: ["news"],
+      query: "q",
+      catalog,
+      routing: {
+        categories: {
+          news: { mode: "explicit" as const, rotating: ["gateway.search:tavily"] },
+        },
+      },
+      allowUnknownPassthrough: true,
+    });
+    expect(explicitPlan.candidates.find((c) => c.sourceId === "gateway.search:exa")?.skipReason).toBe("not_allowed");
+    expect(explicitPlan.candidates.find((c) => c.sourceId === "gateway.search:firecrawl")?.skipReason).toBe(
+      "not_allowed",
+    );
+    expect(explicitPlan.rotatingBatches.map((b) => b.sources)).toEqual([["gateway.search:tavily"]]);
+  });
+
+  it("A-06：SearXNG 不可达时原生源仍可完成通用/新闻搜索且不探测 SearXNG", async () => {
+    const calls = stubFetch(nativeFetchHandler());
+    const { svc } = makeSvc(
+      {
+        searxng: { url: "http://127.0.0.1:1", timeout_ms: 200 },
+        search: { exa: { enabled: true } },
+      },
+      NATIVE_SECRETS,
+    );
+    const general = await svc.search({ query: "no searx general", categories: "general" });
+    expect(general.ok).toBe(true);
+    expect(general.text).toContain("Exa Hit");
+    const news = await svc.search({ query: "no searx news", categories: "news" });
+    expect(news.ok).toBe(true);
+    expect(news.text).toContain("Exa Hit");
+    expect(calls.some((call) => call.url.includes("127.0.0.1:1"))).toBe(false);
+  });
+
+  it("A-08：同一账户额度耗尽后，后续新闻请求遵守共享额度状态且其他源仍可用", async () => {
+    let exaCalls = 0;
+    const calls = stubFetch((call) => {
+      if (call.url.startsWith("https://api.exa.ai/search")) {
+        exaCalls += 1;
+        return jsonResponse({ error: "quota exhausted" }, 402);
+      }
+      return nativeFetchHandler()(call);
+    });
+    const { settings, svc } = makeSvc(
+      { search: { exa: { enabled: true } } },
+      NATIVE_SECRETS,
+    );
+    const first = await svc.search({ query: "quota general", categories: "general" });
+    expect(first.ok).toBe(true);
+    expect(exaCalls).toBe(1);
+    // 402 后由兜底 SearXNG 提供结果，并标注不完整
+    expect(first.text).toContain("Searxng Fallback Hit");
+    expect(first.text).toContain("Exa");
+
+    const quota = await svc.search({ query: "quota news", categories: "news" });
+    expect(quota.ok).toBe(true);
+    expect(exaCalls).toBe(1);
+    expect(quota.text).toContain("Searxng Fallback Hit");
+  });
+
+  it("A-09：鉴权失败/限流/超时/正常空结果沿用错误码且空结果不是故障", async () => {
+    let mode: "auth" | "empty" | "hang" | "429" = "auth";
+    stubFetch((call, signal) => {
+      if (call.url.startsWith("https://api.exa.ai/search")) {
+        if (mode === "auth") return jsonResponse({ error: "unauthorized" }, 401);
+        if (mode === "empty") return jsonResponse({ results: [] });
+        if (mode === "429") {
+          return jsonResponse({ error: "rate limited" }, 429, { "Retry-After": "5" });
+        }
+        return hangUntilAbort(signal);
+      }
+      return nativeFetchHandler()(call);
+    });
+    const metrics: SearchMetrics[] = [];
+    const { svc } = makeSvc(
+      { search: { exa: { enabled: true, timeout_ms: 20 } } },
+      NATIVE_SECRETS,
+      (m) => metrics.push(m),
+    );
+
+    const auth = await svc.search({ query: "auth query", categories: "general", engines: "gateway.search:exa" });
+    expect(auth.ok).toBe(false);
+    expect(auth.code).toBe(ErrorCodes.SEARCH_AUTH_REQUIRED);
+    expect(metrics.at(-1)?.errorCode).toBe(ErrorCodes.SEARCH_AUTH_REQUIRED);
+    expect(metrics.at(-1)?.sourceMetrics?.[0]?.error?.status).toBe(401);
+
+    mode = "empty";
+    const empty = await svc.search({ query: "empty query", categories: "general", engines: "gateway.search:exa" });
+    expect(empty.ok).toBe(true);
+    expect(empty.text).toContain("没有找到结果");
+    expect(metrics.at(-1)?.outcome).toBe("empty");
+
+    mode = "hang";
+    const timeout = await svc.search({ query: "timeout query", categories: "general", engines: "gateway.search:exa" });
+    expect(timeout.ok).toBe(false);
+    expect(timeout.code).toBe(ErrorCodes.SEARCH_TIMEOUT);
+
+    mode = "429";
+    const limited = await svc.search({ query: "rate query", categories: "general", engines: "gateway.search:exa" });
+    expect(limited.ok).toBe(false);
+    expect(limited.text).toContain("429");
+    // 冷却期内再次请求不再发起上游调用
+    const callsBefore = metrics.length;
+    const cooled = await svc.search({ query: "rate query 2", categories: "general", engines: "gateway.search:exa" });
+    expect(cooled.ok).toBe(false);
+    expect(metrics.length).toBe(callsBefore + 1);
+    expect(metrics.at(-1)?.sourceMetrics?.[0]?.skipReason).toBe("rate_limited");
+  });
+
+  it("A-10/S-05：请求预算超时与取消不发起新调用、释放槽位且只产生一条终态记录", async () => {
+    let calls = 0;
+    let releaseFirst: (() => void) | undefined;
+    stubFetch((call, signal) => {
+      if (call.url.startsWith("https://api.exa.ai/search")) {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            releaseFirst = () => reject(new Error("released"));
+            if (signal) {
+              signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), {
+                once: true,
+              });
+            }
+          });
+        }
+        return jsonResponse({
+          results: [{ url: "https://exa.example/next", title: "Exa Next", highlights: ["next"] }],
+        });
+      }
+      return nativeFetchHandler()(call);
+    });
+    const metrics: SearchMetrics[] = [];
+    const { svc } = makeSvc(
+      {
+        search: {
+          exa: { enabled: true, timeout_ms: 1000 },
+          max_concurrent: 1,
+          request_timeout_ms: 50,
+        },
+      },
+      NATIVE_SECRETS,
+      (m) => metrics.push(m),
+    );
+    const controller = new AbortController();
+    const pending = svc.search({
+      query: "cancel me",
+      categories: "general",
+      engines: "gateway.search:exa",
+      signal: controller.signal,
+    });
+    await delayWithSignal(5, () => undefined);
+    controller.abort();
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe(ErrorCodes.SEARCH_TIMEOUT);
+    expect(metrics).toHaveLength(1);
+    expect(metrics[0]?.outcome).toBe("cancelled");
+    releaseFirst?.();
+
+    const next = await svc.search({
+      query: "after cancel",
+      categories: "general",
+      engines: "gateway.search:exa",
+    });
+    expect(next.ok).toBe(true);
+    expect(next.text).toContain("Exa Next");
+    expect(metrics).toHaveLength(2);
+  });
+});
+
+function fakeProvider(
+  name: string,
+  search: NonNullable<Extract<EngineProvider["runtime"], { kind: "search" }>>["search"],
+  opts: { account?: string; categories?: string[] } = {},
+): EngineProvider {
+  const categories = opts.categories ?? ["general"];
+  return {
+    id: `gateway.search:${name}`,
+    group: "gateway.search",
+    name,
+    kind: "gateway",
+    displayName: `Fake ${name}`,
+    ...(opts.account ? { account: opts.account } : {}),
+    routing: () => categories,
+    capabilities: () => categories.map((category) => ({ category, requiresQuery: true })),
+    available: () => true,
+    enabled: () => true,
+    runtime: {
+      kind: "search",
+      plan: (raw) =>
+        raw
+          ?.split(",")
+          .map((item) => item.trim())
+          .some((item) => categories.includes(item))
+          ? { hot: false }
+          : undefined,
+      search,
+    },
+  };
+}
+
+function okResult(title: string, url = `https://fake.example/${title}`) {
+  return {
+    ok: true as const,
+    latencyMs: 1,
+    results: [{ url, title, content: `${title} content`, engine: "fake", score: 0.8 }],
+  };
+}
+
+describe("S-01..S-04 调度语义与源级观测", () => {
+  it("A-04：常驻有结果、首批轮换空、次批超时 → 常驻只调一次、后续轮换执行、兜底不调用", async () => {
+    const calls: string[] = [];
+    const providers = [
+      fakeProvider("resident", async () => {
+        calls.push("resident");
+        return okResult("Resident Hit");
+      }),
+      fakeProvider("empty1", async () => {
+        calls.push("empty1");
+        return { ok: true, latencyMs: 1, results: [] };
+      }),
+      fakeProvider("timeout1", async () => {
+        calls.push("timeout1");
+        return { ok: false, latencyMs: 1, error: { kind: "timeout", message: "slow" } };
+      }),
+      fakeProvider("fallback1", async () => {
+        calls.push("fallback1");
+        return okResult("Fallback Hit");
+      }),
+    ];
+    setExternalEngineProviders(providers);
+    const metrics: SearchMetrics[] = [];
+    const { svc } = makeSvc(
+      {
+        search: {
+          routing: {
+            categories: {
+              general: {
+                mode: "auto",
+                resident: ["gateway.search:resident"],
+                rotating: ["gateway.search:empty1", "gateway.search:timeout1"],
+                fallback: ["gateway.search:fallback1"],
+                exclude: ["searxng"],
+                fanout: 1,
+              },
+            },
+          },
+        },
+      },
+      makeSecrets(),
+      (m) => metrics.push(m),
+    );
+    const res = await svc.search({ query: "acceptance example", categories: "general" });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("Resident Hit");
+    expect(calls.filter((name) => name === "resident")).toHaveLength(1);
+    expect(calls).toEqual(["resident", "empty1", "timeout1"]);
+    const m = metrics.at(-1)!;
+    expect(m.routePlan?.resident).toEqual(["gateway.search:resident"]);
+    expect(m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:resident")?.called).toBe(true);
+    expect(m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:empty1")?.status).toBe("empty");
+    expect(m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:timeout1")?.status).toBe("timeout");
+    expect(m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:fallback1")?.status).toBe("not_triggered");
+    expect(m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:fallback1")?.skipReason).toBe("results_available");
+  });
+
+  it("A-05：所有前置源为空时才触发兜底，且已调用/不可用源不重复执行", async () => {
+    const calls: string[] = [];
+    setExternalEngineProviders([
+      fakeProvider("emptyA", async () => {
+        calls.push("emptyA");
+        return { ok: true, latencyMs: 1, results: [] };
+      }),
+      fakeProvider("emptyB", async () => {
+        calls.push("emptyB");
+        return { ok: true, latencyMs: 1, results: [] };
+      }),
+      fakeProvider("fallbackB", async () => {
+        calls.push("fallbackB");
+        return okResult("Fallback Hit B");
+      }),
+    ]);
+    const { svc } = makeSvc({
+      search: {
+        routing: {
+          categories: {
+            general: {
+              mode: "auto",
+              rotating: ["gateway.search:emptyA", "gateway.search:emptyB"],
+              fallback: ["gateway.search:fallbackB"],
+              exclude: ["searxng"],
+              fanout: 1,
+            },
+          },
+        },
+      },
+    });
+    const res = await svc.search({ query: "all empty", categories: "general" });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("Fallback Hit B");
+    expect(calls).toEqual(["emptyA", "emptyB", "fallbackB"]);
+  });
+
+  it("R-03/R-05：角色冲突、纳入与排除冲突、不支持类别报告配置路径与原因", () => {
+    const catalog = buildSourceCatalog(
+      {
+        config: { search: { exa: { enabled: true }, tavily: { enabled: true } } },
+        secrets: NATIVE_SECRETS as unknown as Record<string, unknown>,
+      },
+      { reverseCategory: "search_by_image" },
+    );
+    const plan = buildRoutePlan({
+      categories: ["news"],
+      query: "q",
+      catalog,
+      routing: {
+        categories: {
+          news: {
+            resident: ["gateway.search:exa", "gateway.search:tavily"],
+            rotating: ["gateway.search:exa"],
+            exclude: ["gateway.search:tavily"],
+            order: ["gateway.search:zhihu"],
+          },
+        },
+      },
+      allowUnknownPassthrough: true,
+    });
+    expect(plan.issues.some((issue) => issue.reason === "multiple_roles")).toBe(true);
+    expect(plan.issues.some((issue) => issue.reason === "include_and_exclude")).toBe(true);
+    expect(plan.issues.some((issue) => issue.reason === "unsupported_category")).toBe(true);
+    expect(plan.issues.every((issue) => issue.path.includes("search.routing.categories.news"))).toBe(true);
+  });
+
+  it("A-03：自有类别冲突被拒绝并报告冲突源，已生效类别的源继续工作", async () => {
+    const calls: string[] = [];
+    setExternalEngineProviders([
+      fakeProvider(
+        "owner1",
+        async () => {
+          calls.push("owner1");
+          return okResult("Owner1 Hit");
+        },
+        { categories: ["custom_cat"] },
+      ),
+      fakeProvider(
+        "owner2",
+        async () => {
+          calls.push("owner2");
+          return okResult("Owner2 Hit");
+        },
+        { categories: ["custom_cat", "general"] },
+      ),
+      fakeProvider(
+        "native_override",
+        async () => {
+          calls.push("native_override");
+          return okResult("Override Hit");
+        },
+        { categories: ["news"] },
+      ),
+    ]);
+    // 让 native_override 声明 own=true 尝试覆盖原生类别
+    setExternalEngineProviders([
+      fakeProvider(
+        "owner1",
+        async () => {
+          calls.push("owner1");
+          return okResult("Owner1 Hit");
+        },
+        { categories: ["custom_cat"] },
+      ),
+      fakeProvider(
+        "owner2",
+        async () => {
+          calls.push("owner2");
+          return okResult("Owner2 Hit");
+        },
+        { categories: ["custom_cat", "general"] },
+      ),
+      {
+        ...fakeProvider("native_override", async () => okResult("Override Hit"), { categories: ["news"] }),
+        capabilities: () => [{ category: "news", own: true }],
+      },
+    ]);
+    const catalog = buildSourceCatalog(
+      { config: { search: {} }, secrets: {} },
+      { reverseCategory: "search_by_image" },
+    );
+    expect(catalog.conflicts.some((c) => c.reason === "duplicate_owner" && c.category === "custom_cat" && c.sources.includes("gateway.search:owner1") && c.sources.includes("gateway.search:owner2"))).toBe(true);
+    expect(catalog.conflicts.some((c) => c.reason === "native_override" && c.category === "news" && c.sources.includes("gateway.search:native_override"))).toBe(true);
+    const custom = catalog.categoryByName.get("custom_cat");
+    expect(custom?.owner).toBe("gateway.search:owner1");
+    expect(custom?.sources).toEqual(["gateway.search:owner1"]);
+
+    const res = await makeSvc().svc.search({ query: "custom", categories: "custom_cat" });
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("Owner1 Hit");
+    expect(calls).toEqual(["owner1"]);
+  });
+
+  it("A-11/T-04：并发源耗时可区分墙钟/累计工作量，并定位阻塞源", async () => {
+    const slow = (ms: number, title: string) => async () => {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      return okResult(title);
+    };
+    setExternalEngineProviders([
+      fakeProvider("fast", slow(15, "Fast Hit")),
+      fakeProvider("slow", slow(45, "Slow Hit")),
+    ]);
+    const metrics: SearchMetrics[] = [];
+    const { svc } = makeSvc(
+      {
+        search: {
+          routing: {
+            categories: {
+              general: {
+                mode: "auto",
+                resident: ["gateway.search:fast"],
+                rotating: ["gateway.search:slow"],
+                exclude: ["searxng"],
+                fanout: 1,
+              },
+            },
+          },
+        },
+      },
+      makeSecrets(),
+      (m) => metrics.push(m),
+    );
+    const start = performance.now();
+    const res = await svc.search({ query: "parallel", categories: "general" });
+    const wall = performance.now() - start;
+    expect(res.ok).toBe(true);
+    const m = metrics.at(-1)!;
+    expect(m.criticalPath).toBeDefined();
+    expect(m.criticalPath!.upstreamWorkMs).toBeGreaterThanOrEqual(45);
+    expect(m.criticalPath!.upstreamSpanMs).toBeLessThan(m.criticalPath!.upstreamWorkMs);
+    expect(wall).toBeLessThan(m.criticalPath!.upstreamWorkMs + 60);
+    expect(m.criticalPath!.blockingSource).toBe("gateway.search:slow");
+    const fast = m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:fast")!;
+    const slowMetric = m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:slow")!;
+    expect(fast.startedAtMs!).toBeLessThan(slowMetric.endedAtMs!);
+    expect(slowMetric.startedAtMs!).toBeLessThan(fast.endedAtMs!);
+  });
+});

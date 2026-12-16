@@ -434,7 +434,12 @@ class SearchCommand implements AsyncCommand<SearchModel, SearchWorld> {
         expect(general?.[0]?.ok).toBe(evalDeepseek(model.deepseekMode).ok);
       }
     } else {
-      expect(world.metrics.length).toBe(metricsBefore);
+      // T-01：失败/错误请求同样产生一条可关联的终态观测记录。
+      expect(world.metrics.length).toBe(metricsBefore + 1);
+      const metrics = world.metrics.at(-1)!;
+      expect(metrics.cacheHit).toBe(false);
+      expect(metrics.errorCode).toBe(expected.code);
+      expect(metrics.outcome).toBeDefined();
     }
 
     assertOutcome(result, expected, this.query);

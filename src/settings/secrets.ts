@@ -34,16 +34,27 @@ const reverseImageSecretsSchema = z
   })
   .strict();
 
-const deepseekSecretsSchema = z
-  .object({
-    api_key: z.string().default(""),
-  })
-  .strict();
+const apiKeySecretsSchema = (): z.ZodObject<{ api_key: z.ZodDefault<z.ZodString> }> =>
+  z
+    .object({
+      api_key: z.string().default(""),
+    })
+    .strict();
+
+const deepseekSecretsSchema = apiKeySecretsSchema();
+const exaSecretsSchema = apiKeySecretsSchema();
+const tavilySecretsSchema = apiKeySecretsSchema();
+const firecrawlSecretsSchema = apiKeySecretsSchema();
+const zhihuSecretsSchema = apiKeySecretsSchema();
 
 const searchSecretsSchema = z
   .object({
     reverse_image: reverseImageSecretsSchema.default(() => reverseImageSecretsSchema.parse({})),
     deepseek: deepseekSecretsSchema.default(() => deepseekSecretsSchema.parse({})),
+    exa: exaSecretsSchema.default(() => exaSecretsSchema.parse({})),
+    tavily: tavilySecretsSchema.default(() => tavilySecretsSchema.parse({})),
+    firecrawl: firecrawlSecretsSchema.default(() => firecrawlSecretsSchema.parse({})),
+    zhihu: zhihuSecretsSchema.default(() => zhihuSecretsSchema.parse({})),
   })
   .strict();
 
@@ -103,6 +114,10 @@ const SECRET_ENV: Array<[string, (s: Secrets, v: string) => void]> = [
   ["EMBEDDING_API_KEY", (s, v) => void (s.embedding.api_key = v)],
   ["SAUCENAO_API_KEY", (s, v) => void (s.search.reverse_image.saucenao.api_key = v)],
   ["DEEPSEEK_API_KEY", (s, v) => void (s.search.deepseek.api_key = v)],
+  ["EXA_API_KEY", (s, v) => void (s.search.exa.api_key = v)],
+  ["TAVILY_API_KEY", (s, v) => void (s.search.tavily.api_key = v)],
+  ["FIRECRAWL_API_KEY", (s, v) => void (s.search.firecrawl.api_key = v)],
+  ["ZHIHU_ACCESS_SECRET", (s, v) => void (s.search.zhihu.api_key = v)],
   ["BROWSER_PROXY_PASSWORD", (s, v) => void (s.browser.proxy_password = v)],
 ];
 
@@ -117,6 +132,14 @@ export function secretEnvNameForPath(path: readonly string[]): string | undefine
       return "SAUCENAO_API_KEY";
     case "search.deepseek.api_key":
       return "DEEPSEEK_API_KEY";
+    case "search.exa.api_key":
+      return "EXA_API_KEY";
+    case "search.tavily.api_key":
+      return "TAVILY_API_KEY";
+    case "search.firecrawl.api_key":
+      return "FIRECRAWL_API_KEY";
+    case "search.zhihu.api_key":
+      return "ZHIHU_ACCESS_SECRET";
     case "browser.proxy_password":
       return "BROWSER_PROXY_PASSWORD";
     default:

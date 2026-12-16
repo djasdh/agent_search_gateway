@@ -254,6 +254,9 @@ function withExtensionOptions(
   return {
     ...provider,
     routing: (ctx) => (hasRouting ? routingList() : provider.routing(augment(ctx))),
+    ...(provider.capabilities
+      ? { capabilities: (ctx: EngineProviderContext) => provider.capabilities!(augment(ctx)) }
+      : {}),
     available: (ctx) => {
       if (!provider.available(augment(ctx))) return false;
       return requiredSecrets.every((item) => {

@@ -29,4 +29,10 @@ export interface EngineRecord {
   routing: string[];
   requires?: string[];
   source?: EngineSource;
+  /** 源能力声明（M-03，可选展示）。 */
+  capabilities?: Array<{ category: string; own?: boolean; requiresQuery?: boolean }>;
+  /** 共享计费/额度账户标识。 */
+  account?: string;
+  /** 旧 SearXNG 引擎名别名。 */
+  aliases?: string[];
 }

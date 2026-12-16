@@ -12,6 +12,8 @@ export interface CleanedResult {
   url: string;
   content: string;
   engines: string[];
+  /** 网关侧贡献源标识（跨源合并后取并集）。 */
+  sources?: string[];
   publishedDate?: string;
   score?: number;
   category?: string;
@@ -169,6 +171,9 @@ export function cleanResults(results: SearxngResult[], opts: CleanOptions): Clea
       : r.engine
         ? [r.engine]
         : [];
+    const sources = Array.isArray(r.sources)
+      ? r.sources.filter((item): item is string => typeof item === "string" && item.length > 0)
+      : [];
 
     // 图片源字段名不统一：searxng 图片引擎给 `resolution`/`img_format`，
     // tineye（online_url_search）给 `width`/`height`/`format` → 只在图片结果上兜底。
@@ -180,6 +185,7 @@ export function cleanResults(results: SearxngResult[], opts: CleanOptions): Clea
       url,
       content: truncate(decodeHtmlEntities(r.content ?? "").replace(/\s+/g, " ").trim(), opts.maxResultChars ?? 500),
       engines,
+      ...(sources.length > 0 ? { sources } : {}),
       publishedDate: r.publishedDate ?? undefined,
       score: r.score,
       category: r.category,

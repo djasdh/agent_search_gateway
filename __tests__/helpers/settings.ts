@@ -104,6 +104,11 @@ export function searchServiceDeps(
     searxng: settings.searxng,
     saucenao_api_key: secrets.search.reverse_image.saucenao.api_key,
     deepseek_api_key: secrets.search.deepseek.api_key,
+    exa_api_key: secrets.search.exa.api_key,
+    tavily_api_key: secrets.search.tavily.api_key,
+    firecrawl_api_key: secrets.search.firecrawl.api_key,
+    zhihu_api_key: secrets.search.zhihu.api_key,
+    secrets: secrets as unknown as Record<string, unknown>,
   };
 }
 

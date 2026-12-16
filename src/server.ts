@@ -18,7 +18,7 @@ import type { EngineProvider } from "./engines/provider.js";
 import { setExternalEngineProviders } from "./engines/registry.js";
 import { getHealth, type SemanticHealth } from "./health.js";
 import type { Logger } from "./logger.js";
-import { createSearchService } from "./search/service.js";
+import { createRuntimeSearchService } from "./search/runtime-service.js";
 import { createEmbeddingProvider, type EmbeddingProvider } from "./search/embedding/provider.js";
 import { createCorpusStore, type CorpusStore } from "./search/embedding/store.js";
 import { mcpSessionContext } from "./utils/session-context.js";
@@ -366,22 +366,12 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
 
   // searchService / fetchService 仍按会话持有（缓存与搜索并发保持会话级）；
   // 但广告过滤器通过进程级 getter 现取，fetch 共享进程级 FlareSolverr 闸门。
-  const searchService = createSearchService(
-    {
-      search: settings.search,
-      rerank: settings.rerank,
-      searxng: settings.searxng,
-      saucenao_api_key: secrets.search.reverse_image.saucenao.api_key,
-      deepseek_api_key: secrets.search.deepseek.api_key,
-    },
-    () => getDomainFilter(settings.ad_filter, logger),
-    logger,
-    {
-      embeddingProvider: semantic.provider,
-      corpus: semantic.corpus,
-      recallK: settings.corpus.recall_k,
-    },
-  );
+  const searchService = createRuntimeSearchService(settings, secrets, logger, {
+    domainFilter: () => getDomainFilter(settings.ad_filter, logger),
+    embeddingProvider: semantic.provider,
+    corpus: semantic.corpus,
+    recallK: settings.corpus.recall_k,
+  });
   const fetchService = createFetchService(
     {
       fetch: settings.fetch,

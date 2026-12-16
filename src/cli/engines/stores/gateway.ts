@@ -47,6 +47,29 @@ function reverseImageRecords(ctx: EngineContext, providerCtx: EngineProviderCont
   });
 }
 
+function appendProviderMetadata(
+  record: EngineRecord,
+  provider: ReturnType<typeof providersForGroup>[number],
+  providerCtx: EngineProviderContext,
+): void {
+  if (provider.account) record.account = provider.account;
+  if (provider.aliases && provider.aliases.length > 0) record.aliases = [...provider.aliases];
+  if (provider.capabilities) {
+    try {
+      const caps = provider.capabilities(providerCtx);
+      if (Array.isArray(caps) && caps.length > 0) {
+        record.capabilities = caps.map((cap) => ({
+          category: cap.category,
+          ...(cap.own !== undefined ? { own: cap.own } : {}),
+          ...(cap.requiresQuery !== undefined ? { requiresQuery: cap.requiresQuery } : {}),
+        }));
+      }
+    } catch {
+      /* 能力声明失败不影响列表 */
+    }
+  }
+}
+
 /** gateway.search 与 gateway.upstream 的启用状态来自 provider.enabled（缺省 true）。 */
 function gatewayProviderRecords(
   group: "gateway.search" | "gateway.upstream",
@@ -65,6 +88,7 @@ function gatewayProviderRecords(
     const requires = provider.requiresV2 ?? provider.requires;
     if (requires && requires.length > 0) record.requires = [...requires];
     if (provider.pluginId) record.pluginId = provider.pluginId;
+    appendProviderMetadata(record, provider, providerCtx);
     return record;
   });
 }

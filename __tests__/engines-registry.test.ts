@@ -56,8 +56,14 @@ describe("引擎 provider 注册表", () => {
     expect(providersForGroup("gateway.reverse_image")).toHaveLength(GATEWAY_SOURCE_SPECS.length);
   });
 
-  it("核心不再内置 gateway.search 文本源", () => {
-    expect(providersForGroup("gateway.search")).toEqual([]);
+  it("核心内置原生搜索源（Exa/Tavily/Firecrawl/知乎站内与全网），仍不内置平台扩展源", () => {
+    expect(providersForGroup("gateway.search").map((provider) => provider.id)).toEqual([
+      "gateway.search:exa",
+      "gateway.search:tavily",
+      "gateway.search:firecrawl",
+      "gateway.search:zhihu",
+      "gateway.search:zhihu_web",
+    ]);
     expect(engineProvider("gateway.search", "weibo")).toBeUndefined();
   });
 });

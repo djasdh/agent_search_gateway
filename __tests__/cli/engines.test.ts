@@ -242,33 +242,40 @@ describe("engines list（本地视图）", () => {
   it("合并 searxng 与网关源，routing / requires 正确", () => {
     const root = makeRoot();
     const engines = readLocalEngines(root);
-    const byName = new Map(engines.map((engine) => [engine.name, engine]));
+    const byId = new Map(engines.map((engine) => [engine.id, engine]));
 
-    expect(byName.get("bilibili")).toMatchObject({
+    expect(byId.get("searxng:bilibili")).toMatchObject({
       kind: "searxng",
       enabled: true,
       routing: ["resident"],
     });
-    expect(byName.get("tavily")).toMatchObject({
+    expect(byId.get("searxng:tavily")).toMatchObject({
       kind: "searxng",
       enabled: true,
       routing: ["rotating"],
     });
-    expect(byName.get("google")).toMatchObject({
+    // 原生 Tavily 组件与 SearXNG 内部引擎同名时以限定名区分（C-03 / CLI 契约）。
+    expect(byId.get("gateway.search:tavily")).toMatchObject({
+      kind: "gateway",
+      enabled: false,
+      available: false,
+      routing: ["general", "news", "finance"],
+    });
+    expect(byId.get("searxng:google")).toMatchObject({
       kind: "searxng",
       enabled: false,
       routing: [],
     });
 
-    expect(byName.get("tracemoe")).toMatchObject({
+    expect(byId.get("gateway.reverse_image:tracemoe")).toMatchObject({
       kind: "gateway",
       enabled: true,
       available: true,
       routing: ["source"],
     });
-    expect(byName.get("baidu")).toMatchObject({ kind: "gateway", enabled: true, available: true });
+    expect(byId.get("gateway.reverse_image:baidu")).toMatchObject({ kind: "gateway", enabled: true, available: true });
 
-    const saucenao = byName.get("saucenao")!;
+    const saucenao = byId.get("gateway.reverse_image:saucenao")!;
     expect(saucenao).toMatchObject({
       kind: "gateway",
       enabled: false,
@@ -792,7 +799,7 @@ describe("engines route", () => {
   it("searxng none 从两个列表移除", async () => {
     const root = makeRoot();
 
-    await enginesRun({ root, reporter, rest: ["route", "tavily", "none"] });
+    await enginesRun({ root, reporter, rest: ["route", "searxng:tavily", "none"] });
 
     const config = parse(root, "gateway.yaml") as {
       search: { engines: { resident: string[]; rotating: string[] } };

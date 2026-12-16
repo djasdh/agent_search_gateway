@@ -12,7 +12,8 @@
 import type { GatewaySearchError, GatewaySearchResult } from "../engines/provider.js";
 import { normalizeUrlKey } from "./clean.js";
 import type { SearxngResult } from "./searxng.js";
-import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
+import { isAbortLikeError } from "../utils/timeout.js";
+import { createDeadline } from "../engines/native/shared.js";
 
 export interface DeepSeekRawOptions {
   baseUrl: string;
@@ -22,6 +23,7 @@ export interface DeepSeekRawOptions {
   needContent: boolean;
   localization: string;
   minScore?: number;
+  signal?: AbortSignal;
 }
 
 export interface DeepSeekHarnessOptions {
@@ -32,6 +34,7 @@ export interface DeepSeekHarnessOptions {
   model: string;
   maxTokens: number;
   apiVersion: string;
+  signal?: AbortSignal;
 }
 
 interface RawItem {
@@ -265,7 +268,7 @@ export async function searchDeepSeekRaw(
   };
   if (options.localization.length > 0) payload.localization = options.localization;
 
-  const timeout = startTimeout(options.timeoutMs);
+  const timeout = createDeadline(options.signal, options.timeoutMs);
   try {
     const res = await fetch(joinUrl(options.baseUrl, "/search"), {
       method: "POST",
@@ -332,7 +335,7 @@ export async function searchDeepSeekHarness(
     thinking: { type: "disabled" },
   };
 
-  const timeout = startTimeout(options.timeoutMs);
+  const timeout = createDeadline(options.signal, options.timeoutMs);
   try {
     const res = await fetch(joinUrl(options.baseUrl, "/messages"), {
       method: "POST",

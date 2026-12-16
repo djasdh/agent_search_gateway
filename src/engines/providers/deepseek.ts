@@ -39,11 +39,24 @@ export const deepseekProvider: EngineProvider = {
   name: "deepseek",
   kind: "gateway",
   displayName: "DeepSeek",
+  account: "deepseek",
+  aliases: ["deepseek"],
   routing: () => ["general"],
+  capabilities: () => [
+    { category: "general", requiresQuery: true, options: ["language", "safeSearch", "limit", "minScore"] },
+  ],
   requires: ["secrets.search.deepseek.api_key"],
   available: (ctx) => secret(ctx).length > 0,
   enabled: (ctx) => deepseekConfig(ctx).enabled === true,
   enabledPath: ["search", "deepseek", "enabled"],
+  timeoutMs: (ctx) => {
+    const config = deepseekConfig(ctx);
+    const api = asObject(config.api);
+    const harness = asObject(config.harness);
+    return config.mode === "harness"
+      ? numberOr(harness.timeout_ms, 60_000)
+      : numberOr(api.timeout_ms, 20_000);
+  },
   authHint: "在 secrets.yaml 配置 search.deepseek.api_key，或设置 DEEPSEEK_API_KEY 环境变量。",
   runtime: {
     kind: "upstream",
@@ -63,26 +76,36 @@ export const deepseekProvider: EngineProvider = {
 
       if (config.mode === "harness") {
         const harness = asObject(config.harness);
+        const configuredTimeout = numberOr(harness.timeout_ms, 60_000);
         return searchDeepSeekHarness(query, {
           baseUrl: nonEmptyString(harness.base_url) ?? DEFAULT_HARNESS_BASE_URL,
           apiKey,
-          timeoutMs: numberOr(harness.timeout_ms, 60_000),
+          timeoutMs:
+            options.timeoutMs !== undefined
+              ? Math.max(1, Math.min(configuredTimeout, options.timeoutMs))
+              : configuredTimeout,
           limit,
           model: nonEmptyString(harness.model) ?? "deepseek-flash",
           maxTokens: numberOr(harness.max_tokens, 4096),
           apiVersion: nonEmptyString(harness.api_version) ?? "2023-06-01",
+          ...(options.signal ? { signal: options.signal } : {}),
         });
       }
 
       const api = asObject(config.api);
+      const configuredTimeout = numberOr(api.timeout_ms, 20_000);
       return searchDeepSeekRaw(query, {
         baseUrl: nonEmptyString(api.base_url) ?? DEFAULT_RAW_BASE_URL,
         apiKey,
-        timeoutMs: numberOr(api.timeout_ms, 20_000),
+        timeoutMs:
+          options.timeoutMs !== undefined
+            ? Math.max(1, Math.min(configuredTimeout, options.timeoutMs))
+            : configuredTimeout,
         limit,
         needContent: api.need_content === true,
         localization: nonEmptyString(api.localization) ?? "",
         minScore: options.minScore,
+        ...(options.signal ? { signal: options.signal } : {}),
       });
     },
   },
