@@ -626,25 +626,44 @@ export async function executeRoutePlan(
 }
 
 function validateResult(value: unknown, source: SourceDescriptor): GatewaySearchResult {
+  const invalid = (reason: string): GatewaySearchResult => ({
+    ok: false,
+    error: {
+      kind: "invalid",
+      message: `源 ${source.displayName} 返回了无效结果：${reason}`,
+      source: source.id,
+      retryable: false,
+    },
+    latencyMs: 0,
+  });
   if (!value || typeof value !== "object" || typeof (value as { ok?: unknown }).ok !== "boolean") {
-    return {
-      ok: false,
-      error: {
-        kind: "invalid" as const,
-        message: `源 ${source.displayName} 返回了无效结果`,
-        source: source.id,
-      },
-      latencyMs: 0,
-    };
+    return invalid("缺少 ok 布尔值");
   }
   const result = value as GatewaySearchResult;
   if (!result.ok) {
+    const error = (result as { error?: unknown }).error;
+    if (!error || typeof error !== "object") return invalid("失败结果缺少 error");
+    const err = error as { kind?: unknown; message?: unknown };
+    if (typeof err.kind !== "string" || typeof err.message !== "string") {
+      return invalid("error 缺少 kind/message");
+    }
     return {
       ...result,
-      error: { ...result.error, source: result.error.source ?? source.id },
+      error: { ...(error as GatewaySearchError), source: (error as GatewaySearchError).source ?? source.id },
+      latencyMs:
+        typeof result.latencyMs === "number" && Number.isFinite(result.latencyMs) && result.latencyMs >= 0
+          ? result.latencyMs
+          : 0,
     };
   }
-  return result;
+  if (!Array.isArray(result.results)) return invalid("results 不是数组");
+  return {
+    ...result,
+    latencyMs:
+      typeof result.latencyMs === "number" && Number.isFinite(result.latencyMs) && result.latencyMs >= 0
+        ? result.latencyMs
+        : 0,
+  };
 }
 
 export type { EngineProvider };
