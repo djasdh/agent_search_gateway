@@ -5,15 +5,16 @@
 机器可读汇总与人工可读报告，并支持单源诊断、5×20 对照组、并发矩阵、基线对比、断点续跑、脱敏与
 假源单测。
 
-**不改动 `src/` 与 `package.json`**，不引入新依赖。唯一对既有脚本的改动是把
+**不改动 `src/` 与 `package.json`**，不引入新依赖。对既有脚本的改动是把
 `scripts/bench-timing.ts` 的查询集提取到 `bench/queries.ts` 共享模块，脚本改为从该模块导入，
-避免维护第二套 5×20 数据。
+避免维护第二套 5×20 数据；同时改为通过 `createRuntimeSearchService` 正式装配，复用完整
+settings/secrets（含原生商业源凭据）与正式并发/路由配置，避免手写 deps 丢失新源凭据。
 
 ## 1. 与现有资产的关系（对齐而非复制）
 
 | 现有资产 | 本设施的用法 |
 |---|---|
-| `scripts/bench-timing.ts` | 查询集唯一来源：提取到 `bench/queries.ts`，脚本与测试设施共享；脚本原有用法/输出不变 |
+| `scripts/bench-timing.ts` | 查询集唯一来源：提取到 `bench/queries.ts`，脚本与测试设施共享；脚本经正式 `createRuntimeSearchService` 装配，原有用法/输出不变 |
 | `src/search/service.ts` 的 `SearchMetrics` | 直接作为采集接口（含请求级观测字段），不另建平行类型 |
 | `src/search/metrics.ts` | 直接 `import type` 复用 `SourceExecutionMetric` / `CriticalPathMetric` / `RoutePlanMetric` / `computeCriticalPath` |
 | `src/search/runtime-service.ts` | 默认工厂直接调用 `createRuntimeSearchService` / `searchServiceDepsFromSettings` 正式装配与凭据解析 |

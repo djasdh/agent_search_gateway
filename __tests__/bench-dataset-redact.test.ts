@@ -27,6 +27,8 @@ describe("共享 5×20 查询集（从 scripts/bench-timing.ts 提取）", () =>
     const script = readFileSync(join(process.cwd(), "scripts", "bench-timing.ts"), "utf8");
     expect(script).toContain('from "../bench/queries.js"');
     expect(script).not.toContain("量子计算最新突破");
+    expect(script).toContain("createRuntimeSearchService");
+    expect(script).not.toContain("createSearchService(");
     expect(QUERIES).toHaveLength(QUERIES_PER_ROUND);
     expect(EXTRA_QUERIES).toHaveLength(STANDARD_ROUNDS - 1);
   });

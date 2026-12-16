@@ -1,5 +1,5 @@
 /**
- * 搜索耗时打点采集：在服务层直接调用 createSearchService，采集 SearchMetrics。
+ * 搜索耗时打点采集：通过正式 createRuntimeSearchService 装配并采集 SearchMetrics。
  *
  * 用法（仓库根目录）：
  *   set -a; . ~/.config/agent-search/secrets.env; set +a
@@ -21,7 +21,8 @@ import { buildDomainFilter } from "../src/filter/domain-filter.js";
 import { Logger } from "../src/logger.js";
 import { createEmbeddingProvider } from "../src/search/embedding/provider.js";
 import { createCorpusStore } from "../src/search/embedding/store.js";
-import { createSearchService, type SearchMetrics } from "../src/search/service.js";
+import { createRuntimeSearchService } from "../src/search/runtime-service.js";
+import type { SearchMetrics } from "../src/search/service.js";
 import { EXTRA_QUERIES, QUERIES, type QuerySpec } from "../bench/queries.js";
 
 const OUT_DIR = "/tmp/opencode";
@@ -92,17 +93,12 @@ async function main(): Promise<void> {
     corpus: ReturnType<typeof makeCorpus> | null,
     metricsSink: (m: SearchMetrics) => void,
   ) =>
-    createSearchService(
-      {
-        search: benchSearch,
-        rerank: settings.rerank,
-        searxng: settings.searxng,
-        saucenao_api_key: secrets.search.reverse_image.saucenao.api_key,
-        deepseek_api_key: secrets.search.deepseek.api_key,
-      },
-      domainFilter,
+    createRuntimeSearchService(
+      { ...settings, search: benchSearch },
+      secrets,
       logger,
       {
+        domainFilter,
         embeddingProvider: provider,
         corpus,
         recallK: settings.corpus.recall_k,
