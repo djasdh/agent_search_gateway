@@ -963,6 +963,34 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(new URL(searchCall!.url).searchParams.get("engines")).toBe("google");
   });
 
+  it("显式 engines 命中歧义短名时返回参数错误，不擅自转发给 SearXNG", async () => {
+    const calls = stubFetch(() => jsonResponse({ results: [] }));
+    setExternalEngineProviders([
+      {
+        id: "gateway.reverse_image:dup",
+        group: "gateway.reverse_image",
+        name: "dup",
+        kind: "gateway",
+        displayName: "Reverse Dup",
+        routing: () => ["source"],
+        available: () => true,
+        runtime: {
+          kind: "reverse_image",
+          search: async () => ({ ok: true, latencyMs: 0, results: [] }),
+        },
+      },
+      fakeProvider("dup", async () => okResult("Search Dup")),
+    ]);
+    const { svc } = makeSvc();
+    const res = await svc.search({ query: "ambiguous explicit", engines: "dup" });
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe(ErrorCodes.SEARCH_INVALID);
+    expect(res.text).toContain("有歧义");
+    expect(res.text).toContain("gateway.reverse_image:dup");
+    expect(res.text).toContain("gateway.search:dup");
+    expect(calls).toHaveLength(0);
+  });
+
   it("A-08/P-06：配额台账恢复（窗口重置）后解除台账导致的共享账户额度耗尽", async () => {
     vi.useFakeTimers();
     const dir = mkdtempSync(join(tmpdir(), "asg-quota-"));

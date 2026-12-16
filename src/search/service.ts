@@ -871,6 +871,7 @@ export function createSearchService(
     const rawEngineRefs = splitList(effParams.engines);
     const explicitSourceIds: string[] = [];
     const explicitSearxngEngines: string[] = [];
+    const ambiguousExplicit: string[] = [];
     for (const ref of rawEngineRefs) {
       const found = lookupSource(catalog, ref);
       if (found.ok && found.source.isSearxng) {
@@ -888,9 +889,23 @@ export function createSearchService(
         } else {
           explicitSearxngEngines.push(ref);
         }
+      } else if (!found.ok && found.reason === "ambiguous") {
+        ambiguousExplicit.push(`显式指定的源 ${ref} 有歧义：${found.matches.join(", ")}`);
       } else {
         explicitSearxngEngines.push(ref.replace(/^searxng:/i, ""));
       }
+    }
+    if (ambiguousExplicit.length > 0) {
+      metricsCtx.extra.outcome = "invalid";
+      metricsCtx.extra.errorCode = ErrorCodes.SEARCH_INVALID;
+      return {
+        ok: false,
+        code: ErrorCodes.SEARCH_INVALID,
+        text: withCode(
+          ErrorCodes.SEARCH_INVALID,
+          `搜索参数或路由无效：${ambiguousExplicit.join("; ")}`,
+        ),
+      };
     }
     const explicit =
       rawEngineRefs.length > 0
