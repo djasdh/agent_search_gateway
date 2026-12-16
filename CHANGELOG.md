@@ -2,13 +2,20 @@
 
 本项目遵循语义化版本，条目按版本倒序。
 
-## 未发布
+## [0.5.0] - 2026-12-16
 
 ### 升级注意事项
 
 - 搜索统一使用类别路由。移除 `search.engines`、`search.resident_quota_floor` 和 `search.quota_tight_threshold`。请求参数 `engines` 和类别策略中的常驻、轮换、兜底角色继续有效。
-- 旧配置请先用新版 `asg migrate search-sources` 核对选源和凭据变化，再运行 `asg migrate search-sources --apply`。回滚恢复旧格式后，需使用兼容旧配置的版本启动。
+- 旧配置请先用 **0.5.0 的 CLI** 对原安装目录执行 `asg --root <安装目录> migrate search-sources --check`，核对选源、凭据和托管 SearXNG 配置变化后，用 `--apply` 替换 `--check` 执行迁移。若安装器已拦截升级，可从解压的新版完整包中运行 `node bin/asg.mjs --root <安装目录> migrate search-sources --check`。回滚恢复旧格式后，需使用兼容旧配置的版本启动。
 - SearXNG 具名引擎改用 `asg categories route searxng:<name> --category <类别> <角色>` 管理路由。
+
+### 搜索与插件
+
+- Exa、Tavily、Firecrawl、知乎站内和全网搜索由网关原生接入，可脱离 SearXNG 运行。托管 SearXNG 保留为可选聚合源，移除商业适配器和商业密钥注入。
+- 内置源与插件共用能力目录和调度器。支持按类别选择常驻、轮换和兜底源，用 `asg categories explain <类别>` 查看计划。
+- 搜图与反图插件可参与统一调度。修复空结果源改变唯一贡献源排序、图片去重丢失元数据以及单个反图插件失败影响其他源的问题。
+- 新增搜索源级计时、贡献统计，以及单源、多源和混合源的重排、语义召回与连接故障回归测试。
 
 ## [0.4.2] - 2026-11-25
 
