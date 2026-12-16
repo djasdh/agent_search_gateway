@@ -2729,11 +2729,6 @@ export function createSearchService(
       metricsCtx.extra.outcome = "exception";
     }
     if (!metricsCtx.emitted) {
-      if (!outcome.ok) {
-        // 错误/取消/参数校验失败也构成终态记录：补齐最终条数与结果来源字段（T-01/T-02）。
-        if (metricsCtx.extra.finalCount === undefined) metricsCtx.extra.finalCount = 0;
-        if (metricsCtx.extra.resultSources === undefined) metricsCtx.extra.resultSources = [];
-      }
       if (!metricsCtx.extra.outcome) {
         metricsCtx.extra.outcome = outcome.ok
           ? outcome.cacheHit
