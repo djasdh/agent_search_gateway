@@ -23,6 +23,7 @@ import { createCorpusStore, type CorpusStore } from "../src/search/embedding/sto
 import { resolveSearxngTimeout, type SearchMetrics } from "../src/search/service.js";
 import { createRuntimeSearchService } from "../src/search/runtime-service.js";
 import { searchSearxng } from "../src/search/searxng.js";
+import { raceWithAbort } from "../src/search/scheduler.js";
 import { parseCategories } from "../src/search/categories.js";
 import { RequestBudget } from "../src/search/budget.js";
 import { ErrorCodes } from "../src/utils/errors.js";
@@ -162,41 +163,6 @@ function singleErrorCode(kind: string, status?: number): string {
   if (kind === "invalid") return ErrorCodes.SEARCH_INVALID;
   if (status === 401 || status === 403) return ErrorCodes.SEARCH_AUTH_REQUIRED;
   return ErrorCodes.SEARCH_UPSTREAM;
-}
-
-/** 与调度器一致：即使 provider 忽略 AbortSignal，也要按时释放单源诊断并返回终态。 */
-async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    const err = new Error("This operation was aborted");
-    err.name = "AbortError";
-    throw err;
-  }
-  return await new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const onAbort = (): void => {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener("abort", onAbort);
-      const err = new Error("This operation was aborted");
-      err.name = "AbortError";
-      reject(err);
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (err: unknown) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
 }
 
 /** 与正式运行期 SearchService 内部 providerCtx 同形：search 配置切片 + 已解析完整 secrets。 */
@@ -587,7 +553,11 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
             ctx,
           );
         })();
-        const value = await raceWithAbort(callPromise, child.signal);
+        const value = await raceWithAbort(
+          callPromise,
+          child.signal,
+          () => budget.timedOut || child.timedOut(),
+        );
         if (value === undefined) {
           return {
             sourceId: source.id,

@@ -78,7 +78,12 @@ function abortError(timeout: boolean): Error {
   return err;
 }
 
-async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal, timeout: () => boolean): Promise<T> {
+/** 与 signal 竞速；超时/取消时按 timeout() 标记 TimeoutError/AbortError（调度器与 bench 单源共用）。 */
+export async function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  timeout: () => boolean = () => false,
+): Promise<T> {
   if (signal.aborted) throw abortError(timeout());
   return await new Promise<T>((resolve, reject) => {
     let settled = false;
