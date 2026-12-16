@@ -850,6 +850,41 @@ describe("CLI migrate search-sources：可重复、可回滚、不泄露密钥",
     expect(config.search.routing.categories.news).toBeUndefined();
   });
 
+  it("既有类别策略 fallback/order 中的商业 SearXNG 引用迁移到原生源并保留原 mode", async () => {
+    const root = tempRoot();
+    write(
+      path.join(root, "gateway.yaml"),
+      gatewayConfig(
+        [
+          "  routing:",
+          "    categories:",
+          "      general:",
+          "        mode: auto",
+          "        fallback: [searxng:tavily]",
+          "        order: [searxng:tavily]",
+        ].join("\n"),
+      ),
+    );
+    write(path.join(root, "data", "deps", "searxng", "settings.yml"), SEARXNG_SETTINGS);
+
+    const preview = await migrateRun({ root, reporter, rest: ["search-sources"] });
+    expect((preview.data as any).action).toBe("check");
+    expect((preview.data as any).already_migrated).toBeUndefined();
+
+    const applied = await migrateRun({ root, reporter, rest: ["search-sources", "--apply"] });
+    expect((applied.data as any).action).toBe("apply");
+    const config = YAML.parse(read(root, "gateway.yaml")) as any;
+    expect(config.search.routing.categories.general).toMatchObject({
+      mode: "auto",
+      fallback: ["gateway.search:tavily"],
+      order: ["gateway.search:tavily"],
+    });
+    expect(config.search.tavily.enabled).toBe(true);
+    expect(JSON.stringify(config)).not.toContain("searxng:tavily");
+    const secrets = YAML.parse(read(root, "secrets.yaml")) as any;
+    expect(secrets.search.tavily.api_key).toBe("tavily-secret-from-searxng");
+  });
+
   it("参数校验：--check 与 --apply 互斥、未知子命令报用法", async () => {
     const root = tempRoot();
     write(path.join(root, "gateway.yaml"), gatewayConfig());

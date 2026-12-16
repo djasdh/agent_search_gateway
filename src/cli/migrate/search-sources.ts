@@ -585,7 +585,7 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
       const mapping = mappingForLegacyEngineName(entry.name);
       if (mapping && !onlyAllows(mapping)) blocked.add(entry.name);
     }
-    for (const ref of [...existingResident, ...existingRotating]) {
+    for (const ref of [...existingResident, ...existingRotating, ...existingFallback, ...existingOrder]) {
       if (!ref.startsWith("searxng:")) continue;
       const name = ref.slice("searxng:".length);
       const mapping = mappingForLegacyEngineName(name);
@@ -599,10 +599,11 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
       );
     }
   }
-  const pendingEntries: Array<{ role: "resident" | "rotating"; name: string; ref: string }> = [];
+  const pendingEntries: Array<{ role: "resident" | "rotating" | "fallback"; name: string; ref: string }> = [];
   for (const [role, list] of [
     ["resident", existingResident],
     ["rotating", existingRotating],
+    ["fallback", existingFallback],
   ] as const) {
     for (const ref of list) {
       if (!ref.startsWith("searxng:")) continue;
@@ -761,7 +762,7 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
 
   // 路由计划：旧 engines 列表 → search.routing.categories.general（D-07 显式，保留原范围）。
   const routeMappingEntries: Array<{
-    role: "resident" | "rotating";
+    role: "resident" | "rotating" | "fallback";
     legacy: string;
     target: string;
     mapped: boolean;
@@ -830,7 +831,20 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     }
   }
 
-  const needsRouteWrite = legacyEntries.length > 0 || pendingEntries.length > 0;
+  const needsLegacyListWrite = legacyEntries.length > 0;
+  const needsRoleWrite = needsLegacyListWrite || pendingEntries.length > 0;
+  const mappedExistingOrder = existingOrder
+    .map((item) => {
+      if (!item.startsWith("searxng:")) return item;
+      const name = item.slice("searxng:".length);
+      const mapping = mappingForLegacyEngineName(name);
+      return mapping && onlyAllows(mapping) ? mapping.sourceId : item;
+    })
+    .filter((value, index, list) => list.indexOf(value) === index);
+  const needsOrderWrite =
+    mappedExistingOrder.length !== existingOrder.length ||
+    mappedExistingOrder.some((item, index) => item !== existingOrder[index]);
+  const needsRouteWrite = needsRoleWrite || needsOrderWrite;
   const needsLegacyCleanup = hasLegacyEnginesKey || presentLegacyThresholds.length > 0;
   const alreadyMigrated =
     !needsRouteWrite && !needsLegacyCleanup && !settingsCleanup.changed;
@@ -841,6 +855,9 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     .map((entry) => entry.target);
   const rotating = routeMappingEntries
     .filter((entry) => entry.role === "rotating")
+    .map((entry) => entry.target);
+  const fallbackTargets = routeMappingEntries
+    .filter((entry) => entry.role === "fallback")
     .map((entry) => entry.target);
   const order = [
     ...resident,
@@ -855,30 +872,38 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
   };
   const existingExclude = stringArray(generalExisting.exclude);
   const migratedExistingRefs = new Set<string>();
-  for (const ref of [...existingResident, ...existingRotating]) {
+  for (const ref of [...existingResident, ...existingRotating, ...existingFallback]) {
     if (!ref.startsWith("searxng:")) continue;
     const name = ref.slice("searxng:".length);
     const mapping = mappingForLegacyEngineName(name);
     if (mapping && onlyAllows(mapping)) migratedExistingRefs.add(ref);
   }
-  const finalResident = needsRouteWrite
+  const finalResident = needsRoleWrite
     ? existingResident.filter((item) => !migratedExistingRefs.has(item))
     : [...existingResident];
-  if (needsRouteWrite) for (const item of resident) if (!finalResident.includes(item)) finalResident.push(item);
-  const finalRotating = needsRouteWrite
+  if (needsRoleWrite) for (const item of resident) if (!finalResident.includes(item)) finalResident.push(item);
+  const finalRotating = needsRoleWrite
     ? existingRotating.filter((item) => !migratedExistingRefs.has(item))
     : [...existingRotating];
-  if (needsRouteWrite) for (const item of rotating) if (!finalRotating.includes(item)) finalRotating.push(item);
-  const finalOrder = needsRouteWrite
-    ? existingOrder.filter((item) => !migratedExistingRefs.has(item))
-    : [...existingOrder];
-  if (needsRouteWrite) for (const item of order) if (!finalOrder.includes(item)) finalOrder.push(item);
+  if (needsRoleWrite) for (const item of rotating) if (!finalRotating.includes(item)) finalRotating.push(item);
+  const finalFallback = needsRoleWrite
+    ? existingFallback.filter((item) => !migratedExistingRefs.has(item))
+    : [...existingFallback];
+  if (needsRoleWrite) for (const item of fallbackTargets) if (!finalFallback.includes(item)) finalFallback.push(item);
+  const finalOrder = needsRoleWrite
+    ? mappedExistingOrder.filter((item) => !migratedExistingRefs.has(item))
+    : [...mappedExistingOrder];
+  if (needsRoleWrite) for (const item of order) if (!finalOrder.includes(item)) finalOrder.push(item);
 
   const afterRoute = {
-    mode: "explicit",
+    mode: needsLegacyListWrite
+      ? "explicit"
+      : typeof generalExisting.mode === "string"
+        ? generalExisting.mode
+        : "auto",
     resident: finalResident,
     rotating: finalRotating,
-    fallback: existingFallback,
+    fallback: finalFallback,
     order: finalOrder,
   };
   const beforeSet = new Set([...beforeRoute.resident, ...beforeRoute.rotating]);
@@ -958,12 +983,14 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
   // 构建候选 config / secrets / searxng 文本。
   const nextConfigDoc = YAML.parseDocument(ctx.config.text) as typeof configDoc;
   if (shouldWriteConfig) {
-    if (needsRouteWrite) {
-      // 仅当旧列表/待迁移引用非空时写入新的 general 显式策略（合并已有 general 配置）。
-      setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "mode"], "explicit");
+    if (needsRoleWrite) {
+      // 仅旧列表迁移写入新的 general 显式策略（D-07）；既有类别策略内的引用替换保留原 mode。
+      if (needsLegacyListWrite) {
+        setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "mode"], "explicit");
+      }
       setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "resident"], finalResident);
       setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "rotating"], finalRotating);
-      setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "fallback"], existingFallback);
+      setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "fallback"], finalFallback);
       setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "exclude"], existingExclude);
       setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "order"], finalOrder);
       // 启用本次已选迁移的原生源；旧列表外仅发现凭据的商业源不会被隐式启用。
@@ -971,6 +998,8 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
         if (!entry.mapped || !entry.mapping?.enabledPath) continue;
         setYamlPath(nextConfigDoc, [...entry.mapping.enabledPath], true);
       }
+    } else if (needsOrderWrite) {
+      setYamlPath(nextConfigDoc, ["search", "routing", "categories", "general", "order"], finalOrder);
     }
     // 删除旧路由键与旧专用阈值键，而不是清空后留壳。
     if (hasLegacyEnginesKey) deleteYamlPath(nextConfigDoc, ["search", "engines"]);
@@ -989,11 +1018,13 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
     : undefined;
 
   const configChanges: MigrationReport["config_changes"] = [];
-  if (needsRouteWrite) {
+  if (needsRoleWrite) {
     configChanges.push({
       path: "search.routing.categories.general",
       action: "set",
-      description: `旧 resident/rotating 列表迁移为显式 general 路由（resident=${resident.length}, rotating=${rotating.length}）`,
+      description: needsLegacyListWrite
+        ? `旧 resident/rotating 列表迁移为显式 general 路由（resident=${resident.length}, rotating=${rotating.length}）`
+        : `既有 general 策略中的旧商业 SearXNG 引用替换为网关原生源（resident=${resident.length}, rotating=${rotating.length}, fallback=${fallbackTargets.length}）`,
     });
     for (const entry of routeMappingEntries) {
       if (entry.mapped && entry.mapping?.enabledPath) {
@@ -1004,6 +1035,12 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
         });
       }
     }
+  } else if (needsOrderWrite) {
+    configChanges.push({
+      path: "search.routing.categories.general.order",
+      action: "set",
+      description: "迁移类别优先顺序中残留的 searxng: 商业引擎引用为网关原生源",
+    });
   }
   if (hasLegacyEnginesKey) {
     configChanges.push({
@@ -1040,7 +1077,7 @@ function planMigration(root: string, onlySources: string[] | undefined): PlanInt
         `${retiredNames.length > 0 ? `；引擎：${retiredNames.join("、")}` : ""}${pluginNote}`,
     });
   }
-  if (needsRouteWrite) {
+  if (needsRoleWrite) {
     for (const entry of routeMappingEntries) {
       if (entry.mapped && entry.mapping) {
         configChanges.push({
