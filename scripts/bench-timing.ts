@@ -22,48 +22,12 @@ import { Logger } from "../src/logger.js";
 import { createEmbeddingProvider } from "../src/search/embedding/provider.js";
 import { createCorpusStore } from "../src/search/embedding/store.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
+import { EXTRA_QUERIES, QUERIES, type QuerySpec } from "../bench/queries.js";
 
 const OUT_DIR = "/tmp/opencode";
 const OUT_JSONL = join(OUT_DIR, "search-metrics.jsonl");
 
-interface QuerySpec {
-  id: string;
-  query: string;
-  language?: string;
-  categories?: string;
-}
-
-const QUERIES: QuerySpec[] = [
-  { id: "zh-quantum", query: "量子计算最新突破", language: "zh-CN" },
-  { id: "zh-python-csv", query: "Python 读取 CSV 文件的几种方法", language: "zh-CN" },
-  { id: "en-react", query: "React server components explained", language: "en" },
-  { id: "en-sqlitevec", query: "sqlite-vec knn vector search performance", language: "en" },
-  { id: "news-nvidia", query: "NVIDIA latest earnings", language: "en", categories: "news" },
-];
-
 const COLD_REPS = 2;
-// 每列沿用首轮的语言和类别，避免更换查询后改变流量比例。
-const EXTRA_QUERIES = [
-  ["钙钛矿太阳能电池效率", "Python 合并多个 Excel 文件", "Vue composition API examples", "PostgreSQL index tuning", "AMD quarterly results"],
-  ["可控核聚变研究进展", "Python 异步任务取消", "Svelte stores tutorial", "Redis persistence options", "Microsoft cloud revenue"],
-  ["火星探测任务进展", "Python 列表去重保序", "Angular signals guide", "DuckDB parquet performance", "Apple product launches"],
-  ["深海探测器工作原理", "Python 解析 JSON 数据", "Next.js route handlers", "MySQL slow query log", "Tesla delivery numbers"],
-  ["固态电池量产进展", "Python 绘制折线图", "CSS container queries", "MongoDB aggregation pipeline", "Alphabet earnings"],
-  ["引力波探测最新发现", "Python 读取 YAML 配置", "WebGPU browser support", "ClickHouse query optimization", "TSMC chip production"],
-  ["脑机接口临床研究", "Python 虚拟环境管理", "React suspense examples", "SQLite WAL mode", "Amazon cloud investment"],
-  ["高温超导研究进展", "Python 时间戳转换", "TypeScript generics tutorial", "Kafka consumer lag", "SpaceX satellite launch"],
-  ["月球样品研究成果", "Python 日志文件轮转", "WebAssembly memory model", "Elasticsearch vector search", "NASA moon mission"],
-  ["海上风力发电技术", "Python 生成 PDF 文档", "Node.js event loop", "Cassandra partition keys", "Intel semiconductor news"],
-  ["碳捕集技术应用", "Python 读取大文件", "Vite build configuration", "Postgres vacuum settings", "Meta AI infrastructure"],
-  ["水稻育种技术进展", "Python 字典排序", "JavaScript structured clone", "RocksDB write amplification", "Samsung memory chips"],
-  ["低轨卫星通信原理", "Python 单元测试入门", "Service worker caching", "Grafana dashboard examples", "Disney streaming earnings"],
-  ["光量子芯片研究", "Python 正则表达式分组", "HTML dialog accessibility", "Prometheus histogram quantile", "Netflix quarterly results"],
-  ["地热能开发利用", "Python 图片批量缩放", "Browser rendering pipeline", "RabbitMQ message ordering", "Oracle data centers"],
-  ["海水淡化技术成本", "Python 解压 zip 文件", "React hydration errors", "Pandas dataframe indexing", "Toyota electric vehicles"],
-  ["韦布望远镜最新发现", "Python 命令行参数解析", "Docker compose networking", "Apache Spark shuffle tuning", "Boeing aircraft deliveries"],
-  ["可降解塑料研究进展", "Python 计算文件哈希", "Rust async traits", "Kubernetes storage classes", "Qualcomm earnings"],
-  ["氢燃料电池工作原理", "Python 处理缺失值", "Go context cancellation", "Linux filesystem benchmarks", "Sony gaming revenue"],
-];
 const HOT_WARMUP = 1;
 const HOT_REPS = 3;
 

@@ -1,0 +1,459 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Logger } from "../src/logger.js";
+import { runBenchmark, runConcurrencyMatrix, runSingleSource } from "../bench/runner.js";
+import { compareRuns, regenerateRunReport, writeComparisonOutputs } from "../bench/compare.js";
+import { buildStandardDataset, singleQueryDataset } from "../bench/queries.js";
+import { delayWithSignal, makeFetchStub } from "./helpers/network.js";
+
+const silentLogger = new Logger("error");
+silentLogger.debug = () => {};
+silentLogger.info = () => {};
+silentLogger.warn = () => {};
+silentLogger.error = () => {};
+
+const tempRoots: string[] = [];
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  for (const root of tempRoots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function makeTempConfig(overrides: { engines?: string[]; deepseek?: boolean } = {}): { root: string; configPath: string; secretsPath: string } {
+  const root = mkdtempSync(join(tmpdir(), "asg-bench-test-"));
+  tempRoots.push(root);
+  const configPath = join(root, "gateway.yaml");
+  const secretsPath = join(root, "secrets.yaml");
+  const deepseekLines = overrides.deepseek
+    ? [
+        "  deepseek:",
+        "    enabled: true",
+        "    mode: raw",
+        "    limit: 5",
+        "    api:",
+        "      base_url: http://deepseek.test/v1/tools",
+        "      timeout_ms: 100",
+      ]
+    : ["  deepseek:", "    enabled: false"];
+  writeFileSync(
+    configPath,
+    [
+      "gateway:",
+      "  host: 127.0.0.1",
+      "  port: 3000",
+      "logging:",
+      "  level: error",
+      '  file: ""',
+      "searxng:",
+      "  url: http://searx.test",
+      "  timeout_ms: 200",
+      "flaresolverr:",
+      "  enabled: false",
+      "search:",
+      "  max_results: 5",
+      "  cache_ttl_ms: 60000",
+      "  max_concurrent: 2",
+      "  quota_enabled: false",
+      "  engines:",
+      `    resident: ${JSON.stringify(overrides.engines ?? [])}`,
+      "    rotating: []",
+      "  reverse_image:",
+      "    enabled: false",
+      "    sources: []",
+      ...deepseekLines,
+      "rerank:",
+      "  enabled: false",
+      "ad_filter:",
+      "  enabled: false",
+      "  level: off",
+      "browser:",
+      "  enabled: false",
+      "embedding:",
+      "  enabled: false",
+      "corpus:",
+      "  enabled: false",
+      "extensions:",
+      "  demo:",
+      "    config:",
+      "      enabled: false",
+      '      api_key: "inline-secret-value"',
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  writeFileSync(
+    secretsPath,
+    [
+      "gateway:",
+      '  token: "gateway-secret-token"',
+      "search:",
+      "  deepseek:",
+      '    api_key: "sk-run-secret"',
+      "",
+    ].join("\n"),
+    { encoding: "utf8", mode: 0o600 },
+  );
+  return { root, configPath, secretsPath };
+}
+
+function searxngStub(options: {
+  delayMs?: number;
+  resultCount?: number;
+  onSearch?: () => void;
+} = {}) {
+  const delayMs = options.delayMs ?? 0;
+  return makeFetchStub(async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/config") {
+      return new Response(
+        JSON.stringify({
+          engines: [{ name: "mock", enabled: true }],
+          categories: ["general", "news"],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (parsed.pathname === "/search") {
+      options.onSearch?.();
+      const q = parsed.searchParams.get("q") ?? "";
+      const count = options.resultCount ?? 2;
+      const body = JSON.stringify({
+        query: q,
+        results: Array.from({ length: count }, (_, index) => ({
+          url: `https://searx.example/${encodeURIComponent(q)}/${index}`,
+          title: `Result ${index}`,
+          content: "content",
+          engine: "mock",
+          score: 0.9 - index * 0.1,
+        })),
+      });
+      const response = () =>
+        new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
+      if (delayMs > 0) return delayWithSignal(delayMs, response, init.signal);
+      return response();
+    }
+    throw new Error(`意外请求：${url}`);
+  });
+}
+
+async function settleVirtual<T>(promise: Promise<T>, label: string, maxMs = 2000): Promise<T> {
+  let settled = false;
+  let value: T | undefined;
+  let failure: unknown;
+  void promise.then(
+    (v) => {
+      settled = true;
+      value = v;
+    },
+    (err) => {
+      settled = true;
+      failure = err;
+    },
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  let elapsed = 0;
+  while (!settled) {
+    if (elapsed >= maxMs) throw new Error(`${label} 在虚拟时钟 ${maxMs}ms 内未结束`);
+    await vi.advanceTimersByTimeAsync(1);
+    elapsed += 1;
+  }
+  if (failure !== undefined) throw failure;
+  return value as T;
+}
+
+function readArtifacts(runDir: string): string {
+  return ["manifest.json", "checkpoint.json", "records.jsonl", "summary.json", "report.md"]
+    .filter((file) => existsSync(join(runDir, file)))
+    .map((file) => readFileSync(join(runDir, file), "utf8"))
+    .join("\n");
+}
+
+describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () => {
+  it("5×20 子集运行、显式覆盖写入清单、断点中断与续跑去重", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const { root, configPath, secretsPath } = makeTempConfig();
+    const outDir = join(root, "run");
+    const stub = searxngStub({ delayMs: 5, resultCount: 2 });
+    vi.stubGlobal("fetch", stub.fetch);
+    const controller = new AbortController();
+    let recordEvents = 0;
+    const first = await settleVirtual(
+      runBenchmark({
+        outDir,
+        rounds: 2,
+        overrides: { cache: "disable", concurrency: 2 },
+        load: { configPath, secretsPath, env: {} },
+        logger: silentLogger,
+        codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
+        signal: controller.signal,
+        onEvent: (event) => {
+          if (event.type === "record") {
+            recordEvents += 1;
+            if (recordEvents === 5) controller.abort();
+          }
+        },
+      }),
+      "initial run",
+    );
+    expect(first.manifest.status).toBe("interrupted");
+    expect(first.records).toHaveLength(5);
+    expect(first.summary.sampleCounts.planned).toBe(10);
+    expect(first.summary.sampleCounts.completed).toBe(5);
+    expect(first.summary.sampleCounts.missing).toBe(5);
+    expect(first.manifest.missingRequestIds).toHaveLength(5);
+    expect(readFileSync(join(outDir, "records.jsonl"), "utf8").trim().split("\n")).toHaveLength(5);
+    const checkpointAfterAbort = JSON.parse(readFileSync(join(outDir, "checkpoint.json"), "utf8")) as {
+      completedCount: number;
+      missingCount: number;
+      status: string;
+    };
+    expect(checkpointAfterAbort).toMatchObject({ completedCount: 5, missingCount: 5, status: "interrupted" });
+    expect(readFileSync(join(outDir, "report.md"), "utf8")).toContain("缺失样本 ID");
+    expect(first.manifest.parameters).toMatchObject({
+      submitConcurrency: 5,
+      gatewayConcurrencyLimit: 2,
+      gatewayConcurrencyConfigured: 2,
+      numResultsRequested: 5,
+    });
+    expect(first.manifest.dataset.digest).toBe(buildStandardDataset(2).digest);
+
+    const resumed = await settleVirtual(
+      runBenchmark({
+        outDir,
+        rounds: 2,
+        overrides: { cache: "disable", concurrency: 2 },
+        load: { configPath, secretsPath, env: {} },
+        logger: silentLogger,
+        codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
+        resume: true,
+      }),
+      "resume run",
+    );
+    expect(resumed.manifest.status).toBe("completed");
+    expect(resumed.requestsExecuted).toBe(5);
+    expect(resumed.resumed).toBe(true);
+    expect(resumed.records).toHaveLength(10);
+    expect(new Set(resumed.records.map((r) => r.requestId)).size).toBe(10);
+    expect(resumed.manifest.resumeInfo).toMatchObject({ attempts: 1, previousStatus: "interrupted" });
+    expect(resumed.manifest.missingRequestIds).toEqual([]);
+    expect(resumed.summary.sampleCounts).toMatchObject({ planned: 10, completed: 10, missing: 0, unfinished: 0 });
+    expect(resumed.summary.missingMetrics).toEqual(expect.arrayContaining(["sourceMetrics", "criticalPath"]));
+    expect(resumed.summary.overall.latency.wallMs.count).toBe(10);
+    expect(resumed.summary.overall.successRate.rate).toBe(1);
+    expect(resumed.summary.overall.finalNonEmptyRate.rate).toBe(1);
+    expect(resumed.records[0]!.sourceMetricsOrigin).toBe("legacy");
+    expect(typeof resumed.records[0]!.metrics?.queueMs).toBe("number");
+    expect(resumed.records[0]!.metrics?.batchTimings).toBeInstanceOf(Array);
+    expect(typeof resumed.records[0]!.metrics?.generalWaitMs).toBe("number");
+    const checkpointFinal = JSON.parse(readFileSync(join(outDir, "checkpoint.json"), "utf8")) as {
+      completedCount: number;
+      missingCount: number;
+      status: string;
+    };
+    expect(checkpointFinal).toMatchObject({ completedCount: 10, missingCount: 0, status: "completed" });
+    const manifest = JSON.parse(readFileSync(join(outDir, "manifest.json"), "utf8")) as {
+      measurementBoundary: string;
+      config: { overrides: Array<{ path: string }>; effectiveSettings: { search: { cache_ttl_ms: number; max_concurrent: number } } };
+    };
+    expect(manifest.measurementBoundary).toBe("service");
+    expect(manifest.config.overrides.map((item) => item.path)).toEqual(
+      expect.arrayContaining(["search.cache_ttl_ms", "search.max_concurrent"]),
+    );
+    expect(manifest.config.effectiveSettings.search).toMatchObject({ cache_ttl_ms: -1, max_concurrent: 2 });
+    const report = readFileSync(join(outDir, "report.md"), "utf8");
+    expect(report).toContain("测量边界：**service**");
+    expect(report).toContain("分位数算法");
+    expect(report).toContain("关键路径（T-04）");
+    expect(report).toContain("按源分组");
+    expect(report).toContain("按批次分组");
+    expect(report).toContain("eval/run_eval.py");
+    const allArtifacts = readArtifacts(outDir);
+    expect(allArtifacts).not.toContain("gateway-secret-token");
+    expect(allArtifacts).not.toContain("sk-run-secret");
+    expect(allArtifacts).not.toContain("inline-secret-value");
+    expect(allArtifacts).not.toContain("量子计算最新突破");
+    expect(allArtifacts).not.toContain("Result 0");
+  });
+
+  it("单源诊断复用正式加载链，记录测量边界为 single-source", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(2_000_000);
+    const { root, configPath, secretsPath } = makeTempConfig();
+    const outDir = join(root, "single");
+    vi.stubGlobal("fetch", searxngStub({ resultCount: 1 }).fetch);
+    const result = await settleVirtual(
+      runSingleSource({
+        outDir,
+        sourceId: "searxng:mock",
+        query: "单源隐私关键词",
+        language: "en",
+        categories: "general",
+        overrides: { cache: "disable" },
+        load: { configPath, secretsPath, env: {} },
+        logger: silentLogger,
+        codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
+      }),
+      "single run",
+    );
+    expect(result.manifest.status).toBe("completed");
+    expect(result.manifest.measurementBoundary).toBe("single-source");
+    expect(result.manifest.dataset.digest).toBe(singleQueryDataset("单源隐私关键词").digest);
+    expect(result.record.kind).toBe("single-source");
+    expect(result.record.ok).toBe(true);
+    expect(result.record.finalCount).toBe(1);
+    expect(result.record.sourceMetricsOrigin).toBe("single-source");
+    expect(result.record.metricsMissing).toEqual(["metrics"]);
+    expect(result.summary.sampleCounts).toMatchObject({ planned: 1, completed: 1, missing: 0 });
+    expect(readFileSync(join(outDir, "report.md"), "utf8")).toContain("单源=直接调用单个源");
+    expect(readArtifacts(outDir)).not.toContain("单源隐私关键词");
+  });
+
+  it("单源 provider 直接调用复用注册表与凭据解析，不经过 searxng", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(2_500_000);
+    const { root, configPath, secretsPath } = makeTempConfig({ deepseek: true });
+    const outDir = join(root, "single-provider");
+    let searxngCalls = 0;
+    let deepseekCalls = 0;
+    const stub = makeFetchStub(async (url) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === "/search") {
+        searxngCalls += 1;
+        throw new Error("单源 provider 不应请求 searxng");
+      }
+      if (parsed.pathname === "/v1/tools/search") {
+        deepseekCalls += 1;
+        return new Response(
+          JSON.stringify({
+            results: [
+              { url: "https://deepseek.example/one", title: "DS One", summary: "s", rerank_score: 2.0 },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`意外请求：${url}`);
+    });
+    vi.stubGlobal("fetch", stub.fetch);
+    const result = await settleVirtual(
+      runSingleSource({
+        outDir,
+        sourceId: "gateway.upstream:deepseek",
+        query: "单源 provider 隐私词",
+        load: { configPath, secretsPath, env: {} },
+        logger: silentLogger,
+        overrides: { cache: "disable" },
+        codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
+      }),
+      "single provider",
+    );
+    expect(result.manifest.measurementBoundary).toBe("single-source");
+    expect(result.record.ok).toBe(true);
+    expect(result.record.sourceId).toBe("gateway.upstream:deepseek");
+    expect(result.record.finalCount).toBe(1);
+    expect(result.record.sourceMetrics[0]).toMatchObject({ sourceId: "gateway.upstream:deepseek", role: "explicit", status: "success" });
+    expect(searxngCalls).toBe(0);
+    expect(deepseekCalls).toBe(1);
+    expect(readArtifacts(outDir)).not.toContain("单源 provider 隐私词");
+    expect(readArtifacts(outDir)).not.toContain("sk-run-secret");
+  });
+
+  it("并发矩阵 2/3/5 槽分别记录提交并发与网关并发上限", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(3_000_000);
+    const { root, configPath, secretsPath } = makeTempConfig();
+    const outDir = join(root, "matrix");
+    vi.stubGlobal("fetch", searxngStub({ delayMs: 5, resultCount: 1 }).fetch);
+    const matrix = await settleVirtual(
+      runConcurrencyMatrix({
+        outDir,
+        rounds: 1,
+        limits: [2, 3, 5],
+        overrides: { cache: "disable" },
+        load: { configPath, secretsPath, env: {} },
+        logger: silentLogger,
+        codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
+      }),
+      "matrix run",
+      3000,
+    );
+    expect(matrix.runs).toHaveLength(3);
+    expect(matrix.summary.limits).toEqual([2, 3, 5]);
+    expect(matrix.summary.submitConcurrency).toBe(5);
+    for (const limit of [2, 3, 5]) {
+      const runDir = join(outDir, `concurrency-${limit}`);
+      expect(existsSync(join(runDir, "manifest.json"))).toBe(true);
+      const manifest = JSON.parse(readFileSync(join(runDir, "manifest.json"), "utf8")) as {
+        status: string;
+        parameters: { gatewayConcurrencyLimit: number; submitConcurrency: number };
+        dataset: { totalQueries: number };
+      };
+      expect(manifest.status).toBe("completed");
+      expect(manifest.parameters.gatewayConcurrencyLimit).toBe(limit);
+      expect(manifest.parameters.submitConcurrency).toBe(5);
+      expect(manifest.dataset.totalQueries).toBe(5);
+    }
+    const matrixReport = readFileSync(join(outDir, "matrix-report.md"), "utf8");
+    expect(matrixReport).toContain("提交并发量：5");
+    expect(matrixReport).toContain("2, 3, 5");
+    expect(matrixReport).toContain("除网关并发上限外");
+    const comparison = compareRuns(join(outDir, "concurrency-2"), join(outDir, "concurrency-5"));
+    expect(comparison.comparability.comparable).toBe(false);
+    expect(comparison.differences.configuration.some((d) => d.path.includes("gatewayConcurrencyLimit") || d.path.includes("max_concurrent"))).toBe(true);
+    expect(comparison.warnings.join("\n")).toContain("配置不一致");
+  });
+
+  it("对比：缓存/配置差异与快速空返回不得当作性能提升", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(4_000_000);
+    const { root, configPath, secretsPath } = makeTempConfig();
+    const common = {
+      rounds: 1,
+      overrides: { cache: "disable" as const, concurrency: 2 },
+      load: { configPath, secretsPath, env: {} },
+      logger: silentLogger,
+      codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
+    };
+    const baselineDir = join(root, "baseline");
+    vi.stubGlobal("fetch", searxngStub({ delayMs: 10, resultCount: 2 }).fetch);
+    await settleVirtual(runBenchmark({ ...common, outDir: baselineDir }), "baseline");
+    vi.unstubAllGlobals();
+    const candidateDir = join(root, "candidate-empty-fast");
+    vi.stubGlobal("fetch", searxngStub({ delayMs: 1, resultCount: 0 }).fetch);
+    await settleVirtual(runBenchmark({ ...common, outDir: candidateDir }), "candidate");
+    const comparison = compareRuns(baselineDir, candidateDir);
+    expect(comparison.differences.load).toEqual([]);
+    expect(comparison.warnings.join("\n")).toContain("不能解释为性能提升");
+    expect(comparison.warnings.join("\n")).toContain("快速空返回");
+    expect(comparison.metricDeltas.find((d) => d.metric === "overall.latency.wallMs.avg")?.delta).toBeLessThan(0);
+    expect(comparison.metricDeltas.find((d) => d.metric === "overall.finalNonEmptyRate")?.delta).toBeLessThan(0);
+    const outCompare = join(root, "compare-out");
+    const paths = writeComparisonOutputs(outCompare, comparison);
+    expect(existsSync(paths.jsonPath)).toBe(true);
+    expect(existsSync(paths.markdownPath)).toBe(true);
+    const markdown = readFileSync(paths.markdownPath, "utf8");
+    expect(markdown).toContain("基线对比");
+    expect(markdown).toContain("不能解释为性能提升");
+    expect(markdown).toContain("eval/run_eval.py");
+    expect(markdown).not.toContain("量子计算最新突破");
+
+    vi.unstubAllGlobals();
+    const cacheDir = join(root, "candidate-cache-keep");
+    vi.stubGlobal("fetch", searxngStub({ delayMs: 1, resultCount: 2 }).fetch);
+    await settleVirtual(
+      runBenchmark({ ...common, overrides: { concurrency: 2 }, outDir: cacheDir }),
+      "candidate cache keep",
+    );
+    const cacheComparison = compareRuns(baselineDir, cacheDir);
+    expect(cacheComparison.differences.cache.length).toBeGreaterThan(0);
+    expect(cacheComparison.differences.configuration.length).toBeGreaterThan(0);
+    expect(cacheComparison.comparability.comparable).toBe(false);
+    expect(cacheComparison.comparability.reasons.join("\n")).toContain("缓存");
+    const regenerated = regenerateRunReport(cacheDir);
+    expect(regenerated.report).toContain("搜索性能与观测报告");
+  });
+});
