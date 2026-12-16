@@ -808,6 +808,36 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(missing.text).toContain("Exa");
   });
 
+  it("D-02：searxng:<类别> 限定名转发时去掉源前缀并保留类别语义", async () => {
+    const calls = stubFetch((call) => {
+      if (call.url.startsWith("http://searxng.test/")) {
+        return jsonResponse({
+          results: [
+            {
+              url: "https://searxng.example/hit",
+              title: "Qualified Searx Hit",
+              content: "hit",
+              engine: "mock",
+              score: 0.8,
+            },
+          ],
+        });
+      }
+      throw new Error(`unexpected fetch: ${call.url}`);
+    });
+    const { svc } = makeSvc();
+    const news = await svc.search({ query: "qualified searx news", categories: "searxng:News" });
+    expect(news.ok).toBe(true);
+    expect(news.text).toContain("Qualified Searx Hit");
+    const newsUrl = new URL(calls[0]!.url);
+    expect(newsUrl.searchParams.get("categories")).toBe("News");
+
+    const images = await svc.search({ query: "qualified searx images", categories: "searxng:images" });
+    expect(images.ok).toBe(true);
+    const imageUrl = new URL(calls[1]!.url);
+    expect(imageUrl.searchParams.get("categories")).toBe("images");
+  });
+
   it("C-02：自有热榜类别直接调用所属源且允许空关键词；不可用时不得静默改通用搜索", async () => {
     let received: { query: string; hot: boolean } | undefined;
     const hotProvider: EngineProvider = {

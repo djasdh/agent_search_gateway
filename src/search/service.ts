@@ -1175,7 +1175,7 @@ export function createSearchService(
     const limit = Math.min(requested, search.max_results_cap);
     const categories = parsed.normalized.length > 0 ? parsed.normalized : ["general"];
     const category = categories[0]!;
-    const imageQuery = isImageQuery(effParams.categories);
+    const imageQuery = isImageQuery(categories.join(","));
     const cacheable = !effParams.imagePath;
     const cacheDisabled = search.cache_ttl_ms <= 0;
 
@@ -1379,12 +1379,17 @@ export function createSearchService(
         }
       };
 
+      // 限定名为 `${sourceId}:${category}`：转发给 SearXNG 时去掉源前缀，保留类别原始写法。
       const searxngRawCategories =
         parsed.sourceFilters.length === 0
           ? effParams.categories
           : parsed.tokens
-              .filter((token) => !token.sourceId)
-              .map((token) => token.raw)
+              .filter((token) => !token.sourceId || token.sourceId === "searxng")
+              .map((token) =>
+                token.sourceId === "searxng"
+                  ? token.raw.slice(token.sourceId.length + 1)
+                  : token.raw,
+              )
               .join(",") || undefined;
       const schedulerReq: SchedulerRequest = {
         query: effParams.query,
