@@ -2,7 +2,13 @@
 
 本项目遵循语义化版本，条目按版本倒序。
 
-## [0.5.1] - 未发布
+## [0.5.1] - 2026-12-17
+
+### 从 0.4.x 升级
+
+搜索路由已改为按类别配置。若仍使用 `search.engines`、`search.resident_quota_floor` 或 `search.quota_tight_threshold`，请先在解压的 0.5.1 完整包目录运行 `node bin/asg.mjs --root <原安装目录> migrate search-sources --check`。核对选源、凭据和托管 SearXNG 配置后，将 `--check` 换成 `--apply` 执行迁移。回滚旧格式后需使用兼容旧配置的版本启动。
+
+### 搜索与插件
 
 - 搜索条数与单源召回量独立。`num_results` 仅限制最终输出；新增可选 `recall_limit`（CLI `--recall-limit`）。未传时遵循源默认行为，候选数量和重排结果可能与旧版不同。
 - 保持插件协议 V2。搜索源可按类别声明数量、分页或自主召回。反图插件可从第三个参数接收召回目标和取消信号。SearXNG 仅在本地截取当前页，不自动翻页。
