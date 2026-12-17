@@ -1,7 +1,6 @@
 import type { SearxngResult } from "./searxng.js";
 import { classifyFetchError, type ImageInput, type SourceCall, type SourceError } from "./sources.js";
-import { withAbortSignal } from "../engines/native/shared.js";
-import { createRequestDeadline, type RequestDeadline } from "./reverse-image.js";
+import { createDeadline, type Deadline, withAbortSignal } from "../engines/native/shared.js";
 
 /**
  * SauceNAO 附加源（ADR-0012）：**插画 / 同人图出处**（Pixiv / Danbooru / Twitter …）。
@@ -31,8 +30,6 @@ export interface SaucenaoOptions {
   /** 相似度下限 0–100，用来挡低分噪音（默认 30）。 */
   minsim: number;
   baseUrl?: string;
-  /** 请求取消信号（可与第三参数合并使用）。 */
-  signal?: AbortSignal;
 }
 
 interface SauceItemHeader {
@@ -160,7 +157,7 @@ function toInt(v: unknown): number | undefined {
   return undefined;
 }
 
-function requestFailure(err: unknown, deadline: RequestDeadline, timeoutMs: number): SourceError {
+function requestFailure(err: unknown, deadline: Deadline, timeoutMs: number): SourceError {
   if (!deadline.timedOut() && deadline.canceled()) {
     return { kind: "timeout", message: "SauceNAO 请求已取消或超时" };
   }
@@ -174,10 +171,9 @@ function requestFailure(err: unknown, deadline: RequestDeadline, timeoutMs: numb
 export async function searchSaucenao(
   opts: SaucenaoOptions,
   input: ImageInput,
-  externalSignal?: AbortSignal,
+  signal?: AbortSignal,
 ): Promise<SourceCall> {
   const base = (opts.baseUrl ?? "https://saucenao.com").replace(/\/+$/, "");
-  const signal = externalSignal ?? opts.signal;
   if (signal?.aborted) {
     return { ok: false, error: { kind: "timeout", message: "SauceNAO 请求已取消或超时" } };
   }
@@ -200,7 +196,7 @@ export async function searchSaucenao(
   }
 
   const start = Date.now();
-  const deadline = createRequestDeadline(opts.timeoutMs, signal);
+  const deadline = createDeadline(signal, opts.timeoutMs);
   try {
     if (deadline.signal.aborted) {
       return { ok: false, error: { kind: "timeout", message: "SauceNAO 请求已取消或超时" } };

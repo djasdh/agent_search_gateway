@@ -1,57 +1,7 @@
 import { normalizeUrlKey, resultEngines } from "./clean.js";
 import type { SearxngResult } from "./searxng.js";
 import { classifyFetchError, type SourceCall, type SourceError } from "./sources.js";
-import { startTimeout } from "../utils/timeout.js";
-import { withAbortSignal } from "../engines/native/shared.js";
-
-export interface RequestDeadline {
-  signal: AbortSignal;
-  timedOut: () => boolean;
-  canceled: () => boolean;
-  dispose: () => void;
-}
-
-/**
- * 合并本次出站超时与调用方取消信号：复用 startTimeout；外部取消时立即清理定时器，
- * 已取消的调用连定时器都不创建。
- */
-export function createRequestDeadline(
-  timeoutMs: number,
-  externalSignal?: AbortSignal,
-): RequestDeadline {
-  const controller = new AbortController();
-  if (externalSignal?.aborted) {
-    controller.abort();
-    return {
-      signal: controller.signal,
-      timedOut: () => false,
-      canceled: () => true,
-      dispose: () => {},
-    };
-  }
-  let canceled = false;
-  const timeout = startTimeout(timeoutMs);
-  const abort = (): void => {
-    if (!controller.signal.aborted) controller.abort();
-  };
-  const onExternalAbort = (): void => {
-    canceled = true;
-    timeout.dispose();
-    abort();
-  };
-  externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
-  timeout.signal.addEventListener("abort", abort, { once: true });
-  return {
-    signal: controller.signal,
-    timedOut: () => timeout.timedOut(),
-    canceled: () => canceled,
-    dispose: () => {
-      timeout.dispose();
-      externalSignal?.removeEventListener("abort", onExternalAbort);
-      timeout.signal.removeEventListener("abort", abort);
-    },
-  };
-}
+import { createDeadline, type Deadline, withAbortSignal } from "../engines/native/shared.js";
 
 /**
  * 反向图搜（以图搜图）的**网关侧附加源**（ADR-0010）。
@@ -193,7 +143,7 @@ export function traceMoeToResults(resp: TraceMoeResponse, maxResults: number): S
     .map(toSearxngResult);
 }
 
-function traceMoeFailure(err: unknown, deadline: RequestDeadline, timeoutMs: number): TraceMoeError {
+function traceMoeFailure(err: unknown, deadline: Deadline, timeoutMs: number): TraceMoeError {
   if (!deadline.timedOut() && deadline.canceled()) {
     return { kind: "timeout", message: "trace.moe 请求已取消或超时" };
   }
@@ -215,7 +165,7 @@ async function callTraceMoe(
   if (externalSignal?.aborted) {
     return { ok: false, error: { kind: "timeout", message: "trace.moe 请求已取消或超时" } };
   }
-  const deadline = createRequestDeadline(timeoutMs, externalSignal);
+  const deadline = createDeadline(externalSignal, timeoutMs);
   try {
     if (deadline.signal.aborted) {
       return { ok: false, error: { kind: "timeout", message: "trace.moe 请求已取消或超时" } };

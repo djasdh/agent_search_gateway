@@ -1,7 +1,6 @@
 import type { SearxngResult } from "./searxng.js";
 import { classifyFetchError, type ImageInput, type SourceCall, type SourceError } from "./sources.js";
-import { withAbortSignal } from "../engines/native/shared.js";
-import { createRequestDeadline, type RequestDeadline } from "./reverse-image.js";
+import { createDeadline, type Deadline, withAbortSignal } from "../engines/native/shared.js";
 
 /**
  * 百度识图附加源（ADR-0012）：**中文 / 国内图**反查。
@@ -28,8 +27,6 @@ export interface BaiduReverseOptions {
   maxBytes: number;
   /** 覆盖服务基址（仅测试用）。 */
   baseUrl?: string;
-  /** 请求取消信号（可与第三参数合并使用）。 */
-  signal?: AbortSignal;
 }
 
 export interface BaiduCard {
@@ -143,7 +140,7 @@ export function baiduToResults(
 
 function requestFailure(
   err: unknown,
-  deadline: RequestDeadline,
+  deadline: Deadline,
   timeoutMs: number,
   label: string,
 ): SourceError {
@@ -164,11 +161,10 @@ function canceledResult(label: string): SourceCall {
 export async function searchBaiduReverse(
   opts: BaiduReverseOptions,
   input: ImageInput,
-  externalSignal?: AbortSignal,
+  signal?: AbortSignal,
 ): Promise<SourceCall> {
   const start = Date.now();
   const base = (opts.baseUrl ?? "https://graph.baidu.com").replace(/\/+$/, "");
-  const signal = externalSignal ?? opts.signal;
   if (signal?.aborted) return canceledResult("百度识图");
 
   let bytes: Uint8Array;
@@ -180,7 +176,7 @@ export async function searchBaiduReverse(
     mime = input.mime;
   } else {
     if (signal?.aborted) return canceledResult("百度识图（下载图片）");
-    const deadline = createRequestDeadline(opts.timeoutMs, signal);
+    const deadline = createDeadline(signal, opts.timeoutMs);
     try {
       if (deadline.signal.aborted) return canceledResult("百度识图（下载图片）");
       const r = await withAbortSignal(
@@ -218,7 +214,7 @@ export async function searchBaiduReverse(
   // ① 上传
   if (signal?.aborted) return canceledResult("百度识图");
   let up: { status?: number; msg?: string; data?: { url?: string } };
-  const uploadDeadline = createRequestDeadline(opts.timeoutMs, signal);
+  const uploadDeadline = createDeadline(signal, opts.timeoutMs);
   try {
     if (uploadDeadline.signal.aborted) return canceledResult("百度识图");
     const form = new FormData();
@@ -262,7 +258,7 @@ export async function searchBaiduReverse(
   // ② 结果页 → cardData
   if (signal?.aborted) return canceledResult("百度识图");
   let html: string;
-  const pageDeadline = createRequestDeadline(opts.timeoutMs, signal);
+  const pageDeadline = createDeadline(signal, opts.timeoutMs);
   try {
     if (pageDeadline.signal.aborted) return canceledResult("百度识图");
     const pageRes = await withAbortSignal(
@@ -297,7 +293,7 @@ export async function searchBaiduReverse(
   const firstUrl = asString(simipic?.firstUrl);
   if (firstUrl) {
     if (signal?.aborted) return canceledResult("百度识图");
-    const detailDeadline = createRequestDeadline(opts.timeoutMs, signal);
+    const detailDeadline = createDeadline(signal, opts.timeoutMs);
     try {
       if (detailDeadline.signal.aborted) return canceledResult("百度识图");
       const dRes = await withAbortSignal(
