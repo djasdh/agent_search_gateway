@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
-import { startTimeout } from "../utils/timeout.js";
+import { raceWithAbort, startTimeout } from "../utils/timeout.js";
 import type { RerankSettings, SearchSettings, SearxngSettings, Secrets } from "../settings/index.js";
 import type { DomainFilter } from "../filter/domain-filter.js";
 import { isRetiredCommercialSearxngEngine } from "../engines/searxng-policy.js";
@@ -9,17 +9,17 @@ import { isBlocked } from "../filter/domain-filter.js";
 import type { Logger } from "../logger.js";
 import { ErrorCodes, withCode } from "../utils/errors.js";
 import { Semaphore } from "../utils/semaphore.js";
-import { cleanResults, resultEngines, type CleanResult, type CleanedResult } from "./clean.js";
+import { cleanResults, type CleanResult, type CleanedResult } from "./clean.js";
 import type { EmbeddingProvider } from "./embedding/provider.js";
 import { mmrSelect, registeredDomainOfUrl } from "./embedding/diversity.js";
 import { mergeAndRank, type SemanticTimings } from "./embedding/semantic.js";
 import type { EmbedResult } from "./embedding/types.js";
-import { mergeCleanedResults, rankNormalize, sortByWeightedScore } from "./fusion.js";
+import { mergeCleanedResults, rankNormalize, resultEngines, sortByWeightedScore } from "./fusion.js";
 import { loadLocalImage, publishImage, type LocalImage, type PublishResult } from "./image-publish.js";
 import { renderSearchMarkdown } from "./render.js";
 import { extractImageUrl } from "./reverse-image.js";
-import type { SearxngResult, SearxngResponse } from "./searxng.js";
 import {
+  addNamedSearxngSource,
   buildSourceCatalog,
   lookupSource,
   type SourceCatalog,
@@ -31,7 +31,7 @@ import {
   type RoutePlan,
   type SearchRoutingConfig,
 } from "./routing.js";
-import { executeRoutePlan, raceWithAbort, type ScheduledSourceOutcome, type SchedulerRequest } from "./scheduler.js";
+import { executeRoutePlan, type ScheduledSourceOutcome, type SchedulerRequest } from "./scheduler.js";
 import { RequestBudget } from "./budget.js";
 import { SourceRuntimeState } from "./source-state.js";
 import {
@@ -43,6 +43,8 @@ import {
 import type {
   EngineProviderContext,
   GatewaySearchError,
+  SearchDisplay,
+  SearchPage,
 } from "../engines/provider.js";
 
 export interface SearchParams {
@@ -68,6 +70,24 @@ export interface SearchOutcome {
   ok: boolean;
   code?: (typeof ErrorCodes)[keyof typeof ErrorCodes];
   text: string;
+  /** 内部命中保留原文与出处；MCP/CLI 仍只交付本次渲染的文本。 */
+  results?: CleanedResult[];
+}
+
+export interface SingleSourceRequest extends Omit<SearchParams, "engines" | "fanout" | "imagePath"> {
+  sourceId: string;
+}
+
+export interface SingleSourceResult {
+  ok: boolean;
+  code?: string;
+  metric: SourceExecutionMetric;
+  /** 按本次单源结果选择和条数上限得到的真实交付数；失败/未调用时省略。 */
+  finalCount?: number;
+  /** 单源成功/空结果实际经过语义层时的状态；失败或未到达该阶段时省略。 */
+  semanticStatus?: NonNullable<SearchMetrics["semanticStatus"]>;
+  /** 单源语义层是否降级；失败或未到达该阶段时省略。 */
+  degraded?: boolean;
 }
 
 /**
@@ -162,6 +182,7 @@ function toRoutePlanMetric(plan: RoutePlan): RoutePlanMetric {
 
 export interface SearchService {
   search(params: SearchParams): Promise<SearchOutcome>;
+  single(request: SingleSourceRequest): Promise<SingleSourceResult>;
 }
 
 /**
@@ -233,37 +254,26 @@ export function selectImageResults(
   diversity: { enabled: boolean; mmrLambda: number; maxPerDomain: number },
 ): CleanedResult[] {
   if (!diversity.enabled) return results.slice(0, limit);
+  const scored: Array<{ score: number; item: CleanedResult }> = [];
+  for (const item of results) {
+    const score = item.rerankScore ?? item.fusionScore ?? item.score;
+    // 缺失分不按 0 参与 MMR 比较；没有可比值时保留上游顺序和上限截取。
+    if (score === undefined) return results.slice(0, limit);
+    scored.push({ score, item });
+  }
   return mmrSelect(
-    results.map((item) => ({ score: item.score ?? 0, item })),
+    scored,
     limit,
     { mmrLambda: diversity.mmrLambda, maxPerDomain: diversity.maxPerDomain },
-    (c) => registeredDomainOfUrl(c.item.url),
+    (c) => c.item.url ? registeredDomainOfUrl(c.item.url) : undefined,
   ).map((c) => c.item);
-}
-
-/**
- * 类别感知的 searxng 超时（D18）：按请求类别顺序取第一个命中
- * `search.category_timeout_ms` 的值；未命中 → `searxngTimeoutMs`。
- */
-export function resolveSearxngTimeout(
-  params: SearchParams,
-  deps: { search: SearchSettings; searxng: SearxngSettings },
-): number {
-  const cats = (params.categories ?? "")
-    .split(",")
-    .map((c) => c.trim())
-    .filter((c) => c.length > 0);
-  for (const c of cats) {
-    const t = deps.search.category_timeout_ms?.[c];
-    if (t !== undefined) return t;
-  }
-  return deps.searxng.timeout_ms;
 }
 
 /** 搜索只对本次候选使用向量计算。 */
 export interface SearchDeps {
   embeddingProvider?: EmbeddingProvider | null;
   files?: EngineProviderContext["files"];
+  objectPlugins?: ReadonlyMap<string, unknown>;
   /** 结构化耗时打点回调；缺省时仅落一条 debug 日志。 */
   metricsSink?: (metrics: SearchMetrics) => void;
 }
@@ -493,6 +503,9 @@ export function createSearchService(
     tStart: number;
     params: SearchParams;
     extra: Partial<SearchMetrics>;
+    /** 指定时仅诊断该源，执行到最终单源选择为止。 */
+    single?: SourceExecutionMetric;
+    singleResultCount?: number;
   }
 
   function emitMetricsSafe(ctx: RequestMetricContext, outcome: SearchOutcome): void {
@@ -616,6 +629,23 @@ export function createSearchService(
       logger,
     };
     const catalog = buildSourceCatalog(providerCtx, { reverseCategory });
+    if (metricsCtx.single) {
+      const metric = metricsCtx.single;
+      const name = metric.sourceId;
+      const engine = /^searxng:([^:,]+)$/i.exec(name)?.[1].trim();
+      if (engine && !isRetiredCommercialSearxngEngine(engine)) addNamedSearxngSource(catalog, engine);
+      const found = lookupSource(catalog, engine ? `searxng:${engine}` : name);
+      if (!found.ok || name.includes(",") || (engine && isRetiredCommercialSearxngEngine(engine))) {
+        return { ok: false, code: ErrorCodes.SEARCH_INVALID, text: `无效或有歧义的单源标识：${name}` };
+      }
+      const { source } = found;
+      metric.sourceId = source.id;
+      metric.role = source.isSearxng ? "searxng" : "explicit";
+      params = {
+        ...params, engines: source.id,
+        categories: params.categories ?? (source.isSearxng ? undefined : source.capabilities[0]?.category),
+      };
+    }
     const parsed = parseCategories(params.categories, catalog.sources.map((source) => source.id));
     const normalized = parsed.normalized.join(",");
     const reverseIntent = isReverseImageQuery(normalized, reverseCategory);
@@ -877,19 +907,14 @@ export function createSearchService(
         queryEmbed.catch(() => undefined);
       }
       let cleanDuration = 0;
-      const clean = (sourceId: string, results: SearxngResult[]): CleanResult => {
+      const clean = (sourceId: string, page: SearchPage, engines?: string[][]): CleanResult => {
         const source = catalog.byId.get(sourceId);
         const filter = resolveDomainFilter();
         const started = performance.now();
         try {
-          let candidates = results;
-          if (source?.isSearxng) {
-            candidates = results.filter((result) => ![result.engine, ...(Array.isArray(result.engines) ? result.engines : [])]
-              .some((label) => typeof label === "string" && isRetiredCommercialSearxngEngine(label)));
-            if (candidates.length !== results.length) logger.warn("SearXNG 返回了已退出的商业引擎结果，请检查实例配置。");
-          }
-          return cleanResults(candidates, {
-            maxResultChars: search.max_result_chars,
+          return cleanResults(sourceId, page, {
+            engines,
+            sourceName: source?.name,
             minScore: params.minScore,
             shouldBlock: filter.enabled
               ? (host) => isBlocked(host, filter.blocked, filter.allowlist)
@@ -917,6 +942,7 @@ export function createSearchService(
         safeSearch: effParams.safeSearch,
         recallLimit: params.recallLimit,
         searxngCategories: searxngRawCategories,
+        searxngEngines: plan.searxngEngines,
         queryForSearxng,
         disableSearxng,
       };
@@ -925,6 +951,7 @@ export function createSearchService(
         settings: search,
         searxng,
         providerCtx,
+        objectPlugins: searchDeps.objectPlugins,
         logger,
         budget,
         state: sourceState,
@@ -935,6 +962,19 @@ export function createSearchService(
 
       const sourceMetrics = scheduled.sourceMetrics;
       metricsCtx.extra.sourceMetrics = sourceMetrics;
+      if (metricsCtx.single) {
+        const metric = sourceMetrics[0];
+        if (metric) metricsCtx.single = metric;
+        if (scheduled.canceled) return canceledOutcome("cancelled");
+        // 执行成功/空结果走下方与正式 search 相同的融合、语义排序和数量选择，仅省略渲染。
+        if (metric?.status !== "success" && metric?.status !== "empty") {
+          if (scheduled.timedOut || metric?.status === "timeout") return canceledOutcome("budget");
+          const error = scheduled.outcomes[0]?.error;
+          const code = metric?.skipReason === "missing_credentials" || error?.status === 401 || error?.status === 403
+            ? ErrorCodes.SEARCH_AUTH_REQUIRED : errorCodeForKind(error?.kind ?? "network");
+          return { ok: false, code, text: error?.message ?? skipReasonText(metric?.skipReason) };
+        }
+      }
       const calledMetrics = sourceMetrics.filter((metric) => metric.called);
       const distinctBatches = new Set(
         calledMetrics.map((metric) => (metric.batch && metric.batch > 0 ? metric.batch : 1)),
@@ -1107,14 +1147,14 @@ export function createSearchService(
       }
       const blockedCount = successful.reduce((sum, outcome) => sum + outcome.cleaned.blockedCount, 0);
       const rawCount = successful.reduce((sum, outcome) => sum + outcome.rawCount, 0);
-      const engineCounts: Record<string, number> = {};
+      const engineCounts: Record<string, number> = Object.create(null);
       const contribution = new Map(calledMetrics.map((metric) => {
         metric.independentContribution = 0;
         metric.sharedCandidates = 0;
         return [metric.sourceId, metric] as const;
       }));
       for (const result of cleaned) {
-        const sources = result.sources ?? [];
+        const sources = result.origins.map((origin) => origin.sourceId);
         for (const sourceId of sources) {
           const metric = contribution.get(sourceId);
           if (!metric) continue;
@@ -1133,12 +1173,11 @@ export function createSearchService(
       metricsCtx.extra.filterMs = cleanDuration;
       metricsCtx.extra.engineCounts = engineCounts;
 
-      const searxngDataOutcome = scheduled.outcomes.find(
-        (outcome) => outcome.searxngData && (catalog.byId.get(outcome.sourceId)?.isSearxng || outcome.sourceId === "searxng"),
-      );
-      const rawData: SearxngResponse = searxngDataOutcome?.searxngData ?? {
-        query: effParams.query,
-        results: [],
+      const display: SearchDisplay = {
+        answers: successful.flatMap((s) => s.display?.answers ?? []),
+        corrections: successful.flatMap((s) => s.display?.corrections ?? []),
+        suggestions: successful.flatMap((s) => s.display?.suggestions ?? []),
+        infoboxes: successful.flatMap((s) => s.display?.infoboxes ?? []),
       };
 
       let ranked: CleanedResult[];
@@ -1178,6 +1217,11 @@ export function createSearchService(
       metricsCtx.extra.semantic = semanticTimings;
       metricsCtx.extra.semanticStatus = semanticStatus;
       metricsCtx.extra.degraded = degraded;
+
+      if (metricsCtx.single) {
+        metricsCtx.singleResultCount = ranked.length;
+        return { ok: true, text: "" };
+      }
 
       const notes: string[] = [];
       // 部分源失败仍交付当次其余结果，附上失败原因。
@@ -1272,7 +1316,8 @@ export function createSearchService(
       const tRender = performance.now();
       const rendered = renderSearchMarkdown({
         query: displayQuery,
-        raw: rawData,
+        display,
+        maxResultChars: search.max_result_chars,
         results: ranked,
         latencyMs,
         skipped: blockedCount > 0 ? blockedCount : undefined,
@@ -1289,7 +1334,7 @@ export function createSearchService(
 
       const incomplete =
         failed.length > 0 || skippedRelevant.length > 0 || timedOutUncalled.length > 0 || budget.timedOut;
-      const resultSources = [...new Set(ranked.flatMap((result) => result.sources ?? []))].sort();
+      const resultSources = [...new Set(ranked.flatMap((item) => item.origins.map((o) => o.sourceId)))].sort();
       const allFiltered =
         ranked.length === 0 &&
         successful.length > 0 &&
@@ -1309,20 +1354,24 @@ export function createSearchService(
       logger.debug(
         `search done (unified): "${displayQuery}" (${ranked.length}/${rawCount} results, ${blockedCount} blocked)`,
       );
-      return { ok: true, text };
+      return { ok: true, text, results: ranked };
     } finally {
       release?.();
     }
   }
 
-  async function runSearch(params: SearchParams): Promise<SearchOutcome> {
-    const budget = new RequestBudget(params.timeoutMs ?? search.request_timeout_ms, params.signal);
-    const metricsCtx: RequestMetricContext = {
+  function requestContext(params: SearchParams): RequestMetricContext {
+    return {
       requestId: randomUUID(),
       tStart: performance.now(),
       params,
       extra: {},
     };
+  }
+
+  async function runRequest(metricsCtx: RequestMetricContext): Promise<SearchOutcome> {
+    const { params } = metricsCtx;
+    const budget = new RequestBudget(params.timeoutMs ?? search.request_timeout_ms, params.signal);
     let outcome: SearchOutcome;
     try {
       outcome = await runUnifiedSearch(params, metricsCtx, budget);
@@ -1341,9 +1390,34 @@ export function createSearchService(
     } finally {
       budget.dispose();
     }
-    emitMetricsSafe(metricsCtx, outcome);
+    if (!metricsCtx.single) emitMetricsSafe(metricsCtx, outcome);
     return outcome;
   }
 
-  return { search: runSearch };
+  return {
+    search: (params) => runRequest(requestContext(params)),
+    async single({ sourceId, ...params }) {
+      const ctx = requestContext(params);
+      const normalizedId = typeof sourceId === "string" ? sourceId.trim() : "";
+      ctx.single = { sourceId: normalizedId, role: "explicit", planned: true, called: false, status: "skipped" };
+      const { ok, code, text } = await runRequest(ctx);
+      const metric = ctx.single;
+      if (!ok && !metric.error) {
+        const kind = ctx.extra.outcome === "cancelled" ? "cancelled" : code === ErrorCodes.SEARCH_INVALID ? "invalid"
+          : code === ErrorCodes.SEARCH_TIMEOUT ? "timeout" : metric.skipReason ?? "network";
+        metric.error = { kind, message: text, source: metric.sourceId };
+        metric.skipReason ??= kind;
+        if (kind === "cancelled" || kind === "timeout") metric.status = kind;
+      }
+      const semanticStatus = ctx.extra.semanticStatus;
+      return {
+        ok,
+        code,
+        metric,
+        ...(ctx.singleResultCount !== undefined ? { finalCount: ctx.singleResultCount } : {}),
+        ...(semanticStatus !== undefined ? { semanticStatus } : {}),
+        ...(ctx.extra.degraded !== undefined ? { degraded: ctx.extra.degraded } : {}),
+      };
+    },
+  };
 }

@@ -11,6 +11,9 @@
  * - `RerankSourceSpec`：`via: "builtin" | "plugin" | "searxng"`，`results` 提供固定成功候选，
  *   `pool` 提供按实际请求量返回的动态候选池；`recall` 声明源召回能力；
  *   `failure` 注入结构化失败；`searxng` 还可传 `searxngFault` 复用现有网络故障夹具。
+ *   模拟内置源与真实 V2 插件统一经 `webSearchResult` 生产新的 SearchCandidate + display 展示页；
+ *   夹具里的 SearxngResult（如 `img_src` 等 snake_case 字段）只在夹具边界显式映射为 camelCase WebHit；
+ *   `searxng` 仍保持 SearXNG 网络原始线格式（SearxngResult JSON）。
  * - `fixture.sourceCalls` / `fixture.lastCall(name)`：观察源 runtime 实际收到的 query 与 options。
  * - `parseRenderedResults(text)`：解析正式渲染 markdown 中的结果顺序、标题、URL、引擎和 score，
  *   同时支持普通文本结果与图片结果。
@@ -38,6 +41,7 @@ import type { CategoryRoutingPolicy } from "../../src/search/routing.js";
 import { createRuntimeSearchService } from "../../src/search/runtime-service.js";
 import type { SearchOutcome, SearchParams, SearchService, SearchMetrics } from "../../src/search/service.js";
 import type { SearxngResult } from "../../src/search/searxng.js";
+import { webSearchResult, type WebHit } from "../../src/engines/web.js";
 import type { RerankSettings, Secrets, Settings } from "../../src/settings/index.js";
 import {
   buildSearxngFaultResponse,
@@ -54,7 +58,56 @@ import {
 } from "./settings.js";
 
 export type RerankSourceVia = "builtin" | "plugin" | "searxng";
+/** 测试夹具沿用 SearXNG 形状的原始候选；内置/插件边界显式映射为 camelCase WebHit。 */
 export type RerankCandidate = SearxngResult;
+
+/** 夹具边界：把 SearxngResult 形状（含 snake_case 图片字段）显式映射成 WebHit。 */
+export function candidateToWebHit(candidate: RerankCandidate): WebHit {
+  const hit: WebHit = {};
+  if (candidate.url !== undefined) hit.url = candidate.url;
+  if (candidate.title !== undefined) hit.title = candidate.title;
+  if (candidate.content !== undefined) hit.content = candidate.content;
+  if (candidate.engine !== undefined) hit.engine = candidate.engine;
+  if (Array.isArray(candidate.engines)) hit.engines = [...candidate.engines];
+  if (candidate.score !== undefined) hit.score = candidate.score;
+  if (candidate.publishedDate !== undefined) hit.publishedDate = candidate.publishedDate;
+  if (candidate.img_src !== undefined) hit.imgSrc = candidate.img_src;
+  if (candidate.thumbnail_src !== undefined) hit.thumbnailSrc = candidate.thumbnail_src;
+  if (candidate.resolution !== undefined) hit.resolution = candidate.resolution;
+  if (candidate.img_format !== undefined) hit.imgFormat = candidate.img_format;
+  if (candidate.source !== undefined) hit.imgSource = candidate.source;
+  return hit;
+}
+
+/** 模拟内置源与插件共用的候选页构造：唯一入口为 webSearchResult。 */
+export function webSearchResultFromCandidates(
+  candidates: readonly RerankCandidate[],
+  latencyMs: number,
+): Extract<GatewaySearchResult, { ok: true }> {
+  return webSearchResult(candidates.map(candidateToWebHit), latencyMs);
+}
+
+/** 按请求量同时截断候选与展示项，保持 results/display.items 下标对齐。 */
+function sliceSearchPage<T extends Extract<GatewaySearchResult, { ok: true }>>(
+  page: T,
+  count: number,
+): T {
+  const display = page.display;
+  return {
+    ...page,
+    results: page.results.slice(0, count),
+    ...(display
+      ? {
+          display: {
+            ...display,
+            ...(display.items
+              ? { items: display.items.slice(0, count) }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
 
 export interface ObservedSearchOptions {
   categories?: readonly string[];
@@ -79,7 +132,7 @@ export interface RerankSourceSpec {
   /** 声明支持的类别，默认 `["general"]`。 */
   categories?: string[];
   displayName?: string;
-  /** 成功时返回的固定候选（原样走 GatewaySearchResult / 插件 JSON 契约）。 */
+  /** 成功时返回的固定候选；内置/插件经 webSearchResult 转为新候选页，SearXNG 原样走网络线格式。 */
   results?: RerankCandidate[];
   /**
    * 成功时返回的动态候选池：runtime 收到 `options.recallLimit` 时返回前 N 条
@@ -205,17 +258,9 @@ function responseFor(
   }
   if (spec.pool) {
     const count = requestedPoolCount(options, spec.pool.length);
-    return {
-      ok: true,
-      results: spec.pool.slice(0, count).map((item) => ({ ...item })),
-      latencyMs,
-    };
+    return sliceSearchPage(webSearchResultFromCandidates(spec.pool, latencyMs), count);
   }
-  return {
-    ok: true,
-    results: (spec.results ?? []).map((item) => ({ ...item })),
-    latencyMs,
-  };
+  return webSearchResultFromCandidates(spec.results ?? [], latencyMs);
 }
 
 function serializeObservedOptions(options: (Partial<ObservedSearchOptions> & { signal?: AbortSignal }) | undefined): {
@@ -273,11 +318,16 @@ function pluginModuleSource(spec: RerankSourceSpec, callLogPath: string): string
   const categories = spec.categories ?? ["general"];
   const displayName = spec.displayName ?? `Rerank ${spec.via ?? "builtin"} ${spec.name}`;
   const fixedResponse = responseFor({ ...spec, pool: undefined });
+  const webModuleUrl = new URL("../../src/engines/web.ts", import.meta.url).href;
+  const poolHits = spec.pool ? spec.pool.map(candidateToWebHit) : null;
+  const fixedHits = (spec.results ?? []).map(candidateToWebHit);
   return [
     "import { appendFileSync } from 'node:fs';",
+    "import { webSearchResult } from " + JSON.stringify(webModuleUrl) + ";",
     "const CALL_LOG = " + JSON.stringify(callLogPath) + ";",
-    "const POOL = " + JSON.stringify(spec.pool ?? null) + ";",
-    "const FIXED_RESPONSE = " + JSON.stringify(fixedResponse) + ";",
+    "const POOL_HITS = " + JSON.stringify(poolHits) + ";",
+    "const FIXED_HITS = " + JSON.stringify(fixedHits) + ";",
+    "const FAILURE_RESPONSE = " + JSON.stringify(fixedResponse) + ";",
     "const LATENCY_MS = " + JSON.stringify(spec.latencyMs ?? 1) + ";",
     "const FAILURE = " + JSON.stringify(Boolean(spec.failure)) + ";",
     "const RECALL = " + JSON.stringify(spec.recall ?? null) + ";",
@@ -292,19 +342,21 @@ function pluginModuleSource(spec: RerankSourceSpec, callLogPath: string): string
     "};",
     "const requestedPoolCount = (options) => {",
     "  const recallLimit = options && typeof options === 'object' ? options.recallLimit : undefined;",
-    "  if (typeof recallLimit !== 'number' || !Number.isFinite(recallLimit)) return POOL.length;",
-    "  return Math.max(0, Math.min(POOL.length, Math.floor(recallLimit)));",
+    "  if (typeof recallLimit !== 'number' || !Number.isFinite(recallLimit)) return POOL_HITS.length;",
+    "  return Math.max(0, Math.min(POOL_HITS.length, Math.floor(recallLimit)));",
     "};",
+    "const slicePage = (page, count) => ({",
+    "  ...page,",
+    "  results: page.results.slice(0, count),",
+    "  ...(page.display ? { display: { ...page.display, ...(page.display.items ? { items: page.display.items.slice(0, count) } : {}) } } : {}),",
+    "});",
     "const buildResponse = (options) => {",
-    "  if (FAILURE) return JSON.parse(JSON.stringify(FIXED_RESPONSE));",
-    "  if (POOL) {",
-    "    return {",
-    "      ok: true,",
-    "      latencyMs: LATENCY_MS,",
-    "      results: POOL.slice(0, requestedPoolCount(options)).map((item) => ({ ...item })),",
-    "    };",
+    "  if (FAILURE) return JSON.parse(JSON.stringify(FAILURE_RESPONSE));",
+    "  if (POOL_HITS) {",
+    "    const page = webSearchResult(POOL_HITS, LATENCY_MS);",
+    "    return slicePage(page, requestedPoolCount(options));",
     "  }",
-    "  return JSON.parse(JSON.stringify(FIXED_RESPONSE));",
+    "  return webSearchResult(FIXED_HITS, LATENCY_MS);",
     "};",
     "export const engine = {",
     "  id: " + JSON.stringify(id) + ",",

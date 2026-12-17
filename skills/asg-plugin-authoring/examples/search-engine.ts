@@ -8,12 +8,12 @@
  *
  * `asg-extension.json` 需要 `provides: ["search"]`（与 fetch 同时存在时写
  * `["search", "fetch"]`），并用 `config_schema` 声明下面的字段。
+ * 成功返回 `results` 为 `SearchCandidate[]`，展示信息放可选 `display.items`（按 `results` 原始下标对齐）。
  * 约定 manifest id 为 `example`：配置存在 `extensions.example.config`。
  */
 import type {
-  EngineProvider, EngineProviderContext, GatewaySearchResult,
+  EngineProvider, EngineProviderContext, GatewaySearchResult, SearchCandidate, SearchDisplayItem,
 } from "./sdk/engine.js";
-import type { SearxngResult } from "./sdk/searxng.js";
 import { asObject, nonEmptyString, numberOr } from "./sdk/values.js";
 
 const DEFAULT_BASE_URL = "https://api.example.com";
@@ -56,27 +56,32 @@ interface Row {
   rank?: unknown;
 }
 
-/** 上游 JSON → 通用搜索结果；字段不全的行直接丢弃。 */
-function mapRows(raw: unknown, limit: number): SearxngResult[] {
-  if (!Array.isArray(raw)) return [];
-  const out: SearxngResult[] = [];
-  for (let i = 0; i < raw.length && out.length < limit; i++) {
+/** 上游 JSON → 通用检索候选 + 按原始下标对齐的展示项；字段不全的行直接丢弃。 */
+function mapRows(
+  raw: unknown,
+  limit: number,
+): { results: SearchCandidate[]; items: SearchDisplayItem[] } {
+  const results: SearchCandidate[] = [];
+  const items: SearchDisplayItem[] = [];
+  if (!Array.isArray(raw)) return { results, items };
+  for (let i = 0; i < raw.length && results.length < limit; i++) {
     const row = raw[i] as Row | null;
     if (!row || typeof row !== "object") continue;
     const url = typeof row.url === "string" ? row.url : "";
     const title = typeof row.title === "string" ? row.title : "";
-    if (!url || !title) continue;
+    if (!url || !title || !URL.canParse(url) || !/^https?:$/i.test(new URL(url).protocol)) continue;
+    const content = typeof row.snippet === "string" ? row.snippet : "";
     const rank = typeof row.rank === "number" ? row.rank : i + 1;
-    out.push({
-      url,
-      title,
-      content: typeof row.snippet === "string" ? row.snippet : "",
-      engine: DEFAULT_CATEGORY,
-      // 排名越靠前分越高（宿主可用它做重排）。
+    results.push({
+      ref: `web@${url}`,
+      text: [title, content].filter(Boolean).join(" "),
+      // 排名越靠前分越高；这是来源原始 score。
       score: Math.max(0.5, 1 - (rank - 1) * 0.02),
     });
+    // 展示项只用于渲染，不参与身份、去重、排序或 engine_boost；缺失时不补造。
+    items.push({ title, content, engines: [DEFAULT_CATEGORY] });
   }
-  return out;
+  return { results, items };
 }
 
 /** 调上游；所有失败都收敛成结构化错误，不抛裸异常。 */
@@ -115,10 +120,12 @@ async function callUpstream(
     }
     const data = await res.json();
     const rows = asObject(data).results ?? data;
+    const { results, items } = mapRows(rows, limit);
     return {
       ok: true,
-      results: mapRows(rows, limit),
+      results,
       latencyMs: Date.now() - started,
+      display: { items },
     };
   } catch (err) {
     const timeoutName = (err as Error)?.name;

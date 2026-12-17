@@ -105,7 +105,7 @@ export function mmrSelect<T extends MmrCandidate>(
   candidates: T[],
   limit: number,
   opts: DiversityOptions,
-  domainOf: (c: T) => string,
+  domainOf: (c: T) => string | undefined,
 ): T[] {
   if (limit <= 0 || candidates.length === 0) return [];
   const lambda = clampLambda(opts.mmrLambda);
@@ -122,7 +122,7 @@ export function mmrSelect<T extends MmrCandidate>(
     for (let p = 0; p < remaining.length; p++) {
       const cand = candidates[remaining[p]];
       const d = domainOf(cand);
-      if ((perDomain.get(d) ?? 0) >= cap) continue;
+      if (d !== undefined && (perDomain.get(d) ?? 0) >= cap) continue;
       const val = mmrValue(cand, selectedCands, lambda);
       if (bestPos === -1 || val > bestVal) {
         bestVal = val;
@@ -134,7 +134,7 @@ export function mmrSelect<T extends MmrCandidate>(
     selected.push(chosen);
     selectedCands.push(candidates[chosen]);
     const d = domainOf(candidates[chosen]);
-    perDomain.set(d, (perDomain.get(d) ?? 0) + 1);
+    if (d !== undefined) perDomain.set(d, (perDomain.get(d) ?? 0) + 1);
   }
 
   return selected.map((i) => candidates[i]);

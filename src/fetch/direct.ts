@@ -1,5 +1,5 @@
 import type { Logger } from "../logger.js";
-import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
+import { isAbortLikeError, raceWithAbort, startTimeout } from "../utils/timeout.js";
 import { baseContentType, classifyContentType, formatBytes, looksLikeText } from "./convert.js";
 import { fetchProviderRegistry } from "./plugins/index.js";
 import type { FetchProviderRegistry } from "./plugins/registry.js";
@@ -18,6 +18,7 @@ export interface DirectFetchDeps {
 
 /** service 已选定路由时用于避免再次进入插件选择；缺省走正常注册表选择。 */
 export interface DirectFetchOptions {
+  signal?: AbortSignal;
   /** 已由调用方选中的 provider（跳过注册表查询）。 */
   provider?: FetchProvider;
   /** 已确认无插件接管时直接走通用抓取（不再查询注册表）。 */
@@ -332,10 +333,12 @@ export async function directFetch(
   let contentType = "";
 
   for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
+    if (options?.signal?.aborted) return { ok: false, errorKind: "timeout", errorMessage: "抓取已取消" };
     const timeout = startTimeout(fetchSettings.timeout_ms);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeout.signal]) : timeout.signal;
     try {
       const res = await fetch(currentUrl.toString(), {
-        signal: timeout.signal,
+        signal,
         redirect: "manual",
         headers: {
           "User-Agent": ua,
@@ -433,7 +436,7 @@ export async function directFetch(
       let buf: Buffer;
       let wasTruncated: boolean;
       try {
-        ({ buf, truncated: wasTruncated } = await readLimited(reader, limit));
+        ({ buf, truncated: wasTruncated } = await raceWithAbort(readLimited(reader, limit), signal, timeout.timedOut));
       } finally {
         await reader.cancel().catch(() => {});
       }

@@ -1,138 +1,77 @@
-/**
- * 多源融合：名次归一化 → URL 去重合并 → 按 score × engine_boost 加权排序。
- *
- * 多上游（searxng + 通用上游）场景下，各源的原始分不可直接比较，
- * 因此每个源先按「第 1 名 1.0、最后一名 1/n」归一化，再合并排序。
- * 这些函数不读 `rerank.enabled`，由调用方决定是否走加权排序。
- */
-
+import type { SearchDisplayItem } from "../engines/provider.js";
+import { unitIdentity } from "./candidate.js";
 import type { CleanedResult } from "./clean.js";
-import { normalizeUrlKey } from "./clean.js";
-import type { SearxngResult } from "./searxng.js";
 
-/** 源内名次归一化：第 1 名 1.0，最后一名 1/n。 */
-export function rankNormalize<T extends { score?: number }>(results: readonly T[]): T[] {
+/** 归一化只写融合分，保留每个来源报告的名次和分数。 */
+export function rankNormalize(results: readonly CleanedResult[]): CleanedResult[] {
   const n = results.length;
-  if (n === 0) return [];
-  return results.map((result, index) => ({ ...result, score: (n - index) / n }));
+  return results.map((item, index) => ({ ...item, fusionScore: (n - index) / n }));
 }
 
-function hasImageFields(result: CleanedResult): boolean {
-  return Boolean(
-    result.imgSrc ||
-      result.thumbnailSrc ||
-      result.resolution ||
-      result.imgFormat ||
-      result.imgSource,
-  );
+function mergeDisplay(a?: SearchDisplayItem, b?: SearchDisplayItem): SearchDisplayItem | undefined {
+  if (!a || !b) return a ?? b;
+  const imageA = a.imgSrc ?? a.thumbnailSrc;
+  const imageB = b.imgSrc ?? b.thumbnailSrc;
+  // 图片不是同一个资源时，不能把第二张图的尺寸等信息补到第一张图上。
+  const image = imageA && imageB && imageA !== imageB ? a : {
+    imgSrc: a.imgSrc || b.imgSrc, thumbnailSrc: a.thumbnailSrc || b.thumbnailSrc,
+    resolution: a.resolution || b.resolution, imgFormat: a.imgFormat || b.imgFormat,
+    imgSource: a.imgSource || b.imgSource,
+  };
+  return {
+    ...image, title: a.title || b.title, content: a.content || b.content,
+    publishedDate: a.publishedDate || b.publishedDate,
+    engines: [...new Set([...(a.engines ?? []), ...(b.engines ?? [])])],
+  };
 }
 
-/**
- * 重复 URL 的图片元数据补齐：目标无图片信息时整体接收来源字段；
- * 双方都有图片信息时，仅同一图片身份（imgSrc/thumbnailSrc 一致）才补缺，避免拼接不同图片的字段。
- */
-function mergeImageFields(target: CleanedResult, incoming: CleanedResult): void {
-  if (!hasImageFields(incoming)) return;
-  if (!hasImageFields(target)) {
-    if (incoming.imgSrc) target.imgSrc = incoming.imgSrc;
-    if (incoming.thumbnailSrc) target.thumbnailSrc = incoming.thumbnailSrc;
-    if (incoming.resolution) target.resolution = incoming.resolution;
-    if (incoming.imgFormat) target.imgFormat = incoming.imgFormat;
-    if (incoming.imgSource) target.imgSource = incoming.imgSource;
-    if (incoming.category) target.category = incoming.category;
-    return;
-  }
-  const targetId = target.imgSrc ?? target.thumbnailSrc;
-  const incomingId = incoming.imgSrc ?? incoming.thumbnailSrc;
-  if (!targetId || !incomingId || targetId !== incomingId) return;
-  if (!target.imgSrc && incoming.imgSrc) target.imgSrc = incoming.imgSrc;
-  if (!target.thumbnailSrc && incoming.thumbnailSrc) target.thumbnailSrc = incoming.thumbnailSrc;
-  if (!target.resolution && incoming.resolution) target.resolution = incoming.resolution;
-  if (!target.imgFormat && incoming.imgFormat) target.imgFormat = incoming.imgFormat;
-  if (!target.imgSource && incoming.imgSource) target.imgSource = incoming.imgSource;
-  if (!target.category && incoming.category) target.category = incoming.category;
-}
-
-/** 合并已清洗的多个源：URL 去重、engines 并集、空字段补齐、score 取较大值。 */
+/** 同一对象的不同版本、不同分段独立命中。输入已按计划顺序排列。 */
 export function mergeCleanedResults(lists: readonly CleanedResult[][]): CleanedResult[] {
   const byKey = new Map<string, CleanedResult>();
-  const out: CleanedResult[] = [];
-
   for (const list of lists) {
-    for (const result of list) {
-      const key = normalizeUrlKey(result.url);
+    for (const item of list) {
+      const key = unitIdentity(item);
       const existing = byKey.get(key);
       if (!existing) {
-        // 复制一份，避免后续并集/补齐修改调用方传入的对象。
-        const copy: CleanedResult = {
-          ...result,
-          engines: [...result.engines],
-          ...(result.sources ? { sources: [...result.sources] } : {}),
-        };
-        byKey.set(key, copy);
-        out.push(copy);
+        byKey.set(key, { ...item, origins: [...item.origins] });
         continue;
       }
-
-      for (const engine of result.engines) {
-        if (!existing.engines.includes(engine)) existing.engines.push(engine);
-      }
-      if (result.sources && result.sources.length > 0) {
-        const mergedSources = new Set([...(existing.sources ?? []), ...result.sources]);
-        existing.sources = [...mergedSources];
-      }
-      if (!existing.content && result.content) existing.content = result.content;
-      if (!existing.title && result.title) existing.title = result.title;
-      if (!existing.publishedDate && result.publishedDate) {
-        existing.publishedDate = result.publishedDate;
-      }
-      mergeImageFields(existing, result);
-      existing.score = Math.max(existing.score ?? 0, result.score ?? 0);
+      existing.origins.push(...item.origins);
+      existing.display = mergeDisplay(existing.display, item.display);
+      const score = item.fusionScore ?? item.score;
+      if (score !== undefined) existing.fusionScore = Math.max(existing.fusionScore ?? existing.score ?? score, score);
     }
   }
-
-  return out;
+  return [...byKey.values()];
 }
 
-/** 加权排序只需要这三个字段；CleanedResult 也满足。 */
-interface WeightedResult {
-  score?: number;
-  engine?: string;
-  engines?: string[];
+export function resultEngines(item: CleanedResult): string[] {
+  return [...new Set(item.origins.flatMap((origin) => origin.engines))];
 }
 
-/** 与 rerankResults 一致：`engines` 优先，否则 `engine`；多个 boost 相乘。 */
-function boostFor(result: WeightedResult, engineBoost: Record<string, number>): number {
-  const engines =
-    result.engines && result.engines.length > 0
-      ? result.engines
-      : result.engine
-        ? [result.engine]
-        : [];
-  let boost = 1.0;
-  for (const engine of engines) {
-    boost *= engineBoost[engine] ?? 1.0;
-  }
-  return boost;
-}
-
-/** 按 score × engine_boost 稳定降序排序；不修改入参。 */
-export function sortByWeightedScore<T extends SearxngResult>(
-  results: readonly T[],
-  engineBoost: Record<string, number>,
-): T[];
-/** 多上游融合后的结果是 CleanedResult（无 index signature），单独给一个重载。 */
-export function sortByWeightedScore(
-  results: readonly CleanedResult[],
-  engineBoost: Record<string, number>,
-): CleanedResult[];
-export function sortByWeightedScore<T extends WeightedResult>(
-  results: readonly T[],
-  engineBoost: Record<string, number>,
-): T[] {
-  return [...results].sort((a, b) => {
-    const sa = (a.score ?? 0) * boostFor(a, engineBoost);
-    const sb = (b.score ?? 0) * boostFor(b, engineBoost);
-    return sb - sa;
+/**
+ * 权重来自已注册源或聚合源内部的真实引擎；同分保持计划和源内顺序。
+ * 缺失分不是零：无分候选不参与数值比较，保留在原位；有分候选之间按加权分排序。
+ */
+export function sortByWeightedScore(results: readonly CleanedResult[], engineBoost: Record<string, number>): CleanedResult[] {
+  const entries = results.map((item, index) => {
+    let weight = 1;
+    const used = new Set<string>();
+    for (const origin of item.origins) {
+      const keys = Object.hasOwn(engineBoost, origin.sourceId) ? [origin.sourceId] : origin.engines;
+      for (const key of keys) {
+        if (!used.has(key) && Object.hasOwn(engineBoost, key)) weight *= engineBoost[key];
+        used.add(key);
+      }
+    }
+    const score = item.fusionScore ?? item.score;
+    return score === undefined
+      ? { item, weighted: undefined, index }
+      : { item: { ...item, rerankScore: score * weight }, weighted: score * weight, index };
   });
+  const scored = entries
+    .filter((entry): entry is typeof entry & { weighted: number } => entry.weighted !== undefined)
+    .sort((a, b) => b.weighted - a.weighted || a.index - b.index);
+  let nextScored = 0;
+  return entries.map((entry) => entry.weighted === undefined ? entry.item : scored[nextScored++].item);
 }

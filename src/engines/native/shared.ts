@@ -5,8 +5,7 @@
  * 只负责把上游协议错误转换为现有 GatewaySearchError 结构，不引入新依赖。
  */
 
-import type { GatewaySearchError } from "../provider.js";
-import type { SearxngResult } from "../../search/searxng.js";
+import type { GatewaySearchError, GatewaySearchResult } from "../provider.js";
 import { isAbortLikeError } from "../../utils/timeout.js";
 
 export type NativeSearchSource = "exa" | "tavily" | "firecrawl" | "zhihu" | "zhihu-web";
@@ -38,11 +37,7 @@ export interface NativeSearchError extends GatewaySearchError {
   quotaExhausted?: boolean;
 }
 
-export interface NativeSearchSuccess {
-  ok: true;
-  results: SearxngResult[];
-  latencyMs: number;
-}
+export type NativeSearchSuccess = Extract<GatewaySearchResult, { ok: true }>;
 
 export interface NativeSearchFailure {
   ok: false;

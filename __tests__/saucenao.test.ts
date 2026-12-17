@@ -30,7 +30,7 @@ describe("saucenaoToResults", () => {
     expect(r[0]!.score).toBeCloseTo(0.955);
     expect(r[0]!.engine).toBe("saucenao");
     expect(r[0]!.url).toBe("https://d/2");
-    expect(r[0]!.img_src).toBe("https://t/2.jpg");
+    expect(r[0]!.imgSrc).toBe("https://t/2.jpg");
   });
 
   it("pixiv_id → pixiv 作品页；ext_urls 兜底；仅有缩略图也能出条目", () => {

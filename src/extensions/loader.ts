@@ -4,6 +4,7 @@
  * - 只加载 `asg-extension.json`（api_version: 2）；只有 `asg-plugin.json` 的旧安装会报错；
  * - 目录名必须等于 `manifest.id`，否则视为坏包；
  * - `provides: ["fetch"]` 读取命名导出 `fetch`，`provides: ["search"]` 读取 `engine`；
+ * - `manifest.objects` 非空时读取命名导出 `resolve`（`provides: []` 也可只声明对象）；
  * - `fetch_channels` 只用于派生 platform，`search_engines` 只补展示名；
  * - manifest 声明 `backends` 时，把后端目录与状态注入插件上下文；
  * - 单个插件加载失败只记录 error + warn，不影响网关启动与其它插件。
@@ -26,6 +27,12 @@ import { resolveSecretValue } from "../settings/secret-ref.js";
 import { deepFreeze, resolvePluginConfig, type PluginConfig } from "./config.js";
 import { extensionsDir } from "./install.js";
 import { V2_MANIFEST_FILE, parseManifest, type ExtensionManifest } from "./manifest.js";
+import {
+  createObjectPlugin,
+  type ObjectPlugin,
+  type ObjectPluginContext,
+  type ObjectResolveFunction,
+} from "./objects.js";
 import { createPluginBackends, type PluginBackends } from "./paths.js";
 
 export { extensionsDir };
@@ -37,6 +44,8 @@ const LEGACY_UPGRADE_MESSAGE = `未找到 ${V2_MANIFEST_FILE}；0.4.0 起不再�
 export interface LoadedExtensions {
   fetch: FetchProvider[];
   engines: EngineProvider[];
+  /** 已加载的对象插件，按 manifest.id（pluginId）索引；每项携带声明与唯一 resolve。 */
+  objects: ReadonlyMap<string, ObjectPlugin>;
   errors: Array<{ id: string; error: string }>;
 }
 
@@ -453,7 +462,8 @@ export async function loadExtensions(
 ): Promise<LoadedExtensions> {
   const { logger } = opts;
   const importModule = opts.importModule ?? DEFAULT_IMPORT;
-  const result: LoadedExtensions = { fetch: [], engines: [], errors: [] };
+  const objects = new Map<string, ObjectPlugin>();
+  const result: LoadedExtensions = { fetch: [], engines: [], objects, errors: [] };
   const baseDir = extensionsDir(root);
 
   let entries: Dirent[];
@@ -539,6 +549,32 @@ export async function loadExtensions(
     const pluginSecrets = deepFreeze(
       pluginSecretsOf(extensionEntry(opts.extensionSecrets, manifest.id), opts.env ?? process.env),
     );
+
+    // 对象读取能力由 manifest.objects 声明，不依赖 search / fetch 导出；provides: [] 也可用。
+    if (manifest.objects && manifest.objects.length > 0) {
+      if (typeof mod.resolve !== "function") {
+        fail(result, logger, manifest.id, "manifest 声明了 objects，但入口未导出 resolve 函数");
+      } else if (objects.has(manifest.id)) {
+        fail(result, logger, manifest.id, `对象插件 id 重复：${manifest.id}`);
+      } else {
+        try {
+          const context: ObjectPluginContext = {
+            ...(hasConfig ? { pluginConfig } : {}),
+            ...(Object.keys(pluginSecrets).length > 0 ? { pluginSecrets } : {}),
+            ...(pluginBackends ? { pluginBackends } : {}),
+          };
+          const plugin = createObjectPlugin({
+            pluginId: manifest.id,
+            definitions: manifest.objects,
+            resolve: (mod.resolve as ObjectResolveFunction).bind(mod),
+            context,
+          });
+          objects.set(manifest.id, plugin);
+        } catch (error) {
+          fail(result, logger, manifest.id, error);
+        }
+      }
+    }
 
     if (manifest.provides.includes("fetch")) {
       if (!isRecord(mod.fetch)) {

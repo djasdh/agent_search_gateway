@@ -6,7 +6,7 @@ import type { EmbedResult } from "../src/search/embedding/types.js";
 import { FakeEmbeddingProvider } from "./helpers/fakes.js";
 
 function up(url: string, title = url, content = ""): CleanedResult {
-  return { title, url, content, engines: [] };
+  return { ref: `web@${url}`, url, text: content ? `${title}\n${content}` : title, range: [0, content ? 1 : 0], origins: [] };
 }
 
 const QUERY = "quantum computing advances";
@@ -69,11 +69,7 @@ describe("mergeAndRank", () => {
     // 只有 query + 当次传入候选的 passage 两次嵌入，没有历史召回/写入调用。
     expect(provider.calls).toHaveLength(2);
     expect(provider.calls[0]).toEqual([QUERY]);
-    expect(provider.calls[1]).toEqual([
-      `${low.title}\n${low.content}`,
-      `${mid.title}\n${mid.content}`,
-      `${high.title}\n${high.content}`,
-    ]);
+    expect(provider.calls[1]).toEqual([low.text, mid.text, high.text]);
 
     const timings = r.timings!;
     expect(timings.queryVecDim).toBe(64);

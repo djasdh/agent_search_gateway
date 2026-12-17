@@ -46,16 +46,25 @@ export function createFlareSolverrClient(
   deps: FlareSolverrSettingsDeps,
   sem: Semaphore = new Semaphore(deps.flaresolverr.max_concurrent),
 ) {
-  async function requestGet(url: string): Promise<FlareSolverrResult> {
-    const release = await sem.acquire();
+  async function requestGet(url: string, externalSignal?: AbortSignal): Promise<FlareSolverrResult> {
+    if (externalSignal?.aborted) {
+      return { ok: false, errorKind: "timeout", errorMessage: "FlareSolverr 请求已取消" };
+    }
+    let release: (() => void) | undefined;
     try {
-      return await doRequest(url);
+      release = await sem.acquire(externalSignal);
+      return await doRequest(url, externalSignal);
+    } catch (err) {
+      if (externalSignal?.aborted || isAbortLikeError(err)) {
+        return { ok: false, errorKind: "timeout", errorMessage: "FlareSolverr 请求已取消" };
+      }
+      throw err;
     } finally {
-      release();
+      release?.();
     }
   }
 
-  async function doRequest(url: string): Promise<FlareSolverrResult> {
+  async function doRequest(url: string, externalSignal?: AbortSignal): Promise<FlareSolverrResult> {
     // FlareSolverr 会自行解析并访问 URL，网关必须前置校验协议 + 内网（SSRF）
     const check = await assertPublicHttpUrl(url, {
       exemptCidrs: deps.ssrf.private_ip_exempt_cidrs,
@@ -71,12 +80,16 @@ export function createFlareSolverrClient(
             : `非法 URL: ${url}`,
       };
     }
+    if (externalSignal?.aborted) {
+      return { ok: false, errorKind: "timeout", errorMessage: "FlareSolverr 请求已取消" };
+    }
 
     const timeout = startTimeout(deps.flaresolverr.timeout_ms);
+    const signal = externalSignal ? AbortSignal.any([timeout.signal, externalSignal]) : timeout.signal;
     try {
       const res = await fetch(`${deps.flaresolverr.url}/v1`, {
         method: "POST",
-        signal: timeout.signal,
+        signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           cmd: "request.get",
@@ -134,6 +147,9 @@ export function createFlareSolverrClient(
       };
     } catch (err) {
       const e = err as Error;
+      if (externalSignal?.aborted) {
+        return { ok: false, errorKind: "timeout", errorMessage: "FlareSolverr 请求已取消" };
+      }
       if (timeout.timedOut() || isAbortLikeError(e)) {
         return { ok: false, errorKind: "timeout", errorMessage: `FlareSolverr 超时 (>${deps.flaresolverr.timeout_ms}ms)` };
       }

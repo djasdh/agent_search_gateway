@@ -1,6 +1,6 @@
 import { dot } from "../../utils/vector.js";
 import type { CleanedResult } from "../clean.js";
-import { authorityScore, combineAuthority } from "./authority.js";
+import { AUTHORITY_UNKNOWN, authorityScore, combineAuthority } from "./authority.js";
 import { mmrSelect, registeredDomainOfUrl } from "./diversity.js";
 import type { EmbeddingProvider } from "./provider.js";
 import type { EmbedResult, Vector } from "./types.js";
@@ -99,11 +99,6 @@ function zeroTimings(): SemanticTimings {
   };
 }
 
-/** passage 文本：标题 + 内容。 */
-function passageText(r: Pick<CleanedResult, "title" | "content">): string {
-  return r.content ? `${r.title}\n${r.content}` : r.title;
-}
-
 /**
  * 对当次传入候选做纯语义重排（与历史向量索引相互独立）。
  *
@@ -155,7 +150,7 @@ export async function mergeAndRank(
     p = performance.now();
     let e: EmbedResult;
     try {
-      e = await provider.embed(upstream.map(passageText), "passage", opts.signal);
+      e = await provider.embed(upstream.map((item) => item.text), "passage", opts.signal);
     } catch {
       t.passageEmbedMs = performance.now() - p;
       return fallback();
@@ -184,7 +179,7 @@ export async function mergeAndRank(
     ranked = scored
       .map((s, i) => ({
         ...s,
-        score: combineAuthority(norms[i], authorityScore(s.item.url), auth.weight),
+        score: combineAuthority(norms[i], s.item.url ? authorityScore(s.item.url) : AUTHORITY_UNKNOWN, auth.weight),
       }))
       .sort((a, b) => b.score - a.score || a.order - b.order);
   } else {
@@ -194,20 +189,21 @@ export async function mergeAndRank(
 
   // 5) 多样性：MMR 去冗余 + 同注册域上限；关闭时严格等于综合分取前 k
   const div = opts.diversity;
+  const selectedItem = (s: typeof scored[number]): CleanedResult => ({ ...s.item, rerankScore: s.score });
   if (div?.enabled) {
     p = performance.now();
     const chosen = mmrSelect(
       ranked,
       limit,
       { mmrLambda: div.mmrLambda, maxPerDomain: div.maxPerDomain },
-      (s) => registeredDomainOfUrl(s.item.url),
+      (s) => s.item.url ? registeredDomainOfUrl(s.item.url) : undefined,
     );
     t.mmrMs = performance.now() - p;
-    return finish({ results: chosen.map((s) => s.item), degraded: false, total: ranked.length });
+    return finish({ results: chosen.map(selectedItem), degraded: false, total: ranked.length });
   }
 
   return finish({
-    results: ranked.slice(0, limit).map((s) => s.item),
+    results: ranked.slice(0, limit).map(selectedItem),
     degraded: false,
     total: ranked.length,
   });

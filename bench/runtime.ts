@@ -10,22 +10,10 @@ import type { LoadedSettings, Secrets, Settings } from "../src/settings/index.js
 import { Logger } from "../src/logger.js";
 import { loadExtensions } from "../src/extensions/loader.js";
 import { resetExternalEngineProvidersForTests, setExternalEngineProviders } from "../src/engines/registry.js";
-import type { EngineProviderContext, GatewaySearchResult } from "../src/engines/provider.js";
-import {
-  buildSourceCatalog,
-  lookupSource,
-  sourceSupportsCategories,
-} from "../src/engines/source-catalog.js";
+import type { EngineProviderContext } from "../src/engines/provider.js";
+import { buildSourceCatalog } from "../src/engines/source-catalog.js";
 import { createEmbeddingProvider, type EmbeddingProvider } from "../src/search/embedding/provider.js";
-import { resolveSearxngTimeout, type SearchMetrics } from "../src/search/service.js";
 import { createRuntimeSearchService } from "../src/search/runtime-service.js";
-import { searchSearxng } from "../src/search/searxng.js";
-import { resolveSourceRecall } from "../src/search/recall.js";
-import { raceWithAbort } from "../src/search/scheduler.js";
-import { parseCategories } from "../src/search/categories.js";
-import { isRetiredCommercialSearxngEngine } from "../src/engines/searxng-policy.js";
-import { RequestBudget } from "../src/search/budget.js";
-import { ErrorCodes } from "../src/utils/errors.js";
 import { collectSecretStrings, redactString, secretsConfiguredList } from "./redact.js";
 import type {
   AppliedOverride,
@@ -37,8 +25,6 @@ import type {
   RuntimeStatus,
   SearchRuntimeFactory,
   SearchRuntimeHandle,
-  SingleSourceRequest,
-  SingleSourceResult,
   SourceDescriptor,
 } from "./types.js";
 
@@ -103,30 +89,11 @@ export function applyOverrides(
   return { settings: effective, applied: { requested: { ...overrides }, records, warnings } };
 }
 
-function singleErrorCode(kind: string, status?: number): string {
-  if (kind === "timeout") return ErrorCodes.SEARCH_TIMEOUT;
-  if (kind === "auth") return ErrorCodes.SEARCH_AUTH_REQUIRED;
-  if (kind === "invalid") return ErrorCodes.SEARCH_INVALID;
-  if (status === 401 || status === 403) return ErrorCodes.SEARCH_AUTH_REQUIRED;
-  return ErrorCodes.SEARCH_UPSTREAM;
-}
-
 /** 与正式运行期 SearchService 内部 providerCtx 同形：search 配置切片 + 仅 search 密钥切片。 */
-function providerContext(
-  settings: Settings,
-  secrets: Secrets,
-  logger?: Logger,
-  request?: { language?: string; safeSearch?: string },
-): EngineProviderContext {
+function providerContext(settings: Settings, secrets: Secrets): EngineProviderContext {
   return {
-    config: {
-      search: settings.search,
-      ...(request
-        ? { request: { language: request.language, safeSearch: request.safeSearch } }
-        : {}),
-    },
+    config: { search: settings.search },
     secrets: { search: secrets.search },
-    ...(logger ? { logger } : {}),
   };
 }
 
@@ -210,6 +177,7 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
   const warnings: string[] = [...loaded.warnings];
 
   let loadedExtensionCounts = { loadedFetch: 0, loadedEngines: 0, errors: [] as Array<{ id: string; error: string }> };
+  let loadedObjectPlugins: ReadonlyMap<string, unknown> | undefined;
   try {
     const loadedExtensions = await loadExtensions(process.cwd(), {
       logger,
@@ -220,6 +188,7 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
       logger.warn(`扩展 ${error.id} 加载失败：${error.error}`);
     }
     setExternalEngineProviders(loadedExtensions.engines);
+    loadedObjectPlugins = loadedExtensions.objects;
     loadedExtensionCounts = {
       loadedFetch: loadedExtensions.fetch.length,
       loadedEngines: loadedExtensions.engines.length,
@@ -241,9 +210,9 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
   const service = createRuntimeSearchService(settings, secrets, logger, {
     embeddingProvider: semantic.provider,
     metricsSink: input.metricsSink,
+    objectPlugins: loadedObjectPlugins,
   });
 
-  const ctx = providerContext(settings, secrets, logger);
   const catalog = catalogFor(settings, secrets);
   for (const warning of catalog.warnings) warnings.push(redactString(warning, secretValues));
   for (const conflict of catalog.conflicts) warnings.push(redactString(conflict.message, secretValues));
@@ -279,328 +248,10 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
     warnings,
   };
 
-  const runSingle = async (request: SingleSourceRequest): Promise<SingleSourceResult> => {
-    const started = performance.now();
-    const isSearxngTarget = request.sourceId === "searxng" || request.sourceId.startsWith("searxng:");
-    const searxngEngine = request.sourceId.startsWith("searxng:")
-      ? request.sourceId.slice("searxng:".length).trim()
-      : undefined;
-    const lookup = lookupSource(catalog, request.sourceId);
-    const sourceId = isSearxngTarget
-      ? (searxngEngine ? `searxng:${searxngEngine}` : request.sourceId)
-      : lookup.ok
-        ? lookup.source.id
-        : request.sourceId;
-    const sourceGroup = isSearxngTarget
-      ? "searxng"
-      : lookup.ok
-        ? lookup.source.group
-        : undefined;
-    if (request.signal?.aborted) {
-      return {
-        sourceId,
-        ...(sourceGroup ? { sourceGroup } : {}),
-        called: false,
-        ok: false,
-        resultsCount: 0,
-        latencyMs: 0,
-        errorKind: "cancelled",
-        skipReason: "cancelled",
-        errorMessage: "请求已取消",
-        cancelled: true,
-      };
-    }
-    const totalBudgetMs = request.timeoutMs ?? settings.search.request_timeout_ms;
-    const budget = new RequestBudget(totalBudgetMs, request.signal);
-
-    const cancelledResult = (recallLimit?: number): SingleSourceResult => ({
-      sourceId,
-      ...(sourceGroup ? { sourceGroup } : {}),
-      called: true,
-      ok: false,
-      resultsCount: 0,
-      latencyMs: performance.now() - started,
-      errorKind: "cancelled",
-      errorMessage: "请求已取消",
-      cancelled: true,
-      ...(recallLimit !== undefined ? { recallLimit } : {}),
-    });
-
-    const invalidResult = (message: string): SingleSourceResult => ({
-      sourceId,
-      ...(sourceGroup ? { sourceGroup } : {}),
-      called: false,
-      ok: false,
-      resultsCount: 0,
-      latencyMs: performance.now() - started,
-      code: ErrorCodes.SEARCH_INVALID,
-      errorKind: "invalid",
-      skipReason: "invalid",
-      errorMessage: message,
-    });
-
-    try {
-      const parsed = parseCategories(request.categories, catalog.sources.map((item) => item.id));
-      const requestedCategories = parsed.normalized;
-      if (parsed.ambiguousSources.length > 0 || parsed.sourceFilters.length > 1) {
-        return invalidResult(`限定类别同时指向多个源：${parsed.sourceFilters.join(", ")}`);
-      }
-      for (const token of parsed.tokens) {
-        if (token.sourceId && !token.category) {
-          return invalidResult(`限定类别缺少类别 ${token.raw}`);
-        }
-        if (
-          (!token.sourceId && /^gateway\.[^:]+:/i.test(token.raw)) ||
-          (token.sourceId && token.category.includes(":"))
-        ) {
-          return invalidResult(`限定类别指向未知源 ${token.raw}`);
-        }
-      }
-      const sourceFilterError = (allowedSourceIds: readonly string[]): string | undefined => {
-        if (parsed.sourceFilters.length === 0) return undefined;
-        const filter = parsed.sourceFilters[0]!;
-        if (allowedSourceIds.includes(filter)) return undefined;
-        return `限定类别的源 ${filter} 与单源请求 ${request.sourceId} 不一致`;
-      };
-      const ownedCategoryError = (sourceId: string, categories: readonly string[]): string | undefined => {
-        for (const category of categories) {
-          const entry = catalog.categoryByName.get(category);
-          if (entry?.kind === "owned" && entry.owner !== sourceId) {
-            return `源 ${sourceId} 不能请求自有类别 ${category}（归属 ${entry.owner ?? "其他源"}）`;
-          }
-        }
-        const owned = categories.filter((category) => catalog.categoryByName.get(category)?.kind === "owned");
-        if (owned.length > 0 && categories.length > 1) {
-          return `自有类别 ${owned.join(", ")} 不能与其它类别组合请求`;
-        }
-        return undefined;
-      };
-
-      // SearXNG 单源诊断：直接调用正式 searchSearxng（保留外部取消信号与类别超时）。
-      if (isSearxngTarget) {
-        const engine = searxngEngine;
-        if (request.sourceId.startsWith("searxng:") && !engine) {
-          return invalidResult(`显式指定了未知源 ${request.sourceId}`);
-        }
-        if (engine !== undefined && isRetiredCommercialSearxngEngine(engine)) {
-          return invalidResult("商业引擎已退出 SearXNG，请改用网关原生搜索源");
-        }
-        const filterError = sourceFilterError(engine === undefined ? ["searxng"] : [sourceId, "searxng"]);
-        if (filterError) return invalidResult(filterError);
-        const ownedError = ownedCategoryError(sourceId, requestedCategories);
-        if (ownedError) return invalidResult(ownedError);
-        const recallLimit = resolveSourceRecall({ mode: "page" }, request.recallLimit, settings.search.recall_limit);
-        const forwardedCategories = engine !== undefined
-          ? undefined
-          : parsed.sourceFilters.length === 0
-            ? request.categories
-            : parsed.tokens
-                .filter((token) => !token.sourceId || token.sourceId === "searxng")
-                .map((token) =>
-                  token.sourceId === "searxng" ? token.raw.slice(token.sourceId.length + 1) : token.raw,
-                )
-                .join(",") || undefined;
-        const timeoutCategories = requestedCategories.length > 0 ? requestedCategories : ["general"];
-        const configuredTimeout = resolveSearxngTimeout(
-          {
-            query: request.query,
-            ...(request.language !== undefined ? { language: request.language } : {}),
-            categories: timeoutCategories.join(","),
-            ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
-          },
-          { search: settings.search, searxng: settings.searxng },
-        );
-        const timeoutMs = Math.max(1, Math.min(configuredTimeout, budget.remainingMs()));
-        const child = budget.child(timeoutMs);
-        try {
-          const result = await searchSearxng(
-            settings.searxng.url,
-            timeoutMs,
-            {
-              query: request.query,
-              recallLimit,
-              ...(request.language !== undefined ? { language: request.language } : {}),
-              ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
-              ...(engine !== undefined
-                ? { engines: engine }
-                : forwardedCategories !== undefined
-                  ? { categories: forwardedCategories }
-                  : {}),
-            },
-            child.signal,
-          );
-          const latencyMs = performance.now() - started;
-          if (result.ok) {
-            return {
-              sourceId,
-              sourceGroup: sourceGroup!,
-              called: true,
-              ok: true,
-              resultsCount: result.data.results.length,
-              ...(recallLimit !== undefined ? { recallLimit } : {}),
-              rawCount: result.data.results.length,
-              latencyMs,
-            };
-          }
-          if (budget.canceled) return cancelledResult(recallLimit);
-          return {
-            sourceId,
-            sourceGroup: sourceGroup!,
-            called: true,
-            ok: false,
-            resultsCount: 0,
-            latencyMs,
-            code: singleErrorCode(result.error.kind, result.error.status),
-            errorKind: result.error.kind,
-            ...(recallLimit !== undefined ? { recallLimit } : {}),
-            ...(result.error.status !== undefined ? { errorStatus: result.error.status } : {}),
-            errorMessage: redactString(result.error.message, secretValues),
-          };
-        } finally {
-          child.dispose();
-        }
-      }
-
-      // 网关 provider 单源诊断：经正式来源目录解析启用/可用/能力与凭据。
-      if (!lookup.ok) {
-        const detail = lookup.reason === "ambiguous" ? `源标识有歧义：${lookup.matches.join(", ")}` : `未找到可用源：${request.sourceId}`;
-        return invalidResult(detail);
-      }
-      const source = lookup.source;
-      const filterFailure = sourceFilterError([source.id]);
-      if (filterFailure) return invalidResult(filterFailure);
-      const ownedFailure = ownedCategoryError(source.id, requestedCategories);
-      if (ownedFailure) return invalidResult(ownedFailure);
-      if (!source.enabled || !source.available || !source.provider?.runtime) {
-        const skipReason = source.skipReason ?? (source.enabled ? "unavailable" : "disabled");
-        return {
-          sourceId,
-          sourceGroup: sourceGroup!,
-          called: false,
-          ok: false,
-          resultsCount: 0,
-          latencyMs: performance.now() - started,
-          code: skipReason === "missing_credentials" ? ErrorCodes.SEARCH_AUTH_REQUIRED : ErrorCodes.SEARCH_UPSTREAM,
-          errorKind: skipReason,
-          skipReason,
-          errorMessage: `源 ${source.id} 不可用（${skipReason}）`,
-        };
-      }
-      const provider = source.provider;
-      const runtime = source.provider.runtime;
-      const effectiveCategories = requestedCategories.length > 0
-        ? requestedCategories
-        : source.capabilities.slice(0, 1).map((cap) => cap.category);
-      if (!sourceSupportsCategories(source, effectiveCategories)) {
-        return invalidResult(`源 ${source.id} 不支持类别 ${requestedCategories.join(",")}`);
-      }
-      const recallLimit = resolveSourceRecall(
-        source.capabilities.find((cap) => cap.category === effectiveCategories[0])?.recall,
-        request.recallLimit,
-        settings.search.recall_limit,
-      );
-      const requestCtx = providerContext(settings, secrets, logger, {
-        language: request.language,
-        safeSearch: request.safeSearch,
-      });
-      const configuredTimeout = provider.timeoutMs?.(requestCtx) ?? settings.search.request_timeout_ms;
-      const timeoutMs = Math.max(1, Math.min(configuredTimeout, budget.remainingMs()));
-      const child = budget.child(timeoutMs);
-      let results: GatewaySearchResult;
-      try {
-        const callPromise = runtime.search(
-          request.query,
-          {
-            categories: effectiveCategories,
-            ...(recallLimit !== undefined ? { recallLimit } : {}),
-            signal: child.signal,
-          },
-          requestCtx,
-        );
-        results = await raceWithAbort(
-          callPromise,
-          child.signal,
-          () => budget.timedOut || child.timedOut(),
-        );
-      } catch (err) {
-        if (budget.canceled && !budget.timedOut) {
-          return cancelledResult(recallLimit);
-        }
-        const timedOut =
-          budget.timedOut ||
-          child.timedOut() ||
-          (err instanceof Error &&
-            (err.name === "TimeoutError" || (err.name === "AbortError" && !budget.canceled)));
-        if (timedOut) {
-          return {
-            sourceId,
-            sourceGroup: sourceGroup!,
-            called: true,
-            ok: false,
-            resultsCount: 0,
-            latencyMs: performance.now() - started,
-            code: ErrorCodes.SEARCH_TIMEOUT,
-            errorKind: "timeout",
-            ...(recallLimit !== undefined ? { recallLimit } : {}),
-            errorMessage: `源 ${source.id} 请求超时（>${timeoutMs}ms）`,
-          };
-        }
-        const message = redactString(err instanceof Error ? err.message : String(err), secretValues);
-        return {
-          sourceId,
-          sourceGroup: sourceGroup!,
-          called: true,
-          ok: false,
-          resultsCount: 0,
-          latencyMs: performance.now() - started,
-          code: ErrorCodes.SEARCH_UPSTREAM,
-          errorKind: "network",
-          ...(recallLimit !== undefined ? { recallLimit } : {}),
-          errorMessage: message,
-        };
-      } finally {
-        child.dispose();
-      }
-      const latencyMs = performance.now() - started;
-      if (budget.canceled && !results.ok) return cancelledResult(recallLimit);
-      if (results.ok) {
-        return {
-          sourceId,
-          sourceGroup: sourceGroup!,
-          called: true,
-          ok: true,
-          resultsCount: results.results.length,
-          ...(recallLimit !== undefined ? { recallLimit } : {}),
-          rawCount: results.results.length,
-          latencyMs,
-        };
-      }
-      return {
-        sourceId,
-        sourceGroup: sourceGroup!,
-        called: true,
-        ok: false,
-        resultsCount: 0,
-        latencyMs,
-        code: singleErrorCode(results.error.kind, results.error.status),
-        errorKind: results.error.kind,
-        ...(recallLimit !== undefined ? { recallLimit } : {}),
-        ...(results.error.status !== undefined ? { errorStatus: results.error.status } : {}),
-        ...(results.error.retryAfterMs !== undefined ? { retryAfterMs: results.error.retryAfterMs } : {}),
-        ...(results.error.upstreamCode !== undefined ? { upstreamCode: results.error.upstreamCode } : {}),
-        ...(results.error.retryable !== undefined ? { retryable: results.error.retryable } : {}),
-        ...(results.error.quotaExhausted !== undefined ? { quotaExhausted: results.error.quotaExhausted } : {}),
-        errorMessage: redactString(results.error.message, secretValues),
-      };
-    } finally {
-      budget.dispose();
-    }
-  };
-
   return {
     status,
     search: (params) => service.search(params),
-    single: runSingle,
+    single: (request) => service.single(request),
     close: () => {
       resetExternalEngineProvidersForTests();
     },

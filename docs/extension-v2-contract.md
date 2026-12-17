@@ -10,8 +10,9 @@
 
 本文定义：
 
-- V2 manifest 自描述
+- V2 manifest 自描述（含可选业务对象声明）
 - 运行时 `FetchProvider` / `FetchChannel` / `EngineProvider` 接口
+- 业务对象读取入口 `resolve`
 - catalog 只读模型
 - setup 钩子接口
 - 存储与配置接口
@@ -112,7 +113,7 @@ interface ExtensionManifestV2 extends Described {
   /** 契约版本；V2 固定为 2。 */
   api_version: 2;
 
-  /** 扩展能力：search 需要 entry 导出 engine，fetch 需要 entry 导出 fetch。 */
+  /** 扩展能力：search/fetch 分别要求入口导出 engine/fetch；可为空数组（仅声明对象时）。 */
   provides: ("search" | "fetch")[];
 
   /** 单文件 ESM 入口；相对扩展目录，不能带路径分隔符。 */
@@ -126,6 +127,9 @@ interface ExtensionManifestV2 extends Described {
 
   /** 搜索源声明；可选，仅用于展示（补展示名）。 */
   search_engines?: ExtensionSearchEngine[];
+
+  /** 业务对象声明；可选，非空时入口需导出 resolve。 */
+  objects?: ExtensionObjectDefinition[];
 
   /** 扩展私有配置的 JSON Schema 子集；值写入 extensions.<id>.config。 */
   config_schema?: Record<string, unknown>;
@@ -177,24 +181,58 @@ interface ExtensionSearchEngine extends Described {
 }
 ```
 
-### 2.6 校验规则
+### 2.6 业务对象（objects）
+
+```ts
+interface ExtensionObjectDefinition extends Described {
+  /** 对象类型；必填，非空且同一插件内唯一。 */
+  type: string;
+
+  /** 引用写法说明；可选。 */
+  ref_syntax?: string;
+
+  /** 引用示例；可选，元素必须是字符串。 */
+  examples?: string[];
+
+  /** 对象数据 schema；必填对象；只作声明元数据，不走 config_schema 校验。 */
+  schema: Record<string, unknown>;
+}
+```
+
+- `objects` 可省略或为空；声明非空时，`id` 不能是网关保留的 `web` / `file`。
+- `type` 必填且插件内唯一；`schema` 必填且必须是对象。
+- `schema.type` 为 `"array"`，或 `schema.type` 是包含 `"array"` 的数组时，必须声明 `schema.items`。
+- `description` / `ref_syntax` / `examples` 可选；`examples` 必须是字符串数组。
+- `schema` 仅保留作为对象发现元数据：网关不按它校验私有配置或 `resolve` 返回的 `data`，也不把它当 `config_schema` 解析。当前声明保存在 loader / 运行时 `ObjectPlugin.objects` 中，尚未进入 CLI/Catalog 展示面（规划）。
+- 对象按 `<manifest.id>@<address>` 寻址，由入口可选导出的 `resolve` 读取（见 3.4）。
+
+### 2.7 校验规则
+
+当前 `src/extensions/manifest.ts` 在 manifest 解析阶段强制校验：
 
 - `api_version` 必须为 `2`。
-- `id`、`version`、`entry`、`provides` 按现有扩展规则校验。
+- `id`、`version`、`entry`、`provides` 按现有扩展规则校验；`provides` 可为空数组。
+- `objects` 可省略；非空时 `id` 不能为 `web` / `file`，`objects[].type` 非空且插件内唯一。
+- `objects[].schema` 必填对象；`schema.type` 为 `"array"` 或包含 `"array"` 时必须声明 `schema.items`；`examples` 必须是字符串数组。
+- `objects[].schema` 不做 `config_schema` 深度校验，也不会在运行时按它校验 `data`。
+- `config_schema` 按配置 schema 子集校验。
+
+以下为规范约束；当前 manifest 解析与运行时加载不强制（兼容优先，后续若收紧会另行说明）：
+
 - `backends[].id` 唯一。
 - `backends[].aliases` 非空、去重。
 - `fetch_channels[].id` 必须为 `platform:channel`。
 - 同一扩展内所有 channel id 的 platform 前缀必须一致。
-- `fetch_channels[].backends` 可省略或为空。
-- 非空时：元素唯一、必须存在于 `backends[]`、不能跨 channel 共用。
+- `fetch_channels[].backends` 可省略或为空；非空时元素唯一、必须存在于 `backends[]`、不能跨 channel 共用。
 - 一个 backend 可以不被任何 channel 引用。
 - channel alias 不能映射到不同 channel。
 - `search_engines` 可省略；声明时仅用于展示，`id` 必须为 `gateway.search:*` 或 `gateway.reverse_image:*`。
 - search engine id 在同一扩展内唯一。
-- 未知字段会被忽略，但不要依赖这一点。
-- `backends` 非空时，entry 必须导出 `setup`。
+- `backends` 非空时 entry 应导出 `setup`；该导出由 CLI 的 setup 阶段执行并检查（`--no-setup` 可跳过执行），manifest 解析与运行时加载不检查。
 
-### 2.7 示例：完整自描述
+未知字段会被忽略，但不要依赖这一点。
+
+### 2.8 示例：完整自描述
 
 ```json
 {
@@ -229,6 +267,21 @@ interface ExtensionSearchEngine extends Described {
       "description": "示例搜索源"
     }
   ],
+  "objects": [
+    {
+      "type": "example.item",
+      "description": "示例业务对象",
+      "ref_syntax": "example-plugin@item=123",
+      "examples": ["example-plugin@item=123"],
+      "schema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" }
+        },
+        "required": ["id"]
+      }
+    }
+  ],
   "config_schema": {
     "type": "object",
     "properties": {
@@ -242,7 +295,7 @@ interface ExtensionSearchEngine extends Described {
 }
 ```
 
-### 2.8 示例：无后端
+### 2.9 示例：无后端
 
 ```json
 {
@@ -285,7 +338,7 @@ interface FetchProvider {
   /** 实际抓取实现；配置和密钥通过 ctx 注入。 */
   fetch(url: URL, ctx: FetchProviderContext): Promise<FetchProviderResult>;
 
-  /** 可选运行通道对象；存在时 id 集合必须与 manifest.fetch_channels 一致。 */
+  /** 可选运行通道对象（规范约束：存在时 id 集合应与 manifest.fetch_channels 一致；当前 loader 不读取或校验该字段）。 */
   channels?: readonly FetchChannel[];
 }
 ```
@@ -294,7 +347,7 @@ interface FetchProvider {
 
 ```ts
 interface FetchChannel {
-  /** 规范通道 ID：platform:channel；必须与 manifest 对应项一致。 */
+  /** 规范通道 ID：platform:channel；按规范应与 manifest 对应项一致（当前 loader 不校验 channels）。 */
   id: string;
 
   /** 从 id 前缀派生。 */
@@ -372,12 +425,57 @@ interface SourceSearchOptions {
   recallLimit?: number;
   signal: AbortSignal;
 }
+
+type LineRange = readonly [number, number];
+
+type SearchCandidate = {
+  ref: string;
+  text: string;
+  key?: string;
+  version?: string;
+  score?: number;
+} & (
+  | { ranges?: readonly LineRange[]; range?: never }
+  | { range: LineRange; ranges?: never }
+);
+
+interface SearchDisplayItem {
+  title?: string;
+  content?: string;
+  engines?: string[];
+  publishedDate?: string;
+  imgSrc?: string;
+  thumbnailSrc?: string;
+  resolution?: string;
+  imgFormat?: string;
+  imgSource?: string;
+}
+
+interface SearchDisplay {
+  /** 原始 results 下标，与 ref 无关。 */
+  items?: (SearchDisplayItem | null)[];
+  answers?: (string | { answer: string; url?: string })[];
+  corrections?: string[];
+  suggestions?: string[];
+  infoboxes?: { infobox?: string; content?: string; urls?: { title?: string; url?: string }[] }[];
+}
+
+type GatewaySearchResult =
+  | { ok: true; results: SearchCandidate[]; latencyMs: number; billing?: GatewayBillingInfo; display?: SearchDisplay }
+  | { ok: false; error: GatewaySearchError; latencyMs: number; billing?: GatewayBillingInfo };
 ```
 
 外部 engine 必填 `capabilities` 与 `runtime.search`，`id` 必须为 `${group}:${name}`；
 `runtime.kind` 只允许 `"search"` / `"reverse_image"`。`options` 只包含上列三个字段，没有
 `limit` / `hot` / `timeoutMs`；内部字段统一 camelCase，`SourceCapability` 没有 `options` 字段。
-成功返回的 `results` 仍沿用现行网页数据项（`SearxngResult`）。
+入口既有搜索接口（`id` / `group` / `name` / `runtime.search` / `capabilities` 等）保持不变。
+
+成功返回的 `results` 必须是 `SearchCandidate[]`，可另带可选的 `display`：
+
+- 公共候选只包含上列七个字段：`ref` / `text` / `key` / `version` / `score` / `range` / `ranges`；`range` 与 `ranges` 互斥。
+- 网关校验每个候选 `ref`：按首个 `@` 解析，`web@` 必须是合法 http/https URL，`file@` 必须是 64 位小写十六进制 SHA256，其余前缀必须是已加载的对象插件；`key` / `version` 非空；`ranges` 有序、不重叠、不越界。
+- 只按 `SearchCandidate` 读取成功结果，不双读旧网页数据项（`url` / `title` / `content` / `engine`）；展示信息只能放 `display.items`，按 `results` 原始下标对齐（与 `ref` 无关），仅用于渲染，不参与身份、去重、排序或 `engine_boost`；缺失不伪造，非法展示值会被降级或丢弃。
+- `display` 还可带 `answers` / `corrections` / `suggestions` / `infoboxes` 等返回级展示字段。
 
 所有 `runtime.kind`（包括反图）统一使用 `search(query, options, ctx)`，没有 `routing()` 或
 `runtime.plan()`。反图源的 `query` 是图片 URL 或 `file@...` 引用，插件从 `ctx.files.get(ref)`
@@ -392,20 +490,49 @@ interface SourceSearchOptions {
 `pluginSecrets` / `pluginBackends`，不提供 `logger`。
 参见[召回与最终返回](engine-provider.md#21-召回与最终返回051)。
 
-### 3.4 一致性规则
+### 3.4 业务对象读取（resolve）
+
+入口可选命名导出：
+
+```ts
+interface ObjectPluginContext {
+  pluginConfig?: Readonly<Record<string, unknown>>;
+  pluginSecrets?: Record<string, string>;
+  pluginBackends?: PluginBackends;
+}
+
+type ObjectResolveFunction = (
+  address: string,
+  options: { version?: string; signal: AbortSignal },
+  ctx: ObjectPluginContext,
+) =>
+  | Promise<{ type: string; data: unknown; version?: string }>
+  | { type: string; data: unknown; version?: string };
+```
+
+- manifest `objects` 非空时，loader 读取入口命名导出 `resolve`（`provides: []` 也可只声明对象）；缺少 `resolve` 时只记录该插件的加载错误，不影响其它插件。
+- `address` 是 `ref` 中第一个 `@` 之后的原样内容，不做解码、大小写转换或 URL 规范化；`ctx` 只含插件自身的 `pluginConfig` / `pluginSecrets` / `pluginBackends`，不提供宿主 `config` / `secrets` / `logger`。
+- 返回的 `type` 必须非空且已在该插件 `manifest.objects` 中声明；`data` 必须存在（自有属性且不为 `undefined`）；`version` 可选，若提供必须是非空字符串，且请求指定了 `version` 时必须与其一致，否则 `OBJECT_VERSION_MISMATCH`。
+- `resolve` 抛错即失败；失败不转交给 URL 抓取或其它插件，网关不猜测 `address` 类型。插件异常对象带非空字符串 `code` 时，网关去除首尾空白后作为失败 `code` 透传（建议使用 `OBJECT_*` 形式的大写稳定标识，如 `OBJECT_DENIED` / `OBJECT_DISABLED`）；否则使用 `OBJECT_RESOLVE_FAILED`。网关补齐原始 `ref`，返回 `{ ref, type, data, version? }`。
+- 取消通过 `signal` 透传，调用方中止时返回 `OBJECT_ABORTED`；仅调用方 `signal.aborted` 触发取消，插件自身抛出的超时或中止错误不映射为 `OBJECT_ABORTED`。第三方插件 `address` 不能包含 NUL（`\u0000`），否则返回 `OBJECT_INVALID_REF`。
+
+### 3.5 一致性规则
 
 - manifest `fetch_channels` 是静态身份与归属。
 - 运行时 `FetchChannel` 是实现形态、能力、探测、释放。
 - manifest 不复制 `kind` / `capabilities`。
-- entry 导出 `channels` 时，id 集合必须与 manifest `fetch_channels` 一致。
+- entry 导出 `channels` 时，id 集合应与 manifest `fetch_channels` 一致（规范约束；当前 loader 不读取或校验 entry 的 `channels`）。
 - entry 不导出 `channels` 时，manifest 仅作目录元数据。
 - `manifest.search_engines` 可选且仅用于展示：按 `id` 匹配入口 `engine` 补展示名；运行时以入口导出的 `engine` 为准。
 - 入口 `engine` 必填 `id` / `group` / `name` / `runtime.search` / `capabilities`，`id` 必须为 `${group}:${name}`。
+- manifest `objects` 只作对象声明；非空时 `id` 不能为 `web` / `file`、`type` 唯一，入口需导出 `resolve`；`schema` 仅随声明保留，未进入 Catalog/CLI 展示。
+- `resolve` 返回的 `type` 必须属于 `manifest.objects`；网关不按 `schema` 校验 `data`，失败不回退；插件自定义错误码透传规则见 3.4。
+- 搜索结果只认 `SearchCandidate`；`display` 仅展示、按 `results` 原始下标对齐，不参与身份或排序。
 - platform 优先级：
   1. entry `FetchProvider.platform`
   2. manifest `fetch_channels[0].id` 前缀
   3. `manifest.id`
-- 多个不同前缀直接报错。
+- 同一扩展内多个不同 platform 前缀的冲突校验为规范约束；当前 loader 按上方优先级取一个，不额外报错。
 
 ---
 
@@ -568,6 +695,7 @@ interface SearchEngineStatus {
 - `primary_backend`：`backend_ids` 中的第一个；无 backend 时缺省。
 - catalog 不执行扩展代码。
 - catalog 不持久化；每次从磁盘读取。
+- 当前 `ExtensionCatalog` / `ExtensionStatus` 模型不包含 `objects` 声明或 schema；对象声明只在 manifest 与运行时 `ObjectPlugin.objects` 中保留，Catalog/CLI 的对象发现展示属于后续范围。
 
 ---
 

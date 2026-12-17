@@ -16,6 +16,7 @@ export type {
   ExtensionFetchChannel,
   ExtensionManifest,
   ExtensionManifestV2,
+  ExtensionObjectDefinition,
   ExtensionProvide,
   ExtensionSearchEngine,
 } from "./manifest.js";
@@ -32,6 +33,20 @@ export {
 } from "./install.js";
 export { loadExtensions } from "./loader.js";
 export type { LoadExtensionsOptions, LoadedExtensions } from "./loader.js";
+export {
+  ObjectResolveError,
+  createObjectPlugin,
+  normalizeObjectResult,
+} from "./objects.js";
+export type {
+  ObjectPlugin,
+  ObjectPluginContext,
+  ObjectPluginResolveOptions,
+  ObjectPluginResult,
+  ObjectResolveFunction,
+  ObjectResolveOptions,
+  ResolvedObject,
+} from "./objects.js";
 export type { PluginBackendState, PluginBackends } from "./paths.js";
 export type {
   Download,

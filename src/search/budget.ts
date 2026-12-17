@@ -11,12 +11,6 @@ export interface BudgetChild {
   dispose: () => void;
 }
 
-function abortError(): Error {
-  const err = new Error("This operation was aborted");
-  err.name = "AbortError";
-  return err;
-}
-
 export class RequestBudget {
   private readonly controller = new AbortController();
   private readonly startedAt: number;
@@ -136,5 +130,3 @@ export class RequestBudget {
     this.controller.abort();
   }
 }
-
-export { abortError };

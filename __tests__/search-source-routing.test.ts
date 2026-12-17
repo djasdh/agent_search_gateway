@@ -5,6 +5,7 @@ import {
   setExternalEngineProviders,
 } from "../src/engines/registry.js";
 import { buildSourceCatalog } from "../src/engines/source-catalog.js";
+import { webSearchResult } from "../src/engines/web.js";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { Logger } from "../src/logger.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
@@ -537,11 +538,10 @@ function fakeProvider(
 }
 
 function okResult(title: string, url = `https://fake.example/${title}`) {
-  return {
-    ok: true as const,
-    latencyMs: 1,
-    results: [{ url, title, content: `${title} content`, engine: "fake", score: 0.8 }],
-  };
+  return webSearchResult(
+    [{ url, title, content: `${title} content`, engine: "fake", score: 0.8 }],
+    1,
+  );
 }
 
 describe("S-01..S-04 调度语义与源级观测", () => {
@@ -640,32 +640,42 @@ describe("S-01..S-04 调度语义与源级观测", () => {
 
   it("T-03/T-09：独立贡献与共享候选按正式去重规则统计（连续 utm 参数同键）", async () => {
     setExternalEngineProviders([
-      fakeProvider("dupA", async () => ({
-        ok: true,
-        latencyMs: 1,
-        results: [
-          {
-            url: "https://dup.example/p?utm_source=a&utm_medium=b",
-            title: "Dup A",
-            content: "a",
-            engine: "fake",
-            score: 0.8,
-          },
-        ],
-      })),
-      fakeProvider("dupB", async () => ({
-        ok: true,
-        latencyMs: 1,
-        results: [
-          {
-            url: "https://dup.example/p",
-            title: "Dup B",
-            content: "b",
-            engine: "fake",
-            score: 0.8,
-          },
-        ],
-      })),
+      fakeProvider("dupA", async () => {
+        const page = webSearchResult(
+          [
+            {
+              url: "https://dup.example/p?utm_source=a&utm_medium=b",
+              title: "Dup A",
+              content: "a",
+              engine: "fake",
+              score: 0.8,
+            },
+          ],
+          1,
+        );
+        return {
+          ...page,
+          results: page.results.map((item) => ({ ...item, key: "web@https://dup.example/p" })),
+        };
+      }),
+      fakeProvider("dupB", async () => {
+        const page = webSearchResult(
+          [
+            {
+              url: "https://dup.example/p",
+              title: "Dup B",
+              content: "b",
+              engine: "fake",
+              score: 0.8,
+            },
+          ],
+          1,
+        );
+        return {
+          ...page,
+          results: page.results.map((item) => ({ ...item, key: "web@https://dup.example/p" })),
+        };
+      }),
     ]);
     const metrics: SearchMetrics[] = [];
     const { svc } = makeSvc(
@@ -937,14 +947,15 @@ describe("S-01..S-04 调度语义与源级观测", () => {
 
   it("E-04：新调度器单源结果在 rerank.enabled 时按 score×engine_boost 重排", async () => {
     setExternalEngineProviders([
-      fakeProvider("unsorted", async () => ({
-        ok: true,
-        latencyMs: 1,
-        results: [
-          { url: "https://u.example/low", title: "Low Score", content: "low", engine: "fake", score: 0.2 },
-          { url: "https://u.example/high", title: "High Score", content: "high", engine: "fake", score: 0.9 },
-        ],
-      })),
+      fakeProvider("unsorted", async () =>
+        webSearchResult(
+          [
+            { url: "https://u.example/low", title: "Low Score", content: "low", engine: "fake", score: 0.2 },
+            { url: "https://u.example/high", title: "High Score", content: "high", engine: "fake", score: 0.9 },
+          ],
+          1,
+        ),
+      ),
     ]);
     const { svc } = makeSvc({
       rerank: { enabled: true, engine_boost: {} },

@@ -18,7 +18,7 @@ import {
 } from "./helpers/source-rerank.js";
 import { resetExternalEngineProvidersForTests } from "../src/engines/registry.js";
 
-/** 源 A 的标准候选：含可重排项、屏蔽域名、跨参数重复、非法协议与无标题项。 */
+/** 源 A 的标准候选：含可重排项、屏蔽域名、跨参数重复、非法协议与无标题项；内置/插件经 webSearchResult 后非法协议与无标题项在夹具源边界即被丢弃。 */
 const A_RESULTS: SearxngResult[] = [
   {
     url: "https://valid.example/a-low",
@@ -95,8 +95,12 @@ const B_RESULTS: SearxngResult[] = [
   },
 ];
 
-const SINGLE_BOOST = { "engine-boost": 3 };
-const MULTI_BOOST = { "engine-winner": 2 };
+/** 源短名权重对同源候选统一相乘；展示用 engines 字段不参与 boost。 */
+const SINGLE_BOOST = { alpha: 3, "engine-boost": 3 };
+/** SearXNG 聚合源支持按真实内部引擎名 boost。 */
+const SEARXNG_ENGINE_BOOST = { "engine-boost": 3 };
+/** 多源跨源 boost 只能使用真实源短名或源 id。 */
+const MULTI_BOOST = { bravo: 2 };
 const BLOCKED_HOSTS = ["ads.example"];
 const SILENT_FAILURE = {
   kind: "api" as const,
@@ -105,8 +109,8 @@ const SILENT_FAILURE = {
 };
 
 function sourceSpec(
-  via: "builtin" | "plugin",
-  name: "alpha" | "bravo",
+  via: "builtin" | "plugin" | "searxng",
+  name: string,
   results: SearxngResult[],
   overrides: Partial<RerankSourceSpec> = {},
 ): RerankSourceSpec {
@@ -184,7 +188,7 @@ afterEach(() => {
 });
 
 describe("文本源：内置/插件单源重排、过滤与数量", () => {
-  it("内置单源按 score×engine_boost 重排，并过滤屏蔽域名、重复、非法协议与无标题候选", async () => {
+  it("内置单源按源内 score 重排，展示 engines 不触发 engine_boost，并过滤屏蔽域名与重复", async () => {
     const snapshot = await runCase({
       sources: [sourceSpec("builtin", "alpha", A_RESULTS)],
       query: "single builtin",
@@ -193,13 +197,14 @@ describe("文本源：内置/插件单源重排、过滤与数量", () => {
 
     expect(snapshot.outcome.ok).toBe(true);
     expect(snapshot.pluginIds).toEqual([]);
+    // 单源内所有候选共享同一真实源短名权重；自报的 engine-boost 只是展示字段，不能把低分项抬前。
     expect(snapshot.results.map((item) => item.title)).toEqual([
-      "A Boost Third",
       "A Mid Second",
+      "A Boost Third",
       "A Low First",
     ]);
     // engine_boost 只参与排序权重，渲染保留源内原始 score。
-    expect(snapshot.results.map((item) => item.score)).toEqual([0.4, 0.6, 0.2]);
+    expect(snapshot.results.map((item) => item.score)).toEqual([0.6, 0.4, 0.2]);
     expect(snapshot.header).toMatchObject({ count: 3, skipped: 1 });
     expect(snapshot.text).toContain("(已过滤 1 条)");
     expect(snapshot.text).not.toContain("A Blocked Ad");
@@ -210,14 +215,45 @@ describe("文本源：内置/插件单源重排、过滤与数量", () => {
     const metric = snapshot.metrics?.sourceMetrics?.find(
       (item) => item.sourceId === "gateway.search:alpha",
     );
+    // webSearchResult 在源边界丢弃非法协议与无标题项，7 条只剩 5 条进入清洗。
     expect(metric).toMatchObject({
       called: true,
       status: "success",
-      rawCount: 7,
+      rawCount: 5,
       cleanedCount: 3,
     });
     expect(snapshot.metrics?.finalCount).toBe(3);
     expect(snapshot.metrics?.resultSources).toEqual(["gateway.search:alpha"]);
+  });
+
+  it("SearXNG 单源按真实内部引擎名 boost 重排，网络线格式仍由适配器经 webSearchResult 归一", async () => {
+    const snapshot = await runCase({
+      sources: [sourceSpec("searxng", "searxng", A_RESULTS)],
+      query: "single searxng boost",
+      rerank: { enabled: true, engine_boost: SEARXNG_ENGINE_BOOST },
+    });
+
+    expect(snapshot.outcome.ok).toBe(true);
+    // SearXNG 内部引擎名是真实来源，engine-boost=3 可把 0.4×3 抬到首位。
+    expect(snapshot.results.map((item) => item.title)).toEqual([
+      "A Boost Third",
+      "A Mid Second",
+      "A Low First",
+    ]);
+    expect(snapshot.results.map((item) => item.score)).toEqual([0.4, 0.6, 0.2]);
+    expect(snapshot.header).toMatchObject({ count: 3, skipped: 1 });
+    expect(snapshot.text).not.toContain("A Blocked Ad");
+    expect(snapshot.text).not.toContain("A Low Duplicate");
+    expect(snapshot.text).not.toContain("A Invalid Scheme");
+    expect(snapshot.text).not.toContain("missing title");
+    const metric = snapshot.metrics?.sourceMetrics?.find((item) => item.sourceId === "searxng");
+    expect(metric).toMatchObject({
+      called: true,
+      status: "success",
+      rawCount: 5,
+      cleanedCount: 3,
+    });
+    expect(snapshot.metrics?.resultSources).toEqual(["searxng"]);
   });
 
   it("插件单源经真实 V2 插件加载，使用相同候选得到与内置单源一致的结果", async () => {
@@ -240,18 +276,46 @@ describe("文本源：内置/插件单源重排、过滤与数量", () => {
     expect(plugin.sourceIds).toEqual({ alpha: "gateway.search:alpha" });
     expect(resultShape(plugin.results)).toEqual(resultShape(builtin.results));
     expect(plugin.results.map((item) => item.title)).toEqual([
-      "A Boost Third",
       "A Mid Second",
+      "A Boost Third",
       "A Low First",
     ]);
     expect(plugin.header).toMatchObject({ count: 3, skipped: 1 });
     expect(plugin.metrics?.finalCount).toBe(3);
     expect(
       plugin.metrics?.sourceMetrics?.find((item) => item.sourceId === "gateway.search:alpha"),
-    ).toMatchObject({ called: true, status: "success", rawCount: 7, cleanedCount: 3 });
+    ).toMatchObject({ called: true, status: "success", rawCount: 5, cleanedCount: 3 });
   });
 
-  it("关闭重排保持源返回顺序，开启后顺序改变且受 engine_boost 影响", async () => {
+  it("插件自报 engines 仅用于展示，不能伪造真实源身份触发 engine_boost", async () => {
+    const fakeHits: SearxngResult[] = [
+      {
+        url: "https://fake.example/low",
+        title: "Fake Low",
+        content: "low",
+        engine: "bravo",
+        score: 0.1,
+      },
+      {
+        url: "https://fake.example/high",
+        title: "Fake High",
+        content: "high",
+        engine: "alpha",
+        score: 0.9,
+      },
+    ];
+    const snapshot = await runCase({
+      sources: [sourceSpec("plugin", "alpha", fakeHits)],
+      query: "plugin fake source boost",
+      rerank: { enabled: true, engine_boost: { bravo: 100 } },
+    });
+
+    expect(snapshot.outcome.ok).toBe(true);
+    expect(snapshot.results.map((item) => item.title)).toEqual(["Fake High", "Fake Low"]);
+    expect(snapshot.results.map((item) => item.engines)).toEqual([["alpha"], ["bravo"]]);
+  });
+
+  it("关闭重排保持源返回顺序，开启后按源内 score 重排且展示 engines 不改变次序", async () => {
     const disabled = await runCase({
       sources: [sourceSpec("builtin", "alpha", A_RESULTS)],
       query: "rerank toggle",
@@ -270,8 +334,8 @@ describe("文本源：内置/插件单源重排、过滤与数量", () => {
       "A Boost Third",
     ]);
     expect(enabled.results.map((item) => item.title)).toEqual([
-      "A Boost Third",
       "A Mid Second",
+      "A Boost Third",
       "A Low First",
     ]);
     expect(enabled.results.map((item) => item.title)).not.toEqual(
@@ -291,7 +355,7 @@ describe("文本源：内置/插件单源重排、过滤与数量", () => {
     );
 
     expect(snapshot.outcome.ok).toBe(true);
-    expect(snapshot.results.map((item) => item.title)).toEqual(["A Boost Third", "A Mid Second"]);
+    expect(snapshot.results.map((item) => item.title)).toEqual(["A Mid Second", "A Boost Third"]);
     expect(snapshot.results).toHaveLength(2);
     expect(snapshot.header).toMatchObject({ count: 2, skipped: 1 });
     expect(snapshot.text).toContain("(已过滤 1 条)");
@@ -331,14 +395,15 @@ describe("文本源：多源/混合融合、去重与数量", () => {
       expect(snapshot.pluginIds).toHaveLength(
         Number(variant.viaA === "plugin") + Number(variant.viaB === "plugin"),
       );
+      // 跨源 boost 使用真实源短名 bravo：共享候选也获得其融合贡献来源的权重。
       expect(snapshot.results.map((item) => item.title)).toEqual([
         "B Top First",
-        "A Low First",
         "A Mid Second",
+        "A Low First",
         "A Boost Third",
       ]);
       // 多源时先做源内名次归一化，渲染显示归一化后的 score；engine_boost 只影响排序。
-      expect(snapshot.results.map((item) => item.score)).toEqual([1, 1, 0.67, 0.33]);
+      expect(snapshot.results.map((item) => item.score)).toEqual([1, 0.67, 1, 0.33]);
 
       // 共享 URL（含 utm/fragment 变体）只出现一次，且 engines 取并集。
       const shared = snapshot.results.filter((item) => item.title === "A Mid Second");
@@ -358,7 +423,7 @@ describe("文本源：多源/混合融合、去重与数量", () => {
       expect(alphaMetric).toMatchObject({
         called: true,
         status: "success",
-        rawCount: 7,
+        rawCount: 5,
         cleanedCount: 3,
         independentContribution: 2,
         sharedCandidates: 1,
@@ -390,8 +455,8 @@ describe("文本源：多源/混合融合、去重与数量", () => {
     expect(snapshot.outcome.ok).toBe(true);
     expect(snapshot.results.map((item) => item.title)).toEqual([
       "B Top First",
-      "A Low First",
       "A Mid Second",
+      "A Low First",
     ]);
     expect(snapshot.results).toHaveLength(3);
     expect(snapshot.header).toMatchObject({ count: 3, skipped: 2 });
@@ -402,7 +467,7 @@ describe("文本源：多源/混合融合、去重与数量", () => {
 });
 
 describe("文本源：只一源成功时与对应单源结果一致", () => {
-  const singleExpectedTitles = ["A Boost Third", "A Mid Second", "A Low First"];
+  const singleExpectedTitles = ["A Mid Second", "A Boost Third", "A Low First"];
 
   const cases: Array<{
     label: string;
@@ -471,7 +536,7 @@ describe("文本源：只一源成功时与对应单源结果一致", () => {
       expect(alphaMetric).toMatchObject({
         called: true,
         status: "success",
-        rawCount: 7,
+        rawCount: 5,
         cleanedCount: 3,
       });
       if (item.otherOutcome === "empty") {

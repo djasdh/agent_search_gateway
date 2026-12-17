@@ -339,9 +339,11 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
       }),
       "single run",
     );
-    expect(stub.calls).toHaveLength(1);
-    const searxngUrl = new URL(stub.calls[0]!.url);
-    expect(searxngUrl.pathname).toBe("/search");
+    expect(stub.calls).toHaveLength(2);
+    expect(new URL(stub.calls[0]!.url).pathname).toBe("/config");
+    const searchCalls = stub.calls.filter((call) => new URL(call.url).pathname === "/search");
+    expect(searchCalls).toHaveLength(1);
+    const searxngUrl = new URL(searchCalls[0]!.url);
     expect(searxngUrl.searchParams.get("engines")).toBe("mock");
     expect(searxngUrl.searchParams.has("categories")).toBe(false);
     expect(searxngUrl.searchParams.get("language")).toBe("en");
@@ -377,8 +379,11 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
       "single qualified searxng",
     );
     expect(result.record.ok).toBe(true);
-    expect(stub.calls).toHaveLength(1);
-    const params = new URL(stub.calls[0]!.url).searchParams;
+    expect(stub.calls).toHaveLength(2);
+    expect(new URL(stub.calls[0]!.url).pathname).toBe("/config");
+    const searchCalls = stub.calls.filter((call) => new URL(call.url).pathname === "/search");
+    expect(searchCalls).toHaveLength(1);
+    const params = new URL(searchCalls[0]!.url).searchParams;
     expect(params.get("categories")).toBe("News");
     expect(params.has("engines")).toBe(false);
   });

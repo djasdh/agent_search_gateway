@@ -28,6 +28,8 @@ import { isGatewaySource } from "../settings/gateway-sources.js";
 
 export interface ResolvedSourceCapability {
   category: string;
+  description?: string;
+  examples?: readonly string[];
   own: boolean;
   requiresQuery: boolean;
   multiCategory: boolean;
@@ -178,6 +180,8 @@ function resolveProviderCapabilities(
       own,
       requiresQuery: item.requiresQuery ?? nativeDef?.requiresQuery ?? (isReverseCategory ? false : true),
       multiCategory: item.multiCategory === true,
+      ...(typeof item.description === "string" ? { description: item.description } : {}),
+      ...(Array.isArray(item.examples) && item.examples.every((v) => typeof v === "string") ? { examples: [...item.examples] } : {}),
       ...(recallResult.recall ? { recall: recallResult.recall } : {}),
     });
   }

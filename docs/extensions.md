@@ -6,6 +6,7 @@
 > **只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）。**
 >
 > V2 的 `fetch_channels` 用于派生 fetch platform；`search_engines` 可选，仅用于补搜索源展示名；
+> `objects` 可声明业务对象，入口导出 `resolve` 读取（按 `manifest.id@address` 寻址）；
 > 声明了 `backends` 时，插件运行时可以通过 `ctx.pluginBackends` 拿到自己安装的后端
 > 目录与状态。
 >
@@ -50,18 +51,20 @@ asg-extension.json（api_version: 2）
 | `name` | V2 | 是 | 显示名 |
 | `version` | V2 | 是 | 语义化版本；必须与 Release tag 去掉 `v` 后一致 |
 | `api_version` | V2 | 是 | 固定为 `2` |
-| `provides` | V2 | 是 | 元素只能是 `"search"` / `"fetch"` |
+| `provides` | V2 | 是 | 元素只能是 `"search"` / `"fetch"`；可为空数组（如仅声明对象） |
 | `entry` | V2 | 是 | 单个 `.mjs` / `.js` 文件名；不能含 `/`、`\`、`..`，不能是绝对路径 |
 | `description` | V2 | 否 | 人类可读摘要 |
 | `config_schema` | V2 | 否 | 私有配置的 JSON Schema 子集，见第 4 节 |
 | `backends` | V2 | 否 | 后端声明，见 2.1 |
 | `fetch_channels` | V2 | 否 | 抓取通道声明，见 2.2 |
 | `search_engines` | V2 | 否 | 搜索源声明；可选、仅用于展示，见 2.3 |
+| `objects` | V2 | 否 | 业务对象声明，见 2.4；非空时入口需导出 `resolve` |
 
 platform 从 `fetch_channels[].id` 前缀派生。
 
-本版本仍按字段类型、必填项和路径安全约束校验；未知字段会被忽略，但不要依赖这一点。
-`api_version` 不是 `2` 的 manifest 会被拒绝，不进入运行时。
+本版本仍按字段类型、必填项、路径安全约束与 `objects` 结构规则校验；未知字段会被忽略，但不要依赖这一点。
+`api_version` 不是 `2` 的 manifest 会被拒绝，不进入运行时。唯一性、格式等规范约束的校验范围见
+[Extension V2 接口契约](extension-v2-contract.md) 的 2.7 节。
 
 ### 2.1 `backends`
 
@@ -96,7 +99,38 @@ platform 从 `fetch_channels[].id` 前缀派生。
 `search_engines` 可省略；声明时仅用于展示：按 `id` 匹配入口导出的 `engine` 补展示名，
 运行时以入口导出的 `engine` 为准。
 
-### 2.4 完整示例
+### 2.4 `objects`
+
+| 字段 | 必填 | 规则 |
+| --- | --- | --- |
+| `type` | 是 | 对象类型；非空且同一插件内唯一 |
+| `schema` | 是 | 对象数据 schema（JSON 对象）；只作声明元数据，不走 `config_schema` 校验；`schema.type` 为 `"array"`（或数组且包含 `"array"`）时必须声明 `schema.items` |
+| `description` | 否 | 人类可读摘要 |
+| `ref_syntax` | 否 | 引用写法说明 |
+| `examples` | 否 | 引用示例，字符串数组 |
+
+```json
+{
+  "objects": [
+    {
+      "type": "example.item",
+      "description": "示例业务对象",
+      "ref_syntax": "example-plugin@item=123",
+      "examples": ["example-plugin@item=123"],
+      "schema": {
+        "type": "object",
+        "properties": { "id": { "type": "string" } }
+      }
+    }
+  ]
+}
+```
+
+- `objects` 可省略；声明非空时 `manifest.id` 不能是网关保留的 `web` / `file`。
+- 对象按 `manifest.id@address` 寻址；`address` 保持原样，不做解码或规范化。
+- `schema` 仅保留作对象发现元数据，不用于运行时校验，也不按 `config_schema` 解析；当前不会在 CLI/Catalog 中展示（规划）。
+
+### 2.5 完整示例
 
 ```json
 {
@@ -134,12 +168,12 @@ platform 从 `fetch_channels[].id` 前缀派生。
 }
 ```
 
-### 2.5 `api_version`
+### 2.6 `api_version`
 
 `api_version` 固定为 `2`：platform 从 `fetch_channels[0].id` 前缀派生；`search_engines` 可选、
-仅补展示名；`backends` 注入 `ctx.pluginBackends`。
+仅补展示名；`backends` 注入 `ctx.pluginBackends`；`objects` 声明可读取的业务对象，需要入口导出 `resolve`。
 
-声明了 `backends` 的插件应在入口导出 `setup`（见第 5 节）；安装时不会检查该导出。
+声明了 `backends` 的插件应在入口导出 `setup`（见第 5 节）；manifest 解析与网关加载不检查该导出，安装/更新/卸载时由 setup 阶段执行并检查（`--no-setup` 可跳过执行）。
 
 ## 3. `provides` 的语义
 
@@ -148,14 +182,24 @@ platform 从 `fetch_channels[].id` 前缀派生。
 | `search` | 提供搜索源 | 从 `entry` 读取命名导出 `engine` |
 | `fetch` | 提供抓取实现 | 从 `entry` 读取命名导出 `fetch` |
 | `["search", "fetch"]` | 同时提供两类能力 | 同一文件可同时导出 `engine` 与 `fetch` |
+| `[]` | 不提供搜索/抓取 | 仅声明 `objects` 时合法，入口需导出 `resolve` |
 
 `provides` 同时决定运行时校验：`fetch` 必须导出带 `match` / `fetch` 函数的对象，
 `search` 必须导出带 `id` / `group` / `name` / `runtime.search` / `capabilities` 的对象，
 `id` 必须为 `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`。导出缺失或类型不符时，
-该插件会被跳过并在日志中告警，不影响其它插件与内置实现。
+该插件会被跳过并在日志中告警，不影响其它插件与内置实现。成功搜索返回的 `results` 是
+`SearchCandidate[]`，可另带可选 `display`（详见 [`extension-v2-contract.md`](extension-v2-contract.md)）。
 
-`setup` 是**独立于 `provides` 的第三个可选导出**：只在 CLI 安装/更新/卸载插件时由
-setup worker 读取，网关运行时不调用它，也不因缺少它而影响 `search` / `fetch` 加载。
+`setup` 是**独立于 `provides` 的第三个可选导出**：只在 CLI 的 setup 相关操作（安装/更新/卸载及 `extensions setup`）
+中由 setup worker 读取和执行，网关运行时不调用它，也不因缺少它而影响 `search` / `fetch` 加载。
+
+`resolve` 是**独立于 `provides` 的可选导出**：manifest 声明非空 `objects` 时，入口必须导出
+`resolve(address, { version?, signal }, ctx)`；不声明 `objects` 时不会调用。它返回
+`{ type, data, version? }`（`type` 必须在 `objects` 中声明），抛错即失败；`ctx` 只含
+`pluginConfig` / `pluginSecrets` / `pluginBackends`，不提供宿主配置、密钥或 `logger`。
+插件异常对象带非空字符串 `code` 时，去除首尾空白后透传为失败 `code`，否则为 `OBJECT_RESOLVE_FAILED`；
+`address` 不能包含 NUL（`\u0000`），否则为 `OBJECT_INVALID_REF`；仅调用方 `signal` 中止返回
+`OBJECT_ABORTED`。缺失 `resolve` 或类型不符时只记录该插件加载错误，不影响其它插件。
 
 ## 4. 插件私有配置（`config_schema`）
 
@@ -235,7 +279,7 @@ extensions:
 
 ### 4.5 运行期上下文
 
-`search` 插件（`EngineProviderContext`）与 `fetch` 插件（`FetchProviderContext`）都会收到：
+`search` 插件（`EngineProviderContext`）、`fetch` 插件（`FetchProviderContext`）与对象 `resolve` 都会收到：
 
 ```ts
 ctx.pluginConfig?: Readonly<Record<string, unknown>>; // 已补默认值并递归冻结
@@ -270,7 +314,9 @@ interface PluginBackendState {
 - fetch 的 `match(url)` **不注入配置**：只能看 URL；`enabled` / `available` / `fetch` 才能读 `ctx.pluginConfig`。
 - 第三方扩展的配置、密钥与后端只通过 `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends` 获取；
   `ctx.config` / `ctx.secrets` 仅供内置源使用，第三方搜索插件收到的是空对象。
-  `ctx.logger` 可选，仅搜索端提供；fetch 不提供 `logger`。
+  `ctx.logger` 可选，仅搜索端提供；fetch 与对象 `resolve` 不提供 `logger`。
+- 对象 `resolve` 返回的 `type` 必须属于 `manifest.objects`，`data` 必须存在，请求了 `version` 时返回版本必须一致；
+  失败不转交给 URL 抓取或其他插件，网关不猜测地址类型。
 - 外部 `search` 入口用 `requiresV2` 声明依赖（限 `secret:<name>` 或
   `config:extensions.<manifest id>.config.<path>`），用 `enabledPathV2` 声明开关路径（指向
   `extensions.<manifest id>.config.<path>`）；所需密钥缺失时宿主强制 `available()` 返回 false。
@@ -593,7 +639,7 @@ export async function setup(ctx) {
 | 资产 | 必填 | 说明 |
 | --- | --- | --- |
 | `asg-extension.json` | 是 | V2 manifest 本体（`api_version: 2`） |
-| `index.mjs`（或 manifest `entry` 指定的文件名） | 是 | 单文件 ESM 产物；不能依赖同目录其它文件；可同时导出 `fetch` / `engine` / `setup` |
+| `index.mjs`（或 manifest `entry` 指定的文件名） | 是 | 单文件 ESM 产物；不能依赖同目录其它文件；可同时导出 `fetch` / `engine` / `setup` / `resolve` |
 | `SHA256SUMS` | 是 | `sha256sum` 格式，必须覆盖 manifest 与 entry |
 
 生成并发布示例：
@@ -745,7 +791,7 @@ export GITHUB_TOKEN=ghp_xxx
 - 插件代码在网关进程内 import，**没有沙箱**；第三方插件只通过宿主注入的
   `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends` 获取自身信息，不暴露宿主完整
   `settings` / `secrets` / `getSecret`。第三方搜索插件的 `ctx.config` / `ctx.secrets` 为空对象，
-  `ctx.logger` 可选；fetch 不提供 `logger`。搜索反图需要读 `file@...` 时另通过 `ctx.files`
+  `ctx.logger` 可选；fetch 与对象 `resolve` 不提供 `logger`。搜索反图需要读 `file@...` 时另通过 `ctx.files`
   读取，且仅对本次请求有效。只安装可信来源。
 - setup 在独立子进程中运行，但同样**不是安全沙箱**；它继承用户权限，可执行任意命令。
   宿主只限制通过 `ctx` API 的写入路径，不限制插件直接使用 Node 能力。
@@ -766,7 +812,11 @@ export GITHUB_TOKEN=ghp_xxx
    `env:NAME`，空值不注入。
 4. `import()` 安装目录内 `entry` 指向的文件（单个 ESM 文件，不得引用其它插件文件）。
    `setup` 导出不会在加载阶段执行。
-5. 按 `provides` 读取命名导出：
+5. `manifest.objects` 非空时读取命名导出 `resolve(address, { version?, signal }, ctx)`（不要求
+   `provides` 包含 `search` / `fetch`，`provides: []` 也可）：校验返回 `type` 属于 `objects`、`data` 存在、
+   `version` 合法并与请求版本一致，网关补上原始 `ref`；缺少 `resolve` 或对象插件 id 重复只记录该插件
+   加载错误，不影响其它插件。
+6. 按 `provides` 读取命名导出：
    - `fetch`：`FetchProvider` 对象（`match` / `enabled` / `available` / `fetch`），manifest 覆盖 `id` / `name` / `displayName`；
      platform 优先级为入口 `platform` > `fetch_channels[0].id` 前缀 > `manifest.id`；
      插件已接管后的失败结果直接返回，不再回退通用抓取或升级浏览器渲染；插件结果不写通用抓取缓存；
@@ -775,17 +825,19 @@ export GITHUB_TOKEN=ghp_xxx
      用匹配的 `search_engines[].id` 的 `name` 补 `displayName`（`search_engines` 可选、仅作展示）。
      扩展入口元数据只读 `enabledPathV2`（指向 `extensions.<manifest id>.config.<path>`）与
      `requiresV2`（限 `secret:<name>` 或 `config:extensions.<manifest id>.config.<path>`），
-     加载时归一化为内部 `enabledPath` / `requires`。
-6. 声明了 `backends` 时，构造 `pluginBackends`（`ids` / `dir` / `state`）；
-7. 注入上下文：包装 `enabled` / `available` / `fetch` / `runtime`，把 `pluginConfig`
+     加载时归一化为内部 `enabledPath` / `requires`。成功结果必须为 `SearchCandidate[]`，可另带可选
+     `display`；网关不双读旧网页数据项。
+7. 声明了 `backends` 时，构造 `pluginBackends`（`ids` / `dir` / `state`）；
+8. 注入上下文：包装 `enabled` / `available` / `fetch` / `runtime`，把 `pluginConfig`
    （递归冻结）、`pluginSecrets` 与 `pluginBackends` 放进 `FetchProviderContext` /
-   `EngineProviderContext`。`FetchProviderContext` 只含这三个字段，不提供 `logger`；
-   第三方搜索上下文的 `ctx.config` / `ctx.secrets` 为空对象，`ctx.logger` 可选，反图所需的
-   `ctx.files` 仅对本次请求有效。`match(url)` 保持原函数，不读上下文。
-8. 同一批外部插件内 id 重复视为扩展自身错误；重复插件会被跳过并记录错误。
-9. 单个插件加载失败只影响该插件，不影响网关启动与其它插件。
+   `EngineProviderContext`，对象 `resolve` 的上下文只含这三个字段。`FetchProviderContext` 只含这三个字段，
+   不提供 `logger`；第三方搜索上下文的 `ctx.config` / `ctx.secrets` 为空对象，`ctx.logger` 可选，
+   对象 `resolve` 不提供 `logger`，反图所需的 `ctx.files` 仅对本次请求有效。`match(url)` 保持原函数，不读上下文。
+9. 同一批外部插件内 id 重复视为扩展自身错误；重复插件会被跳过并记录错误。
+10. 单个插件加载失败只影响该插件，不影响网关启动与其它插件。
 
-加载器为每个插件单独构造上下文，没有私有配置或凭据时也不会透传宿主配置或密钥树。
+加载器为每个插件单独构造上下文，没有私有配置或凭据时也不会透传宿主配置或密钥树；对象 `resolve` 也
+只收到自身私有信息，不提供宿主 `logger` / 配置 / 密钥。
 
 引擎插件的用户级覆盖进 `extensions` 段，键的语义不同：
 

@@ -105,6 +105,10 @@ if (provider) return await fetchViaProvider(provider, url, ctx);
 // 否则继续 SSRF 校验 + 通用抓取
 ```
 
+### 对象命名空间保留
+
+网关保留 `web@` / `file@` 对象命名空间：`web@` 走通用抓取（跳过 URL 插件接管、不提供版本），`file@` 只读取文件存储。第三方扩展不能声明 `manifest.id` 为 `web` / `file` 的 `objects`；对象读取通过入口 `resolve`，规则见 [扩展](extensions.md) 与 [V2 接口契约](extension-v2-contract.md)，不经 `FetchProvider` 分发。
+
 ### 上下文
 
 ```ts

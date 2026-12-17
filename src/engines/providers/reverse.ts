@@ -2,6 +2,7 @@ import { buffer } from "node:stream/consumers";
 import { extractImageUrl } from "../../search/reverse-image.js";
 import type { ImageInput, SourceCall } from "../../search/sources.js";
 import type { EngineProviderContext, GatewaySearchResult } from "../provider.js";
+import { webSearchResult } from "../web.js";
 
 /** 仅内置反图客户端使用字节或 URL；注册表和调度器只传查询字符串。 */
 export async function searchReverse(
@@ -25,7 +26,7 @@ export async function searchReverse(
   }
 
   const result = await search(input);
-  if (result.ok) return { ok: true, results: result.results, latencyMs: result.latencyMs };
+  if (result.ok) return webSearchResult(result.results, result.latencyMs);
   const { kind, message, status } = result.error;
   return {
     ok: false,

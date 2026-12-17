@@ -10,7 +10,8 @@ import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { Logger } from "../src/logger.js";
 import { makeFetchStub, responseWithStream } from "./helpers/network.js";
 import { cleanResults } from "../src/search/clean.js";
-import { mergeCleanedResults } from "../src/search/fusion.js";
+import { resultEngines, mergeCleanedResults } from "../src/search/fusion.js";
+import { webSearchResult } from "../src/engines/web.js";
 import {
   extractImageUrl,
   searchTraceMoe,
@@ -88,7 +89,7 @@ describe("traceMoeToResults", () => {
     ],
   };
 
-  it("按相似度降序、映射成 SearxngResult 线格式、丢弃无预览图的条目", () => {
+  it("按相似度降序、映射成 WebHit、丢弃无预览图的条目", () => {
     const out = traceMoeToResults(resp, 8);
     expect(out.map((r) => r.url)).toEqual([
       "https://anilist.co/anime/21034",
@@ -97,12 +98,11 @@ describe("traceMoeToResults", () => {
     const top = out[0];
     expect(top.engine).toBe("tracemoe");
     expect(top.score).toBeCloseTo(0.996);
-    expect(top.img_src).toBe("https://api.trace.moe/image/a");
-    expect(top.thumbnail_src).toBe("https://api.trace.moe/image/a");
+    expect(top.imgSrc).toBe("https://api.trace.moe/image/a");
+    expect(top.thumbnailSrc).toBe("https://api.trace.moe/image/a");
     expect(top.title).toBe("点兔 · 第 1 集");
     expect(top.content).toContain("相似度 99.6%");
     expect(top.content).toContain("出现于 04:32");
-    expect(top.category).toBe("search_by_image");
   });
 
   it("maxResults 截断；anilist 为纯数字时兜底站内链接；无标题时用文件名", () => {
@@ -133,24 +133,49 @@ describe("traceMoeToResults", () => {
 });
 
 describe("反图使用统一的跨源合并", () => {
-  it("按规范化 URL 去重，同 URL 的引擎归属取并集", () => {
-    const merged = mergeCleanedResults([
-      cleanResults([{ url: "https://a.example/x?utm_source=t", engine: "tineye", title: "A" }], {}).results,
-      cleanResults([
-        { url: "https://a.example/x", engine: "tracemoe", title: "A2" },
-        { url: "https://b.example/y", engine: "tracemoe", title: "B" },
-      ], {}).results,
-    ]);
+  it("按规范化 URL 去重，同 URL 的来源与引擎归属取并集", () => {
+    const first = cleanResults(
+      "gateway.reverse_image:tracemoe",
+      webSearchResult([{ url: "https://a.example/x?utm_source=t", title: "A", engine: "tineye" }], 1),
+      { engines: [["tineye"]] },
+    ).results;
+    const second = cleanResults(
+      "gateway.reverse_image:saucenao",
+      webSearchResult([
+        { url: "https://a.example/x", title: "A2", engine: "tracemoe" },
+        { url: "https://b.example/y", title: "B", engine: "tracemoe" },
+      ], 1),
+      { engines: [["tracemoe"], ["tracemoe"]] },
+    ).results;
+    const merged = mergeCleanedResults([first, second]);
     expect(merged).toHaveLength(2);
-    expect(merged[0].title).toBe("A"); // 主源条目保留
-    expect(merged[0].engines).toEqual(["tineye", "tracemoe"]);
+    expect(merged[0].display?.title).toBe("A"); // 主源条目保留
+    expect(merged[0].display?.engines).toEqual(["tineye", "tracemoe"]);
+    expect(resultEngines(merged[0])).toEqual(["tineye", "tracemoe"]);
+    expect(merged[0].origins.map((origin) => origin.sourceId)).toEqual([
+      "gateway.reverse_image:tracemoe",
+      "gateway.reverse_image:saucenao",
+    ]);
+    expect(merged[0].origins.map((origin) => origin.rank)).toEqual([1, 1]);
     expect(merged[1].url).toBe("https://b.example/y");
   });
 
-  it("不修改入参数组", () => {
-    const base = [{ url: "https://a.example/x", title: "A", content: "", engines: ["tineye"] }];
-    mergeCleanedResults([base, [{ ...base[0], engines: ["tracemoe"] }]]);
-    expect(base[0].engines).toEqual(["tineye"]);
+  it("不修改入参的来源与展示数组", () => {
+    const first = cleanResults(
+      "gateway.reverse_image:tracemoe",
+      webSearchResult([{ url: "https://a.example/x", title: "A", engine: "tineye" }], 1),
+      { engines: [["tineye"]] },
+    ).results;
+    const second = cleanResults(
+      "gateway.reverse_image:saucenao",
+      webSearchResult([{ url: "https://a.example/x", title: "A2", engine: "tracemoe" }], 1),
+      { engines: [["tracemoe"]] },
+    ).results;
+    const originalOrigins = first[0].origins.length;
+    const originalEngines = [...(first[0].display?.engines ?? [])];
+    mergeCleanedResults([first, second]);
+    expect(first[0].origins).toHaveLength(originalOrigins);
+    expect(first[0].display?.engines).toEqual(originalEngines);
   });
 });
 

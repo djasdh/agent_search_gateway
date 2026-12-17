@@ -16,8 +16,13 @@ import type { SearxngResult } from "../src/search/searxng.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
 import { settingsSchema } from "../src/settings/schema.js";
 import type { Settings } from "../src/settings/index.js";
+import { webSearchResult } from "../src/engines/web.js";
 import { hangUntilAbort, makeFetchStub } from "./helpers/network.js";
-import { createSourceRerankFixture, parseRenderedResults } from "./helpers/source-rerank.js";
+import {
+  candidateToWebHit,
+  createSourceRerankFixture,
+  parseRenderedResults,
+} from "./helpers/source-rerank.js";
 import {
   deepMerge,
   makeSecrets,
@@ -118,6 +123,11 @@ function imageCandidate(overrides: Partial<SearxngResult> = {}): SearxngResult {
     source: "ExampleSite",
     ...overrides,
   };
+}
+
+/** 反向图搜模拟源同样经 webSearchResult 产出统一候选与展示页。 */
+function webResult(results: SearxngResult[], latencyMs = 1) {
+  return webSearchResult(results.map(candidateToWebHit), latencyMs);
 }
 
 function expectImageRendered(text: string, candidate: SearxngResult): void {
@@ -359,7 +369,7 @@ describe("images 类别：统一 EngineProvider 抽象（内置 SearXNG / 插件
     }
   });
 
-  it("多插件源：显式 order 固定关闭重排时的同分顺序，开启后按 engine_boost 重排", async () => {
+  it("多插件源：显式 order 固定关闭重排时的同分顺序，开启后按真实源短名 engine_boost 重排", async () => {
     const p1Low = imageCandidate({
       url: "https://p1.example/low",
       title: "P1 Low",
@@ -422,7 +432,7 @@ describe("images 类别：统一 EngineProvider 抽象（内置 SearXNG / 插件
       query: "cat",
       numResults: 10,
       categoryPolicy: { order: ["gateway.search:p1", "gateway.search:p2"] },
-      rerank: { enabled: true, engine_boost: { p2eng: 10 } },
+      rerank: { enabled: true, engine_boost: { p2: 10 } },
     });
     try {
       const on = await onFixture.search();
@@ -512,7 +522,7 @@ describe("images 类别：统一 EngineProvider 抽象（内置 SearXNG / 插件
       query: "cat",
       numResults: 10,
       categoryPolicy: { order: ["searxng", "gateway.search:imgplug"] },
-      rerank: { enabled: true, engine_boost: { plugeng: 10 } },
+      rerank: { enabled: true, engine_boost: { imgplug: 10 } },
     });
     try {
       const on = await onFixture.search();
@@ -609,7 +619,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     const seen: SourceSearchOptions[] = [];
     setExternalEngineProviders([fixedReverseProvider("probe", (_query, options) => {
       seen.push(options);
-      return { ok: true, latencyMs: 1, results: [] };
+      return webResult([]);
     }, {
       capabilities: () => [{ category: "search_by_image", recall: { mode: "count", defaultLimit: 7 } }],
     })]);
@@ -698,7 +708,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     setExternalEngineProviders([
       fixedReverseProvider("tracemoe", (query) => {
         seen.push(query);
-        return { ok: true, latencyMs: 1, results: [pluginHit] };
+        return webResult([pluginHit]);
       }),
     ]);
     const stub = stubSearxng([], {
@@ -746,7 +756,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     setExternalEngineProviders([
       fixedReverseProvider("pixivrev", (query) => {
         seen.push(query);
-        return { ok: true, latencyMs: 1, results: [low, high] };
+        return webResult([low, high]);
       }),
     ]);
     stubSearxng([]);
@@ -775,7 +785,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     ]);
   });
 
-  it("反向图搜多/混合源：保持 searxng → sources 顺序，rerank 开启后按 score×boost 重排", async () => {
+  it("反向图搜多/混合源：保持 searxng → sources 顺序，rerank 开启后按 score×真实源短名 boost 重排", async () => {
     const searxHit = imageCandidate({
       url: "https://s.example/s",
       title: "Searx Reverse",
@@ -807,15 +817,15 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
       source: "OtherSite",
     });
     setExternalEngineProviders([
-      fixedReverseProvider("pixivrev", () => ({ ok: true, latencyMs: 1, results: [pluginHit] })),
-      fixedReverseProvider("otherrev", () => ({ ok: true, latencyMs: 1, results: [otherHit] })),
+      fixedReverseProvider("pixivrev", () => webResult([pluginHit])),
+      fixedReverseProvider("otherrev", () => webResult([otherHit])),
     ]);
     stubSearxng([searxHit]);
 
     const offMetrics: SearchMetrics[] = [];
     const off = await makeSvc({
       search: reverseImageSearchConfig(["pixivrev", "otherrev"]),
-      rerank: { enabled: false, engine_boost: { "other-engine": 10 } },
+      rerank: { enabled: false, engine_boost: { otherrev: 10 } },
       metricsSink: (metric) => offMetrics.push(metric),
     }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
     expect(off.ok).toBe(true);
@@ -835,7 +845,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
 
     const on = await makeSvc({
       search: reverseImageSearchConfig(["pixivrev", "otherrev"]),
-      rerank: { enabled: true, engine_boost: { "other-engine": 10 } },
+      rerank: { enabled: true, engine_boost: { otherrev: 10 } },
     }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
     expect(on.ok).toBe(true);
     expect(parseRenderedResults(on.text).map((item) => item.title)).toEqual([
@@ -857,10 +867,8 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
       },
     ]);
     setExternalEngineProviders([
-      fixedReverseProvider("pixivrev", () => ({
-        ok: true,
-        latencyMs: 1,
-        results: [
+      fixedReverseProvider("pixivrev", () =>
+        webResult([
           imageCandidate({
             url: "https://dup-rev.example/page",
             title: "Plugin Reverse",
@@ -874,8 +882,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
             img_format: "png",
             source: "PluginReverseSite",
           }),
-        ],
-      })),
+        ])),
     ]);
 
     const res = await makeSvc({
@@ -916,7 +923,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
         const stream = ctx.files?.openReadStream(query);
         const bytes = stream ? await buffer(stream) : undefined;
         seen.push({ query, meta, bytes });
-        return { ok: true, latencyMs: 1, results: [hit] };
+        return webResult([hit]);
       }),
     ]);
     const stub = stubSearxng([]);
@@ -954,7 +961,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     setExternalEngineProviders([
       fixedReverseProvider("bytesrev", () => {
         sourceCalls += 1;
-        return { ok: true, latencyMs: 1, results: [] };
+        return webResult([]);
       }),
     ]);
     const controller = new AbortController();
@@ -1052,7 +1059,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     setExternalEngineProviders([
       fixedReverseProvider("bytesrev", (query) => {
         seen.push(query);
-        return { ok: true, latencyMs: 1, results: [hit] };
+        return webResult([hit]);
       }),
     ]);
     const stub = makeFetchStub(async (rawUrl, init) => {
@@ -1134,7 +1141,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     setExternalEngineProviders(names.map((name) => fixedReverseProvider(name, (query) => {
       calls.push(name);
       expect(query).toBe(IMG);
-      return { ok: true, latencyMs: 1, results: [imageCandidate({ title: name })] };
+      return webResult([imageCandidate({ title: name })]);
     })));
     const svc = makeSvc({ search: reverseImageSearchConfig(names, mode === "类别策略" ? {
       routing: { categories: { search_by_image: { mode: "explicit", rotating: [id], fallback: ["searxng"] } } },
@@ -1155,19 +1162,15 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     setExternalEngineProviders([
       fixedReverseProvider("disabledrev", () => {
         calls.push("disabledrev");
-        return {
-          ok: true,
-          latencyMs: 1,
-          results: [
-            imageCandidate({
-              url: "https://disabled.example/page",
-              title: "Disabled Hit",
-              engine: "disabled-engine",
-              category: "search_by_image",
-              img_src: "https://disabled.example/pic.jpg",
-            }),
-          ],
-        };
+        return webResult([
+          imageCandidate({
+            url: "https://disabled.example/page",
+            title: "Disabled Hit",
+            engine: "disabled-engine",
+            category: "search_by_image",
+            img_src: "https://disabled.example/pic.jpg",
+          }),
+        ]);
       }, { enabled: () => false }),
     ]);
     stubSearxng([]);
@@ -1183,10 +1186,8 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
 
   it("单个反向图搜插件抛错应隔离为源失败，不得吞掉其它源结果", async () => {
     setExternalEngineProviders([
-      fixedReverseProvider("goodrev", () => ({
-        ok: true,
-        latencyMs: 1,
-        results: [
+      fixedReverseProvider("goodrev", () =>
+        webResult([
           imageCandidate({
             url: "https://good.example/page",
             title: "Good Reverse Hit",
@@ -1194,8 +1195,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
             category: "search_by_image",
             img_src: "https://good.example/pic.jpg",
           }),
-        ],
-      })),
+        ])),
       fixedReverseProvider("badrev", () => {
         throw new Error("plugin boom");
       }),

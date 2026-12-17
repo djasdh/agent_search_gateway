@@ -13,7 +13,8 @@ import { createFetchProviderRegistry } from "./fetch/plugins/index.js";
 import type { FetchProviderRegistry } from "./fetch/plugins/registry.js";
 import { createFetchService } from "./fetch/service.js";
 import { FetchStore } from "./fetch/store.js";
-import { loadExtensions } from "./extensions/loader.js";
+import { loadExtensions, type LoadedExtensions } from "./extensions/loader.js";
+import type { ObjectPlugin } from "./extensions/objects.js";
 import type { EngineProvider } from "./engines/provider.js";
 import { setExternalEngineProviders } from "./engines/registry.js";
 import { getHealth, type SemanticHealth } from "./health.js";
@@ -97,6 +98,7 @@ export function getFetchStore(settings: Settings, logger: Logger): FetchStore {
 interface SharedExtensions {
   registry: FetchProviderRegistry;
   engines: EngineProvider[];
+  objects: LoadedExtensions["objects"];
 }
 
 let sharedExtensions: Promise<SharedExtensions> | null = null;
@@ -118,9 +120,13 @@ function getExtensions(
         }
         setExternalEngineProviders(loaded.engines);
         logger.info(
-          `第三方扩展已加载：fetch ${loaded.fetch.length} 个，engine ${loaded.engines.length} 个`,
+          `第三方扩展已加载：fetch ${loaded.fetch.length} 个，engine ${loaded.engines.length} 个，对象 ${loaded.objects.size} 个`,
         );
-        return { registry: createFetchProviderRegistry(loaded.fetch), engines: loaded.engines };
+        return {
+          registry: createFetchProviderRegistry(loaded.fetch),
+          engines: loaded.engines,
+          objects: loaded.objects,
+        };
       })
       .catch((err) => {
         // 加载器本身异常（非单个插件问题）时回退内置实现，不让网关启动失败。
@@ -128,7 +134,7 @@ function getExtensions(
         logger.warn(
           `第三方扩展加载失败，继续使用内置实现：${err instanceof Error ? err.message : String(err)}`,
         );
-        return { registry: createFetchProviderRegistry([]), engines: [] };
+        return { registry: createFetchProviderRegistry([]), engines: [], objects: new Map<string, ObjectPlugin>() };
       });
   }
   return sharedExtensions;
@@ -317,6 +323,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
   const searchService = createRuntimeSearchService(settings, secrets, logger, {
     domainFilter: () => getDomainFilter(settings.ad_filter, logger),
     embeddingProvider: semantic.provider,
+    objectPlugins: extensions.objects,
     files: {
       get(ref) {
         const file = ref.startsWith("file@") && fetchStore.get(ref.slice(5));
@@ -336,7 +343,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
       flaresolverr: settings.flaresolverr,
       browser: settings.browser,
       files_base_url: filesBaseUrl(settings.gateway),
-      plugins: { registry: extensions.registry },
+      plugins: { registry: extensions.registry, objects: extensions.objects },
     },
     logger,
     browserPool,

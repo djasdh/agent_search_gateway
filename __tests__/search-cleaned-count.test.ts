@@ -4,6 +4,7 @@ import {
   resetExternalEngineProvidersForTests,
   setExternalEngineProviders,
 } from "../src/engines/registry.js";
+import { webSearchResult } from "../src/engines/web.js";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { Logger } from "../src/logger.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
@@ -247,19 +248,19 @@ describe("SearXNG 清洗后条数与来源独立计数（T-09）", () => {
       available: () => true,
       runtime: {
         kind: "reverse_image",
-        search: async () => ({
-          ok: true,
-          latencyMs: 1,
-          results: [
-            {
-              url: "https://reverse.example/hit",
-              title: "Reverse Hit",
-              content: "reverse",
-              engine: "baidu",
-              score: 0.8,
-            },
-          ],
-        }),
+        search: async () =>
+          webSearchResult(
+            [
+              {
+                url: "https://reverse.example/hit",
+                title: "Reverse Hit",
+                content: "reverse",
+                engine: "baidu",
+                score: 0.8,
+              },
+            ],
+            1,
+          ),
       },
     };
     setExternalEngineProviders([reverseProvider]);

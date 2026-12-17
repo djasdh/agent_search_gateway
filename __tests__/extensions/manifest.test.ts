@@ -162,6 +162,90 @@ describe("插件 manifest 的 fetch_channels 与 search_engines", () => {
   });
 });
 
+describe("插件 manifest 的 objects", () => {
+  const object = {
+    type: "video.comment",
+    description: "视频评论集合",
+    ref_syntax: "demo@video.comment={video_id}",
+    examples: ["demo@video.comment=12345"],
+    schema: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { id: { type: "string" }, content: { type: "string" } },
+        required: ["id", "content"],
+      },
+    },
+  };
+
+  it("接受 objects 并保留声明与业务 schema（provides 可为空）", () => {
+    const parsed = parseManifest(
+      manifest({ id: "demo-objects", provides: [], objects: [object] }),
+    );
+    expect(parsed.provides).toEqual([]);
+    expect(parsed.objects).toEqual([object]);
+  });
+
+  it("没有 objects 时解析结果不含该字段", () => {
+    expect(parseManifest(manifest())).not.toHaveProperty("objects");
+  });
+
+  it("description / ref_syntax / examples 可选，schema 必填且必须为对象", () => {
+    const minimal = { type: "note", schema: { type: "object" } };
+    expect(parseManifest(manifest({ objects: [minimal] })).objects).toEqual([minimal]);
+    for (const schema of [undefined, null, [], "object"]) {
+      expect(
+        () => parseManifest(manifest({ objects: [{ type: "note", ...(schema === undefined ? {} : { schema }) }] })),
+        String(schema),
+      ).toThrow(/schema|必填|required/);
+    }
+  });
+
+  it("array 类型 schema 必须声明 items，但内容不按 config_schema 校验", () => {
+    expect(() =>
+      parseManifest(manifest({ objects: [{ type: "list", schema: { type: "array" } }] })),
+    ).toThrow(/items/);
+
+    const arbitrary = {
+      type: "array",
+      items: { $ref: "#/definitions/item", pattern: "^x" },
+      oneOf: [{ type: "string" }, { type: "number" }],
+    };
+    expect(
+      parseManifest(manifest({ objects: [{ type: "list", schema: arbitrary }] })).objects?.[0]?.schema,
+    ).toEqual(arbitrary);
+  });
+
+  it("拒绝空 type 与插件内重复 type", () => {
+    for (const type of ["", "   "]) {
+      expect(
+        () => parseManifest(manifest({ objects: [{ type, schema: { type: "object" } }] })),
+        JSON.stringify(type),
+      ).toThrow(/type/);
+    }
+    expect(() =>
+      parseManifest(
+        manifest({
+          objects: [
+            { type: "note", schema: { type: "object" } },
+            { type: "note", schema: { type: "object" } },
+          ],
+        }),
+      ),
+    ).toThrow(/唯一/);
+  });
+
+  it("拒绝 web / file 占用网关保留对象命名空间", () => {
+    for (const id of ["web", "file"]) {
+      expect(() =>
+        parseManifest(
+          manifest({ id, objects: [{ type: "note", schema: { type: "object" } }] }),
+        ),
+      ).toThrow(/保留/);
+    }
+  });
+});
+
 describe("插件 manifest 的 config_schema", () => {
   const schema = {
     type: "object",

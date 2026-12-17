@@ -1,6 +1,6 @@
 /** Exa 原生搜索客户端：POST https://api.exa.ai/search。 */
 
-import type { SearxngResult } from "../../search/searxng.js";
+import { webSearchResult, type WebHit } from "../web.js";
 import {
   clampLimit,
   failure,
@@ -144,7 +144,7 @@ export async function searchExa(
     });
   }
 
-  const results: SearxngResult[] = [];
+  const hits: WebHit[] = [];
   for (const raw of data.results) {
     if (!isRecord(raw)) continue;
     const url = optionalString(raw.url);
@@ -157,27 +157,11 @@ export async function searchExa(
       optionalString(raw.text) ??
       "";
 
-    const result: SearxngResult = {
-      url,
-      title,
-      content,
-      engine: "exa",
-      category,
-    };
+    const hit: WebHit = { url, title, content, engine: "exa" };
     const publishedDate = optionalString(raw.publishedDate);
-    if (publishedDate) result.publishedDate = publishedDate;
-    const author = optionalString(raw.author);
-    if (author) result.author = author;
-    const favicon = optionalString(raw.favicon);
-    if (favicon) result.favicon = favicon;
-    const image = optionalString(raw.image);
-    if (image) result.image = image;
-    results.push(result);
+    if (publishedDate) hit.publishedDate = publishedDate;
+    hits.push(hit);
   }
 
-  return {
-    ok: true,
-    results: results.slice(0, numResults),
-    latencyMs: Math.max(0, Date.now() - started),
-  };
+  return webSearchResult(hits.slice(0, numResults), Math.max(0, Date.now() - started));
 }

@@ -445,7 +445,7 @@ describe("坏包隔离与校验", () => {
 
   it("扩展目录不存在时返回空结果", async () => {
     const loaded = await loadExtensions(tempRoot());
-    expect(loaded).toEqual({ fetch: [], engines: [], errors: [] });
+    expect(loaded).toEqual({ fetch: [], engines: [], objects: new Map(), errors: [] });
   });
 });
 

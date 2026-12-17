@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { EngineProvider } from "../src/engines/provider.js";
 import { resetExternalEngineProvidersForTests, setExternalEngineProviders } from "../src/engines/registry.js";
+import { webSearchResult } from "../src/engines/web.js";
 import { restrictSearxngRequest } from "../src/engines/searxng-policy.js";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { Logger } from "../src/logger.js";
@@ -33,19 +34,19 @@ const fakeWeiboProvider: EngineProvider = {
   enabled: () => true,
   runtime: {
     kind: "search",
-    search: async () => ({
-      ok: true,
-      latencyMs: 1,
-      results: [
-        {
-          url: "https://weibo.example/hot",
-          title: "Weibo Hit",
-          content: "hot",
-          engine: "weibo",
-          score: 0.9,
-        },
-      ],
-    }),
+    search: async () =>
+      webSearchResult(
+        [
+          {
+            url: "https://weibo.example/hot",
+            title: "Weibo Hit",
+            content: "hot",
+            engine: "weibo",
+            score: 0.9,
+          },
+        ],
+        1,
+      ),
   },
 };
 
@@ -315,13 +316,11 @@ describe("未知 categories 提示（复用 searxng /config）", () => {
         enabled: () => false,
         runtime: {
           kind: "search",
-          search: async () => ({
-            ok: true,
-            latencyMs: 1,
-            results: [
-              { url: "https://disabled.example/never", title: "Should Never Run", content: "x", engine: "bareoff" },
-            ],
-          }),
+          search: async () =>
+            webSearchResult(
+              [{ url: "https://disabled.example/never", title: "Should Never Run", content: "x", engine: "bareoff" }],
+              1,
+            ),
         },
       },
     ]);

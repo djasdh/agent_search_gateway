@@ -10,8 +10,7 @@
  */
 
 import type { GatewaySearchError, GatewaySearchResult } from "../engines/provider.js";
-import { normalizeUrlKey } from "./clean.js";
-import type { SearxngResult } from "./searxng.js";
+import { normalizeUrlKey, webSearchResult, type WebHit } from "../engines/web.js";
 import { isAbortLikeError } from "../utils/timeout.js";
 import { createDeadline } from "../engines/native/shared.js";
 
@@ -183,7 +182,16 @@ function thrownFailure(
   return fail("network", err instanceof Error ? err.message : String(err), started);
 }
 
-function mapRawItem(item: RawItem, needContent: boolean): SearxngResult | undefined {
+interface MappedRawItem {
+  hit: WebHit;
+  /**
+   * 仅用于该源内部的候选排序；上游未给 rerank_score 时取中性次序分 0.5。
+   * 这不是来源原始分，不写入候选 score；min_score 也不据它过滤缺失分项。
+   */
+  sortScore: number;
+}
+
+function mapRawItem(item: RawItem, needContent: boolean): MappedRawItem | undefined {
   const url = optionalString(item.url);
   if (!url) return undefined;
 
@@ -203,22 +211,12 @@ function mapRawItem(item: RawItem, needContent: boolean): SearxngResult | undefi
     typeof item.rerank_score === "number" && Number.isFinite(item.rerank_score)
       ? item.rerank_score
       : undefined;
-  const score = rawScore === undefined ? 0.5 : clamp(rawScore / 3, 0, 1);
+  const score = rawScore === undefined ? undefined : clamp(rawScore / 3, 0, 1);
 
-  const result: SearxngResult = {
-    url,
-    title,
-    content,
-    engine: "deepseek",
-    category: "general",
-    score,
-  };
-  if (typeof item.date === "string") result.publishedDate = item.date;
-  if (item.site_name !== undefined) result.site_name = item.site_name;
-  if (item.site_icon !== undefined) result.site_icon = item.site_icon;
-  if (item.authority !== undefined) result.authority = item.authority;
-  if (item.rerank_score !== undefined) result.rerank_score = item.rerank_score;
-  return result;
+  const hit: WebHit = { url, title, content, engine: "deepseek" };
+  if (score !== undefined) hit.score = score;
+  if (typeof item.date === "string") hit.publishedDate = item.date;
+  return { hit, sortScore: score ?? 0.5 };
 }
 
 /** 从所有 text 块的 citations 建 `url -> cited_text`，首次出现优先。 */
@@ -245,22 +243,21 @@ function collectCitations(content: readonly unknown[]): Map<string, string> {
 function mapHarnessResult(
   item: JsonObject,
   citedText: Map<string, string>,
-): SearxngResult | undefined {
+): WebHit | undefined {
   const url = optionalString(item.url);
   if (!url) return undefined;
 
   const siteName = optionalString(item.site_name);
   const title = optionalString(item.title) ?? siteName ?? hostnameOf(url) ?? "";
   const content = optionalString(item.snippet) ?? citedText.get(url) ?? citedText.get(normalizeUrlKey(url)) ?? "";
-  const result: SearxngResult = {
+  const hit: WebHit = {
     url,
     title,
     content,
     engine: "deepseek_harness",
-    category: "general",
   };
-  if (typeof item.page_age === "string") result.publishedDate = item.page_age;
-  return result;
+  if (typeof item.page_age === "string") hit.publishedDate = item.page_age;
+  return hit;
 }
 
 /** 调用 DeepSeek Search API（raw 模式）。 */
@@ -303,7 +300,7 @@ export async function searchDeepSeekRaw(
     if (isErrorBody(data)) return fail("api", errorBodyMessage(data), started);
 
     const items = Array.isArray(data.results) ? data.results : [];
-    const mapped: SearxngResult[] = [];
+    const mapped: MappedRawItem[] = [];
     for (const item of items) {
       if (!item || typeof item !== "object") continue;
       const result = mapRawItem(item, options.needContent);
@@ -311,18 +308,17 @@ export async function searchDeepSeekRaw(
     }
 
     // 稳定降序：Array.prototype.sort 在现代运行时保证稳定。
-    mapped.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+    mapped.sort((a, b) => b.sortScore - a.sortScore);
 
     const filtered =
       options.minScore === undefined
         ? mapped
-        : mapped.filter((result) => (result.score ?? 0) >= options.minScore!);
+        : mapped.filter((result) => result.hit.score === undefined || result.hit.score >= options.minScore!);
 
-    return {
-      ok: true,
-      results: filtered.slice(0, limit),
-      latencyMs: Date.now() - started,
-    };
+    return webSearchResult(
+      filtered.slice(0, limit).map((result) => result.hit),
+      Date.now() - started,
+    );
   } catch (err) {
     return thrownFailure(err, options.timeoutMs, started, timeout.timedOut());
   } finally {
@@ -378,7 +374,7 @@ export async function searchDeepSeekHarness(
     const blocks = Array.isArray(data.content) ? data.content : [];
     const citedText = collectCitations(blocks);
     const seen = new Set<string>();
-    const results: SearxngResult[] = [];
+    const hits: WebHit[] = [];
     let sawSearchResultBlock = false;
     let searchErrorMessage: string | undefined;
 
@@ -409,22 +405,18 @@ export async function searchDeepSeekHarness(
         if (seen.has(key)) continue;
         seen.add(key);
         const result = mapHarnessResult(item, citedText);
-        if (result) results.push(result);
+        if (result) hits.push(result);
       }
     }
 
-    if (results.length === 0 && searchErrorMessage) {
+    if (hits.length === 0 && searchErrorMessage) {
       return fail("api", `DeepSeek 搜索失败：${searchErrorMessage}`, started);
     }
     if (!sawSearchResultBlock) {
       return fail("api", "DeepSeek 未触发服务端搜索（没有 web_search_tool_result）", started);
     }
 
-    return {
-      ok: true,
-      results: results.slice(0, limit),
-      latencyMs: Date.now() - started,
-    };
+    return webSearchResult(hits.slice(0, limit), Date.now() - started);
   } catch (err) {
     return thrownFailure(err, options.timeoutMs, started, timeout.timedOut());
   } finally {

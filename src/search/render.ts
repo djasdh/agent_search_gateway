@@ -1,9 +1,11 @@
-import type { SearxngInfobox, SearxngResponse } from "./searxng.js";
-import { isImageResult, type CleanedResult } from "./clean.js";
+import type { SearchDisplay, SearchDisplayItem } from "../engines/provider.js";
+import type { CleanedResult } from "./clean.js";
+import { resultEngines } from "./fusion.js";
 
 export interface RenderInput {
   query: string;
-  raw: SearxngResponse;
+  display?: SearchDisplay;
+  maxResultChars?: number;
   results: CleanedResult[];
   latencyMs: number;
   skipped?: number; // 被广告过滤丢弃的数量
@@ -33,7 +35,7 @@ function scoreLabel(score?: number): string {
   return ` · score ${score.toFixed(2)}`;
 }
 
-function renderMetadata(data: SearxngResponse): string[] {
+function renderMetadata(data: SearchDisplay): string[] {
   const sections: string[] = [];
 
   const answers = data.answers ?? [];
@@ -61,7 +63,7 @@ function renderMetadata(data: SearxngResponse): string[] {
     sections.push(...suggestions.map((s) => `- ${s}`));
   }
 
-  const infoboxes: SearxngInfobox[] = data.infoboxes ?? [];
+  const infoboxes = data.infoboxes ?? [];
   if (infoboxes.length > 0) {
     for (const ib of infoboxes) {
       const lines: string[] = [];
@@ -88,30 +90,38 @@ function escapeLabel(s: string): string {
  * 图片结果：以 markdown 图片给出**直链**（agent 可直接展示或交给 fetch 落盘），
  * 来源页/尺寸/格式/引擎另起一行附注。
  */
-function renderImageResult(r: CleanedResult, index: number, meta: string): string {
+function renderImageResult(r: SearchDisplayItem, index: number, meta: string, address: string, body: string): string {
   const src = r.imgSrc ?? r.thumbnailSrc ?? "";
   const label = escapeLabel(r.title || "图片");
   const thumbNote = !r.imgSrc && r.thumbnailSrc ? " · 缩略图" : "";
-  const details: string[] = [`[来源页](${r.url})`];
+  const details: string[] = [address];
   if (r.resolution) details.push(r.resolution);
   if (r.imgFormat) details.push(r.imgFormat);
   if (r.imgSource) details.push(r.imgSource);
-  const body = r.content ? `\n   ${r.content}` : "";
   return `${index + 1}. ![${label}](${src})${thumbNote}\n   ${details.join(" · ")}${meta}${body}`;
 }
 
 /** 渲染本次搜索的结果列表。 */
-export function renderResults(results: CleanedResult[]): string {
+export function renderResults(results: CleanedResult[], maxResultChars = 500): string {
   if (results.length === 0) {
     return "*没有找到结果。*\n\n可以尝试：\n- 换更短或更宽泛的关键词\n- 去掉时间/语言过滤\n- 检查拼写";
   }
   return results
     .map((r, i) => {
-      const meta = `${engineLabel(r.engines)}${dateLabel(r.publishedDate)}${scoreLabel(r.score)}`;
-      const src = r.imgSrc ?? r.thumbnailSrc;
-      if (src && isImageResult(r)) return renderImageResult(r, i, meta);
-      const head = `${i + 1}. [${escapeLabel(r.title)}](${r.url})${meta}`;
-      const body = r.content ? `\n   ${r.content}` : "";
+      const view = r.display ?? {};
+      const engines = view.engines?.length ? view.engines : resultEngines(r);
+      const meta = `${engineLabel(engines)}${dateLabel(view.publishedDate)}${scoreLabel(r.fusionScore ?? r.score)}`;
+      const excerpt = (text: string) => maxResultChars > 0 && text.length > maxResultChars
+        ? text.slice(0, maxResultChars) + "…" : text;
+      const locator = `\`${r.ref}\` · ${r.range[0]}–${r.range[1]}${r.version ? ` · ${r.version}` : ""}`;
+      const content = r.display ? view.content ?? "" : r.url ? "" : r.text;
+      const body = content ? `\n   ${excerpt(content)}` : "";
+      if (view.imgSrc || view.thumbnailSrc) {
+        return renderImageResult(view, i, meta, r.url ? `[来源页](${r.url})` : locator, body);
+      }
+      const label = r.url ? `[${escapeLabel(view.title || excerpt(r.text))}](${r.url})`
+        : `${view.title ? `${view.title} · ` : ""}${locator}`;
+      const head = `${i + 1}. ${label}${meta}`;
       return `${head}${body}`;
     })
     .join("\n\n");
@@ -125,7 +135,7 @@ export function renderResults(results: CleanedResult[]): string {
  * 兜底，对用户隐藏（否则会暴露降级过程）。
  */
 export function renderSearchMarkdown(input: RenderInput): string {
-  const { query, raw, results, latencyMs, skipped, cappedAt, availableCount } = input;
+  const { query, display = {}, results, latencyMs, skipped, cappedAt, availableCount } = input;
   const lines: string[] = [];
 
   lines.push(`# Search: ${query}`);
@@ -135,14 +145,12 @@ export function renderSearchMarkdown(input: RenderInput): string {
   lines.push(`*${metaParts.join(" · ")}*`);
   lines.push("");
 
-  lines.push(...renderMetadata(raw));
-  if (raw.answers?.length || raw.corrections?.length || raw.suggestions?.length || raw.infoboxes?.length) {
-    lines.push("");
-  }
+  const metadata = renderMetadata(display);
+  if (metadata.length) lines.push(...metadata, "");
 
   lines.push("## 结果");
   lines.push("");
-  lines.push(renderResults(results));
+  lines.push(renderResults(results, input.maxResultChars));
 
   // 截断说明（与 skipped 广告过滤分开表述）；两种原因可同时成立：
   //   ① 请求条数被系统单一上限截断   ② 候选数多于实际显示条数

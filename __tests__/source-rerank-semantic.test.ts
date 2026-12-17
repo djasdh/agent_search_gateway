@@ -43,9 +43,10 @@ interface FixtureDoc {
 }
 
 /**
- * 固定当次候选。FakeEmbeddingProvider(64) 按字符位置派生归一化向量：
- * 与 QUERY 的余弦分 high(0.7710) > mid(0.6342) > low(0.5994)；
- * duplicate 与 high 文本相同（余弦 1.0）；low 与 high 的文档相似度较低（0.8639），
+ * 固定当次候选。候选 text 由 webSearchResult 生成「标题 + 空格 + 内容」单行文本；
+ * FakeEmbeddingProvider(64) 按字符位置派生归一化向量：
+ * 与 QUERY 的余弦分 high(0.7706) > mid(0.6386) > low(0.6040)；
+ * duplicate 与 high 文本相同（余弦 1.0）；low 与 high 的文档相似度较低（0.8684），
  * 用于观察语义重排与 MMR 去冗余。
  */
 const high: FixtureDoc = {
@@ -546,8 +547,8 @@ describe("统一源抽象下的语义重排：单源 / 多源 / 插件混合", (
     expect(semantic.provider.calls).toHaveLength(4);
     expect(semantic.provider.calls[0]).toEqual([QUERY]);
     expect(semantic.provider.calls[1]).toEqual([
-      `${low.title}\n${low.content}`,
-      `${mid.title}\n${mid.content}`,
+      `${low.title} ${low.content}`,
+      `${mid.title} ${mid.content}`,
     ]);
     expect(semantic.provider.calls[2]).toEqual([QUERY]);
     expect(semantic.provider.calls[3]).toEqual(semantic.provider.calls[1]);

@@ -44,6 +44,8 @@ interface SourceCapability {
   own?: boolean;          // 自有类别；false/缺省认领原生类别
   requiresQuery?: boolean;// 热榜等自有类别可为 false
   multiCategory?: boolean;// 是否能一次调用满足多个类别
+  description?: string;   // 查询语法及使用场景
+  examples?: readonly string[]; // 查询示例
   recall?: { mode: "count"; defaultLimit?: number; maxLimit?: number; adjustable?: boolean }
          | { mode: "page" | "source" };
   // 没有 options 字段；内部字段统一 camelCase
@@ -126,7 +128,12 @@ loader 对 `provides: ["search"]` 的入口只接受 `gateway.search` / `gateway
   插件通过 `ctx.files.get(ref)` 同步读取元数据、`ctx.files.openReadStream(ref)` 读取文件流。
 - `options` 仅包含 `categories`、可选的 `recallLimit` 和必填的 `signal`；没有 `limit` /
   `hot` / `timeoutMs`。源级超时由 provider 自身配置决定，协作取消使用 `signal`。
-- 当前成功返回的 `results` 仍是现行网页数据项（`SearxngResult`），字段与上层 MCP 输出沿用现状。
+- 所有搜索源（含 SearXNG、第三方插件、通用上游）成功都返回 `GatewaySearchResult`：
+  `results` 为 `SearchCandidate[]`，可另带可选 `display?: SearchDisplay`；失败沿用 `GatewaySearchError`。
+- 公共候选 `SearchCandidate` 只有七个字段：`ref` / `text` / 可选 `key` / `version` / `score`，以及互斥的 `range` / `ranges`；`ref` 按首个 `@` 寻址，`web@` 须为合法 http/https URL、`file@` 须为 64 位小写十六进制 SHA256、其他前缀须是已加载的对象插件。
+- `display.items` 按 `results` 原始下标对齐（与 `ref` 无关），可含 `title` / `content` / `engines` / `publishedDate` / `imgSrc` / `thumbnailSrc` / `resolution` / `imgFormat` / `imgSource`；返回级还可带 `answers` / `corrections` / `suggestions` / `infoboxes`。
+- 成功结果只按 `SearchCandidate` 读取，不双读旧网页数据项（`url` / `title` / `content` / `engine`）；展示信息只能放 `display`，不得混入候选，缺失不伪造。
+- `display` 只用于渲染与展示，不参与候选身份、去重、排序或 `engine_boost`。
 
 ### 2.1 召回与最终返回（0.5.1）
 
@@ -263,15 +270,19 @@ provider 的 `available()` 必须先用 `resolveSecretValue` 解析 `env:` 再�
 
 融合规则：
 
-- 至少两个源有清洗后的有效候选时做**源内名次归一化**：第 1 名 `1.0`，第 2 名 `(n - 1) / n`，最后一名 `1 / n`；
-- 按规范化 URL 去重合并：`engines` 取并集，`content` / `title` /
-  `publishedDate` 空则补齐，`score` 取较大值；
-- 最终按 `score × engine_boost` 稳定降序；`engine_boost` 先看 `engines`，再看
-  `engine`，不调用 `rerankResults` 做二次 boost；
-- raw 的官方 `rerank_score` 只用于源内排序；harness 没有原始分，
-  但同样通过名次归一化获得跨源可比的分数；
-- 部分源失败时保留可用候选并提示；SearXNG 失败且其他源均无有效候选时返回错误；
-- 结果只来自当次调用，不自动写回或召回历史语料，也不自动缓存最终文本；
+- 至少两个源有清洗后的有效候选时做**源内名次归一化**（第 1 名 `1.0`，第 2 名 `(n - 1) / n`，
+  最后一名 `1 / n`）；单源不做跨源名次归一化，`rerank.enabled` 时仍可按 `(融合分 ?? 原始分) × engine_boost` 排序。
+- `score` 缺失不等于零：单源或无融合分的候选中，无分项不参与数值比较、保留在原位，有分项之间稳定排序；
+  图片多样性在缺失可比值时保留原顺序截取。
+- 按候选单元身份 `(key ?? ref, version, range)` 合并；`origins` 合并各来源并保留每个来源上报的
+  原始名次与 `score`，不覆盖；展示字段只在 `display` 中按原始下标对应合并，缺项不补造。
+- 最终按 `(fusionScore ?? score) × engine_boost` 稳定降序；`engine_boost` 只匹配真实已注册源
+  （`sourceId` / 已注册源名）或真实 SearXNG 引擎标签，不能由插件自报的展示 `engines` 伪造；
+  同分保持计划与源内顺序。
+- 最终加权分写入 `rerankScore`，不覆盖来源原始 `score` 或原始名次；不再调用旧的
+  `rerankResults` 做二次 boost。
+- 部分源失败时保留可用候选并提示；SearXNG 失败且其他源均无有效候选时返回错误。
+- 结果只来自当次调用，不自动写回或召回历史语料，也不自动缓存最终文本。
 - 通用上游的执行记录并入统一 `SearchMetrics.sourceMetrics`（包含 `called` / `status` / 原始与清洗计数等），没有独立的 `generalUpstreams` 指标。
 
 CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg categories route` 管理。该组只允许内置 provider。
@@ -299,6 +310,7 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
 - 显式 `engines` 引用先按能力目录解析：已注册网关源（含短名/完整 id）即使不支持请求类别也按网关源报错，不改投同名 SearXNG；调用同名 SearXNG 内部引擎必须显式写 `searxng:<name>`。
 - 搜图插件通过 `gateway.search` 声明原生 `images` 能力；反图插件通过 `gateway.reverse_image` 接收图片 URL 或 `file@...` 字符串（本地图片通过 `ctx.files.get(ref)` / `ctx.files.openReadStream(ref)` 读取），在 `search.reverse_image.sources` 中使用注册短名。未设置反图类别策略时，配置的反图源与 SearXNG 默认并发。仅指定插件时不调用 SearXNG。
 - 清洗后只有一个贡献源时保留原始分，另一源为空不会改变排序。反图保留原始匹配分，其他多源按名次融合。图片与反图不进行文本向量重排；文本聚合支持基于当次候选的语义重排与 MMR，不自动写入或召回历史语料，也不自动缓存最终文本。可替换源的对照测试见 `__tests__/source-rerank-{text,image,semantic}.test.ts`。
+- 单源执行复用同一服务与 bench 路径：`SearchService.single(SingleSourceRequest)` 对指定源执行调度、调用、校验、清洗及正式的单源排序/图片多样性/上限选择（只省略渲染），返回 `{ ok, code?, metric, finalCount?, semanticStatus?, degraded? }`。`finalCount` 是实际选中交付数；单源成功/空结果走完语义层时带真实的 `semanticStatus` / `degraded`，失败或未到达语义阶段时省略。`SingleSourceRequest` 是基础 `SearchParams` 去掉 `engines` / `fanout` / `imagePath` 后加 `sourceId`。bench 单源运行期未提供有效的文件源（`ctx.files.get/openReadStream` 返回 `undefined`），不覆盖本地图片或 `file@` 反图文件读取，这类路径需在完整服务运行期验证。bench 消费该 `metric`、`finalCount` 与语义状态，上游命中率按清洗后的有效候选数统计，不把投影值当真实交付数，也不复制源调用或校验逻辑；服务未返回语义状态时记为 `unknown`，不伪造已启用或已降级。
 
 ## 5. 注册边界
 
@@ -346,7 +358,7 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
 - **DeepSeek**：继续使用 `gateway.upstream:deepseek`；提供 `capabilities`（general）与 `account`。
   未配置类别策略时也按统一路由模型参与。若需与 SearXNG 并发检索，在对应类别中将两者列为常驻源。
 - **SearXNG**：可选聚合源，在目录中以虚拟源 `searxng` 出现，默认 `fallback`；不探测 `/config` 除非
-  请求显式依赖 SearXNG（或它实际被调度执行）。可发现内部类别但不抢占扩展自有类别；裸名未命中已注册网关源时仍可透传给 SearXNG，命中已注册网关源的同名裸名或完整 id 不会因类别冲突改投 SearXNG，要调用同名 SearXNG 内部引擎须显式写 `searxng:<name>`。
+  请求显式依赖 SearXNG（或它实际被调度执行）。适配器把响应转换为 `SearchCandidate[]`（`ref` 为 `web@<url>`，可带规范化 `key` 与原始 `score`）和按原始下标对齐的 `display.items`，真实子引擎标签由适配器记录；不再返回旧网页数据项。可发现内部类别但不抢占扩展自有类别；裸名未命中已注册网关源时仍可透传给 SearXNG，命中已注册网关源的同名裸名或完整 id 不会因类别冲突改投 SearXNG，要调用同名 SearXNG 内部引擎须显式写 `searxng:<name>`。
 - **平台扩展**：`gateway.search` 扩展沿用 manifest/loader（私有配置/密钥/后端/类别覆盖）；无歧义短名，
   扩展源能力只来自 `capabilities(ctx)` 与 loader 归一化后的内部元数据，不保留 `routing()` / `runtime.plan()` 兼容路径。
 

@@ -21,7 +21,7 @@ const SHARED_KEY = "__shared__";
 
 interface SessionState {
   context: BrowserContext;
-  page: Page;
+  page: Page | null;
   lastActiveAt: number;
 }
 
@@ -55,10 +55,14 @@ class Semaphore {
  */
 export class BrowserPool {
   private browsers: Browser[] = [];
-  /** 共享 context（fetch 渲染等无 sessionId 的场景） */
+  /** 共享 context（无 sessionId 的工具场景） */
   private shared: SessionState | null = null;
+  /** 通用抓取渲染专用 context/page，独立于工具会话与 shared */
+  private render: SessionState | null = null;
   /** per-session context：browser_* 工具按 MCP sessionId 隔离 */
   private sessions = new Map<string, SessionState>();
+  /** 同一状态键的获取串行化，避免并发重复创建 context */
+  private keyLocks = new Map<string, Promise<unknown>>();
   private lastActiveAt = 0;
   private ttlTimer: ReturnType<typeof setTimeout> | null = null;
   private sem: Semaphore;
@@ -192,44 +196,143 @@ export class BrowserPool {
     return ctx;
   }
 
+  /** 同一键串行获取状态，避免并发调用重复创建 context。 */
+  private withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.keyLocks.get(key) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.keyLocks.set(key, tail);
+    void tail.then(() => {
+      if (this.keyLocks.get(key) === tail) this.keyLocks.delete(key);
+    });
+    return run;
+  }
+
+  private pageUsable(state: SessionState): state is SessionState & { page: Page } {
+    const page = state.page;
+    if (!page || state.context.isClosed()) return false;
+    try {
+      return !page.isClosed() && state.context.pages().includes(page);
+    } catch {
+      return false;
+    }
+  }
+
+  /** 新建 context+page；newPage 失败时关闭刚建的 context，避免泄漏。 */
+  private async createState(): Promise<SessionState & { page: Page }> {
+    const context = await this.newContext();
+    try {
+      const page = await context.newPage();
+      return { context, page, lastActiveAt: 0 };
+    } catch (err) {
+      await context.close().catch(() => {});
+      throw err;
+    }
+  }
+
+  /**
+   * 确保状态有可用 page：
+   * - page 被关闭但 context 仍可用：在同一 context 重建 page（保留 cookie/存储）；
+   * - context 不可用或重建失败：关闭旧 context 后新建 context/page；
+   * - 新上下文创建失败时不保留任何陈旧引用。
+   */
+  private async ensureLivePage(
+    current: SessionState | null | undefined,
+    set: (state: SessionState | null) => void,
+  ): Promise<{ state: SessionState; page: Page }> {
+    if (current && this.pageUsable(current)) {
+      return { state: current, page: current.page };
+    }
+    if (current && !current.context.isClosed()) {
+      try {
+        const page = await current.context.newPage();
+        current.page = page;
+        return { state: current, page };
+      } catch (err) {
+        this.logger.debug(`上下文重建页面失败，关闭旧 context: ${String(err)}`);
+        await current.context.close().catch(() => {});
+      }
+    } else if (current) {
+      // context 已关闭：清理旧引用并重建
+      await current.context.close().catch(() => {});
+    }
+    set(null);
+    try {
+      const next = await this.createState();
+      set(next);
+      return { state: next, page: next.page };
+    } catch (err) {
+      set(null);
+      throw err;
+    }
+  }
+
+  private touch(state: SessionState): BrowserSession {
+    state.lastActiveAt = Date.now();
+    this.lastActiveAt = Date.now();
+    this.resetTtl();
+    return { page: state.page!, lastActiveAt: state.lastActiveAt };
+  }
+
   /**
    * 获取一个 page（会话）。TTL 复位。并发受信号量保护。
    * 有 mcpSessionContext 时按 sessionId 隔离（每个 MCP 客户端独立
-   * context/page，cookie 与浏览状态互不可见）；否则用共享 context
-   * （fetch 渲染路径）。
+   * context/page，cookie 与浏览状态互不可见）；否则用共享 context。
    */
   async acquireSession(): Promise<BrowserSession> {
-    const release = await this.sem.acquire();
-    try {
-      const sessionId = mcpSessionContext.getStore();
-      let state: SessionState | undefined;
-      if (sessionId) {
-        state = this.sessions.get(sessionId);
-        if (state && (state.page.isClosed() || !state.context.pages().includes(state.page))) {
-          // 页面被意外关闭，重建 page（context 保留，保住 cookie/存储）
-          state = undefined;
+    const sessionId = mcpSessionContext.getStore();
+    const key = sessionId ? `session:${sessionId}` : "shared";
+    return this.withKeyLock(key, async () => {
+      const release = await this.sem.acquire();
+      try {
+        let state: SessionState;
+        if (sessionId) {
+          const live = await this.ensureLivePage(this.sessions.get(sessionId), (next) => {
+            if (next) this.sessions.set(sessionId, next);
+            else this.sessions.delete(sessionId);
+          });
+          state = live.state;
+        } else {
+          const live = await this.ensureLivePage(this.shared, (next) => {
+            this.shared = next;
+          });
+          state = live.state;
         }
-        if (!state) {
-          const context = await this.newContext();
-          state = { context, page: await context.newPage(), lastActiveAt: 0 };
-          this.sessions.set(sessionId, state);
-        }
-      } else {
-        if (this.shared && (this.shared.page.isClosed() || !this.shared.context.pages().includes(this.shared.page))) {
-          this.shared = null;
-        }
-        if (!this.shared) {
-          const context = await this.newContext();
-          this.shared = { context, page: await context.newPage(), lastActiveAt: 0 };
-        }
-        state = this.shared;
+        return this.touch(state);
+      } finally {
+        release();
       }
-      state.lastActiveAt = Date.now();
-      this.lastActiveAt = Date.now();
-      this.resetTtl();
-      return { page: state.page, lastActiveAt: state.lastActiveAt };
-    } finally {
-      release();
+    });
+  }
+
+  /**
+   * 获取通用抓取渲染专用会话。始终忽略 mcpSessionContext，
+   * 与 BrowserTools 的 sessions 及 shared 隔离。
+   */
+  async acquireRenderSession(): Promise<BrowserSession> {
+    return this.withKeyLock("render", async () => {
+      const release = await this.sem.acquire();
+      try {
+        const live = await this.ensureLivePage(this.render, (next) => {
+          this.render = next;
+        });
+        return this.touch(live.state);
+      } finally {
+        release();
+      }
+    });
+  }
+
+  /**
+   * 解除被取消的渲染页引用（不关闭它、也不触碰工具会话页）。
+   * 下一次 acquireRenderSession 会在同一 context（若仍可用）重建 page。
+   */
+  discardRenderPage(page: Page): void {
+    if (this.render?.page === page) {
+      this.render.page = null;
     }
   }
 
@@ -260,6 +363,7 @@ export class BrowserPool {
     }
     this.browsers = [];
     this.shared = null;
+    this.render = null;
     this.sessions.clear();
     this.closed = false; // 允许重新创建
   }

@@ -1,8 +1,9 @@
 import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { extensionsDir, loadExtensions } from "../src/extensions/loader.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createFetchService, redactUrl, capOutput } from "../src/fetch/service.js";
 import type { FetchServiceDeps } from "../src/fetch/service.js";
@@ -34,25 +35,25 @@ interface FakeBrowser {
 
 function makeFakeBrowser(html: string, fail?: string): FakeBrowser {
   const state: FakeBrowser = { calls: 0, html, fail, pool: undefined as unknown as BrowserPool };
+  const makePage = () => ({
+    goto: async () => {
+      if (state.fail) throw new Error(state.fail);
+    },
+    waitForLoadState: async () => {},
+    waitForSelector: async () => {},
+    evaluate: async () => 100,
+    waitForTimeout: async () => {},
+    content: async () => {
+      state.calls += 1;
+      return state.html;
+    },
+    url: () => "https://rendered.example/",
+  });
   state.pool = {
     enabled: true,
-    acquireSession: async () => ({
-      page: {
-        goto: async () => {
-          if (state.fail) throw new Error(state.fail);
-        },
-        waitForLoadState: async () => {},
-        waitForSelector: async () => {},
-        evaluate: async () => 100,
-        waitForTimeout: async () => {},
-        content: async () => {
-          state.calls += 1;
-          return state.html;
-        },
-        url: () => "https://rendered.example/",
-      },
-      lastActiveAt: Date.now(),
-    }),
+    acquireSession: async () => ({ page: makePage(), lastActiveAt: Date.now() }),
+    acquireRenderSession: async () => ({ page: makePage(), lastActiveAt: Date.now() }),
+    discardRenderPage: () => {},
   } as unknown as BrowserPool;
   return state;
 }
@@ -116,6 +117,9 @@ beforeAll(async () => {
     } else if (url.pathname === "/pdf") {
       res.writeHead(200, { "Content-Type": "application/pdf" });
       res.end(makeMinimalPdf("Hello PDF Gateway"));
+    } else if (url.pathname === "/binary") {
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
     } else {
       res.writeHead(200, { "Content-Type": "text/html" });
       res.end("<html><body>ok</body></html>");
@@ -650,5 +654,292 @@ describe("输出上限 capOutput / max_chars 硬上限", () => {
     const r = await svc.fetch({ url: `${targetBase}/normal`, maxChars: 20 });
     expect(r.ok).toBe(true);
     expect(r.text.length).toBeLessThanOrEqual(20);
+  });
+});
+
+describe("对象读取 resolve", () => {
+  it("web@ 走通用抓取、跳过 URL 插件，按首个 @ 保留地址与原始 ref", async () => {
+    const cfg = makeConfig();
+    let providerCalls = 0;
+    const provider: FetchProvider = {
+      id: "intercept",
+      platform: "intercept",
+      name: "intercept",
+      displayName: "Intercept",
+      capabilities: ["page"],
+      match: () => true,
+      fetch: async () => {
+        providerCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          contentType: "text/html",
+          html: "<html><body>URL 插件接管</body></html>",
+        };
+      },
+    };
+    cfg.plugins.registry = createFetchProviderRegistry([provider]);
+    const svc = createFetchService(cfg, silentLogger);
+    const ref = `web@${targetBase}/normal#x@y`;
+    const r = await svc.resolve(ref, { signal: new AbortController().signal });
+    expect(r.ok).toBe(true);
+    expect(r.ref).toBe(ref);
+    expect(r.type).toBe("web.page");
+    expect(r.data).toContain("普通页");
+    expect(r.text).toContain("普通页");
+    expect(r.text).not.toContain("URL 插件接管");
+    expect(providerCalls).toBe(0);
+
+    const failed = await svc.resolve(`web@${targetBase}/missing404`);
+    expect(failed.ok).toBe(false);
+    expect(providerCalls).toBe(0);
+  });
+
+  it("web@ 二进制结果不把本机路径当 data 返回", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "resolve-web-binary-"));
+    try {
+      const store = new FetchStore(dir, 60_000, 10 * 1024 * 1024);
+      const svc = createFetchService(makeConfig(), silentLogger, undefined, store);
+      const r = await svc.resolve(`web@${targetBase}/binary`);
+      expect(r.ok).toBe(true);
+      expect(typeof r.data).toBe("string");
+      const data = String(r.data);
+      expect(data).not.toContain(dir);
+      expect(data).not.toContain("本地路径");
+      expect(data).toContain("sha256");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("file@ 仅读取 FetchStore 持久文件，返回脱敏信息且不泄露路径", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "resolve-file-"));
+    try {
+      const store = new FetchStore(dir, 60_000, 10 * 1024 * 1024);
+      const file = store.put(Buffer.from("hello"), {
+        contentType: "text/plain",
+        sourceUrl: "https://example.com/a",
+      });
+      const svc = createFetchService(makeConfig(), silentLogger, undefined, store);
+      const ref = `file@${file.id}`;
+      const r = await svc.resolve(ref, { signal: new AbortController().signal });
+      expect(r.ok).toBe(true);
+      expect(r.ref).toBe(ref);
+      expect(r.type).toBe("file");
+      expect(r.version).toBe(file.id);
+      expect(r.data).toMatchObject({
+        ref,
+        id: file.id,
+        contentType: "text/plain",
+        size: 5,
+      });
+      expect(r.data).not.toHaveProperty("path");
+      expect(JSON.stringify(r)).not.toContain(dir);
+
+      await expect(svc.resolve(ref, { version: file.id })).resolves.toMatchObject({ ok: true });
+      const mismatch = await svc.resolve(ref, { version: "other" });
+      expect(mismatch.ok).toBe(false);
+      expect(mismatch.code).toBe("OBJECT_VERSION_MISMATCH");
+      expect(mismatch.text).toContain("版本");
+
+      for (const bad of ["file@../etc/passwd", `file@${dir}/x`, "file@deadbeef"]) {
+        const fail = await svc.resolve(bad);
+        expect(fail.ok).toBe(false);
+        expect(fail.code).toBe("OBJECT_NOT_FOUND");
+        expect(fail.text).not.toContain(dir);
+        expect(fail.text).not.toContain("/etc/passwd");
+      }
+
+      const noStore = createFetchService(makeConfig(), silentLogger);
+      const unavailable = await noStore.resolve(ref);
+      expect(unavailable.ok).toBe(false);
+      expect(unavailable.code).toBe("OBJECT_NOT_FOUND");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("插件对象读取校验版本、隔离上下文、失败与无权不改投 URL 或其它插件", async () => {
+    const root = mkdtempSync(join(tmpdir(), "resolve-plugin-objects-"));
+    const counterKey = "__asgResolvePluginCalls";
+    try {
+      const extDir = join(extensionsDir(root), "demo-objects");
+      mkdirSync(extDir, { recursive: true });
+      writeFileSync(
+        join(extDir, "asg-extension.json"),
+        JSON.stringify({
+          id: "demo-objects",
+          name: "Demo Objects",
+          version: "1.0.0",
+          api_version: 2,
+          provides: [],
+          entry: "index.mjs",
+          config_schema: {
+            type: "object",
+            properties: { marker: { type: "string", default: "default" } },
+          },
+          objects: [
+            {
+              type: "video.comment",
+              schema: {
+                type: "array",
+                items: { type: "object", properties: { content: { type: "string" } } },
+              },
+            },
+          ],
+        }),
+        "utf8",
+      );
+      writeFileSync(
+        join(extDir, "index.mjs"),
+        [
+          "export async function resolve(address, options, ctx) {",
+          `  globalThis[${JSON.stringify(counterKey)}] = (globalThis[${JSON.stringify(counterKey)}] ?? 0) + 1;`,
+          "  if (address.startsWith('http')) {",
+          "    throw Object.assign(new Error('对象无权读取'), { code: 'OBJECT_DENIED' });",
+          "  }",
+          "  if (address === 'hang') return await new Promise(() => {});",
+          "  if (address === 'fixed') return { type: 'video.comment', data: 'x', version: 'v1' };",
+          "  return {",
+          "    type: 'video.comment',",
+          "    data: {",
+          "      address,",
+          "      version: options.version ?? null,",
+          "      signal: options.signal instanceof AbortSignal,",
+          "      keys: Object.keys(ctx).sort(),",
+          "      config: ctx.pluginConfig ?? null,",
+          "      secrets: ctx.pluginSecrets ?? null,",
+          "      hasHost: ['config', 'secrets', 'logger'].some((key) => key in ctx),",
+          "    },",
+          "    version: options.version ?? 'v1',",
+          "  };",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const loaded = await loadExtensions(root, {
+        extensionConfig: { "demo-objects": { config: { marker: "own" } } },
+        extensionSecrets: { "demo-objects": { cookie: "c" } },
+      });
+      expect(loaded.errors).toEqual([]);
+
+      const cfg = makeConfig();
+      cfg.plugins.objects = loaded.objects;
+      const svc = createFetchService(cfg, silentLogger);
+      delete (globalThis as Record<string, unknown>)[counterKey];
+
+      const signal = new AbortController().signal;
+      const r = await svc.resolve("demo-objects@video.comment=123", { version: "v1", signal });
+      expect(r.ok).toBe(true);
+      expect(r.ref).toBe("demo-objects@video.comment=123");
+      expect(r.type).toBe("video.comment");
+      expect(r.version).toBe("v1");
+      expect(r.data).toMatchObject({
+        address: "video.comment=123",
+        version: "v1",
+        signal: true,
+        keys: ["pluginConfig", "pluginSecrets"],
+        config: { marker: "own" },
+        secrets: { cookie: "c" },
+        hasHost: false,
+      });
+
+      const mismatch = await svc.resolve("demo-objects@fixed", { version: "v2" });
+      expect(mismatch.ok).toBe(false);
+      expect(mismatch.code).toBe("OBJECT_VERSION_MISMATCH");
+      expect(mismatch.text).toContain("版本");
+      expect(mismatch.text).toContain("v2");
+
+      const denied = await svc.resolve(`demo-objects@${targetBase}/normal`);
+      expect(denied.ok).toBe(false);
+      expect(denied.code).toBe("OBJECT_DENIED");
+      expect(denied.text).toContain("无权");
+      expect(denied.text).not.toContain("普通页");
+
+      const missing = await svc.resolve(`missing@${targetBase}/normal`);
+      expect(missing.ok).toBe(false);
+      expect(missing.code).toBe("OBJECT_NOT_FOUND");
+      expect(missing.text).not.toContain("普通页");
+
+      const invalidRef = await svc.resolve("not-a-ref");
+      expect(invalidRef.ok).toBe(false);
+      expect(invalidRef.code).toBe("OBJECT_INVALID_REF");
+
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const beforeCalls =
+        ((globalThis as Record<string, unknown>)[counterKey] as number | undefined) ?? 0;
+      const aborted = await svc.resolve("demo-objects@video.comment=1", {
+        signal: preAborted.signal,
+      });
+      expect(aborted.ok).toBe(false);
+      expect(aborted.code).toBe("OBJECT_ABORTED");
+      expect(
+        ((globalThis as Record<string, unknown>)[counterKey] as number | undefined) ?? 0,
+      ).toBe(beforeCalls);
+
+      const controller = new AbortController();
+      const pending = svc.resolve("demo-objects@hang", { signal: controller.signal });
+      setTimeout(() => controller.abort(), 10);
+      const canceled = await pending;
+      expect(canceled.ok).toBe(false);
+      expect(canceled.code).toBe("OBJECT_ABORTED");
+      expect(canceled.text).toContain("取消");
+    } finally {
+      delete (globalThis as Record<string, unknown>)[counterKey];
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+
+  it("对象插件自身的中止或超时错误不伪装成调用方取消", async () => {
+    const cfg = makeConfig();
+    const fake = {
+      pluginId: "demo-error",
+      objects: [{ type: "note", schema: { type: "object" } }],
+      resolve: async () => {
+        const error = new Error("插件内部超时");
+        error.name = "TimeoutError";
+        throw error;
+      },
+    };
+    cfg.plugins.objects = new Map([["demo-error", fake]]) as never;
+    const svc = createFetchService(cfg, silentLogger);
+    const result = await svc.resolve("demo-error@note=1", { signal: new AbortController().signal });
+    expect(result).toMatchObject({ ok: false, code: "OBJECT_RESOLVE_FAILED" });
+    expect(result.code).not.toBe("OBJECT_ABORTED");
+    expect(result.text).toContain("插件内部超时");
+  });
+
+  it("第三方对象引用地址含 NUL 统一返回无效引用，未知插件也先于查找校验", async () => {
+    const cfg = makeConfig();
+    const svc = createFetchService(cfg, silentLogger);
+    const result = await svc.resolve("missing@bad\0address");
+    expect(result).toMatchObject({ ok: false, code: "OBJECT_INVALID_REF" });
+    expect(result.code).not.toBe("OBJECT_NOT_FOUND");
+  });
+
+  it("web / file 保留归属不可被对象插件覆盖", async () => {
+    const cfg = makeConfig();
+    const fake = (pluginId: string) => ({
+      pluginId,
+      objects: [{ type: "fake", schema: { type: "object" } }],
+      resolve: async () => ({ ref: `${pluginId}@fake`, type: "fake", data: "override" }),
+    });
+    cfg.plugins.objects = new Map([
+      ["web", fake("web")],
+      ["file", fake("file")],
+    ]) as never;
+    const svc = createFetchService(cfg, silentLogger);
+    const web = await svc.resolve(`web@${targetBase}/normal`);
+    expect(web.ok).toBe(true);
+    expect(web.data).toContain("普通页");
+    expect(web.data).not.toContain("override");
+
+    const file = await svc.resolve("file@deadbeef");
+    expect(file.ok).toBe(false);
+    expect(file.code).toBe("OBJECT_NOT_FOUND");
   });
 });

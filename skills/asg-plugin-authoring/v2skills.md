@@ -8,6 +8,7 @@
 - 插件私有配置写入 `gateway.yaml → extensions.<manifest id>.config`，密钥写入
   `secrets.yaml → extensions.<manifest id>.<name>`；配置键、密钥键都按 manifest id，不是 engineId。
 - `search_engines` 可选，仅用于展示；运行时以入口导出的 `engine` 为准。
+- `objects` 可选声明业务对象；非空时入口需导出 `resolve(address, { version?, signal }, ctx)`，`provides` 可为 `[]`；对象按 `manifest.id@address` 寻址。
 - 安装、setup、卸载不会自动重启网关；`asg extensions config` / `secret` 会整栈重启一次。
 
 ---
@@ -104,8 +105,9 @@ export async function setup(ctx) { ... }
 - `fetch_channels[].id` 必须是 `platform:channel`；同一个扩展用同一个 platform 前缀。
 - `search_engines` 可省略；声明时仅用于展示，`id` 只能是 `gateway.search:<name>` 或
   `gateway.reverse_image:<name>`。
+- `objects` 可省略；非空时 `manifest.id` 不能是 `web` / `file`，`type` 必填且插件内唯一，`schema` 必填且仅作发现元数据（不走 `config_schema` 校验；数组类型须声明 `items`；当前不用于 Catalog/CLI 展示），入口需导出 `resolve`。
 - `backends[].id` / `aliases` 只描述身份，不写下载地址或版本。
-- 本版本不做严格字段校验，未知字段会被忽略；但不要依赖这一点。
+- 本版本不做严格字段校验，未知字段会被忽略；当前解析器实际强制校验范围见 `docs/extension-v2-contract.md` 2.7 节，上面列出的格式、唯一性等属于作者规范约束，当前不阻断加载。
 
 ---
 
@@ -263,20 +265,30 @@ export const engine = {
       );
       const limit = options.recallLimit ?? 10;
 
-      // 返回 { ok: true, results, latencyMs } 或
-      // { ok: false, error: { kind, message }, latencyMs }
+      // 成功返回 { ok: true, results, latencyMs, display? } 或
+      // { ok: false, error: { kind, message }, latencyMs }。
+      // results 只含 SearchCandidate 的七个字段：ref / text / key? / version? / score? / range | ranges；
+      // 展示信息放 display.items，按 results 原始下标对齐，仅用于渲染，缺失不伪造。
+      const ref = `web@https://example.com/search?q=${encodeURIComponent(query)}`;
       return {
         ok: true,
         latencyMs: 0,
         results: [
           {
-            url: `https://example.com/search?q=${encodeURIComponent(query)}`,
-            title: `Example: ${query}`,
-            content: `timeout=${timeout} hot=${hot} limit=${limit}`,
-            engine: "example",
+            ref,
+            text: `Example: ${query}`,
             score: 1,
           },
         ],
+        display: {
+          items: [
+            {
+              title: `Example: ${query}`,
+              content: `timeout=${timeout} hot=${hot} limit=${limit}`,
+              engines: ["example"],
+            },
+          ],
+        },
       };
     },
   },
@@ -290,17 +302,55 @@ export const engine = {
 `search(query, options, ctx)`：`query` 是图片 URL 或 `file@...` 引用；需要本地图片时用
 `ctx.files.get(ref)` 同步取得 `{ ref, name, contentType, size }`，用 `ctx.files.openReadStream(ref)` 读流；
 `ctx.files` 仅对本次请求有效。
-当前成功返回的 `results` 仍是现行网页数据项（`url` / `title` / `content` / `engine` / `score` 等）。
+
+成功返回的 `results` 必须是 `SearchCandidate[]`，不再使用旧网页数据项（`url` / `title` / `content` /
+`engine`）；展示字段只能放可选的 `display`（`items` 按 `results` 原始下标对齐），仅用于渲染，不参与
+身份、去重、排序或 `engine_boost`。既有搜索入口接口保持不变。
 
 `manifest.search_engines` 可选，仅用于展示：按 `id` 匹配入口 `engine` 补展示名；运行时仍以入口
 `engine.id` 为准。
 CLI 类别覆盖只能绑定 `capabilities(ctx)` 实际声明的类别，不会补造未声明类别。
 
+### 5.1 可选：对象声明与 resolve
+
+manifest 可声明 `objects`；非空时入口导出 `resolve`（不要求 `provides` 含 search/fetch，`provides` 可为 `[]`）：
+
+```json
+{
+  "objects": [
+    {
+      "type": "example.item",
+      "description": "示例业务对象",
+      "ref_syntax": "example-plugin@item=123",
+      "examples": ["example-plugin@item=123"],
+      "schema": {
+        "type": "object",
+        "properties": { "id": { "type": "string" } }
+      }
+    }
+  ]
+}
+```
+
+```js
+// index.mjs：对象按 <manifest.id>@<address> 寻址
+export async function resolve(address, { version, signal }, ctx) {
+  // ctx 只含 pluginConfig / pluginSecrets / pluginBackends；address 原样传入。
+  // type 必须在 manifest.objects 中声明，data 必须存在；抛出异常即失败，不回退其它读取。
+  return { type: "example.item", data: { id: address }, version: "1" };
+}
+```
+
+- `type`、`schema` 必填，`type` 插件内唯一；`schema` 仅作发现元数据，不走 `config_schema` 校验，数组类型须声明 `items`，当前不用于 Catalog/CLI 展示。
+- 网关保留 `web` / `file` 对象命名空间，声明 `objects` 的 `manifest.id` 不能是 `web` / `file`。
+- 返回 `{ type, data, version? }`；请求了 `version` 时返回版本必须一致，否则 `OBJECT_VERSION_MISMATCH`。失败不转交 URL 抓取或其它插件，网关不猜测地址类型。
+- `address` 不能包含 NUL（`\u0000`），否则返回 `OBJECT_INVALID_REF`；插件抛错可带非空字符串 `code`（建议 `OBJECT_*` 形式，如 `OBJECT_DENIED` / `OBJECT_DISABLED`）并去除首尾空白后作为失败码透传，否则返回 `OBJECT_RESOLVE_FAILED`。仅调用方 `signal` 中止返回 `OBJECT_ABORTED`，插件内部超时/中止错误不会伪装成调用方取消。
+
 ---
 
 ## 6. setup 安装后端
 
-声明了 `backends` 就必须导出 `setup(ctx)`。setup 在独立子进程中跑：
+声明了 `backends` 就应导出 `setup(ctx)`。manifest 解析与网关加载不预检该导出；CLI 的 setup 阶段（安装/更新/卸载及 `extensions setup`）会执行并检查它，`--no-setup` 可跳过执行。setup 在独立子进程中跑：
 
 ```js
 import path from "node:path";
@@ -443,11 +493,13 @@ Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
 - [ ] 声明 `backends` 时导出了 `setup(ctx)`
 - [ ] setup 幂等，`install` / `status` / `uninstall` 都能重复跑
 - [ ] setup 只写 `ctx.paths.backendDir(id)` / `tempDir`
+- [ ] 搜索返回 `results` 为 `SearchCandidate[]`（不再返回旧网页字段），展示信息放可选 `display.items` 且按 `results` 原始下标对齐
+- [ ] 声明 `objects` 时 `type` 唯一、`schema` 按规则声明且不走 `config_schema` 校验，入口导出 `resolve`；`manifest.id` 不为 `web` / `file`
 - [ ] `engine` 必填 `capabilities(ctx)` 与 `runtime.search`，`id` 为 `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`
 - [ ] 没有 `routing()` / `runtime.plan()`；`options` 只用 `categories` / `recallLimit` / `signal`
 - [ ] 外部元数据只写 `requiresV2`（限 `secret:<name>` 或 `config:extensions.<manifest id>.config.<path>`）/ `enabledPathV2`（指向 `extensions.<manifest id>.config.<path>`）
 - [ ] 运行期只用 `pluginConfig` / `pluginSecrets` / `pluginBackends`，配置、密钥按 manifest id 注入
-- [ ] 第三方搜索 `ctx.config` / `ctx.secrets` 为空对象，搜索端 `ctx.logger` 可选；fetch 无 `logger`
+- [ ] 第三方搜索 `ctx.config` / `ctx.secrets` 为空对象，搜索端 `ctx.logger` 可选；fetch 与对象 `resolve` 无 `logger`
 - [ ] 反图需要本地图片时用 `ctx.files`，且只用于当次请求
 - [ ] 使用后端时读 `pluginBackends.dir(id)` / `state(id)`
 - [ ] `match` 只读 URL，不读配置
@@ -461,6 +513,8 @@ Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
 | V2 字段没生效 | `api_version` 不是 `2` |
 | platform 不对 | `fetch_channels[0].id` 不是 `platform:channel` |
 | 搜索源展示名不对 | 入口 `engine.displayName` 优先于 `search_engines[].name` |
+| 搜索返回旧网页字段 | 插件仍返回 `url/title/content/engine`；应改为 `SearchCandidate` + `display.items` |
+| 对象读取失败 | 入口没导出 `resolve`、返回了未声明 `type`、`data` 缺失，或 `version` 与请求不一致 |
 | 后端目录拿不到 | manifest 没声明 `backends`，`pluginBackends` 为 `undefined` |
 | 后端显示已安装但不可用 | 只复制了文件，没写 `backendState`，`enabled` 为 false |
 | 安装成功但运行时报缺配置 | 代码还在读 `ctx.settings`，没使用 `ctx.pluginConfig` / `ctx.pluginSecrets` |

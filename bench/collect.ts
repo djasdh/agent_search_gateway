@@ -271,94 +271,105 @@ export interface CollectSingleInput {
 export function collectSingleSourceRecord(input: CollectSingleInput): RequestRecord {
   const secretValues = input.secretValues ?? [];
   const result = input.result;
+  const rawMetric = result?.metric;
   const thrown = input.thrown;
   const thrownName = thrown instanceof Error ? thrown.name : thrown !== undefined ? typeof thrown : undefined;
   const thrownMessage = thrown instanceof Error ? thrown.message : thrown !== undefined ? String(thrown) : undefined;
   const ok = Boolean(result?.ok);
-  const cancelled = Boolean(result?.cancelled) || thrownName === "AbortError";
-  const errorKind = result?.errorKind ?? (cancelled ? "cancelled" : thrown ? "network" : undefined);
-  const called = result?.called === true;
-  const sourceId = result?.sourceId ?? input.sourceId;
-  const sourceGroup = result?.sourceGroup;
-  const role: SourceExecutionMetric["role"] = sourceGroup === "searxng" ? "searxng" : "explicit";
-  const status: SourceMetricStatus = !called
-    ? cancelled
-      ? "cancelled"
-      : "skipped"
-    : cancelled
-      ? "cancelled"
-      : ok
-        ? (result?.resultsCount ?? 0) > 0
-          ? "success"
-          : "empty"
-        : errorKind === "timeout"
-          ? "timeout"
-          : "failed";
-  const skipReason =
-    result?.skipReason ??
-    (!called ? (cancelled ? "cancelled" : errorKind ?? "skipped") : undefined);
-  const wallMs = roundMs(input.wallMs);
-  const source: SourceExecutionMetric = {
-    sourceId,
-    role,
+  const fallbackCancelled = thrownName === "AbortError";
+  const fallbackErrorKind = fallbackCancelled ? "cancelled" : thrown !== undefined ? "network" : undefined;
+  const fallbackMetric: SourceExecutionMetric = {
+    sourceId: input.sourceId,
+    role: "explicit",
     planned: true,
-    called,
-    status,
-    ...(skipReason ? { skipReason } : {}),
-    ...(called
-      ? {
-          callMs: roundMs(result?.latencyMs ?? input.wallMs),
-          startedAtMs: 0,
-          endedAtMs: wallMs,
-          rawCount: result?.rawCount ?? result?.resultsCount ?? 0,
-          cleanedCount: result?.resultsCount ?? 0,
-          ...(result?.resultsCount !== undefined ? { independentContribution: result.resultsCount } : {}),
-        }
-      : {}),
-    ...(result?.recallLimit !== undefined ? { recallLimit: result.recallLimit } : {}),
+    called: false,
+    status: fallbackCancelled ? "cancelled" : "skipped",
+    skipReason: fallbackCancelled ? "cancelled" : fallbackErrorKind ?? "skipped",
     ...(!ok
       ? {
           error: {
-            kind: errorKind ?? "exception",
+            kind: fallbackErrorKind ?? "exception",
             message:
-              result?.errorMessage ??
-              (cancelled ? "请求已取消" : thrownMessage ? redactString(thrownMessage, secretValues) : "单源调用失败"),
-            ...(result?.errorStatus !== undefined ? { status: result.errorStatus } : {}),
-            ...(result?.upstreamCode !== undefined ? { upstreamCode: result.upstreamCode } : {}),
-            ...(result?.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
-            ...(result?.retryable !== undefined ? { retryable: result.retryable } : {}),
-            ...(result?.quotaExhausted !== undefined ? { quotaExhausted: result.quotaExhausted } : {}),
+              fallbackCancelled
+                ? "请求已取消"
+                : thrownMessage
+                  ? redactString(thrownMessage, secretValues)
+                  : "单源调用失败",
           },
         }
       : {}),
   };
-  const sourceMetrics = redactValue([source], { secretValues });
+  const metric = rawMetric ?? fallbackMetric;
+  const hasFormalMetric = rawMetric !== undefined && rawMetric !== null;
+  const sourceId = metric.sourceId || input.sourceId;
+  const called = metric.called === true;
+  const errorKind = metric.error?.kind;
+  const skipReason = metric.skipReason;
+  const cancelled = metric.status === "cancelled" || (!hasFormalMetric && fallbackCancelled);
+  const status = metric.status;
+
+  const wallMs = roundMs(input.wallMs);
+  const sourceMetrics = redactValue([metric], { secretValues });
   const criticalPath = computeCriticalPath(
     wallMs,
     0,
-    [source],
+    sourceMetrics,
     called ? { source_call: wallMs } : {},
     called ? 0 : wallMs,
   );
-  const errorCode = !ok ? (result?.code ?? (cancelled ? undefined : "exception")) : undefined;
-  const timedOut = errorKind === "timeout" || errorCode === ErrorCodes.SEARCH_TIMEOUT;
-  const finalCount = result ? Math.min(result.resultsCount, input.effectiveLimit) : undefined;
-  const rateLimited = isSourceRateLimited(source);
-  const quotaExhausted = isSourceQuotaExhausted(source);
+
+  const errorCode = !ok
+    ? result?.code ??
+      (cancelled
+        ? undefined
+        : errorKind === "timeout" || status === "timeout"
+          ? ErrorCodes.SEARCH_TIMEOUT
+          : errorKind === "invalid" || skipReason === "invalid"
+            ? ErrorCodes.SEARCH_INVALID
+            : errorKind === "auth" || skipReason === "missing_credentials"
+              ? ErrorCodes.SEARCH_AUTH_REQUIRED
+              : hasFormalMetric
+                ? ErrorCodes.SEARCH_UPSTREAM
+                : "exception")
+    : undefined;
+  const timedOut =
+    !cancelled &&
+    (status === "timeout" ||
+      errorKind === "timeout" ||
+      (!hasFormalMetric && thrownName === "TimeoutError"));
+  const cleanedCount =
+    typeof metric.cleanedCount === "number" && Number.isFinite(metric.cleanedCount)
+      ? Math.max(0, Math.floor(metric.cleanedCount))
+      : undefined;
+  const finalCount =
+    typeof result?.finalCount === "number" && Number.isFinite(result.finalCount)
+      ? Math.max(0, Math.floor(result.finalCount))
+      : undefined;
+  const semanticStatus: RequestRecord["semanticStatus"] = result?.semanticStatus ?? "unknown";
+  const semanticFailure = semanticStatus === "degraded" || semanticStatus === "failed";
+  const degraded = result?.degraded ?? semanticFailure;
+  const rawCount = metric.rawCount ?? 0;
+  const rateLimited = isSourceRateLimited(metric);
+  const quotaExhausted = isSourceQuotaExhausted(metric);
   const query = input.query.trim();
   const outcomeKind = cancelled
     ? "cancelled"
     : ok
-      ? (finalCount ?? 0) > 0
+      ? (cleanedCount ?? 0) > 0
         ? "success"
-        : "empty"
+        : rawCount > 0
+          ? "filtered_empty"
+          : "empty"
       : timedOut
         ? "timeout"
-        : result?.errorKind === "invalid" || errorCode === ErrorCodes.SEARCH_INVALID
+        : errorKind === "invalid" || skipReason === "invalid" || errorCode === ErrorCodes.SEARCH_INVALID
           ? "invalid"
-          : errorCode === ErrorCodes.SEARCH_AUTH_REQUIRED
+          : errorKind === "auth" ||
+              skipReason === "missing_credentials" ||
+              errorCode === ErrorCodes.SEARCH_AUTH_REQUIRED
             ? "auth_required"
             : "upstream_error";
+  const errorMessage = metric.error?.message ?? thrownMessage;
   const record: RequestRecord = {
     schemaVersion: 1,
     kind: "single-source",
@@ -380,8 +391,8 @@ export function collectSingleSourceRecord(input: CollectSingleInput): RequestRec
     ok,
     ...(errorCode ? { errorCode } : {}),
     ...(thrownName ? { errorName: thrownName } : {}),
-    ...(result?.errorMessage || thrownMessage
-      ? { errorMessage: truncateText(redactString(result?.errorMessage ?? thrownMessage ?? "", secretValues)) }
+    ...(errorMessage
+      ? { errorMessage: truncateText(redactString(errorMessage, secretValues)) }
       : {}),
     requestedLimit: input.requestedLimit,
     effectiveLimit: input.effectiveLimit,
@@ -390,12 +401,14 @@ export function collectSingleSourceRecord(input: CollectSingleInput): RequestRec
       ? { fullQuota: input.effectiveLimit > 0 ? finalCount >= input.effectiveLimit : undefined }
       : {}),
     upstreamInvoked: called,
-    upstreamInvokedReason: called ? "single-source" : (skipReason ?? "not_called"),
-    realtimeUpstreamHit: called && ok ? (finalCount ?? 0) > 0 : false,
-    degraded: false,
+    upstreamInvokedReason: called
+      ? "single-source"
+      : skipReason ?? (cancelled ? "cancelled" : errorKind ?? "not_called"),
+    realtimeUpstreamHit: called && ok ? (cleanedCount ?? 0) > 0 : false,
+    degraded,
     incomplete: !ok && !cancelled && !timedOut,
-    semanticStatus: "unknown",
-    semanticFailure: false,
+    semanticStatus,
+    semanticFailure,
     timedOut,
     rateLimited,
     quotaExhausted,

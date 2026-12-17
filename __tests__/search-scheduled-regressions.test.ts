@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
 import type { EngineProvider, EngineRuntime } from "../src/engines/provider.js";
+import { webSearchResult } from "../src/engines/web.js";
 import {
   resetExternalEngineProvidersForTests,
   setExternalEngineProviders,
@@ -93,32 +94,42 @@ function fakeProvider(
 describe("新调度器独立贡献统计（T-03/T-09）", () => {
   it("共享候选按正式 URL 归一化去重，未产出源贡献记 0", async () => {
     setExternalEngineProviders([
-      fakeProvider("urlA", async () => ({
-        ok: true,
-        latencyMs: 1,
-        results: [
-          {
-            url: "https://Example.COM/a?utm_source=x&b=1#frag",
-            title: "Shared A",
-            content: "a",
-            engine: "urlA",
-            score: 0.9,
-          },
-        ],
-      })),
-      fakeProvider("urlB", async () => ({
-        ok: true,
-        latencyMs: 1,
-        results: [
-          {
-            url: "https://example.com/a?b=1",
-            title: "Shared B",
-            content: "b",
-            engine: "urlB",
-            score: 0.8,
-          },
-        ],
-      })),
+      fakeProvider("urlA", async () => {
+        const page = webSearchResult(
+          [
+            {
+              url: "https://Example.COM/a?utm_source=x&b=1#frag",
+              title: "Shared A",
+              content: "a",
+              engine: "urlA",
+              score: 0.9,
+            },
+          ],
+          1,
+        );
+        return {
+          ...page,
+          results: page.results.map((item) => ({ ...item, key: "web@https://example.com/a?b=1" })),
+        };
+      }),
+      fakeProvider("urlB", async () => {
+        const page = webSearchResult(
+          [
+            {
+              url: "https://example.com/a?b=1",
+              title: "Shared B",
+              content: "b",
+              engine: "urlB",
+              score: 0.8,
+            },
+          ],
+          1,
+        );
+        return {
+          ...page,
+          results: page.results.map((item) => ({ ...item, key: "web@https://example.com/a?b=1" })),
+        };
+      }),
       fakeProvider("emptyC", async () => ({ ok: true, latencyMs: 1, results: [] })),
     ]);
     const settings = makeSettings({
@@ -164,10 +175,8 @@ describe("源级并发上限按账户覆盖共享（S-06/P-06）", () => {
       maxActive = Math.max(maxActive, active);
       await new Promise((resolve) => setTimeout(resolve, 20));
       active -= 1;
-      return {
-        ok: true as const,
-        latencyMs: 20,
-        results: [
+      return webSearchResult(
+        [
           {
             url: `https://share.example/${title}`,
             title,
@@ -176,7 +185,8 @@ describe("源级并发上限按账户覆盖共享（S-06/P-06）", () => {
             score: 0.8,
           },
         ],
-      };
+        20,
+      );
     };
     setExternalEngineProviders([
       fakeProvider("accountA", slow("Account A"), { account: "shared-acct" }),
@@ -222,13 +232,12 @@ describe("源组件边界结果校验（E-02）", () => {
       fakeProvider("malformed", async () => {
         if (mode === "malformed-error") return { ok: false, latencyMs: 1 } as never;
         if (mode === "malformed-ok") return { ok: true, latencyMs: 1 } as never;
-        return {
-          ok: true,
-          latencyMs: 1,
-          results: [
+        return webSearchResult(
+          [
             { url: "https://malformed.example/good", title: "Recovered Hit", content: "ok", engine: "malformed" },
           ],
-        };
+          1,
+        );
       }),
     ]);
     const settings = makeSettings({
@@ -280,8 +289,15 @@ describe("源组件边界结果校验（E-02）", () => {
         ok: true,
         latencyMs: 1,
         results: [
-          { url: "https://bad.example/hit", title: "Bad Hit", content: "bad", engine: "bad", score: Number.NaN },
+          {
+            ref: "web@https://bad.example/hit",
+            text: "Bad Hit bad",
+            score: Number.NaN,
+          },
         ],
+        display: {
+          items: [{ title: "Bad Hit", content: "bad", engines: ["bad"] }],
+        },
       },
     ],
   ] as Array<[string, unknown]>)("并发显式源中单个畸形失败（%s）→ 其它源结果仍交付且仅该源 invalid", async (_label, badResult) => {
@@ -289,13 +305,12 @@ describe("源组件边界结果校验（E-02）", () => {
     setExternalEngineProviders([
       fakeProvider("good", async () => {
         calls.push("good");
-        return {
-          ok: true,
-          latencyMs: 1,
-          results: [
+        return webSearchResult(
+          [
             { url: "https://good.example/hit", title: "Good Hit", content: "ok", engine: "good", score: 0.9 },
           ],
-        };
+          1,
+        );
       }),
       fakeProvider("bad", async () => {
         calls.push("bad");

@@ -1,6 +1,6 @@
 /** Tavily 原生搜索客户端：POST https://api.tavily.com/search。 */
 
-import type { SearxngResult } from "../../search/searxng.js";
+import { webSearchResult, type WebHit } from "../web.js";
 import {
   clampLimit,
   failure,
@@ -163,7 +163,7 @@ export async function searchTavily(
     });
   }
 
-  const results: SearxngResult[] = [];
+  const hits: WebHit[] = [];
   for (const raw of data.results) {
     if (!isRecord(raw)) continue;
     const url = optionalString(raw.url);
@@ -171,26 +171,14 @@ export async function searchTavily(
 
     const title = optionalString(raw.title) ?? hostnameOf(url) ?? url;
     const content = optionalString(raw.content) ?? optionalString(raw.raw_content) ?? "";
-    const result: SearxngResult = {
-      url,
-      title,
-      content,
-      engine: "tavily",
-      category,
-    };
+    const hit: WebHit = { url, title, content, engine: "tavily" };
     if (typeof raw.score === "number" && Number.isFinite(raw.score)) {
-      result.score = Math.min(1, Math.max(0, raw.score));
+      hit.score = Math.min(1, Math.max(0, raw.score));
     }
     const publishedDate = optionalString(raw.published_date);
-    if (publishedDate) result.publishedDate = publishedDate;
-    const favicon = optionalString(raw.favicon);
-    if (favicon) result.favicon = favicon;
-    results.push(result);
+    if (publishedDate) hit.publishedDate = publishedDate;
+    hits.push(hit);
   }
 
-  return {
-    ok: true,
-    results: results.slice(0, maxResults),
-    latencyMs: Math.max(0, Date.now() - started),
-  };
+  return webSearchResult(hits.slice(0, maxResults), Math.max(0, Date.now() - started));
 }

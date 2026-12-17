@@ -1,4 +1,4 @@
-import type { SearxngResult } from "./searxng.js";
+import type { WebHit } from "../engines/web.js";
 import { classifyFetchError, type SourceCall, type SourceError } from "./sources.js";
 import { createDeadline, type Deadline, withAbortSignal } from "../engines/native/shared.js";
 
@@ -7,8 +7,8 @@ import { createDeadline, type Deadline, withAbortSignal } from "../engines/nativ
  *
  * 触发类别（默认 `search_by_image`）由两边共同满足：searxng 侧由 tineye 引擎
  * 承担（`settings.yml` 给引擎声明该类别即可，网关不点名引擎），网关侧再并发
- * 扇出 trace.moe。两边产出统一成 `SearxngResult` 线格式后按 URL 去重合并，
- * 之后进现有排序尾部 —— 网关不新增源级路由，也不做跨源融合打分。
+ * 扇出 trace.moe。两边产出统一成 `WebHit` 后按 URL 去重合并，之后进现有排序尾部
+ * —— 网关不新增源级路由，也不做跨源融合打分。
  *
  * 契约：「图就是 query」。searxng 的 `online_url_search` 只在 query 里出现
  * `http(s)://…` 时触发，trace.moe 也从同一处取图片 URL，因此**同一个 query**
@@ -94,8 +94,8 @@ function stripExtension(filename: string | undefined): string | undefined {
   return t.length > 0 ? t : undefined;
 }
 
-/** 单条 trace.moe 匹配 → `SearxngResult` 线格式。 */
-function toSearxngResult(m: TraceMoeMatch): SearxngResult {
+/** 单条 trace.moe 匹配 → WebHit。 */
+function toWebHit(m: TraceMoeMatch): WebHit {
   const anime = typeof m.anilist === "object" && m.anilist !== null ? m.anilist : undefined;
   const animeId = anime?.id ?? (typeof m.anilist === "number" ? m.anilist : undefined);
 
@@ -115,9 +115,8 @@ function toSearxngResult(m: TraceMoeMatch): SearxngResult {
     content: detail.join(" · "),
     engine: "tracemoe",
     score: typeof m.similarity === "number" ? m.similarity : undefined,
-    img_src: m.image,
-    thumbnail_src: m.image,
-    category: "search_by_image",
+    imgSrc: m.image,
+    thumbnailSrc: m.image,
   };
 }
 
@@ -125,17 +124,17 @@ function toSearxngResult(m: TraceMoeMatch): SearxngResult {
  * trace.moe 响应 → 候选列表：按相似度降序取前 N。
  *
  * 同一帧常被多个压制组各自收录（similarity 相同、AniList id 相同），后续
- * `cleanResults` 会按 URL 去重，因此这里只需保证**高分在前**，
+ * 清洗会按 URL 去重，因此这里只需保证**高分在前**，
  * 让去重后留下的是最像的那条。
  */
-export function traceMoeToResults(resp: TraceMoeResponse, maxResults: number): SearxngResult[] {
+export function traceMoeToResults(resp: TraceMoeResponse, maxResults: number): WebHit[] {
   const matches = Array.isArray(resp.result) ? resp.result : [];
   return matches
     .filter((m) => typeof m?.image === "string" && m.image.length > 0)
     .slice()
     .sort((a, b) => (b.similarity ?? 0) - (a.similarity ?? 0))
     .slice(0, Math.max(0, maxResults))
-    .map(toSearxngResult);
+    .map(toWebHit);
 }
 
 function traceMoeFailure(err: unknown, deadline: Deadline, timeoutMs: number): SourceError {
@@ -145,10 +144,7 @@ function traceMoeFailure(err: unknown, deadline: Deadline, timeoutMs: number): S
   return classifyFetchError(err, timeoutMs, "trace.moe", deadline.timedOut());
 }
 
-/**
- * 调 trace.moe 并按统一口径解析。失败不抛裸异常，返回结构化错误
- * （与 `searchSearxng` 同风格），调用方据此决定是否附提示。
- */
+/** 调 trace.moe 并按统一口径解析。失败不抛裸异常，返回结构化错误。 */
 async function callTraceMoe(
   url: string,
   timeoutMs: number,

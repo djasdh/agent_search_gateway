@@ -18,6 +18,29 @@ export function isAbortLikeError(err: unknown): boolean {
   return name === "AbortError" || name === "TimeoutError";
 }
 
+export function abortError(timeout = false): Error {
+  const error = new Error(timeout ? "操作超时" : "操作已取消");
+  error.name = timeout ? "TimeoutError" : "AbortError";
+  return error;
+}
+
+/** 调用方不再等待时，仍消费已启动任务的迟到异常。 */
+export function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  timeout: () => boolean = () => false,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError(timeout()));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error: unknown) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
 export function startTimeout(timeoutMs: number): TimeoutHandle {
   const controller = new AbortController();
   let timedOut = false;

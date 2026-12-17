@@ -1,4 +1,4 @@
-import type { SearxngResult } from "./searxng.js";
+import type { WebHit } from "../engines/web.js";
 import { classifyFetchError, type ImageInput, type SourceCall, type SourceError } from "./sources.js";
 import { createDeadline, type Deadline, withAbortSignal } from "../engines/native/shared.js";
 
@@ -111,8 +111,8 @@ function pickUrl(data: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
-/** 单条 SauceNAO 结果 → 线格式；相似度低于 `minsim` 或没有可用 URL 时丢弃。 */
-function itemToResult(item: SaucenaoItem, minsim: number): SearxngResult | undefined {
+/** 单条 SauceNAO 结果 → WebHit；相似度低于 `minsim` 或没有可用 URL 时丢弃。 */
+function itemToResult(item: SaucenaoItem, minsim: number): WebHit | undefined {
   const header = item.header ?? {};
   const data = item.data ?? {};
   const similarity = Number(header.similarity);
@@ -135,18 +135,17 @@ function itemToResult(item: SaucenaoItem, minsim: number): SearxngResult | undef
     content: detail.join(" · "),
     engine: "saucenao",
     score: similarity / 100,
-    img_src: thumbnail,
-    thumbnail_src: thumbnail,
-    category: "search_by_image",
+    imgSrc: thumbnail,
+    thumbnailSrc: thumbnail,
   };
 }
 
 /** SauceNAO 响应 → 候选：按相似度降序取前 N，跨源去重交给统一融合。 */
-export function saucenaoToResults(resp: SaucenaoResponse, maxResults: number, minsim: number): SearxngResult[] {
+export function saucenaoToResults(resp: SaucenaoResponse, maxResults: number, minsim: number): WebHit[] {
   const items = Array.isArray(resp.results) ? resp.results : [];
   return items
     .map((it) => itemToResult(it, minsim))
-    .filter((r): r is SearxngResult => r !== undefined)
+    .filter((r): r is WebHit => r !== undefined)
     .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
     .slice(0, Math.max(0, maxResults));
 }

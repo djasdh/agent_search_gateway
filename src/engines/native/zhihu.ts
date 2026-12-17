@@ -6,7 +6,7 @@
  * 全网搜索额外带 SearchDB=all；响应 Data.Items[]。
  */
 
-import type { SearxngResult } from "../../search/searxng.js";
+import { webSearchResult, type WebHit } from "../web.js";
 import {
   clampLimit,
   failure,
@@ -355,7 +355,7 @@ export async function searchZhihu(
     items = rawItems;
   }
 
-  const results: SearxngResult[] = [];
+  const hits: WebHit[] = [];
   for (const raw of items) {
     if (!isRecord(raw)) continue;
     const rawUrl = optionalString(raw.Url);
@@ -366,23 +366,11 @@ export async function searchZhihu(
     const rawTitle = optionalString(raw.Title);
     const title = (rawTitle ? htmlToText(rawTitle) : "") || url;
     const content = truncateContent(htmlToText(optionalString(raw.ContentText) ?? ""));
-    const result: SearxngResult = {
-      url,
-      title,
-      content,
-      engine: source,
-      category: "general",
-    };
-    const author = optionalString(raw.AuthorName);
-    if (author) result.author = author;
+    const hit: WebHit = { url, title, content, engine: source };
     const publishedDate = publishedDateFromEditTime(raw.EditTime);
-    if (publishedDate) result.publishedDate = publishedDate;
-    results.push(result);
+    if (publishedDate) hit.publishedDate = publishedDate;
+    hits.push(hit);
   }
 
-  return {
-    ok: true,
-    results: results.slice(0, count),
-    latencyMs: Math.max(0, Date.now() - started),
-  };
+  return webSearchResult(hits.slice(0, count), Math.max(0, Date.now() - started));
 }

@@ -42,10 +42,10 @@ describe("baiduToResults", () => {
     expect(r).toHaveLength(2);
     expect(r[0]!.engine).toBe("baidu");
     expect(r[0]!.url).toBe("https://duitang/1");
-    expect(r[0]!.img_src).toBe("https://img/1.jpg");
+    expect(r[0]!.imgSrc).toBe("https://img/1.jpg");
     expect(r[1]!.resolution).toBe("1409 x 881");
     expect(r[1]!.url).toBe("https://bilibili/2");
-    expect(r[1]!.img_src).toBe("https://img/2.jpg");
+    expect(r[1]!.imgSrc).toBe("https://img/2.jpg");
   });
 
   it("空 cardData / 无详情 → []", () => {

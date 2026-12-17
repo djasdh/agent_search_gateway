@@ -80,7 +80,7 @@ function harnessOptions(overrides: Partial<DeepSeekHarnessOptions> = {}): DeepSe
 afterEach(() => vi.unstubAllGlobals());
 
 describe("searchDeepSeekRaw", () => {
-  it("映射字段：summary 优先、score=rerank_score/3、标题回退、保留官方字段", async () => {
+  it("映射字段：summary 优先、score=rerank_score/3、标题回退、无分不伪造", async () => {
     stubFetch(() =>
       jsonResponse({
         results: [
@@ -94,8 +94,6 @@ describe("searchDeepSeekRaw", () => {
             rerank_score: 2.4,
             date: "2024-01-02",
             site_name: "HighSite",
-            site_icon: "https://high.example/icon.png",
-            authority: 0.7,
           },
           {
             url: "https://mid.example/c",
@@ -119,38 +117,41 @@ describe("searchDeepSeekRaw", () => {
     expect(res.ok).toBe(true);
     if (!res.ok) return;
 
-    expect(res.results.map((r) => r.url)).toEqual([
-      "https://high.example/b",
-      "https://mid.example/c",
-      "https://hostfallback.example/d",
-      "https://low.example/a",
+    expect(res.results.map((r) => r.ref)).toEqual([
+      "web@https://high.example/b",
+      "web@https://mid.example/c",
+      "web@https://hostfallback.example/d",
+      "web@https://low.example/a",
     ]);
 
     const [high, mid, hostFallback, low] = res.results;
-    expect(high.title).toBe("High");
-    expect(high.content).toBe("summary text");
+    const [highDisplay, midDisplay, hostFallbackDisplay, lowDisplay] = res.display?.items ?? [];
+    expect(high.text).toBe("High summary text");
     expect(high.score).toBeCloseTo(0.8, 5);
-    expect(high.publishedDate).toBe("2024-01-02");
-    expect(high.engine).toBe("deepseek");
-    expect(high.category).toBe("general");
-    // 官方字段透传
-    expect(high.site_name).toBe("HighSite");
-    expect(high.site_icon).toBe("https://high.example/icon.png");
-    expect(high.authority).toBe(0.7);
-    expect(high.rerank_score).toBe(2.4);
+    expect(highDisplay).toMatchObject({
+      title: "High",
+      content: "summary text",
+      engines: ["deepseek"],
+      publishedDate: "2024-01-02",
+    });
+    expect(highDisplay).not.toHaveProperty("url");
 
     // title 为空 → site_name
-    expect(mid.title).toBe("MidSite");
-    expect(mid.content).toBe("snippet only");
+    expect(mid.text).toBe("MidSite snippet only");
     expect(mid.score).toBeCloseTo(0.5, 5);
+    expect(midDisplay).toMatchObject({ title: "MidSite", content: "snippet only", engines: ["deepseek"] });
 
     // 无 title / site_name → URL host
-    expect(hostFallback.title).toBe("hostfallback.example");
-    expect(hostFallback.content).toBe("body text");
-    // rerank_score 缺失 → 0.5
-    expect(hostFallback.score).toBe(0.5);
+    expect(hostFallback.text).toBe("hostfallback.example body text");
+    expect(hostFallbackDisplay).toMatchObject({
+      title: "hostfallback.example",
+      content: "body text",
+      engines: ["deepseek"],
+    });
+    // rerank_score 缺失：不伪造分数
+    expect(hostFallback).not.toHaveProperty("score");
 
-    expect(low.content).toBe("");
+    expect(lowDisplay?.content ?? "").toBe("");
     expect(low.score).toBeCloseTo(0.1, 5);
   });
 
@@ -173,7 +174,8 @@ describe("searchDeepSeekRaw", () => {
     const res = await searchDeepSeekRaw("q", rawOptions({ needContent: true }));
     expect(res.ok).toBe(true);
     if (!res.ok) return;
-    expect(res.results[0].content).toBe("full content text");
+    expect(res.display?.items?.[0]?.content).toBe("full content text");
+    expect(res.results[0]?.text).toBe("Content full content text");
   });
 
   it("空 results 返回 ok:true 与空数组", async () => {
@@ -190,13 +192,18 @@ describe("searchDeepSeekRaw", () => {
         results: [
           { url: "https://keep.example/a", title: "Keep", rerank_score: 2.4 },
           { url: "https://drop.example/b", title: "Drop", rerank_score: 0.6 },
+          { url: "https://unscored.example/c", title: "No Score" },
         ],
       }),
     );
     const res = await searchDeepSeekRaw("q", rawOptions({ minScore: 0.5 }));
     expect(res.ok).toBe(true);
     if (!res.ok) return;
-    expect(res.results.map((r) => r.url)).toEqual(["https://keep.example/a"]);
+    expect(res.results.map((r) => r.ref)).toEqual([
+      "web@https://keep.example/a",
+      "web@https://unscored.example/c",
+    ]);
+    expect(res.results[1]?.score).toBeUndefined();
   });
 
   it("query 按码点截断到 128 字符", async () => {
@@ -359,30 +366,42 @@ describe("searchDeepSeekHarness", () => {
     expect(res.ok).toBe(true);
     if (!res.ok) return;
 
-    expect(res.results.map((r) => r.url)).toEqual([
-      "https://harness.example/one",
-      "https://cited.example/a",
-      "https://harness.example/two",
+    expect(res.results.map((r) => r.ref)).toEqual([
+      "web@https://harness.example/one",
+      "web@https://cited.example/a",
+      "web@https://harness.example/two",
     ]);
 
     const [one, cited, two] = res.results;
-    expect(one.title).toBe("Harness One");
-    expect(one.content).toBe("snip one");
-    expect(one.publishedDate).toBe("2024-03-04");
-    expect(one.engine).toBe("deepseek_harness");
-    expect(one.category).toBe("general");
+    const [oneDisplay, citedDisplay, twoDisplay] = res.display?.items ?? [];
+    expect(one.text).toBe("Harness One snip one");
+    expect(oneDisplay).toMatchObject({
+      title: "Harness One",
+      content: "snip one",
+      publishedDate: "2024-03-04",
+      engines: ["deepseek_harness"],
+    });
+    expect(oneDisplay).not.toHaveProperty("url");
     // harness 无原始分：不设置 score
-    expect(one.score).toBeUndefined();
+    expect(one).not.toHaveProperty("score");
 
     // 标题为空 → site_name；snippet 缺失 → citations[].cited_text
-    expect(cited.title).toBe("Cited Site");
-    expect(cited.content).toBe("cited text a");
-    expect(cited.score).toBeUndefined();
+    expect(cited.text).toBe("Cited Site cited text a");
+    expect(citedDisplay).toMatchObject({
+      title: "Cited Site",
+      content: "cited text a",
+      engines: ["deepseek_harness"],
+    });
+    expect(cited).not.toHaveProperty("score");
 
     // 无 title / site_name → URL host；无 snippet / citation → 空串
-    expect(two.title).toBe("harness.example");
-    expect(two.content).toBe("");
-    expect(two.score).toBeUndefined();
+    expect(two.text).toBe("harness.example");
+    expect(twoDisplay).toMatchObject({
+      title: "harness.example",
+      engines: ["deepseek_harness"],
+    });
+    expect(twoDisplay?.content ?? "").toBe("");
+    expect(two).not.toHaveProperty("score");
   });
 
   it("没有任何 web_search_tool_result 块 → api", async () => {

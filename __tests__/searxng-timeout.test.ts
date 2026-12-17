@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveSearxngTimeout } from "../src/search/service.js";
+import { searxngTimeoutForCategory } from "../src/search/executor.js";
 import type { Settings } from "../src/settings/index.js";
 import { deepMerge, makeSettings, type DeepPartial } from "./helpers/settings.js";
 
@@ -14,11 +14,11 @@ function makeConfig(overrides: DeepPartial<Settings> = {}): Settings {
   );
 }
 
-function timeout(params: Parameters<typeof resolveSearxngTimeout>[0], cfg: Settings): number {
-  return resolveSearxngTimeout(params, { search: cfg.search, searxng: cfg.searxng });
+function timeout(params: { query: string; categories?: string }, cfg: Settings): number {
+  return searxngTimeoutForCategory(cfg.search, cfg.searxng, params.categories?.split(",") ?? []);
 }
 
-describe("resolveSearxngTimeout（类别感知超时，D18）", () => {
+describe("单源执行器的类别感知超时", () => {
   it("命中类别 → 用类别超时", () => {
     const cfg = makeConfig({ searxng: { timeout_ms: 10000 }, search: { category_timeout_ms: { science: 25000 } } });
     expect(timeout({ query: "q", categories: "science" }, cfg)).toBe(25000);

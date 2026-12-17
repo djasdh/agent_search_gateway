@@ -1,6 +1,6 @@
 /** Firecrawl 原生搜索客户端：POST https://api.firecrawl.dev/v2/search。 */
 
-import type { SearxngResult } from "../../search/searxng.js";
+import { webSearchResult, type WebHit } from "../web.js";
 import {
   clampLimit,
   failure,
@@ -180,7 +180,7 @@ export async function searchFirecrawl(
     rawItems = rawList;
   }
 
-  const results: SearxngResult[] = [];
+  const hits: WebHit[] = [];
   for (const raw of rawItems) {
     if (!isRecord(raw)) continue;
     const metadata = isRecord(raw.metadata) ? raw.metadata : {};
@@ -195,25 +195,11 @@ export async function searchFirecrawl(
       optionalString(raw.markdown) ??
       optionalString(metadata.description) ??
       "";
-    const result: SearxngResult = {
-      url,
-      title,
-      content,
-      engine: "firecrawl",
-      category,
-    };
+    const hit: WebHit = { url, title, content, engine: "firecrawl" };
     const publishedDate = optionalString(raw.date) ?? optionalString(raw.publishedDate);
-    if (publishedDate) result.publishedDate = publishedDate;
-    const imageUrl = optionalString(raw.imageUrl);
-    if (imageUrl) result.imageUrl = imageUrl;
-    const favicon = optionalString(raw.favicon) ?? optionalString(metadata.favicon);
-    if (favicon) result.favicon = favicon;
-    results.push(result);
+    if (publishedDate) hit.publishedDate = publishedDate;
+    hits.push(hit);
   }
 
-  return {
-    ok: true,
-    results: results.slice(0, limit),
-    latencyMs: Math.max(0, Date.now() - started),
-  };
+  return webSearchResult(hits.slice(0, limit), Math.max(0, Date.now() - started));
 }

@@ -8,7 +8,6 @@
 import type { Readable } from "node:stream";
 import type { PluginBackends } from "../extensions/paths.js";
 import type { Logger } from "../logger.js";
-import type { SearxngResult } from "../search/searxng.js";
 import type { EngineGroup, EngineKind } from "./types.js";
 
 export interface EngineProviderContext {
@@ -57,6 +56,8 @@ export interface SourceCapability {
   requiresQuery?: boolean;
   /** 源能在一次调用里同时满足多个互斥模式时为 true；缺省 false。 */
   multiCategory?: boolean;
+  description?: string;
+  examples?: readonly string[];
   /** 召回量声明；缺省按 count、可调处理。 */
   recall?: RecallCapability;
 }
@@ -91,9 +92,48 @@ export interface GatewayBillingInfo {
   billingKnown?: boolean;
 }
 
+/** 原始检索文本中的行号，从零开始，首尾都包含。 */
+export type LineRange = readonly [number, number];
+
+/** 已定位的单元与待切分的原文只能提供一种。 */
+export type SearchCandidate = {
+  ref: string;
+  text: string;
+  key?: string;
+  version?: string;
+  score?: number;
+} & (
+  | { ranges?: readonly LineRange[]; range?: never }
+  | { range: LineRange; ranges?: never }
+);
+
+/** 仅用于本次展示，不作为身份、排序输入或来源证明。 */
+export interface SearchDisplayItem {
+  title?: string;
+  content?: string;
+  engines?: string[];
+  publishedDate?: string;
+  imgSrc?: string;
+  thumbnailSrc?: string;
+  resolution?: string;
+  imgFormat?: string;
+  imgSource?: string;
+}
+
+export interface SearchDisplay {
+  /** 原始 results 下标，与 ref 无关：同一引用可以有多个版本或分段。 */
+  items?: (SearchDisplayItem | null)[];
+  answers?: (string | { answer: string; url?: string })[];
+  corrections?: string[];
+  suggestions?: string[];
+  infoboxes?: { infobox?: string; content?: string; urls?: { title?: string; url?: string }[] }[];
+}
+
 export type GatewaySearchResult =
-  | { ok: true; results: SearxngResult[]; latencyMs: number; billing?: GatewayBillingInfo }
+  | { ok: true; results: SearchCandidate[]; latencyMs: number; billing?: GatewayBillingInfo; display?: SearchDisplay }
   | { ok: false; error: GatewaySearchError; latencyMs: number; billing?: GatewayBillingInfo };
+
+export type SearchPage = Extract<GatewaySearchResult, { ok: true }>;
 
 export interface EngineRuntime {
   kind: "search" | "upstream" | "reverse_image";

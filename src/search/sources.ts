@@ -1,10 +1,7 @@
-import type { SearxngResult } from "./searxng.js";
+import type { WebHit } from "../engines/web.js";
 import { isAbortLikeError } from "../utils/timeout.js";
 
-/**
- * 内置反图客户端共用的私有请求和响应类型。
- * 由反图源转换为标准搜索返回，网关不解析客户端结构。
- */
+/** 内置反图客户端共用的私有请求和响应类型。 */
 
 /** 源错误分类（与 searxng 调用同风格；`api` = HTTP 200 但业务报错）。 */
 export interface SourceError {
@@ -21,7 +18,7 @@ export interface SourceRemaining {
 
 export interface SourceCallOk {
   ok: true;
-  results: SearxngResult[];
+  results: WebHit[];
   latencyMs: number;
   /** 配额上限（trace.moe 的每日额度）——仅用于提示。 */
   quota?: number;

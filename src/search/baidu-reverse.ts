@@ -1,4 +1,4 @@
-import type { SearxngResult } from "./searxng.js";
+import type { WebHit } from "../engines/web.js";
 import { classifyFetchError, type ImageInput, type SourceCall, type SourceError } from "./sources.js";
 import { createDeadline, type Deadline, withAbortSignal } from "../engines/native/shared.js";
 
@@ -64,8 +64,8 @@ export function extractBaiduCardData(html: string): BaiduCard[] | undefined {
   }
 }
 
-/** 完全相同图（same.list[]）→ 线格式。 */
-function sameItemToResult(it: Record<string, unknown>): SearxngResult | undefined {
+/** 完全相同图（same.list[]）→ WebHit。 */
+function sameItemToResult(it: Record<string, unknown>): WebHit | undefined {
   const img = asString(it.image_src) ?? asString(it.imageSrc);
   const url = asString(it.url) ?? asString(it.fromUrl);
   if (!img && !url) return undefined;
@@ -78,14 +78,13 @@ function sameItemToResult(it: Record<string, unknown>): SearxngResult | undefine
     // 百度不提供相似度（PicImageSearch 亦已废弃该字段）→ 给「完全相同图」一个强分，
     // 只为让它在统一排序里不至于永远垫底；不是跨源融合打分（见 ADR-0012）。
     score: 1,
-    img_src: img,
-    thumbnail_src: img,
-    category: "search_by_image",
+    imgSrc: img,
+    thumbnailSrc: img,
   };
 }
 
-/** 相似图（simipic 详情 data.list[]）→ 线格式。 */
-function similarItemToResult(it: Record<string, unknown>): SearxngResult | undefined {
+/** 相似图（simipic 详情 data.list[]）→ WebHit。 */
+function similarItemToResult(it: Record<string, unknown>): WebHit | undefined {
   const img =
     asString(it.thumbUrl) ?? asString(it.image_src) ?? asString(it.middleUrl) ?? asString(it.objUrl);
   const url = asString(it.fromUrl) ?? asString(it.url);
@@ -103,10 +102,9 @@ function similarItemToResult(it: Record<string, unknown>): SearxngResult | undef
     engine: "baidu",
     // 「相似图」给中位分（同上，仅为排序可比的约定）
     score: 0.5,
-    img_src: img,
-    thumbnail_src: img,
+    imgSrc: img,
+    thumbnailSrc: img,
     resolution,
-    category: "search_by_image",
   };
 }
 
@@ -115,8 +113,8 @@ export function baiduToResults(
   cards: BaiduCard[],
   simipicDetail: BaiduSimipicDetail | undefined,
   maxResults: number,
-): SearxngResult[] {
-  const out: SearxngResult[] = [];
+): WebHit[] {
+  const out: WebHit[] = [];
 
   const same = cards.find((c) => c.cardName === "same")?.tplData;
   const sameList = same && Array.isArray((same as { list?: unknown }).list) ? (same as { list: unknown[] }).list : [];

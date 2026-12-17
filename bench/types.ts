@@ -1,6 +1,13 @@
 /** 测试设施类型：直接复用生产 SearchMetrics / src/search/metrics.ts 类型。 */
 
-import type { SearchMetrics, SearchOutcome, SearchParams, SearchService } from "../src/search/service.js";
+import type {
+  SearchMetrics,
+  SearchOutcome,
+  SearchParams,
+  SearchService,
+  SingleSourceRequest,
+  SingleSourceResult,
+} from "../src/search/service.js";
 import type {
   CriticalPathMetric,
   RoutePlanMetric,
@@ -21,6 +28,8 @@ export type {
   SearchOutcome,
   SearchParams,
   SearchService,
+  SingleSourceRequest,
+  SingleSourceResult,
   SourceBillingMetric,
   SourceErrorMetric,
   SourceExecutionMetric,
@@ -73,41 +82,6 @@ export interface RuntimeStatus {
   sources: SourceDescriptor[];
   dependencies: DependencyStatus;
   warnings: string[];
-}
-
-export interface SingleSourceRequest {
-  sourceId: string;
-  query: string;
-  language?: string;
-  categories?: string;
-  numResults?: number;
-  recallLimit?: number;
-  safeSearch?: string;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}
-
-export interface SingleSourceResult {
-  sourceId: string;
-  /** 规范化后的来源目录分组；用于区分 SearXNG 与网关源角色，不靠标识前缀猜测。 */
-  sourceGroup?: string;
-  /** 是否真正进入源调用；验证拦截、源不可用与预取消均为 false。 */
-  called: boolean;
-  ok: boolean;
-  resultsCount: number;
-  recallLimit?: number;
-  rawCount?: number;
-  latencyMs: number;
-  code?: string;
-  errorKind?: string;
-  errorStatus?: number;
-  retryAfterMs?: number;
-  upstreamCode?: string;
-  retryable?: boolean;
-  quotaExhausted?: boolean;
-  skipReason?: string;
-  errorMessage?: string;
-  cancelled?: boolean;
 }
 
 export interface RuntimeFactoryInput {

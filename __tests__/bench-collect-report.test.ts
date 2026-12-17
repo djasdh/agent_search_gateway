@@ -3,7 +3,7 @@ import { Logger } from "../src/logger.js";
 import { ErrorCodes } from "../src/utils/errors.js";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
-import type { CriticalPathMetric } from "../src/search/metrics.js";
+import type { CriticalPathMetric, SourceExecutionMetric } from "../src/search/metrics.js";
 import type { RequestRecord, RunManifest, SingleSourceResult } from "../bench/types.js";
 import { collectRequestRecord, collectSingleSourceRecord } from "../bench/collect.js";
 import {
@@ -466,56 +466,66 @@ describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）",
   });
 });
 
-describe("单源诊断采集（规范化标识、真实调用状态与结构化限流/配额）", () => {
+describe("单源诊断采集（唯一源级 metric、调用状态与结构化限流/配额）", () => {
   const base = {
     runId: "run-single", query: "单源", submittedAt: new Date(0).toISOString(),
     finishedAt: new Date(5).toISOString(), wallMs: 5, requestedLimit: 5, effectiveLimit: 5,
   };
-  const resultOf = (overrides: Partial<SingleSourceResult> = {}): SingleSourceResult => ({
-    sourceId: "searxng:mock", sourceGroup: "searxng", called: true, ok: false, resultsCount: 0,
-    latencyMs: 4, code: ErrorCodes.SEARCH_UPSTREAM, errorKind: "network", ...overrides,
+  const metricOf = (overrides: Partial<SourceExecutionMetric> = {}): SourceExecutionMetric => ({
+    sourceId: "searxng:mock", role: "searxng", planned: true, called: false,
+    status: "skipped", skipReason: "invalid",
+    error: { kind: "invalid", message: "invalid" }, ...overrides,
+  });
+  const resultOf = (
+    overrides: Partial<Omit<SingleSourceResult, "metric">> = {},
+    metricOverrides: Partial<SourceExecutionMetric> = {},
+  ): SingleSourceResult => ({
+    ok: false, code: ErrorCodes.SEARCH_UPSTREAM,
+    ...overrides,
+    metric: metricOf(metricOverrides),
   });
   const collectSingle = (
-    sourceId: string, overrides: Partial<SingleSourceResult> = {}, thrown?: unknown,
+    sourceId: string, result?: SingleSourceResult, thrown?: unknown,
   ) => collectSingleSourceRecord({
-    ...base, sourceId, ...(thrown !== undefined ? { thrown } : { result: resultOf(overrides) }),
+    ...base, sourceId, ...(thrown !== undefined ? { thrown } : result ? { result } : {}),
   });
 
-  it("仅明确 called:true 才计出站；未调用无调用区间，角色只认 sourceGroup", () => {
+  it("仅明确 called:true 才计出站；未调用无调用区间，角色只认 metric.role", () => {
     const cases = [
-      ["searxng:mock", "searxng", false, ErrorCodes.SEARCH_INVALID, "invalid", false],
-      ["gateway.search:exa", "gateway.search", false, ErrorCodes.SEARCH_UPSTREAM, "disabled", false],
-      ["searxng:mock", "searxng", false, ErrorCodes.SEARCH_UPSTREAM, "cancelled", true],
-      ["searxng:mock", "searxng", undefined, ErrorCodes.SEARCH_UPSTREAM, "network", false],
+      ["searxng:mock", "searxng", false, ErrorCodes.SEARCH_INVALID, "invalid", "skipped", "invalid", false],
+      ["gateway.search:exa", "explicit", false, ErrorCodes.SEARCH_UPSTREAM, "disabled", "skipped", "disabled", false],
+      ["searxng:mock", "searxng", false, ErrorCodes.SEARCH_TIMEOUT, "cancelled", "cancelled", "cancelled", true],
+      ["searxng:mock", "searxng", undefined, ErrorCodes.SEARCH_UPSTREAM, "network", "skipped", "network", false],
     ] as const;
-    for (const [sourceId, group, called, code, errorKind, cancelled] of cases) {
-      const record = collectSingle(sourceId, {
-        sourceId,
-        sourceGroup: group,
-        called: called as boolean,
-        cancelled,
-        code,
-        errorKind,
-        skipReason: errorKind,
-        latencyMs: cancelled ? 0 : 2,
-      });
-      const status = cancelled ? "cancelled" : "skipped";
+    for (const [sourceId, role, called, code, errorKind, status, skipReason, cancelled] of cases) {
+      const result = resultOf(
+        { ok: false, code },
+        {
+          sourceId,
+          role,
+          called,
+          status,
+          skipReason,
+          error: { kind: errorKind, message: cancelled ? "请求已取消" : errorKind },
+        },
+      );
+      const record = collectSingle(sourceId, result);
       expect(record).toMatchObject({
         sourceId,
         upstreamInvoked: false,
-        upstreamInvokedReason: errorKind,
+        upstreamInvokedReason: skipReason,
         realtimeUpstreamHit: false,
         outcomeKind: cancelled ? "cancelled" : errorKind === "invalid" ? "invalid" : "upstream_error",
       });
       const metric = record.sourceMetrics[0]!;
       expect(metric).toMatchObject({
         sourceId,
-        role: group === "searxng" ? "searxng" : "explicit",
-        called: false,
+        role,
         status,
-        skipReason: errorKind,
+        skipReason,
       });
       expect(metric.callMs).toBeUndefined();
+      expect(metric.called).not.toBe(true);
       expect(metric.startedAtMs).toBeUndefined();
       expect(metric.endedAtMs).toBeUndefined();
       expect(record.criticalPath).toMatchObject({
@@ -524,27 +534,84 @@ describe("单源诊断采集（规范化标识、真实调用状态与结构化�
       const ref = computeSourceStats("single", [{ requestId: record.requestId, source: metric }]);
       expect(ref).toMatchObject({ calledCount: 0, callMs: { count: 0 } });
     }
-    const thrownRecord = collectSingle("deepseek", {}, new Error("boom"));
+    const thrownRecord = collectSingle("deepseek", undefined, new Error("boom"));
     expect(thrownRecord).toMatchObject({ sourceId: "deepseek", upstreamInvoked: false });
     expect(thrownRecord.sourceMetrics[0]).toMatchObject({
       sourceId: "deepseek", role: "explicit", called: false, status: "skipped", skipReason: "network",
     });
     expect(thrownRecord.criticalPath?.sourceIntervals).toEqual([]);
-    const noGroup = collectSingle("searxng:mock", {
-      sourceGroup: undefined, called: true, ok: true, resultsCount: 1, latencyMs: 1,
+
+    const missingRecord = collectSingle("deepseek");
+    expect(missingRecord).toMatchObject({ sourceId: "deepseek", upstreamInvoked: false });
+    expect(missingRecord.sourceMetrics[0]).toMatchObject({ called: false, status: "skipped" });
+    expect(missingRecord.criticalPath?.sourceIntervals).toEqual([]);
+
+    const roleFromMetric = collectSingle("searxng:mock", resultOf(
+      { ok: true, code: undefined },
+      { called: true, status: "success", skipReason: undefined, error: undefined, cleanedCount: 1 },
+    ));
+    expect(roleFromMetric.sourceMetrics[0]).toMatchObject({
+      sourceId: "searxng:mock", role: "searxng", called: true, status: "success",
     });
-    expect(noGroup.sourceMetrics[0]).toMatchObject({ role: "explicit", called: true });
   });
 
-  it("裸别名采用规范化源标识与分组，实际调用记录调用区间", () => {
-    const record = collectSingle("deepseek", {
-      sourceId: "gateway.upstream:deepseek", sourceGroup: "gateway.upstream",
-      called: true, ok: true, resultsCount: 1, rawCount: 1, latencyMs: 4,
+  it("实际 metric.error.kind 区分 invalid/timeout 失败与未调用", () => {
+    const invalidCalled = collectSingle("gateway.search:exa", resultOf(
+      { ok: false, code: ErrorCodes.SEARCH_INVALID },
+      {
+        sourceId: "gateway.search:exa", role: "explicit", called: true, status: "failed",
+        skipReason: undefined, error: { kind: "invalid", message: "bad result" },
+      },
+    ));
+    expect(invalidCalled).toMatchObject({
+      ok: false, errorCode: ErrorCodes.SEARCH_INVALID, outcomeKind: "invalid",
+      upstreamInvoked: true, timedOut: false,
     });
-    expect(record).toMatchObject({ sourceId: "gateway.upstream:deepseek", upstreamInvoked: true });
+    expect(invalidCalled.sourceMetrics[0]).toMatchObject({
+      called: true, status: "failed", error: { kind: "invalid", message: "bad result" },
+    });
+
+    const timeoutCalled = collectSingle("searxng:mock", resultOf(
+      { ok: false, code: ErrorCodes.SEARCH_TIMEOUT },
+      {
+        called: true, status: "timeout", skipReason: undefined,
+        error: { kind: "timeout", message: "timed out" },
+      },
+    ));
+    expect(timeoutCalled).toMatchObject({
+      ok: false, errorCode: ErrorCodes.SEARCH_TIMEOUT, outcomeKind: "timeout",
+      timedOut: true, cancelled: false, upstreamInvoked: true,
+    });
+
+    const cancelled = collectSingle("searxng:mock", resultOf(
+      { ok: false, code: ErrorCodes.SEARCH_TIMEOUT },
+      {
+        called: true, status: "cancelled", skipReason: "cancelled",
+        error: { kind: "cancelled", message: "请求已取消" },
+      },
+    ));
+    expect(cancelled).toMatchObject({
+      ok: false, outcomeKind: "cancelled", cancelled: true, timedOut: false,
+    });
+  });
+
+  it("裸别名采用规范化源标识与分组，实际调用记录调用区间且不重推 metric", () => {
+    const metric = metricOf({
+      sourceId: "gateway.upstream:deepseek", role: "explicit", called: true, status: "success",
+      skipReason: undefined, error: undefined, callMs: 4, startedAtMs: 0, endedAtMs: 5,
+      rawCount: 1, cleanedCount: 1, independentContribution: 1, sharedCandidates: 0,
+      billing: { calls: 1, billingKnown: false },
+    });
+    const record = collectSingle("deepseek", { ok: true, finalCount: 1, metric });
+    expect(record).toMatchObject({
+      sourceId: "gateway.upstream:deepseek", upstreamInvoked: true, ok: true,
+      outcomeKind: "success", finalCount: 1, realtimeUpstreamHit: true,
+    });
     expect(record.sourceMetrics[0]).toMatchObject({
       sourceId: "gateway.upstream:deepseek", role: "explicit", called: true, status: "success",
       callMs: 4, startedAtMs: 0, endedAtMs: 5, cleanedCount: 1,
+      independentContribution: 1, sharedCandidates: 0,
+      billing: { calls: 1, billingKnown: false },
     });
     expect(record.criticalPath).toMatchObject({
       sourceIntervals: [{ sourceId: "gateway.upstream:deepseek", startMs: 0, endMs: 5 }],
@@ -552,10 +619,95 @@ describe("单源诊断采集（规范化标识、真实调用状态与结构化�
     });
   });
 
-  it("限流/耗竭只按结构化状态及字段判定，普通错误文本不参与猜测", () => {
-    const textOnly = collectSingle("searxng:mock", {
-      errorMessage: "HTTP 429 rate limit 限流 额度已耗尽 quota exhausted 余额不足",
+  it("单源结果数取 metric.cleanedCount 并受 effectiveLimit 限制，区分空与过滤后为空", () => {
+    const limited = collectSingleSourceRecord({
+      ...base, sourceId: "searxng:mock", requestedLimit: 5, effectiveLimit: 2,
+      result: resultOf(
+        { ok: true, code: undefined, finalCount: 2 },
+        { called: true, status: "success", skipReason: undefined, error: undefined, rawCount: 4, cleanedCount: 4 },
+      ),
     });
+    expect(limited).toMatchObject({
+      ok: true, finalCount: 2, fullQuota: true, realtimeUpstreamHit: true, outcomeKind: "success",
+    });
+
+    const empty = collectSingle("searxng:mock", resultOf(
+      { ok: true, code: undefined, finalCount: 0 },
+      {
+        called: true, status: "empty", skipReason: undefined, error: undefined,
+        rawCount: 0, cleanedCount: 0,
+      },
+    ));
+    expect(empty).toMatchObject({ ok: true, finalCount: 0, outcomeKind: "empty", realtimeUpstreamHit: false });
+
+    const filtered = collectSingle("searxng:mock", resultOf(
+      { ok: true, code: undefined, finalCount: 0 },
+      {
+        called: true, status: "empty", skipReason: undefined, error: undefined,
+        rawCount: 3, cleanedCount: 0,
+      },
+    ));
+    expect(filtered).toMatchObject({
+      ok: true, finalCount: 0, outcomeKind: "filtered_empty", realtimeUpstreamHit: false,
+    });
+
+    const noRoom = collectSingleSourceRecord({
+      ...base, sourceId: "searxng:mock", effectiveLimit: 0,
+      result: resultOf(
+        { ok: true, code: undefined, finalCount: 0 },
+        { called: true, status: "success", skipReason: undefined, error: undefined, rawCount: 2, cleanedCount: 2 },
+      ),
+    });
+    expect(noRoom).toMatchObject({ finalCount: 0, realtimeUpstreamHit: true, outcomeKind: "success" });
+  });
+
+  it("单源记录消费服务返回的真实语义状态，不伪造降级观测", () => {
+    const metric = {
+      called: true, status: "success", skipReason: undefined, error: undefined,
+      rawCount: 2, cleanedCount: 2,
+    } as const;
+    const degraded = collectSingle("searxng:mock", resultOf(
+      { ok: true, code: undefined, finalCount: 1, semanticStatus: "degraded", degraded: true },
+      metric,
+    ));
+    expect(degraded).toMatchObject({
+      semanticStatus: "degraded", semanticFailure: true, degraded: true, finalCount: 1,
+    });
+
+    const failed = collectSingle("searxng:mock", resultOf(
+      { ok: true, code: undefined, finalCount: 2, semanticStatus: "failed", degraded: true },
+      metric,
+    ));
+    expect(failed).toMatchObject({
+      semanticStatus: "failed", semanticFailure: true, degraded: true, finalCount: 2,
+    });
+
+    const disabled = collectSingle("searxng:mock", resultOf(
+      { ok: true, code: undefined, finalCount: 2, semanticStatus: "disabled", degraded: false },
+      metric,
+    ));
+    expect(disabled).toMatchObject({
+      semanticStatus: "disabled", semanticFailure: false, degraded: false,
+    });
+
+    // 未到达语义阶段（或服务未返回状态）时不猜测，记为 unknown。
+    const unknown = collectSingle("searxng:mock", resultOf(
+      { ok: true, code: undefined, finalCount: 2 },
+      metric,
+    ));
+    expect(unknown).toMatchObject({
+      semanticStatus: "unknown", semanticFailure: false, degraded: false,
+    });
+  });
+
+  it("限流/耗竭只按结构化状态及字段判定，普通错误文本不参与猜测", () => {
+    const textOnly = collectSingle("searxng:mock", resultOf(
+      { ok: false, code: ErrorCodes.SEARCH_UPSTREAM },
+      {
+        called: true, status: "failed", skipReason: undefined,
+        error: { kind: "api", message: "HTTP 429 rate limit 限流 额度已耗尽 quota exhausted 余额不足" },
+      },
+    ));
     expect(textOnly).toMatchObject({ rateLimited: false, quotaExhausted: false });
     const textRecord = collectRequestRecord({
       runId: "run", requestId: "req-message-only", queryId: "message-only", query: "no guess",
@@ -577,11 +729,17 @@ describe("单源诊断采集（规范化标识、真实调用状态与结构化�
     })));
     expect(textStats).toMatchObject({ rateLimitedCount: 0, quotaExhaustedCount: 0 });
 
-    const structured = collectSingle("gateway.search:a", {
-      sourceId: "gateway.search:a", sourceGroup: "gateway.search", errorStatus: 429,
-      retryAfterMs: 750, upstreamCode: "TOO_MANY_REQUESTS", retryable: true,
-      quotaExhausted: true, errorMessage: "upstream rejected",
-    });
+    const structured = collectSingle("gateway.search:a", resultOf(
+      { ok: false, code: ErrorCodes.SEARCH_UPSTREAM },
+      {
+        sourceId: "gateway.search:a", role: "explicit", called: true, status: "failed",
+        skipReason: undefined,
+        error: {
+          kind: "api", message: "upstream rejected", status: 429, retryAfterMs: 750,
+          upstreamCode: "TOO_MANY_REQUESTS", retryable: true, quotaExhausted: true,
+        },
+      },
+    ));
     expect(structured).toMatchObject({ rateLimited: true, quotaExhausted: true });
     expect(structured.sourceMetrics[0]?.error).toMatchObject({
       status: 429, retryAfterMs: 750, upstreamCode: "TOO_MANY_REQUESTS", retryable: true, quotaExhausted: true,
@@ -589,12 +747,34 @@ describe("单源诊断采集（规范化标识、真实调用状态与结构化�
     for (const [skipReason, rateLimited, quotaExhausted] of [
       ["rate_limited", true, false], ["quota_exhausted", false, true],
     ] as const) {
-      const skipped = collectSingle("gateway.search:a", {
-        sourceId: "gateway.search:a", sourceGroup: "gateway.search",
-        called: false, errorKind: skipReason, skipReason, latencyMs: 0,
-      });
+      const skipped = collectSingle("gateway.search:a", resultOf(
+        { ok: false, code: ErrorCodes.SEARCH_UPSTREAM },
+        {
+          sourceId: "gateway.search:a", role: "explicit", called: false,
+          status: "skipped", skipReason,
+          error: { kind: skipReason, message: skipReason },
+        },
+      ));
       expect(skipped).toMatchObject({ rateLimited, quotaExhausted });
     }
+  });
+
+  it("单源异常信息与查询词按既有策略脱敏，缺失 metric 不伪造调用", () => {
+    const secret = "single-secret-value";
+    const record = collectSingleSourceRecord({
+      ...base, sourceId: "gateway.search:a", query: "隐藏查询正文", secretValues: [secret],
+      result: resultOf(
+        { ok: false, code: ErrorCodes.SEARCH_UPSTREAM },
+        {
+          sourceId: "gateway.search:a", role: "explicit", called: true, status: "failed",
+          skipReason: undefined, rawCount: 0, cleanedCount: 0,
+          error: { kind: "network", message: `upstream failed ${secret}` },
+        },
+      ),
+    });
+    expect(JSON.stringify(record)).not.toContain(secret);
+    expect(JSON.stringify(record)).not.toContain("隐藏查询正文");
+    expect(record.sourceMetrics[0]?.error?.message).not.toContain(secret);
   });
 });
 

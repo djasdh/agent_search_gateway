@@ -8,8 +8,6 @@ export interface SearxngResult {
   content?: string;
   engine?: string;
   engines?: string[];
-  /** 网关侧贡献源标识（合并后保留全部贡献源，可追溯）。 */
-  sources?: string[];
   category?: string;
   publishedDate?: string | null;
   score?: number;
@@ -23,6 +21,11 @@ export interface SearxngResult {
   img_format?: string;
   /** 图片结果：图片来源标注。 */
   source?: string;
+  /** 部分图片引擎只提供数字宽高，适配时兜底为 resolution。 */
+  width?: unknown;
+  height?: unknown;
+  /** 部分图片引擎只提供格式，适配时兜底为 img_format。 */
+  format?: unknown;
   [key: string]: unknown;
 }
 

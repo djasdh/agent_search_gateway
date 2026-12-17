@@ -1,120 +1,88 @@
 import { describe, expect, it } from "vitest";
-import { cleanResults } from "../src/search/clean.js";
+import type { SearchCandidate, SearchPage } from "../src/engines/provider.js";
+import { webSearchResult, type WebHit } from "../src/engines/web.js";
+import { cleanResults, type CleanOptions } from "../src/search/clean.js";
+import { renderResults } from "../src/search/render.js";
 
-function r(overrides: Record<string, unknown> = {}) {
-  return {
-    url: "https://example.com/page",
-    title: "Example Title",
-    content: "Some content",
-    engine: "ddg",
-    engines: ["ddg"],
-    ...overrides,
-  };
+function web(hits: WebHit[], options: CleanOptions = {}) {
+  const page = webSearchResult(hits.map((hit) => ({ url: "https://example.com/page", title: "Example", ...hit })), 1);
+  return cleanResults("web-test", page, options);
 }
 
-describe("cleanResults", () => {
-  it("过滤空 title/url 和非法协议", () => {
-    const out = cleanResults(
-      [
-        r(),
-        r({ title: "" }),
-        r({ url: "" }),
-        r({ url: "javascript:alert(1)" }),
-      ],
-      {},
-    );
-    expect(out.results).toHaveLength(1);
+describe("网页源构造与候选清洗", () => {
+  it("网页源过滤空 title/url 与非法协议；图片无标题时允许直链", () => {
+    const out = web([{}, { url: "" }, { url: "javascript:alert(1)" }, { url: "https://a.example/", title: "" },
+      { url: "https://b.example/", title: "", imgSrc: "https://img.example/p.jpg" }]);
+    expect(out.results.map((r) => r.ref)).toEqual(["web@https://example.com/page", "web@https://b.example/"]);
+    expect(renderResults(out.results)).toContain("![图片](https://img.example/p.jpg)");
   });
 
-  it("按规范化 URL 去重（剥 utm_*）", () => {
-    const out = cleanResults(
-      [
-        r({ url: "https://example.com/a?utm_source=x" }),
-        r({ url: "https://example.com/a" }),
-        r({ url: "https://example.com/b" }),
-      ],
-      {},
-    );
+  it("网页源声明去跟踪参数的 key，保留读取地址与原始名次", () => {
+    const out = web([
+      { url: "https://example.com/a?utm_source=x#section" }, { url: "https://example.com/a" },
+      { url: "https://example.com/b" },
+    ]);
     expect(out.results).toHaveLength(2);
+    expect(out.results[0]).toMatchObject({ key: "web@https://example.com/a", ref: "web@https://example.com/a?utm_source=x#section" });
+    expect(out.results[1].origins[0].rank).toBe(3);
   });
 
-  it("解码 HTML 实体并压缩空白、截断 content", () => {
-    const out = cleanResults([r({ content: "a &amp; b   <script>x</script>" })], { maxResultChars: 5 });
-    expect(out.results[0].content.startsWith("a & b")).toBe(true);
-    expect(out.results[0].content.endsWith("…")).toBe(true);
-    expect(out.results[0].content.length).toBeLessThanOrEqual(6);
+  it("解码网页实体，显示长度不改变检索输入与展示原文", () => {
+    const out = web([{ content: "a &amp; b   <script>x</script>" }]);
+    expect(renderResults(out.results, 5)).toContain("a & b…");
+    expect(out.results[0].text).toBe("Example a & b <script>x</script>");
+    expect(out.results[0].display?.content).toBe("a & b <script>x</script>");
   });
 
-  it("min_score 过滤", () => {
-    const out = cleanResults([r({ score: 0.8 }), r({ score: 0.3 })], { minScore: 0.5 });
-    expect(out.results).toHaveLength(1);
-    expect(out.results[0].score).toBe(0.8);
+  it("最低分过滤不把缺分当成零，过滤项也不占用去重键", () => {
+    const out = web([{ score: 0.3 }, { score: 0.8 }, { url: "https://other.test" }], { minScore: 0.5 });
+    expect(out.results.map((r) => r.score)).toEqual([0.8, undefined]);
+    expect(out.results[0].origins[0].rank).toBe(2);
   });
 
-  it("不再切片：返回全部清洗后候选（切片由服务层负责）", () => {
-    const items = Array.from({ length: 10 }, (_, i) => r({ url: `https://e.com/${i}` }));
-    const out = cleanResults(items, {});
+  it("不过早切片，单引擎与图片信息按原始下标配对", () => {
+    const out = web(Array.from({ length: 10 }, (_, i) => ({
+      url: `https://e.com/${i}`, engine: `eng-${i}`, imgSrc: `https://img.example/${i}.jpg`,
+      thumbnailSrc: `https://img.example/${i}-thumb.jpg`, resolution: "1920 x 1080", imgFormat: "jpg", imgSource: "Example",
+    })));
     expect(out.results).toHaveLength(10);
+    expect(out.results[9].display).toMatchObject({ engines: ["eng-9"], imgSrc: "https://img.example/9.jpg",
+      thumbnailSrc: "https://img.example/9-thumb.jpg", resolution: "1920 x 1080", imgFormat: "jpg", imgSource: "Example" });
   });
 
-  it("shouldBlock 丢弃命中黑名单域名", () => {
-    const block = (h: string) => h.endsWith("spam.com");
-    const out = cleanResults(
-      [r({ url: "https://spam.com/x" }), r({ url: "https://good.com/y" })],
-      { shouldBlock: block },
-    );
-    expect(out.results).toHaveLength(1);
-    expect(out.results[0].url).toContain("good.com");
+  it("只有 web@ 应用域名、垃圾文件过滤；私有引用既不解析也不改写", () => {
+    const ref = "example@https://spam.com/xx.xml?user=X@Y#z";
+    const page: SearchPage = { ok: true, latencyMs: 1, results: [
+      { ref: "web@https://spam.com/x", text: "spam" }, { ref: "web@https://ok.example/sitemap.xml", text: "junk" },
+      { ref, text: "内容" }, { ref: "web@https://good.com/y", text: "good" },
+    ] };
+    const out = cleanResults("alpha", page, { shouldBlock: (h) => h === "spam.com" });
+    expect(out.blockedCount).toBe(2);
+    expect(out.results.map((r) => r.ref)).toEqual([ref, "web@https://good.com/y"]);
+    expect(out.results[0].url).toBeUndefined();
+  });
+});
+
+describe("对象原始行定位", () => {
+  const ref = "example@video.comment.s0b9=123";
+  const text = "第一条\r\n\r\n第二条上半段\r\n第二条下半段\n第三条";
+  function units(...results: SearchCandidate[]) {
+    return cleanResults("alpha", { ok: true, latencyMs: 1, results }, {}).results;
+  }
+
+  it("空白行占行号，显式范围保留原文，不选中的行不参与", () => {
+    expect(units({ ref, text }).map((r) => r.range)).toEqual([[0, 0], [2, 2], [3, 3], [4, 4]]);
+    const selected = units({ ref, text, ranges: [[0, 0], [2, 3]] });
+    expect(selected.map(({ range, text }) => [range, text])).toEqual([
+      [[0, 0], "第一条"], [[2, 3], "第二条上半段\r\n第二条下半段"],
+    ]);
+    expect(units({ ref, text, ranges: [] })).toEqual([]);
   });
 
-  it("engines 合并：单引擎转数组", () => {
-    const out = cleanResults([r({ engine: "google", engines: undefined })], {});
-    expect(out.results[0].engines).toEqual(["google"]);
-  });
-
-  it("图片字段透传（img_src/thumbnail_src/resolution/img_format/source）", () => {
-    const out = cleanResults(
-      [
-        r({
-          url: "https://page.example/photo",
-          title: "Photo",
-          content: "",
-          category: "images",
-          img_src: "https://img.example/a.jpg",
-          thumbnail_src: "https://img.example/a-thumb.jpg",
-          resolution: "1920 x 1080",
-          img_format: "jpg",
-          source: "Example",
-        }),
-      ],
-      {},
-    );
-    expect(out.results).toHaveLength(1);
-    const [item] = out.results;
-    expect(item.imgSrc).toBe("https://img.example/a.jpg");
-    expect(item.thumbnailSrc).toBe("https://img.example/a-thumb.jpg");
-    expect(item.resolution).toBe("1920 x 1080");
-    expect(item.imgFormat).toBe("jpg");
-    expect(item.imgSource).toBe("Example");
-  });
-
-  it("图片结果无标题仍保留（有直链即可用）；网页结果无标题仍丢弃", () => {
-    const out = cleanResults(
-      [
-        r({ url: "https://page.example/a", title: "", img_src: "https://img.example/a.jpg" }),
-        r({ url: "https://page.example/b", title: "" }),
-      ],
-      {},
-    );
-    expect(out.results).toHaveLength(1);
-    expect(out.results[0].url).toBe("https://page.example/a");
-    expect(out.results[0].title).toBe("");
-  });
-
-  it("非字符串的图片字段按缺失处理", () => {
-    const out = cleanResults([r({ img_src: 123, thumbnail_src: null, resolution: {} })], {});
-    expect(out.results[0].imgSrc).toBeUndefined();
-    expect(out.results[0].thumbnailSrc).toBeUndefined();
-    expect(out.results[0].resolution).toBeUndefined();
+  it("已分段的多行命中只保留一个单元；原始范围、版本或业务键不同不会碰撞", () => {
+    const hit: SearchCandidate = { ref, text: "上\n下", version: "v7", range: [17, 18] };
+    const out = units(hit, hit, { ...hit, version: "v8" }, { ...hit, range: [19, 20] }, { ...hit, key: "other" });
+    expect(out).toHaveLength(4);
+    expect(out[0]).toMatchObject(hit);
   });
 });

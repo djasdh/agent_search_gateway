@@ -30,24 +30,28 @@ export const engine = {
       const categories = Array.isArray(options.categories) ? options.categories : [];
       const hot = hasCategory(categories.join(","), "bbdemo_hot");
       const limit = options.recallLimit ?? 10;
+      const url = `https://bbdemo.example/${hot ? "hot" : "search"}`;
+      const title = `${ctx.pluginConfig?.prefix ?? "demo"} ${hot ? "热榜" : "结果"}`;
+      const content = [
+        `query=${query}`,
+        `hot=${hot}`,
+        `limit=${limit}`,
+        `prefix=${ctx.pluginConfig?.prefix ?? "none"}`,
+        `secret=${ctx.pluginSecrets?.token ? "present" : "absent"}`,
+      ].join(" ");
       return {
         ok: true,
         latencyMs: 1,
         results: [
           {
-            url: `https://bbdemo.example/${hot ? "hot" : "search"}`,
-            title: `${ctx.pluginConfig?.prefix ?? "demo"} ${hot ? "热榜" : "结果"}`,
-            content: [
-              `query=${query}`,
-              `hot=${hot}`,
-              `limit=${limit}`,
-              `prefix=${ctx.pluginConfig?.prefix ?? "none"}`,
-              `secret=${ctx.pluginSecrets?.token ? "present" : "absent"}`,
-            ].join(" "),
-            engine: "bbdemo",
+            ref: `web@${url}`,
+            text: `${title} ${content}`,
             score: 0.88,
           },
         ],
+        display: {
+          items: [{ title, content, engines: ["bbdemo"] }],
+        },
       };
     },
   },

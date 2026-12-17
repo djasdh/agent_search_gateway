@@ -1,7 +1,10 @@
 import type { Logger } from "../logger.js";
 import type { BrowserPool } from "../browser/pool.js";
 import { renderWithPlaywright } from "../browser/render.js";
+import { parseRef } from "../engines/ref.js";
+import { ObjectResolveError, type ObjectPlugin } from "../extensions/objects.js";
 import { ErrorCodes, withCode } from "../utils/errors.js";
+import { abortError, isAbortLikeError, raceWithAbort } from "../utils/timeout.js";
 import { FetchCache, type RenderMode } from "./cache.js";
 import { baseContentType, formatBytes, renderTextBody } from "./convert.js";
 import { analyzeJsShell, countVisibleChars } from "./content.js";
@@ -37,6 +40,21 @@ export interface FetchOutcome {
 
 export interface FetchService {
   fetch(params: FetchParams): Promise<FetchOutcome>;
+  /** 对象读取内部入口：与 URL fetch 路径严格区分，不新增 Agent 工具/参数。 */
+  resolve(ref: string, params?: FetchResolveParams): Promise<FetchResolveOutcome>;
+}
+
+export interface FetchResolveParams {
+  version?: string;
+  signal?: AbortSignal;
+}
+
+/** 对象读取结果：成功时含网关补齐的 ref 与插件 data，失败时沿用 FetchOutcome 错误格式。 */
+export interface FetchResolveOutcome extends FetchOutcome {
+  ref: string;
+  type?: string;
+  data?: unknown;
+  version?: string;
 }
 
 /** createFetchService 所需设置切片。 */
@@ -49,7 +67,40 @@ export interface FetchServiceDeps {
   plugins: {
     /** 进程级合并后的注册表（含外部扩展）；缺省用内置注册表。 */
     registry?: FetchProviderRegistry;
+    /** 已加载的对象插件，按 manifest.id（pluginId）索引。 */
+    objects?: ReadonlyMap<string, ObjectPlugin>;
   };
+}
+
+/** 保留对象命名空间：不走 URL 抓取插件，也不允许插件覆盖。 */
+const WEB_OBJECT_TYPE = "web.page";
+const FILE_OBJECT_TYPE = "file";
+
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function resolveFailure(ref: string, code: string, message: string): FetchResolveOutcome {
+  return { ok: false, ref, code, text: withCode(code, message) };
+}
+
+function abortFailure(ref: string): FetchResolveOutcome {
+  return resolveFailure(ref, "OBJECT_ABORTED", "对象读取已取消");
+}
+
+function textOfData(data: unknown): string {
+  if (typeof data === "string") return data;
+  try {
+    const serialized = JSON.stringify(data);
+    return serialized ?? String(data);
+  } catch {
+    return String(data);
+  }
+}
+
+/** 只在提供取消信号时与 signal 竞速；复用统一实现。 */
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  return signal ? raceWithAbort(promise, signal) : promise;
 }
 
 function shouldUpgradeToFlareSolverr(
@@ -143,6 +194,7 @@ export function createFetchService(
   const ssrf = ssrfOf(fetchSettings);
   const fsClient = flareSolverr ?? createFlareSolverrClient({ flaresolverr: deps.flaresolverr, ssrf });
   const cache = new FetchCache(fetchSettings.cache_max_entries, fetchSettings.cache_ttl_ms);
+  const objectPlugins = deps.plugins.objects ?? new Map<string, ObjectPlugin>();
 
   async function renderWithHtml(html: string, baseUrl: string, maxChars?: number): Promise<RenderedHtml> {
     const imageStore = store;
@@ -214,14 +266,24 @@ export function createFetchService(
    * 二进制/PDF：PDF 优先抽正文；抽不到（扫描件/解析失败）或本就是其它二进制 → 落盘 + 双链接。
    * 二进制结果**不进**文本缓存：文件可能被 TTL 清走，缓存里的链接会失效。
    */
-  async function renderBinary(direct: DirectFetchResult, url: string, maxChars?: number): Promise<FetchOutcome> {
+  async function renderBinary(
+    direct: DirectFetchResult,
+    url: string,
+    maxChars?: number,
+    options: { hideLocalPath?: boolean; signal?: AbortSignal } = {},
+  ): Promise<FetchOutcome> {
     const contentType = direct.contentType ?? "application/octet-stream";
     const base = baseContentType(contentType);
     const bytes = direct.bytes ?? Buffer.alloc(0);
+    const checkAborted = (): void => {
+      if (options.signal?.aborted) throw abortError();
+    };
+    checkAborted();
 
     // 取件插件产物 = 明确的「取件」语义：不抽正文，直接落盘给链接（D16 / D22）
     if (base === "application/pdf" && direct.plugin === undefined) {
       const pdf = await pdfToText(bytes);
+      checkAborted();
       if (pdf.ok) {
         const body = pdf.text.trim();
         if (body.length > 0) {
@@ -249,20 +311,19 @@ export function createFetchService(
       };
     }
 
+    checkAborted();
     const f = store.put(bytes, { contentType, sourceUrl: direct.finalUrl ?? url });
     logger.debug(`fetch stored: ${url} -> ${f.path} (${f.size} bytes${f.deduped ? ", deduped" : ""})`);
-    return {
-      ok: true,
-      text: [
-        "已下载文件（非网页内容，正文未注入上下文）。",
-        "",
-        `- 类型：${contentType}`,
-        `- 大小：${f.size} 字节`,
-        `- sha256：${f.id}`,
-        `- 本地路径：${f.path}`,
-        `- 下载链接：${deps.files_base_url}${f.url}`,
-      ].join("\n"),
-    };
+    const lines = [
+      "已下载文件（非网页内容，正文未注入上下文）。",
+      "",
+      `- 类型：${contentType}`,
+      `- 大小：${f.size} 字节`,
+      `- sha256：${f.id}`,
+      ...(options.hideLocalPath ? [] : [`- 本地路径：${f.path}`]),
+      `- 下载链接：${deps.files_base_url}${f.url}`,
+    ];
+    return { ok: true, text: lines.join("\n") };
   }
 
   /**
@@ -273,6 +334,7 @@ export function createFetchService(
     url: string,
     maxChars: number | undefined,
     prefer: "playwright" | "flaresolverr",
+    signal?: AbortSignal,
   ): Promise<BrowserRenderOutcome> {
     const order: Array<"playwright" | "flaresolverr"> = [];
     if (prefer === "flaresolverr") {
@@ -289,6 +351,7 @@ export function createFetchService(
 
     const errors: string[] = [];
     for (const engine of order) {
+      if (signal?.aborted) return { ok: false, errors: ["浏览器渲染已取消"] };
       const cached = cachedGet(engine, url, maxChars);
       if (cached !== undefined) {
         logger.debug(`fetch cache hit (${engine}): ${url}`);
@@ -302,10 +365,12 @@ export function createFetchService(
           { browser: deps.browser, ssrf },
           logger,
           url,
-          { minTextChars: 1 },
+          { minTextChars: 1, signal },
         );
+        if (signal?.aborted) return { ok: false, errors: ["浏览器渲染已取消"] };
         if (pw.ok && pw.html) {
           const md = await renderWithHtml(pw.html, pw.finalUrl ?? url, maxChars);
+          if (signal?.aborted) return { ok: false, errors: ["浏览器渲染已取消"] };
           const analysis = analyzeJsShell(pw.html, md.contentChars);
           if (md.contentChars > 0 && analysis.reason !== "cf") {
             cachedSet("playwright", url, md.text, maxChars);
@@ -321,9 +386,11 @@ export function createFetchService(
       }
 
       logger.debug(`fetch render via FlareSolverr: ${url}`);
-      const fs = await fsClient.requestGet(url);
+      const fs = await fsClient.requestGet(url, signal);
+      if (signal?.aborted) return { ok: false, errors: ["浏览器渲染已取消"] };
       if (fs.ok) {
         const md = await renderWithHtml(fs.renderedHtml!, fs.finalUrl ?? url, maxChars);
+        if (signal?.aborted) return { ok: false, errors: ["浏览器渲染已取消"] };
         const analysis = analyzeJsShell(fs.renderedHtml!, md.contentChars);
         if (md.contentChars > 0 && analysis.reason !== "cf") {
           cachedSet("flaresolverr", url, md.text, maxChars);
@@ -341,8 +408,8 @@ export function createFetchService(
   }
 
   /** 403 / 405 / 429：沿用 FlareSolverr 优先、playwright 兜底。 */
-  async function renderBlocked(url: string, maxChars?: number): Promise<FetchOutcome> {
-    const rendered = await renderViaBrowser(url, maxChars, "flaresolverr");
+  async function renderBlocked(url: string, maxChars?: number, signal?: AbortSignal): Promise<FetchOutcome> {
+    const rendered = await renderViaBrowser(url, maxChars, "flaresolverr", signal);
     if (rendered.ok && rendered.text) {
       return { ok: true, text: rendered.text + RENDER_NOTE };
     }
@@ -357,14 +424,25 @@ export function createFetchService(
     };
   }
 
-  async function runFetch(params: FetchParams): Promise<FetchOutcome> {
+  async function runFetch(
+    params: FetchParams,
+    runOptions: { bypassPlugins?: boolean; signal?: AbortSignal; hideLocalPath?: boolean } = {},
+  ): Promise<FetchOutcome> {
     const maxChars = clampMaxChars(params.maxChars);
     const mode: FetchRenderMode = params.render ?? "auto";
+    const signal = runOptions.signal;
+    const checkAborted = (): void => {
+      if (signal?.aborted) throw abortError();
+    };
+    checkAborted();
     // 入口统一脱敏一次；后续各路径的 URL 都经过 directFetch 的凭据检查，不会带 userinfo。
     const logUrl = redactUrl(params.url);
 
     // 插件接管判定先于缓存：避免按 URL 回放通用缓存绕过插件；插件结果也不写回通用缓存。
-    const matchedProvider = findFetchProvider(params.url, deps.plugins.registry);
+    // web@ 保留对象必须走通用抓取，因此显式跳过 URL 插件匹配（后续 directFetch 也不再查表）。
+    const matchedProvider = runOptions.bypassPlugins
+      ? undefined
+      : findFetchProvider(params.url, deps.plugins.registry);
 
     // 缓存按模式隔离：auto 缓存“最终选中的结果”，always 只复用渲染结果。
     if (!matchedProvider) {
@@ -395,12 +473,21 @@ export function createFetchService(
       { fetch: fetchSettings, plugins: { registry: deps.plugins.registry } },
       params.url,
       logger,
-      matchedProvider ? { provider: matchedProvider } : { skipProviderSelection: true },
+      {
+        ...(matchedProvider ? { provider: matchedProvider } : { skipProviderSelection: true }),
+        ...(signal ? { signal } : {}),
+      },
     );
+    checkAborted();
 
     // 非 HTML 的直出路径：不走 FlareSolverr / playwright（那些是给 HTML 反爬的）
     if (direct.ok && direct.kind === "binary") {
-      return await renderBinary(direct, params.url, maxChars);
+      const result = await renderBinary(direct, params.url, maxChars, {
+        hideLocalPath: runOptions.hideLocalPath,
+        signal,
+      });
+      checkAborted();
+      return result;
     }
     if (direct.ok && direct.kind === "text") {
       return renderText(direct, params.url, maxChars);
@@ -414,7 +501,9 @@ export function createFetchService(
         mode !== "never" &&
         shouldUpgradeToFlareSolverr(deps.flaresolverr, direct)
       ) {
-        return await renderBlocked(params.url, maxChars);
+        const blocked = await renderBlocked(params.url, maxChars, signal);
+        checkAborted();
+        return blocked;
       }
 
       const msg = direct.errorMessage ?? "未知错误";
@@ -449,6 +538,7 @@ export function createFetchService(
     // ④ direct 成功路径（HTML）
     const html = direct.html!;
     const md = await renderWithHtml(html, direct.finalUrl ?? params.url, maxChars);
+    checkAborted();
     const analysis = analyzeJsShell(html, md.contentChars);
 
     const directLines: string[] = [md.text];
@@ -499,8 +589,10 @@ export function createFetchService(
     }
 
     // ③ 浏览器渲染：CF 挑战优先 FlareSolverr，普通 JS 空壳优先本地 playwright。
+    checkAborted();
     const prefer = analysis.reason === "cf" ? "flaresolverr" : "playwright";
-    const rendered = await renderViaBrowser(params.url, maxChars, prefer);
+    const rendered = await renderViaBrowser(params.url, maxChars, prefer, signal);
+    checkAborted();
 
     if (rendered.ok && rendered.text) {
       const renderedText = rendered.text + RENDER_NOTE;
@@ -545,5 +637,153 @@ export function createFetchService(
     return { ...outcome, text: capOutput(outcome.text, clampMaxChars(params.maxChars)) };
   }
 
-  return { fetch };
+  /** 保留 web@：始终走通用 URL 抓取（跳过 URL 插件接管），不提供版本。 */
+  async function resolveWebObject(
+    ref: string,
+    address: string,
+    params: FetchResolveParams,
+  ): Promise<FetchResolveOutcome> {
+    if (params.version !== undefined) {
+      return resolveFailure(
+        ref,
+        "OBJECT_VERSION_MISMATCH",
+        `对象 ${ref} 请求版本 "${params.version}" 无法匹配：web@ 通用抓取不提供版本`,
+      );
+    }
+    if (params.signal?.aborted) return abortFailure(ref);
+    let outcome: FetchOutcome;
+    try {
+      outcome = await raceWithSignal(
+        runFetch(
+          { url: address },
+          { bypassPlugins: true, signal: params.signal, hideLocalPath: true },
+        ),
+        params.signal,
+      );
+    } catch (error) {
+      if (params.signal?.aborted || isAbortLikeError(error)) return abortFailure(ref);
+      return resolveFailure(
+        ref,
+        "OBJECT_RESOLVE_FAILED",
+        `web@ 对象读取失败：${errorMessageOf(error)}`,
+      );
+    }
+    if (!outcome.ok) {
+      return {
+        ok: false,
+        ref,
+        code: outcome.code ?? ErrorCodes.FETCH_NETWORK,
+        text: outcome.text,
+      };
+    }
+    return {
+      ok: true,
+      ref,
+      type: WEB_OBJECT_TYPE,
+      data: outcome.text,
+      text: outcome.text,
+    };
+  }
+
+  /** 保留 file@：仅允许 FetchStore 的持久文件，返回脱敏元数据（绝不暴露本地路径）。 */
+  function resolveFileObject(
+    ref: string,
+    address: string,
+    params: FetchResolveParams,
+  ): FetchResolveOutcome {
+    if (params.signal?.aborted) return abortFailure(ref);
+    if (!store) {
+      return resolveFailure(ref, "OBJECT_NOT_FOUND", "未启用文件存储，无法读取 file@ 对象");
+    }
+    const stored = store.get(address);
+    if (!stored) {
+      return resolveFailure(ref, "OBJECT_NOT_FOUND", "文件对象不存在或已过期");
+    }
+    if (params.version !== undefined && params.version !== stored.id) {
+      return resolveFailure(
+        ref,
+        "OBJECT_VERSION_MISMATCH",
+        `对象 ${ref} 请求版本 "${params.version}" 无法匹配：文件对象版本为 "${stored.id}"`,
+      );
+    }
+    const data = {
+      ref,
+      id: stored.id,
+      name: `${stored.id}${stored.ext}`,
+      contentType: stored.contentType,
+      size: stored.size,
+    };
+    return {
+      ok: true,
+      ref,
+      type: FILE_OBJECT_TYPE,
+      data,
+      version: stored.id,
+      text: textOfData(data),
+    };
+  }
+
+  /** 第三方插件对象：按 pluginId 唯一分发，失败、禁用或无权时不回退 URL 或其它插件。 */
+  async function resolvePluginObject(
+    ref: string,
+    parsed: { pluginId: string; address: string },
+    params: FetchResolveParams,
+  ): Promise<FetchResolveOutcome> {
+    if (parsed.address.includes("\0")) {
+      return resolveFailure(ref, "OBJECT_INVALID_REF", `无效的对象地址：address 不能包含 NUL`);
+    }
+    const plugin = objectPlugins.get(parsed.pluginId);
+    if (!plugin) {
+      return resolveFailure(ref, "OBJECT_NOT_FOUND", `未找到对象插件 ${parsed.pluginId}`);
+    }
+    if (params.signal?.aborted) return abortFailure(ref);
+    try {
+      const resolved = await raceWithSignal(
+        plugin.resolve(parsed.address, {
+          ...(params.version !== undefined ? { version: params.version } : {}),
+          ...(params.signal ? { signal: params.signal } : {}),
+        }),
+        params.signal,
+      );
+      return {
+        ok: true,
+        ref,
+        type: resolved.type,
+        data: resolved.data,
+        ...(resolved.version !== undefined ? { version: resolved.version } : {}),
+        text: textOfData(resolved.data),
+      };
+    } catch (error) {
+      if (params.signal?.aborted) return abortFailure(ref);
+      if (error instanceof ObjectResolveError) {
+        return resolveFailure(ref, error.code, error.message);
+      }
+      const rawCode = (error as { code?: unknown } | null | undefined)?.code;
+      const code =
+        typeof rawCode === "string" && rawCode.trim().length > 0
+          ? rawCode.trim()
+          : "OBJECT_RESOLVE_FAILED";
+      return resolveFailure(ref, code, `对象 ${ref} 读取失败：${errorMessageOf(error)}`);
+    }
+  }
+
+  /**
+   * 内部对象读取：按首个 `@` 解析 pluginId/address，其余原样。
+   * web@ / file@ 为网关保留命名空间；其它插件必须已由 loader 加载，不做任何回退。
+   */
+  async function resolve(
+    ref: string,
+    params: FetchResolveParams = {},
+  ): Promise<FetchResolveOutcome> {
+    const parsed = parseRef(ref);
+    if (!parsed) {
+      return resolveFailure(ref, "OBJECT_INVALID_REF", `无效的对象引用：${ref}`);
+    }
+    if (params.signal?.aborted) return abortFailure(ref);
+    if (parsed.pluginId === "web") return resolveWebObject(ref, parsed.address, params);
+    if (parsed.pluginId === "file") return resolveFileObject(ref, parsed.address, params);
+    return resolvePluginObject(ref, parsed, params);
+  }
+
+  return { fetch, resolve };
 }

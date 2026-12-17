@@ -60,6 +60,34 @@ const searchEngineSchema = z.object({
 
 export type ExtensionSearchEngine = z.infer<typeof searchEngineSchema>;
 
+/** V2 业务对象声明：仅用于发现与展示，schema 不做宿主侧深度解析。 */
+const objectDefinitionSchema = z
+  .object({
+    type: z
+      .string()
+      .min(1, "objects[].type 不能为空")
+      .refine((value) => value.trim().length > 0, "objects[].type 不能为空"),
+    description: z.string().optional(),
+    ref_syntax: z.string().optional(),
+    examples: z.array(z.string(), "objects[].examples 必须是字符串数组").optional(),
+    /** 业务数据 schema 作为发现元数据原样保留，不复用 config_schema 解析器。 */
+    schema: z.record(z.string(), z.unknown(), { error: "objects[].schema 必须是对象" }),
+  })
+  .superRefine((value, ctx) => {
+    const schema = value.schema;
+    const type = schema.type;
+    const isArray = type === "array" || (Array.isArray(type) && type.includes("array"));
+    if (isArray && schema.items === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["schema", "items"],
+        message: "objects[].schema.items: 数组类型必须声明 items",
+      });
+    }
+  });
+
+export type ExtensionObjectDefinition = z.infer<typeof objectDefinitionSchema>;
+
 const commonFields = {
   id: z
     .string()
@@ -83,6 +111,35 @@ const manifestV2Schema = z.object({
   backends: z.array(backendSchema).optional(),
   fetch_channels: z.array(fetchChannelSchema).optional(),
   search_engines: z.array(searchEngineSchema).optional(),
+  objects: z
+    .array(objectDefinitionSchema)
+    .superRefine((items, ctx) => {
+      const seen = new Set<string>();
+      items.forEach((item, index) => {
+        if (seen.has(item.type)) {
+          ctx.addIssue({
+            code: "custom",
+            path: [index, "type"],
+            message: `objects[].type 在插件内必须唯一：${item.type}`,
+          });
+          return;
+        }
+        seen.add(item.type);
+      });
+    })
+    .optional(),
+}).superRefine((value, ctx) => {
+  if (
+    value.objects &&
+    value.objects.length > 0 &&
+    (value.id === "web" || value.id === "file")
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["id"],
+      message: `id ${value.id} 是网关保留的对象命名空间，插件不能声明 objects`,
+    });
+  }
 });
 
 type ParsedManifestV2 = z.infer<typeof manifestV2Schema>;

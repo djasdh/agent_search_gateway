@@ -1,33 +1,28 @@
 import { describe, expect, it } from "vitest";
 import type { CleanedResult } from "../src/search/clean.js";
 import { renderResults, renderSearchMarkdown } from "../src/search/render.js";
-import type { SearxngResponse } from "../src/search/searxng.js";
+import type { SearchDisplayItem } from "../src/engines/provider.js";
 
-function web(overrides: Partial<CleanedResult> = {}): CleanedResult {
+function web(overrides: SearchDisplayItem = {}): CleanedResult {
   return {
-    title: "Web Title",
+    ref: "web@https://page.example/a", text: "Web Title web content", range: [0, 0], origins: [],
     url: "https://page.example/a",
-    content: "web content",
-    engines: ["ddg"],
+    display: { title: "Web Title", content: "web content", engines: ["ddg"], ...overrides },
     score: 0.9,
-    ...overrides,
   };
 }
 
-function image(overrides: Partial<CleanedResult> = {}): CleanedResult {
+function image(overrides: SearchDisplayItem = {}): CleanedResult {
   return {
-    title: "Cat Photo",
+    ref: "web@https://page.example/photo", text: "Cat Photo", range: [0, 0], origins: [],
     url: "https://page.example/photo",
-    content: "",
-    engines: ["bing images"],
-    category: "images",
-    imgSrc: "https://img.example/cat.jpg",
+    display: {
+      title: "Cat Photo", content: "", engines: ["bing images"],
+      imgSrc: "https://img.example/cat.jpg", ...overrides,
+    },
     score: 3,
-    ...overrides,
   };
 }
-
-const emptyRaw: SearxngResponse = { results: [] };
 
 describe("renderResults 图片结果", () => {
   it("图片结果输出 markdown 图片 + 来源页 + 尺寸/格式/引擎", () => {
@@ -77,7 +72,6 @@ describe("renderSearchMarkdown", () => {
   it("图片结果混排时可整篇渲染", () => {
     const text = renderSearchMarkdown({
       query: "cat",
-      raw: emptyRaw,
       results: [image(), web()],
       latencyMs: 42,
     });
@@ -88,7 +82,7 @@ describe("renderSearchMarkdown", () => {
   });
 
   it("无结果时给出建议文案", () => {
-    const text = renderSearchMarkdown({ query: "nope", raw: emptyRaw, results: [], latencyMs: 1 });
+    const text = renderSearchMarkdown({ query: "nope", results: [], latencyMs: 1 });
     expect(text).toContain("*没有找到结果。*");
   });
 });
