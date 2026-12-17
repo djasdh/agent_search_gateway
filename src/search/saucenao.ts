@@ -1,6 +1,7 @@
 import type { SearxngResult } from "./searxng.js";
-import { classifyFetchError, type ImageInput, type SourceCall } from "./sources.js";
-import { startTimeout } from "../utils/timeout.js";
+import { classifyFetchError, type ImageInput, type SourceCall, type SourceError } from "./sources.js";
+import { withAbortSignal } from "../engines/native/shared.js";
+import { createRequestDeadline, type RequestDeadline } from "./reverse-image.js";
 
 /**
  * SauceNAO 附加源（ADR-0012）：**插画 / 同人图出处**（Pixiv / Danbooru / Twitter …）。
@@ -30,6 +31,8 @@ export interface SaucenaoOptions {
   /** 相似度下限 0–100，用来挡低分噪音（默认 30）。 */
   minsim: number;
   baseUrl?: string;
+  /** 请求取消信号（可与第三参数合并使用）。 */
+  signal?: AbortSignal;
 }
 
 interface SauceItemHeader {
@@ -157,15 +160,31 @@ function toInt(v: unknown): number | undefined {
   return undefined;
 }
 
+function requestFailure(err: unknown, deadline: RequestDeadline, timeoutMs: number): SourceError {
+  if (!deadline.timedOut() && deadline.canceled()) {
+    return { kind: "timeout", message: "SauceNAO 请求已取消或超时" };
+  }
+  return classifyFetchError(err, timeoutMs, "SauceNAO", deadline.timedOut());
+}
+
 /**
  * 调 SauceNAO API。失败不抛裸异常，返回结构化错误（与其它附加源同形）。
  * URL 输入 → `url=` 查询参数；本地图 → multipart 字段 `file`（直传，不经图床）。
  */
-export async function searchSaucenao(opts: SaucenaoOptions, input: ImageInput): Promise<SourceCall> {
+export async function searchSaucenao(
+  opts: SaucenaoOptions,
+  input: ImageInput,
+  externalSignal?: AbortSignal,
+): Promise<SourceCall> {
   const base = (opts.baseUrl ?? "https://saucenao.com").replace(/\/+$/, "");
+  const signal = externalSignal ?? opts.signal;
+  if (signal?.aborted) {
+    return { ok: false, error: { kind: "timeout", message: "SauceNAO 请求已取消或超时" } };
+  }
   const params = new URLSearchParams();
   params.set("output_type", "2");
   params.set("db", "999");
+  // numres 是发给 SauceNAO 的远端召回数；本地 saucenaoToResults 仍按 maxResults 选择。
   params.set("numres", String(Math.max(1, Math.min(40, opts.maxResults))));
   params.set("minsim", String(opts.minsim));
   params.set("hide", "0");
@@ -181,20 +200,30 @@ export async function searchSaucenao(opts: SaucenaoOptions, input: ImageInput): 
   }
 
   const start = Date.now();
-  const timeout = startTimeout(opts.timeoutMs);
+  const deadline = createRequestDeadline(opts.timeoutMs, signal);
   try {
-    const res = await fetch(`${base}/search.php?${params.toString()}`, {
-      method: "POST",
-      body,
-      signal: timeout.signal,
-      redirect: "follow",
-    });
+    if (deadline.signal.aborted) {
+      return { ok: false, error: { kind: "timeout", message: "SauceNAO 请求已取消或超时" } };
+    }
+    const res = await withAbortSignal(
+      fetch(`${base}/search.php?${params.toString()}`, {
+        method: "POST",
+        body,
+        signal: deadline.signal,
+        redirect: "follow",
+      }),
+      deadline.signal,
+    );
     const latencyMs = Date.now() - start;
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
       return { ok: false, error: { kind: "http", status: res.status, message: `SauceNAO HTTP ${res.status}` } };
     }
-    const text = await res.text();
+    if (deadline.signal.aborted) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: false, error: { kind: "timeout", message: "SauceNAO 请求已取消或超时" } };
+    }
+    const text = await withAbortSignal(res.text(), deadline.signal);
     let data: SaucenaoResponse;
     try {
       data = JSON.parse(text) as SaucenaoResponse;
@@ -215,8 +244,8 @@ export async function searchSaucenao(opts: SaucenaoOptions, input: ImageInput): 
       remaining: { short: toInt(header.short_remaining), long: toInt(header.long_remaining) },
     };
   } catch (err) {
-    return { ok: false, error: classifyFetchError(err, opts.timeoutMs, "SauceNAO", timeout.timedOut()) };
+    return { ok: false, error: requestFailure(err, deadline, opts.timeoutMs) };
   } finally {
-    timeout.dispose();
+    deadline.dispose();
   }
 }

@@ -3,9 +3,12 @@ import type { AddressInfo } from "node:net";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { tracemoeProvider } from "../src/engines/providers/tracemoe.js";
+import { buildSourceCatalog } from "../src/engines/source-catalog.js";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
 import type { Logger } from "../src/logger.js";
+import { makeFetchStub, responseWithStream } from "./helpers/network.js";
 import {
   extractImageUrl,
   searchTraceMoe,
@@ -892,4 +895,130 @@ describe("createSearchService 多源扇出（ADR-0012）", () => {
     expect(r.text).toContain("某番");
     expect(r.text).toContain("插画出处");
   });
+});
+
+describe("tracemoeProvider 召回声明与 signal", () => {
+  function providerCtx(maxResults: number, category = "search_by_image") {
+    return {
+      config: {
+        search: {
+          reverse_image: {
+            category,
+            tracemoe_url: "http://trace.test",
+            tracemoe_timeout_ms: 3000,
+            tracemoe_max_results: maxResults,
+          },
+        },
+      },
+      secrets: {},
+    };
+  }
+
+  it("按当前自定义反图类别声明 count，max_results 为默认与保护上限", () => {
+    const ctx = providerCtx(4, "custom_rev");
+    expect(tracemoeProvider.capabilities!(ctx)).toEqual([
+      {
+        category: "custom_rev",
+        own: false,
+        requiresQuery: false,
+        options: [],
+        multiCategory: false,
+        recall: { mode: "count", defaultLimit: 4, maxLimit: 4 },
+      },
+    ]);
+    const catalog = buildSourceCatalog(ctx, { reverseCategory: "custom_rev" });
+    const source = catalog.byId.get("gateway.reverse_image:tracemoe")!;
+    expect(source.capabilities[0]?.category).toBe("custom_rev");
+    expect(source.capabilities[0]?.recall).toEqual({ mode: "count", defaultLimit: 4, maxLimit: 4 });
+    expect(catalog.conflicts).toEqual([]);
+  });
+
+  it("runtime 支持显式调低 recallLimit，并受 max_results 上限保护", async () => {
+    const body = {
+      quota: 100,
+      quotaUsed: 1,
+      error: "",
+      result: Array.from({ length: 5 }, (_, i) => ({
+        anilist: { id: 100 + i, title: { chinese: `番${i}` } },
+        episode: 1,
+        similarity: 0.9 - i * 0.01,
+        image: `https://api.trace.moe/image/${i}.jpg`,
+      })),
+    };
+    const stub = makeFetchStub(
+      () =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", stub.fetch);
+    const runtime = tracemoeProvider.runtime;
+    expect(runtime?.kind).toBe("reverse_image");
+    if (!runtime || runtime.kind !== "reverse_image") return;
+
+    const lowered = await runtime.search(
+      { kind: "url", url: IMG },
+      providerCtx(4),
+      { recallLimit: 2 },
+    );
+    expect(lowered.ok).toBe(true);
+    if (lowered.ok) expect(lowered.results).toHaveLength(2);
+
+    const capped = await runtime.search(
+      { kind: "url", url: IMG },
+      providerCtx(1),
+      { recallLimit: 5 },
+    );
+    expect(capped.ok).toBe(true);
+    if (capped.ok) expect(capped.results).toHaveLength(1);
+  });
+
+  it("signal 已取消时不发起出站且不创建定时器", async () => {
+    vi.useFakeTimers();
+    const stub = makeFetchStub(() => {
+      throw new Error("should not fetch");
+    });
+    vi.stubGlobal("fetch", stub.fetch);
+    const controller = new AbortController();
+    controller.abort();
+    const result = await searchTraceMoe("http://trace.test", 3000, IMG, 8, controller.signal);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.kind).toBe("timeout");
+    expect(stub.calls).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("上传响应体读取阶段取消 → timeout 且清理定时器", async () => {
+    vi.useFakeTimers();
+    const stub = makeFetchStub((_url, init) =>
+      responseWithStream(init.signal, {
+        headers: { "Content-Type": "application/json" },
+        chunks: [{ text: '{"quota":' }],
+        hang: true,
+      }),
+    );
+    vi.stubGlobal("fetch", stub.fetch);
+    const controller = new AbortController();
+    const pending = searchTraceMoeUpload(
+      "http://trace.test",
+      3000,
+      new Uint8Array([1, 2, 3]),
+      "a.jpg",
+      "image/jpeg",
+      8,
+      controller.signal,
+    );
+    expect(stub.calls).toHaveLength(1);
+    controller.abort();
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.kind).toBe("timeout");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
 });

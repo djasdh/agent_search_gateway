@@ -1,7 +1,10 @@
 import { createServer as createHttpServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { saucenaoProvider } from "../src/engines/providers/saucenao.js";
+import { buildSourceCatalog } from "../src/engines/source-catalog.js";
 import { saucenaoToResults, searchSaucenao, type SaucenaoResponse } from "../src/search/saucenao.js";
+import { makeFetchStub, responseWithStream } from "./helpers/network.js";
 
 const JPEG = Buffer.concat([
   Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]),
@@ -79,6 +82,7 @@ describe("saucenaoToResults", () => {
 let server: ReturnType<typeof createHttpServer>;
 let port = 0;
 let mode: "ok" | "anon" | "http500" | "notjson" = "ok";
+let resultCount = 1;
 let lastMethod = "";
 let lastUrl = "";
 let lastBody = "";
@@ -116,6 +120,10 @@ beforeAll(async () => {
         header: { status: 0, short_remaining: 3, long_remaining: 148 },
         results: [
           { header: { similarity: "91.0", thumbnail: "https://t/x.jpg", index_name: "Pixiv" }, data: { pixiv_id: 7, title: "样例" } },
+          ...Array.from({ length: Math.max(0, resultCount - 1) }, (_, i) => ({
+            header: { similarity: `${80 - i}.0`, thumbnail: `https://t/x${i + 1}.jpg`, index_name: "Pixiv" },
+            data: { pixiv_id: 8 + i, title: `样例${i + 1}` },
+          })),
         ],
       }),
     );
@@ -126,6 +134,13 @@ beforeAll(async () => {
 
 afterAll(() => {
   server.close();
+});
+
+afterEach(() => {
+  resultCount = 1;
+  mode = "ok";
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 const opts = () => ({
@@ -187,5 +202,114 @@ describe("searchSaucenao（mock）", () => {
     const r = await searchSaucenao({ ...opts(), baseUrl: "http://127.0.0.1:1" }, { kind: "url", url: "https://img.example/x.jpg" });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(["network", "timeout"]).toContain(r.error.kind);
+  });
+});
+
+describe("saucenaoProvider 召回声明与 signal", () => {
+  function providerCtx(maxResults: number, category = "search_by_image") {
+    return {
+      config: {
+        search: {
+          reverse_image: {
+            category,
+            saucenao: {
+              url: `http://127.0.0.1:${port}`,
+              timeout_ms: 3000,
+              max_results: maxResults,
+              minsim: 0,
+            },
+          },
+        },
+      },
+      secrets: { search: { reverse_image: { saucenao: { api_key: "test-key" } } } },
+    };
+  }
+
+  it("按当前自定义反图类别声明 count，max_results 为默认与保护上限", () => {
+    const ctx = providerCtx(6, "custom_rev");
+    expect(saucenaoProvider.capabilities!(ctx)).toEqual([
+      {
+        category: "custom_rev",
+        own: false,
+        requiresQuery: false,
+        options: [],
+        multiCategory: false,
+        recall: { mode: "count", defaultLimit: 6, maxLimit: 6 },
+      },
+    ]);
+    const catalog = buildSourceCatalog(ctx, { reverseCategory: "custom_rev" });
+    const source = catalog.byId.get("gateway.reverse_image:saucenao")!;
+    expect(source.capabilities[0]?.category).toBe("custom_rev");
+    expect(source.capabilities[0]?.recall).toEqual({ mode: "count", defaultLimit: 6, maxLimit: 6 });
+    expect(catalog.conflicts).toEqual([]);
+  });
+
+  it("runtime 将 recallLimit 落到出站 numres 与本地选择，且不超过 max_results", async () => {
+    mode = "ok";
+    resultCount = 6;
+    const runtime = saucenaoProvider.runtime;
+    expect(runtime?.kind).toBe("reverse_image");
+    if (!runtime || runtime.kind !== "reverse_image") return;
+
+    const lowered = await runtime.search(
+      { kind: "url", url: "https://img.example/x.jpg" },
+      providerCtx(5),
+      { recallLimit: 2 },
+    );
+    expect(lowered.ok).toBe(true);
+    if (lowered.ok) expect(lowered.results).toHaveLength(2);
+    expect(new URL(lastUrl, `http://127.0.0.1:${port}`).searchParams.get("numres")).toBe("2");
+
+    const capped = await runtime.search(
+      { kind: "url", url: "https://img.example/x.jpg" },
+      providerCtx(4),
+      { recallLimit: 20 },
+    );
+    expect(capped.ok).toBe(true);
+    if (capped.ok) expect(capped.results).toHaveLength(4);
+    expect(new URL(lastUrl, `http://127.0.0.1:${port}`).searchParams.get("numres")).toBe("4");
+  });
+
+  it("signal 已取消时不发起出站且不创建定时器", async () => {
+    vi.useFakeTimers();
+    const stub = makeFetchStub(() => {
+      throw new Error("should not fetch");
+    });
+    vi.stubGlobal("fetch", stub.fetch);
+    const controller = new AbortController();
+    controller.abort();
+    const r = await searchSaucenao(
+      opts(),
+      { kind: "url", url: "https://img.example/x.jpg" },
+      controller.signal,
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.kind).toBe("timeout");
+    expect(stub.calls).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("响应体读取阶段取消 → timeout 且清理定时器", async () => {
+    vi.useFakeTimers();
+    const stub = makeFetchStub((_url, init) =>
+      responseWithStream(init.signal, {
+        headers: { "Content-Type": "application/json" },
+        chunks: [{ text: '{"header":' }],
+        hang: true,
+      }),
+    );
+    vi.stubGlobal("fetch", stub.fetch);
+    const controller = new AbortController();
+    const pending = searchSaucenao(
+      opts(),
+      { kind: "bytes", bytes: new Uint8Array([1, 2, 3]), filename: "a.jpg", mime: "image/jpeg" },
+      controller.signal,
+    );
+    expect(stub.calls).toHaveLength(1);
+    controller.abort();
+    const r = await pending;
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.kind).toBe("timeout");
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

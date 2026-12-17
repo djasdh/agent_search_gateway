@@ -1,6 +1,7 @@
 import type { SearxngResult } from "./searxng.js";
-import { classifyFetchError, type ImageInput, type SourceCall } from "./sources.js";
-import { startTimeout } from "../utils/timeout.js";
+import { classifyFetchError, type ImageInput, type SourceCall, type SourceError } from "./sources.js";
+import { withAbortSignal } from "../engines/native/shared.js";
+import { createRequestDeadline, type RequestDeadline } from "./reverse-image.js";
 
 /**
  * 百度识图附加源（ADR-0012）：**中文 / 国内图**反查。
@@ -27,6 +28,8 @@ export interface BaiduReverseOptions {
   maxBytes: number;
   /** 覆盖服务基址（仅测试用）。 */
   baseUrl?: string;
+  /** 请求取消信号（可与第三参数合并使用）。 */
+  signal?: AbortSignal;
 }
 
 export interface BaiduCard {
@@ -138,13 +141,35 @@ export function baiduToResults(
   return out.slice(0, Math.max(0, maxResults));
 }
 
+function requestFailure(
+  err: unknown,
+  deadline: RequestDeadline,
+  timeoutMs: number,
+  label: string,
+): SourceError {
+  if (!deadline.timedOut() && deadline.canceled()) {
+    return { kind: "timeout", message: `${label} 请求已取消或超时` };
+  }
+  return classifyFetchError(err, timeoutMs, label, deadline.timedOut());
+}
+
+function canceledResult(label: string): SourceCall {
+  return { ok: false, error: { kind: "timeout", message: `${label} 请求已取消或超时` } };
+}
+
 /**
  * 跑百度识图三步。URL 输入时先把图下载成字节（百度只吃文件上传）。
  * 失败不抛裸异常，返回结构化错误。
  */
-export async function searchBaiduReverse(opts: BaiduReverseOptions, input: ImageInput): Promise<SourceCall> {
+export async function searchBaiduReverse(
+  opts: BaiduReverseOptions,
+  input: ImageInput,
+  externalSignal?: AbortSignal,
+): Promise<SourceCall> {
   const start = Date.now();
   const base = (opts.baseUrl ?? "https://graph.baidu.com").replace(/\/+$/, "");
+  const signal = externalSignal ?? opts.signal;
+  if (signal?.aborted) return canceledResult("百度识图");
 
   let bytes: Uint8Array;
   let filename: string;
@@ -154,14 +179,23 @@ export async function searchBaiduReverse(opts: BaiduReverseOptions, input: Image
     filename = input.filename;
     mime = input.mime;
   } else {
-    const timeout = startTimeout(opts.timeoutMs);
+    if (signal?.aborted) return canceledResult("百度识图（下载图片）");
+    const deadline = createRequestDeadline(opts.timeoutMs, signal);
     try {
-      const r = await fetch(input.url, { signal: timeout.signal, redirect: "follow" });
+      if (deadline.signal.aborted) return canceledResult("百度识图（下载图片）");
+      const r = await withAbortSignal(
+        fetch(input.url, { signal: deadline.signal, redirect: "follow" }),
+        deadline.signal,
+      );
       if (!r.ok) {
         await r.body?.cancel().catch(() => {});
         return { ok: false, error: { kind: "http", status: r.status, message: `百度识图：下载待查图片 HTTP ${r.status}` } };
       }
-      const buf = new Uint8Array(await r.arrayBuffer());
+      if (deadline.signal.aborted) {
+        await r.body?.cancel().catch(() => {});
+        return canceledResult("百度识图（下载图片）");
+      }
+      const buf = new Uint8Array(await withAbortSignal(r.arrayBuffer(), deadline.signal));
       if (opts.maxBytes > 0 && buf.byteLength > opts.maxBytes) {
         return {
           ok: false,
@@ -172,40 +206,52 @@ export async function searchBaiduReverse(opts: BaiduReverseOptions, input: Image
       filename = "image";
       mime = (r.headers.get("content-type") ?? "image/jpeg").split(";")[0]?.trim() || "image/jpeg";
     } catch (err) {
-      return { ok: false, error: classifyFetchError(err, opts.timeoutMs, "百度识图（下载图片）", timeout.timedOut()) };
+      return {
+        ok: false,
+        error: requestFailure(err, deadline, opts.timeoutMs, "百度识图（下载图片）"),
+      };
     } finally {
-      timeout.dispose();
+      deadline.dispose();
     }
   }
 
   // ① 上传
+  if (signal?.aborted) return canceledResult("百度识图");
   let up: { status?: number; msg?: string; data?: { url?: string } };
-  const uploadTimeout = startTimeout(opts.timeoutMs);
+  const uploadDeadline = createRequestDeadline(opts.timeoutMs, signal);
   try {
+    if (uploadDeadline.signal.aborted) return canceledResult("百度识图");
     const form = new FormData();
     form.append("from", "pc");
     form.append("image", new Blob([bytes as BlobPart], { type: mime }), filename);
-    const upRes = await fetch(`${base}/upload`, {
-      method: "POST",
-      headers: { "Acs-Token": "" },
-      body: form,
-      signal: uploadTimeout.signal,
-      redirect: "follow",
-    });
+    const upRes = await withAbortSignal(
+      fetch(`${base}/upload`, {
+        method: "POST",
+        headers: { "Acs-Token": "" },
+        body: form,
+        signal: uploadDeadline.signal,
+        redirect: "follow",
+      }),
+      uploadDeadline.signal,
+    );
     if (!upRes.ok) {
       await upRes.body?.cancel().catch(() => {});
       return { ok: false, error: { kind: "http", status: upRes.status, message: `百度识图上传 HTTP ${upRes.status}` } };
     }
-    const text = await upRes.text();
+    if (uploadDeadline.signal.aborted) {
+      await upRes.body?.cancel().catch(() => {});
+      return canceledResult("百度识图");
+    }
+    const text = await withAbortSignal(upRes.text(), uploadDeadline.signal);
     try {
       up = JSON.parse(text) as typeof up;
     } catch {
       return { ok: false, error: { kind: "invalid_json", message: "百度识图上传返回非 JSON" } };
     }
   } catch (err) {
-    return { ok: false, error: classifyFetchError(err, opts.timeoutMs, "百度识图", uploadTimeout.timedOut()) };
+    return { ok: false, error: requestFailure(err, uploadDeadline, opts.timeoutMs, "百度识图") };
   } finally {
-    uploadTimeout.dispose();
+    uploadDeadline.dispose();
   }
   const dataUrl = up.data?.url;
   if (typeof dataUrl !== "string" || dataUrl.length === 0) {
@@ -214,19 +260,28 @@ export async function searchBaiduReverse(opts: BaiduReverseOptions, input: Image
   }
 
   // ② 结果页 → cardData
+  if (signal?.aborted) return canceledResult("百度识图");
   let html: string;
-  const pageTimeout = startTimeout(opts.timeoutMs);
+  const pageDeadline = createRequestDeadline(opts.timeoutMs, signal);
   try {
-    const pageRes = await fetch(dataUrl, { signal: pageTimeout.signal, redirect: "follow" });
+    if (pageDeadline.signal.aborted) return canceledResult("百度识图");
+    const pageRes = await withAbortSignal(
+      fetch(dataUrl, { signal: pageDeadline.signal, redirect: "follow" }),
+      pageDeadline.signal,
+    );
     if (!pageRes.ok) {
       await pageRes.body?.cancel().catch(() => {});
       return { ok: false, error: { kind: "http", status: pageRes.status, message: `百度识图结果页 HTTP ${pageRes.status}` } };
     }
-    html = await pageRes.text();
+    if (pageDeadline.signal.aborted) {
+      await pageRes.body?.cancel().catch(() => {});
+      return canceledResult("百度识图");
+    }
+    html = await withAbortSignal(pageRes.text(), pageDeadline.signal);
   } catch (err) {
-    return { ok: false, error: classifyFetchError(err, opts.timeoutMs, "百度识图", pageTimeout.timedOut()) };
+    return { ok: false, error: requestFailure(err, pageDeadline, opts.timeoutMs, "百度识图") };
   } finally {
-    pageTimeout.dispose();
+    pageDeadline.dispose();
   }
   const cards = extractBaiduCardData(html);
   if (!cards) {
@@ -241,19 +296,31 @@ export async function searchBaiduReverse(opts: BaiduReverseOptions, input: Image
   const simipic = cards.find((c) => c.cardName === "simipic")?.tplData;
   const firstUrl = asString(simipic?.firstUrl);
   if (firstUrl) {
-    const detailTimeout = startTimeout(opts.timeoutMs);
+    if (signal?.aborted) return canceledResult("百度识图");
+    const detailDeadline = createRequestDeadline(opts.timeoutMs, signal);
     try {
-      const dRes = await fetch(firstUrl, { signal: detailTimeout.signal, redirect: "follow" });
+      if (detailDeadline.signal.aborted) return canceledResult("百度识图");
+      const dRes = await withAbortSignal(
+        fetch(firstUrl, { signal: detailDeadline.signal, redirect: "follow" }),
+        detailDeadline.signal,
+      );
       if (dRes.ok) {
-        const text = await dRes.text();
+        if (detailDeadline.signal.aborted) {
+          await dRes.body?.cancel().catch(() => {});
+          return canceledResult("百度识图");
+        }
+        const text = await withAbortSignal(dRes.text(), detailDeadline.signal);
         detail = JSON.parse(text) as BaiduSimipicDetail;
       } else {
         await dRes.body?.cancel().catch(() => {});
       }
-    } catch {
+    } catch (err) {
+      if (detailDeadline.canceled()) {
+        return { ok: false, error: requestFailure(err, detailDeadline, opts.timeoutMs, "百度识图") };
+      }
       // 忽略：same 结果仍然可用
     } finally {
-      detailTimeout.dispose();
+      detailDeadline.dispose();
     }
   }
 

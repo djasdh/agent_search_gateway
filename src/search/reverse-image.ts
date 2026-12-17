@@ -2,6 +2,56 @@ import { normalizeUrlKey, resultEngines } from "./clean.js";
 import type { SearxngResult } from "./searxng.js";
 import { classifyFetchError, type SourceCall, type SourceError } from "./sources.js";
 import { startTimeout } from "../utils/timeout.js";
+import { withAbortSignal } from "../engines/native/shared.js";
+
+export interface RequestDeadline {
+  signal: AbortSignal;
+  timedOut: () => boolean;
+  canceled: () => boolean;
+  dispose: () => void;
+}
+
+/**
+ * 合并本次出站超时与调用方取消信号：复用 startTimeout；外部取消时立即清理定时器，
+ * 已取消的调用连定时器都不创建。
+ */
+export function createRequestDeadline(
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): RequestDeadline {
+  const controller = new AbortController();
+  if (externalSignal?.aborted) {
+    controller.abort();
+    return {
+      signal: controller.signal,
+      timedOut: () => false,
+      canceled: () => true,
+      dispose: () => {},
+    };
+  }
+  let canceled = false;
+  const timeout = startTimeout(timeoutMs);
+  const abort = (): void => {
+    if (!controller.signal.aborted) controller.abort();
+  };
+  const onExternalAbort = (): void => {
+    canceled = true;
+    timeout.dispose();
+    abort();
+  };
+  externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+  timeout.signal.addEventListener("abort", abort, { once: true });
+  return {
+    signal: controller.signal,
+    timedOut: () => timeout.timedOut(),
+    canceled: () => canceled,
+    dispose: () => {
+      timeout.dispose();
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+      timeout.signal.removeEventListener("abort", abort);
+    },
+  };
+}
 
 /**
  * 反向图搜（以图搜图）的**网关侧附加源**（ADR-0010）。
@@ -143,6 +193,13 @@ export function traceMoeToResults(resp: TraceMoeResponse, maxResults: number): S
     .map(toSearxngResult);
 }
 
+function traceMoeFailure(err: unknown, deadline: RequestDeadline, timeoutMs: number): TraceMoeError {
+  if (!deadline.timedOut() && deadline.canceled()) {
+    return { kind: "timeout", message: "trace.moe 请求已取消或超时" };
+  }
+  return classifyFetchError(err, timeoutMs, "trace.moe", deadline.timedOut());
+}
+
 /**
  * 调 trace.moe 并按统一口径解析。失败不抛裸异常，返回结构化错误
  * （与 `searchSearxng` 同风格），调用方据此决定是否附提示。
@@ -152,17 +209,31 @@ async function callTraceMoe(
   timeoutMs: number,
   init: RequestInit,
   maxResults: number,
+  externalSignal?: AbortSignal,
 ): Promise<TraceMoeCall> {
   const start = Date.now();
-  const timeout = startTimeout(timeoutMs);
+  if (externalSignal?.aborted) {
+    return { ok: false, error: { kind: "timeout", message: "trace.moe 请求已取消或超时" } };
+  }
+  const deadline = createRequestDeadline(timeoutMs, externalSignal);
   try {
-    const res = await fetch(url, { ...init, signal: timeout.signal, redirect: "follow" });
+    if (deadline.signal.aborted) {
+      return { ok: false, error: { kind: "timeout", message: "trace.moe 请求已取消或超时" } };
+    }
+    const res = await withAbortSignal(
+      fetch(url, { ...init, signal: deadline.signal, redirect: "follow" }),
+      deadline.signal,
+    );
     const latencyMs = Date.now() - start;
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
       return { ok: false, error: { kind: "http", status: res.status, message: `trace.moe HTTP ${res.status}` } };
     }
-    const text = await res.text();
+    if (deadline.signal.aborted) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: false, error: { kind: "timeout", message: "trace.moe 请求已取消或超时" } };
+    }
+    const text = await withAbortSignal(res.text(), deadline.signal);
     let data: TraceMoeResponse;
     try {
       data = JSON.parse(text) as TraceMoeResponse;
@@ -183,9 +254,9 @@ async function callTraceMoe(
       quotaUsed: data.quotaUsed,
     };
   } catch (err) {
-    return { ok: false, error: classifyFetchError(err, timeoutMs, "trace.moe", timeout.timedOut()) };
+    return { ok: false, error: traceMoeFailure(err, deadline, timeoutMs) };
   } finally {
-    timeout.dispose();
+    deadline.dispose();
   }
 }
 
@@ -195,12 +266,13 @@ export function searchTraceMoe(
   timeoutMs: number,
   imageUrl: string,
   maxResults: number,
+  externalSignal?: AbortSignal,
 ): Promise<TraceMoeCall> {
   const params = new URLSearchParams();
   params.set("url", imageUrl);
   params.set("anilistInfo", "1");
   const url = `${baseUrl.replace(/\/+$/, "")}/search?${params.toString()}`;
-  return callTraceMoe(url, timeoutMs, {}, maxResults);
+  return callTraceMoe(url, timeoutMs, {}, maxResults, externalSignal);
 }
 
 /**
@@ -216,13 +288,14 @@ export function searchTraceMoeUpload(
   filename: string,
   mime: string,
   maxResults: number,
+  externalSignal?: AbortSignal,
 ): Promise<TraceMoeCall> {
   const params = new URLSearchParams();
   params.set("anilistInfo", "1");
   const url = `${baseUrl.replace(/\/+$/, "")}/search?${params.toString()}`;
   const form = new FormData();
   form.append("image", new Blob([bytes as BlobPart], { type: mime }), filename);
-  return callTraceMoe(url, timeoutMs, { method: "POST", body: form }, maxResults);
+  return callTraceMoe(url, timeoutMs, { method: "POST", body: form }, maxResults, externalSignal);
 }
 
 function hasReverseImageFields(result: SearxngResult): boolean {

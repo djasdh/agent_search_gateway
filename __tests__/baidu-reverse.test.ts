@@ -1,12 +1,15 @@
 import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { baiduProvider } from "../src/engines/providers/baidu.js";
+import { buildSourceCatalog } from "../src/engines/source-catalog.js";
 import {
   baiduToResults,
   extractBaiduCardData,
   searchBaiduReverse,
   type BaiduCard,
 } from "../src/search/baidu-reverse.js";
+import { hangUntilAbort, makeFetchStub, responseWithStream } from "./helpers/network.js";
 
 const JPEG = Buffer.concat([
   Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]),
@@ -123,6 +126,11 @@ afterAll(() => {
   server.close();
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
 const opts = () => ({ timeoutMs: 3000, maxResults: 8, maxBytes: 5 * 1024 * 1024, baseUrl: `http://127.0.0.1:${port}` });
 
 describe("searchBaiduReverse（mock 三步）", () => {
@@ -174,5 +182,119 @@ describe("searchBaiduReverse（mock 三步）", () => {
     mode = "ok";
     const r = await searchBaiduReverse({ ...opts(), maxBytes: 4 }, { kind: "url", url: `http://127.0.0.1:${port}/img.jpg` });
     expect(r.ok).toBe(false);
+  });
+});
+
+describe("baiduProvider 召回声明与 signal", () => {
+  const input = { kind: "bytes" as const, bytes: new Uint8Array(JPEG), filename: "shot.jpg", mime: "image/jpeg" };
+
+  function providerCtx(maxResults: number, category = "search_by_image") {
+    return {
+      config: {
+        search: {
+          reverse_image: {
+            category,
+            baidu: { url: `http://127.0.0.1:${port}`, timeout_ms: 3000, max_results: maxResults },
+          },
+        },
+      },
+      secrets: {},
+    };
+  }
+
+  it("按当前自定义反图类别声明 count，max_results 为默认与保护上限", () => {
+    const ctx = providerCtx(5, "custom_rev");
+    expect(baiduProvider.capabilities!(ctx)).toEqual([
+      {
+        category: "custom_rev",
+        own: false,
+        requiresQuery: false,
+        options: [],
+        multiCategory: false,
+        recall: { mode: "count", defaultLimit: 5, maxLimit: 5 },
+      },
+    ]);
+    const catalog = buildSourceCatalog(ctx, { reverseCategory: "custom_rev" });
+    const source = catalog.byId.get("gateway.reverse_image:baidu")!;
+    expect(source.capabilities[0]?.category).toBe("custom_rev");
+    expect(source.capabilities[0]?.recall).toEqual({ mode: "count", defaultLimit: 5, maxLimit: 5 });
+    expect(catalog.conflicts).toEqual([]);
+  });
+
+  it("runtime 支持显式调低 recallLimit，并受 max_results 上限保护", async () => {
+    mode = "ok";
+    const runtime = baiduProvider.runtime;
+    expect(runtime?.kind).toBe("reverse_image");
+    if (!runtime || runtime.kind !== "reverse_image") return;
+    const lowered = await runtime.search(input, providerCtx(8), { recallLimit: 1 });
+    expect(lowered.ok).toBe(true);
+    if (lowered.ok) expect(lowered.results).toHaveLength(1);
+
+    const capped = await runtime.search(input, providerCtx(1), { recallLimit: 5 });
+    expect(capped.ok).toBe(true);
+    if (capped.ok) expect(capped.results).toHaveLength(1);
+  });
+
+  it("signal 已取消时不发起出站且不创建定时器", async () => {
+    vi.useFakeTimers();
+    const stub = makeFetchStub(() => {
+      throw new Error("should not fetch");
+    });
+    vi.stubGlobal("fetch", stub.fetch);
+    const controller = new AbortController();
+    controller.abort();
+    const result = await searchBaiduReverse(opts(), input, controller.signal);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.kind).toBe("timeout");
+    expect(stub.calls).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("下载阶段取消后不再上传/读结果页并清理定时器", async () => {
+    vi.useFakeTimers();
+    const stub = makeFetchStub((_url, init) => hangUntilAbort(init.signal));
+    vi.stubGlobal("fetch", stub.fetch);
+    const controller = new AbortController();
+    const pending = searchBaiduReverse(
+      opts(),
+      { kind: "url", url: "http://127.0.0.1:1/img.jpg" },
+      controller.signal,
+    );
+    expect(stub.calls).toHaveLength(1);
+    controller.abort();
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.kind).toBe("timeout");
+    expect(stub.calls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("上传响应体读取阶段取消后不再读结果页并清理定时器", async () => {
+    vi.useFakeTimers();
+    const stub = makeFetchStub((_url, init) => {
+      if (stub.calls.length === 1) {
+        return new Response(JPEG, { headers: { "Content-Type": "image/jpeg" } });
+      }
+      return responseWithStream(init.signal, {
+        headers: { "Content-Type": "application/json" },
+        chunks: [{ text: '{"status":0' }],
+        hang: true,
+      });
+    });
+    vi.stubGlobal("fetch", stub.fetch);
+    const controller = new AbortController();
+    const pending = searchBaiduReverse(
+      opts(),
+      { kind: "url", url: "http://127.0.0.1:1/img.jpg" },
+      controller.signal,
+    );
+    for (let i = 0; i < 20 && stub.calls.length < 2; i += 1) await Promise.resolve();
+    expect(stub.calls).toHaveLength(2);
+    controller.abort();
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.kind).toBe("timeout");
+    expect(stub.calls).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
