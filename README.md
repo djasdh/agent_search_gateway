@@ -31,7 +31,7 @@ gateway (本服务, :3000/mcp)
 
 | 工具 | 说明 |
 |---|---|
-| `search` | 搜索网页，返回纯 md（直接回答/纠正/建议/infobox 置顶 + 结果列表）。参数：query/language/safesearch/categories/engines/min_score/num_results/fanout；`categories=images` 时返回图片直链，`science` 时走学术/知网，`search_by_image` 时以图搜图（query 给图片 URL，或 image_path 给本地图片）。`num_results` 上限由 `search.max_results_cap` 决定，超出按上限截断并在结果末尾说明 |
+| `search` | 搜索网页，返回纯 md（直接回答/纠正/建议/infobox 置顶 + 结果列表）。参数：query/language/safesearch/categories/engines/min_score/num_results/recall_limit/fanout；`categories=images` 时返回图片直链，`science` 时走学术/知网，`search_by_image` 时以图搜图（query 给图片 URL，或 image_path 给本地图片）。`num_results` 控制最终返回条数，受 `search.max_results_cap` 限制；`recall_limit` 调整单源召回目标。 |
 | `fetch` | 抓取 URL：网页→md；纯文本/JSON/CSV/XML 直接返回；PDF 抽正文；图片等二进制落盘并返回路径与 `/files/<id>` 链接。参数：url/max_chars/render |
 | `browser_navigate` | 浏览器打开 URL，返回无障碍树快照（省 token） |
 | `browser_snapshot` | 当前页无障碍树快照，可选 target 限定 |
@@ -280,9 +280,9 @@ search:
 - 不是反向图搜；
 - `query` 非空；
 - `categories` 为空，或只包含 `general`；
-- 没有显式 `engines`。
+- 类别路由或显式 `engines` 选中该源。
 
-所以 `categories=images` / `search_by_image` / `weibo` / `science` 等显式类别不会调用它，传了 `engines` 也不会。它不做 DeepSeek 图片搜索，也不接 DeepSeek Fetch API。
+所以 `categories=images` / `search_by_image` / `weibo` / `science` 等显式类别不会调用它。它不做 DeepSeek 图片搜索，也不接 DeepSeek Fetch API。
 
 ### 评分与融合
 
@@ -495,7 +495,7 @@ gateway:        # host/port（token 在 secrets.yaml）
 logging:        # level/file
 searxng:        # url/timeout_ms
 flaresolverr:   # url/enabled/timeout_ms/max_concurrent/trigger_status/fallback_on_empty
-search:         # max_results/max_results_cap/max_result_chars/cache_ttl_ms/cache_max_entries/max_concurrent/deepseek（通用上游，默认关闭）
+search:         # max_results/max_results_cap/recall_limit/max_result_chars/cache_ttl_ms/cache_max_entries/max_concurrent/deepseek（通用上游，默认关闭）
 fetch:          # timeout_ms/max_bytes/user_agent/block_private_ips/structural/max_output_chars/cache_ttl_ms/cache_max_entries/max_download_bytes/download_dir/download_ttl_ms/download_max_total_bytes/files_route
 ad_filter:      # enabled/level(off|ads|ads+tracking|full)/extra_domains/hosts_file/allowlist
 browser:        # enabled/headless/pool_size/idle_ttl_ms/engine(chromium|camoufox预留)/proxy_*/wait_for_selector/screenshot
@@ -618,7 +618,7 @@ corpus:         # enabled/store_path/ttl_ms/recall_k/sweep_interval_ms
 - `settings.yml` 由一键安装器从 `searxng-ext/settings.template.yml` 渲染；手改后重装会被覆盖，改模板或改生成后的文件并重启
 - 引擎开关用 `asg engines enable/disable <name|group:name>`；searxng 引擎写 settings.yml，网关源写 gateway.yaml，然后整栈重启（会断开 MCP 连接）
 - 类别角色用 `asg categories route <source> --category <类别> <角色>`，例如 `asg categories route searxng:google --category general rotating`。扩展类别覆盖用 `asg engines route <engine> --category <name> [--hot-category <name>]`。商业源密钥用 `asg engines secret <原生源 ID> --stdin`，值只从标准输入读取。
-- 通用上游 `gateway.upstream:deepseek` 在未配置类别策略时保持旧并发行为；配置 `search.routing` 后按统一能力/角色模型参与。`asg engines route <engine>` 的旧位置语法仍报 `ENGINE_NO_ROUTING`，类别角色用 `--category <类别> <角色>`
+- 通用上游 `gateway.upstream:deepseek` 按类别能力和角色参与调度；如需和 SearXNG 并发，可将二者设为 `general` 的常驻源。类别角色用 `asg categories route <source> --category <类别> <角色>` 管理。
 - 旧配置迁移：`asg migrate search-sources`（检查）/ `--apply` / `--rollback`；重复执行幂等，报告不包含密钥值
 - 裸名冲突时用限定名区分：`searxng:baidu` / `gateway.reverse_image:baidu` / `gateway.search:tavily`（原生 Tavily 与 SearXNG 内部引擎同名）；扩展搜索源用完整 id（如 `gateway.search:weibo`，需安装对应扩展并开启其配置）；DeepSeek 用 `gateway.upstream:deepseek`
 
@@ -729,7 +729,7 @@ asg update apply --version v0.3.0    # 指定版本
 
 ```bash
 asg status [--json]
-asg search <query> [--categories <a,b>] [--engines <a,b>] [--num-results <n>] [--fanout 1-4] [--image-path <文件>]
+asg search <query> [--categories <a,b>] [--engines <a,b>] [--num-results <n>] [--recall-limit <n>] [--fanout 1-4] [--image-path <文件>]
 asg fetch <url> [--max-chars <n>] [--render auto|always|never]
 asg start | stop | restart                 # 整栈启停
 asg logs [gateway|searxng|flaresolverr|supervisor|all] [-f]
@@ -751,11 +751,14 @@ asg doctor
 
 ```bash
 asg search "OpenAI" --num-results 5
+asg search "OpenAI" --num-results 5 --recall-limit 20  # 每个可调源目标 20 条，最终最多 5 条
 asg search --categories weibo_hot
 asg fetch https://example.com --max-chars 20000
 asg fetch https://www.douyin.com/ --render always   # 强制浏览器渲染
 asg search "测试" --json          # 带 endpoint / 耗时 / 错误码
 ```
+
+`--recall-limit` 省略时按各源的默认行为检索。未声明默认数量的计数型源使用 `search.recall_limit`（默认 10）。源上限仍生效；SearXNG 只取一页，自主召回的插件可以获取完整榜单。仅调小 `--num-results` 不会缩小源请求或降低候选处理量。`corpus.recall_k` 单独控制本地向量检索。
 
 约定：
 

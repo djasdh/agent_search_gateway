@@ -42,6 +42,8 @@ interface EngineProvider {
     own?: boolean;          // 自有类别；false/缺省认领原生类别
     requiresQuery?: boolean;// 热榜等自有类别可为 false
     options?: readonly string[];
+    recall?: { mode: "count"; defaultLimit?: number; maxLimit?: number; adjustable?: boolean }
+           | { mode: "page" | "source" };
     multiCategory?: boolean;// 是否能一次调用满足多个类别
   }>;
   account?: string;         // 共享计费/额度账户（如知乎站内/全网共用 zhihu）
@@ -94,9 +96,29 @@ interface EngineProvider {
 
 运行期分三种：
 
-- `ReverseImageRuntime`：`kind: "reverse_image"`，`search(input, ctx)` 返回统一的 `SourceCall`。
+- `ReverseImageRuntime`：`kind: "reverse_image"`，`search(input, ctx, options?)` 返回统一的 `SourceCall`。前两参位置不变。
 - `GatewaySearchRuntime`：`kind: "search"`，`plan(categories, ctx)` 判断类别是否命中，`search(query, options, ctx)` 返回 `GatewaySearchResult`。
 - `GatewayUpstreamRuntime`：`kind: "upstream"`，`search(query, options, ctx)` 返回 `GatewaySearchResult`；没有 `plan()`，参与条件由运行期统一判断（见 3.2）。
+
+### 2.1 召回与最终返回（0.5.1）
+
+`num_results` 只控制最终选择。调度器按源、按类别解析 `recall_limit`，将目标放入 `options.recallLimit`。插件可以在 `config_schema` 定义私有配置，例如整数 `page_size`，由 `capabilities(ctx)` 读取已校验的 `ctx.pluginConfig`：
+
+```ts
+capabilities(ctx) {
+  const size = ctx.pluginConfig?.page_size;
+  return [
+    { category: "images", recall: { mode: "count", defaultLimit: typeof size === "number" ? size : 20, maxLimit: 50 } },
+    { category: "example_hot", own: true, requiresQuery: false, recall: { mode: "source" } },
+  ];
+}
+```
+
+- `count`（含未声明）：显式召回目标优先，其次为源默认值，最后为 `search.recall_limit`（默认 10）。`maxLimit` 限制目标，`adjustable: false` 忽略请求覆盖。
+- `page`：只传显式目标。SearXNG 按原请求取一页，有目标时只保留该页前若干候选，不添加远端条数参数或自动翻页。
+- `source`：不传 `recallLimit`，由源决定获取整榜、单页等。网关仍限制最终输出。
+
+文本和搜图插件继续收到数字 `options.limit`，值为已解析的召回目标，目标缺省时为网关独立默认量。自主或分页源应使用 `options.recallLimit` 判断是否有目标。`options.signal` 可用于协作取消；插件自有超时由插件配置决定。反图与文本源共用这些可选字段，输入仍是 `ImageInput` 与查询串各自的原生形态。
 
 ## 3. 新增一个网关原生引擎
 
@@ -181,11 +203,10 @@ requiresV2: ["config:extensions.weibo.config.enabled"],
 
 ### 3.2 通用上游（`gateway.upstream`）
 
-通用上游与文本源的区别：**不按类别路由、不经过 searxng、与 searxng 并发**，只在
-general 查询参与。当前内置 `gateway.upstream:deepseek`（ADR-0023）。
+当前内置 `gateway.upstream:deepseek` 只认领 `general`，按类别角色调度，直接请求上游（ADR-0023）。
 
 ```ts
-interface GatewayUpstreamOptions {
+interface GatewayUpstreamOptions extends SourceSearchOptions {
   limit: number;
   minScore?: number;
   language?: string;

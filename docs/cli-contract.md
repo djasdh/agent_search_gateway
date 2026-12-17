@@ -194,7 +194,7 @@ gateway 不可访问 → 直接探 searxng /healthz 与 flaresolverr /
 
 ```text
 asg search [query] [--categories <a,b>] [--engines <a,b>] [--language <code>]
-           [--safesearch 0|1|2] [--num-results <n>] [--fanout 1-4]
+           [--safesearch 0|1|2] [--num-results <n>] [--recall-limit <n>] [--fanout 1-4]
            [--min-score 0-1] [--image-path <文件>] [--timeout <秒>]
 asg fetch <url> [--max-chars <n>] [--render auto|always|never] [--timeout <秒>]
 ```
@@ -203,6 +203,7 @@ asg fetch <url> [--max-chars <n>] [--render auto|always|never] [--timeout <秒>]
 - endpoint 由 `gateway.host` / `gateway.port` 得到；`0.0.0.0` / `::` 自动换成本机地址。
 - token 取 `secrets.gateway.token`，环境变量 `GATEWAY_TOKEN` 可覆盖；401/403 报 `GATEWAY_UNAUTHORIZED`。
 - 参数直接映射 MCP 工具参数：`--categories` → `categories`，`--num-results` → `num_results`，`--image-path` → `image_path`（转为绝对路径），`--max-chars` → `max_chars`，`--render` → `render`（`auto` 默认 / `always` 强制浏览器 / `never` 关闭）。
+- `--recall-limit` → `recall_limit`（1–1000），指定每个可调源的召回目标；省略时使用源默认行为。`--num-results` 仅限制最终返回数量，不触发补搜。
 - `fetch` 的 `--json` 结果额外带 `render` 字段，表示本次请求的渲染模式。
 - `query` 可以省略：用于 `--categories weibo_hot` 或 `--image-path`；其余情况建议显式给出。
 - `--timeout` 默认 120 秒；`--` 之后的 token 一律当作 query/URL，不按选项解析。

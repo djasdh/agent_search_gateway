@@ -1,7 +1,7 @@
 # Extension V2 接口契约
 
 - 状态：0.4.0 起为运行期唯一契约；0.4.1 完成过渡清理
-- 当前版本：0.4.1 只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）
+- 当前版本：0.5.1 只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）
 - 过渡清理：`asg plugins`、`scripts/backends/`、`scripts/migrations/`、setup 的
   `legacyBackendDir` 与 `data/backends` 默认读取均已在 **0.4.1 删除**
 - 本文描述最终接口；0.3.x 的 V1 兼容仅保留在历史文档中
@@ -354,6 +354,9 @@ interface EngineProvider {
   /** 可选路由。 */
   routing?(ctx): string[];
 
+  /** 可按类别声明召回行为，从 ctx.pluginConfig 读取源默认值。 */
+  capabilities?(ctx): readonly SourceCapability[];
+
   /** 可选可用性检查。 */
   available?(ctx): boolean;
 
@@ -364,6 +367,8 @@ interface EngineProvider {
   enabledPath?: readonly string[];
 }
 ```
+
+0.5.1 起，`options.limit` 不再跟随最终返回条数。文本、搜图和反图可使用可选的 `options.recallLimit` 和 `options.signal`，反图的 `options` 为第三参。参见[召回与最终返回](engine-provider.md#21-召回与最终返回051)。
 
 ### 3.4 一致性规则
 
