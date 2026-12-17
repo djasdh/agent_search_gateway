@@ -445,12 +445,12 @@ export async function executeRoutePlan(
                 callTimeout,
                 {
                   query: searxngQuery,
-                  language: req.language,
-                  safeSearch: req.safeSearch,
-                  recallLimit: resolvedRecallLimit,
+                  language: sourceOptions.language,
+                  safeSearch: sourceOptions.safeSearch,
+                  recallLimit: sourceOptions.recallLimit,
                   ...scope,
                 },
-                callChild.signal,
+                sourceOptions.signal,
               );
               if (res.ok) {
                 searxngData = res.data;

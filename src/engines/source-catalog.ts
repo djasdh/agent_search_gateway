@@ -15,6 +15,7 @@ import type {
   SourceCapability,
 } from "./provider.js";
 import { allProviders } from "./registry.js";
+import { normalizeRecallCount } from "../search/recall.js";
 import {
   NATIVE_CATEGORIES,
   isNativeCategory,
@@ -99,9 +100,7 @@ function messageOf(err: unknown): string {
 /** 召回数量归一化：undefined 表示未声明，null 表示声明非法。 */
 function normalizeRecallLimit(value: unknown): number | undefined | null {
   if (value === undefined) return undefined;
-  if (typeof value !== "number" || !Number.isFinite(value)) return null;
-  const normalized = Math.floor(value);
-  return normalized >= 1 ? normalized : null;
+  return typeof value === "number" ? normalizeRecallCount(value) ?? null : null;
 }
 
 /** 校验并归一化召回量声明；非法声明只返回警告，由调用方隔离。 */
@@ -124,12 +123,7 @@ function normalizeRecallCapability(raw: unknown): { recall?: RecallCapability; w
   if (declaration.adjustable !== undefined && typeof declaration.adjustable !== "boolean") {
     return { warning: "recall.adjustable 必须是布尔值" };
   }
-  const recall: {
-    mode: "count";
-    defaultLimit?: number;
-    maxLimit?: number;
-    adjustable?: boolean;
-  } = { mode: "count" };
+  const recall: RecallCapability = { mode: "count" };
   if (defaultLimit !== undefined) {
     recall.defaultLimit = maxLimit !== undefined ? Math.min(defaultLimit, maxLimit) : defaultLimit;
   }
