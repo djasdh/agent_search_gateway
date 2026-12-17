@@ -11,14 +11,28 @@ import type {
   EngineProvider,
   EngineProviderContext,
   GatewayUpstreamOptions,
+  RecallCapability,
 } from "../provider.js";
 import { asObject, dig, nonEmptyString, numberOr } from "../values.js";
 import { searchDeepSeekHarness, searchDeepSeekRaw } from "../../search/deepseek.js";
+import { resolveSourceRecall } from "../../search/recall.js";
 import { resolveSecretValue } from "../../settings/secret-ref.js";
 import { secretEnvNameForPath } from "../../settings/secrets.js";
 
 const DEFAULT_RAW_BASE_URL = "https://api.deepseek.com/v1/tools";
 const DEFAULT_HARNESS_BASE_URL = "https://api.deepseek.com/anthropic/v1";
+const DEFAULT_LIMIT = 10;
+
+function configuredLimit(ctx: EngineProviderContext): number {
+  const raw = numberOr(deepseekConfig(ctx).limit, DEFAULT_LIMIT);
+  if (!Number.isFinite(raw)) return DEFAULT_LIMIT;
+  return Math.max(1, Math.floor(raw));
+}
+
+function countRecall(ctx: EngineProviderContext): RecallCapability {
+  const limit = configuredLimit(ctx);
+  return { mode: "count", defaultLimit: limit, maxLimit: limit };
+}
 
 function deepseekConfig(ctx: EngineProviderContext): Record<string, unknown> {
   return asObject(asObject(ctx.config.search).deepseek);
@@ -42,8 +56,13 @@ export const deepseekProvider: EngineProvider = {
   account: "deepseek",
   aliases: ["deepseek"],
   routing: () => ["general"],
-  capabilities: () => [
-    { category: "general", requiresQuery: true, options: ["language", "safeSearch", "limit", "minScore"] },
+  capabilities: (ctx) => [
+    {
+      category: "general",
+      requiresQuery: true,
+      options: ["language", "safeSearch", "limit", "minScore"],
+      recall: countRecall(ctx),
+    },
   ],
   requires: ["secrets.search.deepseek.api_key"],
   available: (ctx) => secret(ctx).length > 0,
@@ -71,8 +90,14 @@ export const deepseekProvider: EngineProvider = {
         });
       }
 
-      // 配置里的 limit 是单源上限；服务层还会按最终条数截断。
-      const limit = Math.max(1, Math.min(options.limit, numberOr(config.limit, 10)));
+      // 配置里的 limit 是单源默认量与保护上限；调度器传入的召回目标可显式调低。
+      const recall = countRecall(ctx);
+      const limit =
+        resolveSourceRecall(
+          recall,
+          options.recallLimit ?? options.limit,
+          configuredLimit(ctx),
+        ) ?? configuredLimit(ctx);
 
       if (config.mode === "harness") {
         const harness = asObject(config.harness);

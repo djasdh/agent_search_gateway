@@ -12,14 +12,25 @@ import type {
   GatewaySearchOptions,
   GatewaySearchPlan,
   GatewaySearchResult,
+  RecallCapability,
   SourceCapability,
 } from "../provider.js";
 import { asObject, dig, nonEmptyString, numberOr } from "../values.js";
 import { resolveSecretValue } from "../../settings/secret-ref.js";
 import { secretEnvNameForPath } from "../../settings/secrets.js";
 import { parseCategories } from "../../search/categories.js";
+import { resolveSourceRecall } from "../../search/recall.js";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+
+function configuredLimit(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.max(1, Math.floor(value));
+}
+
+function countRecall(limit: number): RecallCapability {
+  return { mode: "count", defaultLimit: limit, maxLimit: limit };
+}
 
 function secretFor(ctx: EngineProviderContext, source: string): string {
   const value = dig(ctx.secrets, ["search", source, "api_key"]);
@@ -65,6 +76,8 @@ function makeNativeProvider(options: {
   timeoutMs: (ctx: EngineProviderContext) => number;
 }): EngineProvider {
   const categoryNames = options.categories.map((cap) => cap.category);
+  const recallFor = (ctx: EngineProviderContext): RecallCapability =>
+    countRecall(configuredLimit(options.limit(ctx)));
   return {
     id: options.id,
     group: "gateway.search",
@@ -74,7 +87,10 @@ function makeNativeProvider(options: {
     account: options.account ?? options.source,
     aliases: options.aliases,
     routing: () => [...categoryNames],
-    capabilities: () => options.categories,
+    capabilities: (ctx) => {
+      const recall = recallFor(ctx);
+      return options.categories.map((cap) => ({ ...cap, recall: { ...recall } }));
+    },
     requires: [`secrets.search.${options.secretKey}.api_key`],
     available: (ctx) => secretFor(ctx, options.secretKey).length > 0,
     enabled: options.enabled,
@@ -87,8 +103,14 @@ function makeNativeProvider(options: {
       search(query: string, searchOptions: GatewaySearchOptions, ctx): Promise<GatewaySearchResult> {
         const apiKey = secretFor(ctx, options.secretKey);
         const category = searchOptions.category ?? categoryNames[0] ?? "general";
-        const requestedLimit = Math.max(1, Math.floor(searchOptions.limit));
-        const limit = Math.max(1, Math.min(requestedLimit, options.limit(ctx)));
+        const configured = configuredLimit(options.limit(ctx));
+        const recall = countRecall(configured);
+        const limit =
+          resolveSourceRecall(
+            recall,
+            searchOptions.recallLimit ?? searchOptions.limit,
+            configured,
+          ) ?? configured;
         const timeoutMs = Math.max(
           1,
           Math.floor(searchOptions.timeoutMs ?? options.timeoutMs(ctx) ?? DEFAULT_TIMEOUT_MS),

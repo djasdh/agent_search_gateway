@@ -15,6 +15,14 @@ import type { SearxngResult } from "./searxng.js";
 import { isAbortLikeError } from "../utils/timeout.js";
 import { createDeadline } from "../engines/native/shared.js";
 
+/** DeepSeek Search API 单次请求与本地候选的计数上限。 */
+export const DEEPSEEK_MAX_LIMIT = 50;
+
+function resolveDeepSeekLimit(limit: number): number {
+  if (!Number.isFinite(limit)) return 1;
+  return Math.max(1, Math.min(Math.floor(limit), DEEPSEEK_MAX_LIMIT));
+}
+
 export interface DeepSeekRawOptions {
   baseUrl: string;
   apiKey: string;
@@ -261,9 +269,10 @@ export async function searchDeepSeekRaw(
   options: DeepSeekRawOptions,
 ): Promise<GatewaySearchResult> {
   const started = Date.now();
+  const limit = resolveDeepSeekLimit(options.limit);
   const payload: Record<string, unknown> = {
     query: truncateChars(query, 128),
-    count: Math.max(1, Math.min(options.limit, 50)),
+    count: limit,
     need_content: options.needContent,
   };
   if (options.localization.length > 0) payload.localization = options.localization;
@@ -311,7 +320,7 @@ export async function searchDeepSeekRaw(
 
     return {
       ok: true,
-      results: filtered.slice(0, Math.max(0, options.limit)),
+      results: filtered.slice(0, limit),
       latencyMs: Date.now() - started,
     };
   } catch (err) {
@@ -327,6 +336,7 @@ export async function searchDeepSeekHarness(
   options: DeepSeekHarnessOptions,
 ): Promise<GatewaySearchResult> {
   const started = Date.now();
+  const limit = resolveDeepSeekLimit(options.limit);
   const payload = {
     model: options.model,
     max_tokens: options.maxTokens,
@@ -412,7 +422,7 @@ export async function searchDeepSeekHarness(
 
     return {
       ok: true,
-      results: results.slice(0, Math.max(0, options.limit)),
+      results: results.slice(0, limit),
       latencyMs: Date.now() - started,
     };
   } catch (err) {
