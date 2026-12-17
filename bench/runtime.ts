@@ -378,7 +378,7 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
     const totalBudgetMs = request.timeoutMs ?? settings.search.request_timeout_ms;
     const budget = new RequestBudget(totalBudgetMs, request.signal);
 
-    const cancelledResult = (): SingleSourceResult => ({
+    const cancelledResult = (recallLimit?: number): SingleSourceResult => ({
       sourceId: request.sourceId,
       ok: false,
       resultsCount: 0,
@@ -386,6 +386,7 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
       errorKind: "cancelled",
       errorMessage: "请求已取消",
       cancelled: true,
+      ...(recallLimit !== undefined ? { recallLimit } : {}),
     });
 
     try {
@@ -426,12 +427,12 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
               sourceId: request.sourceId,
               ok: true,
               resultsCount: result.data.results.length,
-              recallLimit,
+              ...(recallLimit !== undefined ? { recallLimit } : {}),
               rawCount: result.data.results.length,
               latencyMs,
             };
           }
-          if (budget.canceled) return cancelledResult();
+          if (budget.canceled) return cancelledResult(recallLimit);
           return {
             sourceId: request.sourceId,
             ok: false,
@@ -439,6 +440,7 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
             latencyMs,
             code: singleErrorCode(result.error.kind, result.error.status),
             errorKind: result.error.kind,
+            ...(recallLimit !== undefined ? { recallLimit } : {}),
             ...(result.error.status !== undefined ? { errorStatus: result.error.status } : {}),
             errorMessage: redactString(result.error.message, secretValues),
           };
@@ -561,13 +563,14 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
             latencyMs: performance.now() - started,
             code: ErrorCodes.SEARCH_INVALID,
             errorKind: "invalid",
+            ...(recallLimit !== undefined ? { recallLimit } : {}),
             errorMessage: `源 ${source.id} 未命中类别 ${request.categories ?? effectiveCategories.join(",")}`,
           };
         }
         results = value;
       } catch (err) {
         if (budget.canceled && !budget.timedOut) {
-          return cancelledResult();
+          return cancelledResult(recallLimit);
         }
         const timedOut =
           budget.timedOut ||
@@ -582,6 +585,7 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
             latencyMs: performance.now() - started,
             code: ErrorCodes.SEARCH_TIMEOUT,
             errorKind: "timeout",
+            ...(recallLimit !== undefined ? { recallLimit } : {}),
             errorMessage: `源 ${source.id} 请求超时（>${timeoutMs}ms）`,
           };
         }
@@ -593,19 +597,20 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
           latencyMs: performance.now() - started,
           code: ErrorCodes.SEARCH_UPSTREAM,
           errorKind: "network",
+          ...(recallLimit !== undefined ? { recallLimit } : {}),
           errorMessage: message,
         };
       } finally {
         child.dispose();
       }
       const latencyMs = performance.now() - started;
-      if (budget.canceled && !results.ok) return cancelledResult();
+      if (budget.canceled && !results.ok) return cancelledResult(recallLimit);
       if (results.ok) {
         return {
           sourceId: source.id,
           ok: true,
           resultsCount: results.results.length,
-          recallLimit,
+          ...(recallLimit !== undefined ? { recallLimit } : {}),
           rawCount: results.results.length,
           latencyMs,
         };
@@ -617,6 +622,7 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
         latencyMs,
         code: singleErrorCode(results.error.kind, results.error.status),
         errorKind: results.error.kind,
+        ...(recallLimit !== undefined ? { recallLimit } : {}),
         ...(results.error.status !== undefined ? { errorStatus: results.error.status } : {}),
         errorMessage: redactString(results.error.message, secretValues),
       };

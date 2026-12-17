@@ -416,6 +416,7 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
         outDir,
         sourceId: "gateway.upstream:deepseek",
         query: "单源超时",
+        recallLimit: 3,
         load: { configPath, secretsPath, env: {} },
         logger: silentLogger,
         overrides: { cache: "disable" },
@@ -431,6 +432,7 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     expect(result.record.sourceMetrics[0]).toMatchObject({
       sourceId: "gateway.upstream:deepseek",
       status: "timeout",
+      recallLimit: 3,
     });
     expect(vi.getTimerCount()).toBe(0);
   });
