@@ -444,7 +444,7 @@ interface SearchCacheMeta {
 }
 
 /** 构造稳定缓存键（搜索参数 + 选中路由计划 + 语料命名空间）。 */
-function cacheKey(params: SearchParams, planSignature: string, semanticTag = "", upstreamTag = ""): string {
+function cacheKey(params: SearchParams, planSignature: string, semanticTag: string, defaultRecall: number): string {
   return JSON.stringify([
     params.query,
     params.language ?? "",
@@ -455,8 +455,9 @@ function cacheKey(params: SearchParams, planSignature: string, semanticTag = "",
     [planSignature],
     params.minScore ?? "",
     params.numResults ?? "",
+    params.recallLimit ?? null,
+    defaultRecall,
     semanticTag,
-    upstreamTag,
   ]);
 }
 
@@ -1034,7 +1035,7 @@ export function createSearchService(
     const cacheable = !effParams.imagePath;
     const cacheDisabled = search.cache_ttl_ms <= 0;
     metricsCtx.extra.cacheStatus = cacheDisabled ? "disabled" : "miss";
-    const key = cacheKey(effParams, plan.signature, corpus?.namespace ?? "", "");
+    const key = cacheKey(effParams, plan.signature, corpus?.namespace ?? "", search.recall_limit);
     const cached = cacheable ? cache.getEntry<SearchCacheMeta>(key) : undefined;
     if (cached !== undefined) {
       metricsCtx.extra.cacheStatus = "hit";
