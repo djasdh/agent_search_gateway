@@ -1024,6 +1024,85 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(new URL(searchCalls[1]!.url).searchParams.get("engines")).toBe("google");
   });
 
+  it("插件自有类别禁止经显式具名/裸名/未注册具名 SearXNG 转发；原生类别仍放行", async () => {
+    const calls = stubFetch((call) => {
+      if (call.url.startsWith("http://searxng.test/config")) {
+        return jsonResponse({
+          engines: [{ name: "google", enabled: true }],
+          categories: ["general", "news"],
+        });
+      }
+      if (call.url.startsWith("http://searxng.test/search")) {
+        return jsonResponse({
+          results: [
+            {
+              url: "https://news.example/google",
+              title: "Google News Hit",
+              content: "news",
+              engine: "google",
+              score: 0.7,
+            },
+          ],
+        });
+      }
+      throw new Error(`unexpected fetch: ${call.url}`);
+    });
+    let ownerCalls = 0;
+    setExternalEngineProviders([
+      fakeProvider(
+        "owned",
+        async () => {
+          ownerCalls += 1;
+          return okResult("Owned Hit");
+        },
+        { categories: ["custom_cat"] },
+      ),
+    ]);
+    const svc = makeSvc({
+      search: {
+        routing: {
+          categories: {
+            news: { mode: "auto", resident: ["searxng:google"] },
+          },
+        },
+      },
+    }).svc;
+    const searchCalls = () => calls.filter((call) => call.url.includes("/search?"));
+
+    for (const engines of ["searxng:google", "google", "searxng:unregistered"]) {
+      const blocked = await svc.search({ query: `owned ${engines}`, categories: "custom_cat", engines });
+      expect(blocked.ok, `${engines}: ${blocked.text}`).toBe(false);
+      expect(blocked.code).toBe(ErrorCodes.SEARCH_INVALID);
+      expect(blocked.text).toContain("custom_cat");
+    }
+    expect(searchCalls()).toHaveLength(0);
+    expect(calls).toHaveLength(0);
+
+    const owner = await svc.search({
+      query: "owned direct",
+      categories: "custom_cat",
+      engines: "gateway.search:owned",
+    });
+    expect(owner.ok, owner.text).toBe(true);
+    expect(owner.text).toContain("Owned Hit");
+    expect(ownerCalls).toBe(1);
+
+    const news = await svc.search({ query: "news explicit", categories: "news", engines: "searxng:google" });
+    expect(news.ok, news.text).toBe(true);
+    expect(news.text).toContain("Google News Hit");
+    expect(searchCalls()).toHaveLength(1);
+    expect(new URL(searchCalls()[0]!.url).searchParams.get("engines")).toBe("google");
+
+    const unauthorizedUnknown = await svc.search({
+      query: "unknown named",
+      categories: "mystery",
+      engines: "searxng:google",
+    });
+    expect(unauthorizedUnknown.ok).toBe(false);
+    expect(unauthorizedUnknown.code).toBe(ErrorCodes.SEARCH_INVALID);
+    expect(searchCalls()).toHaveLength(1);
+  });
+
   it("显式 engines 命中歧义短名时返回参数错误，不擅自转发给 SearXNG", async () => {
     const calls = stubFetch(() => jsonResponse({ results: [] }));
     setExternalEngineProviders([

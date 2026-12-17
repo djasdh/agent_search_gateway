@@ -436,9 +436,20 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
       requestedIds.add(found.source.id);
       refs.push({ ref, id: found.source.id });
       const source = found.source;
-      // 显式选择具名 SearXNG 引擎时由 SearXNG 自行判断类别，与类别策略中的放行规则一致。
-      const explicitCategoryAllowed =
-        supports(source, categories) || Boolean(source.isSearxng && source.searxngEngine);
+      // SearXNG（虚拟或具名）不得抢占已注册的插件自有类别；具名源只放行原生类别或当前类别策略明确分配给它的类别。
+      const explicitCategoryAllowed = ((): boolean => {
+        if (!source.isSearxng) return supports(source, categories);
+        const entries = categories.map((category) => catalog.categoryByName.get(category));
+        if (entries.some((entry) => entry?.kind === "owned")) return false;
+        if (supports(source, categories)) return true;
+        if (!source.searxngEngine) return false;
+        return categories.every((category, index) => {
+          const entry = entries[index];
+          if (entry?.kind === "native") return true;
+          if (entry) return false;
+          return resolvePolicy(category, routing, catalog).roles[source.id] !== undefined;
+        });
+      })();
       if (!explicitCategoryAllowed) {
         issues.push({
           path: "engines",
@@ -455,8 +466,18 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
     if (searxngEngines.length > 0) {
       const searxng = sourceById.get("searxng");
       if (searxng && !requestedIds.has(searxng.id)) {
-        requestedIds.add(searxng.id);
-        candidates.push(makeCandidate(searxng, "explicit", 1, candidates.length, "显式 SearXNG 引擎"));
+        if (!supports(searxng, categories)) {
+          issues.push({
+            path: "engines",
+            category: primaryCategory,
+            source: searxng.id,
+            reason: "unsupported_category",
+            message: `源 ${searxng.id} 不支持请求类别 ${categories.join(",")}`,
+          });
+        } else {
+          requestedIds.add(searxng.id);
+          candidates.push(makeCandidate(searxng, "explicit", 1, candidates.length, "显式 SearXNG 引擎"));
+        }
       }
     } else if (sourceFilters.length === 0 && explicitSourceIds.length > 0 && refs.length === 0) {
       // 全部显式源未知：保持无候选并由 issues 报告参数错误。
