@@ -10,7 +10,7 @@
 
 import type { RecallCapability } from "../engines/provider.js";
 
-function normalizeCount(value: number | undefined): number | undefined {
+export function normalizeRecallCount(value: number | undefined): number | undefined {
   if (value === undefined || !Number.isFinite(value)) return undefined;
   const normalized = Math.floor(value);
   return normalized >= 1 ? normalized : undefined;
@@ -22,13 +22,13 @@ export function resolveSourceRecall(
   fallback: number,
 ): number | undefined {
   if (capability?.mode === "source") return undefined;
-  const explicit = normalizeCount(requested);
+  const explicit = normalizeRecallCount(requested);
   if (capability?.mode === "page") return explicit;
 
   const count = capability?.mode === "count" ? capability : undefined;
-  const maxLimit = normalizeCount(count?.maxLimit);
-  const defaultLimit = normalizeCount(count?.defaultLimit);
-  const gatewayDefault = normalizeCount(fallback);
+  const maxLimit = normalizeRecallCount(count?.maxLimit);
+  const defaultLimit = normalizeRecallCount(count?.defaultLimit);
+  const gatewayDefault = normalizeRecallCount(fallback);
   const chosen =
     count?.adjustable === false
       ? (defaultLimit ?? gatewayDefault)

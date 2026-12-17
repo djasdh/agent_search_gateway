@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setEngines } from "../src/cli/config/engines.js";
 import { loadExtensions } from "../src/extensions/loader.js";
-import type { EngineProvider, EngineProviderContext, GatewaySearchResult } from "../src/engines/provider.js";
+import type { EngineProvider, EngineProviderContext, GatewaySearchResult, SourceSearchOptions } from "../src/engines/provider.js";
 import {
   resetExternalEngineProvidersForTests,
   setExternalEngineProviders,
@@ -132,6 +132,7 @@ function fixedReverseProvider(
   search: (
     input: ImageInput,
     ctx: EngineProviderContext,
+    options?: SourceSearchOptions,
   ) => SourceCall | Promise<SourceCall>,
   options: Partial<EngineProvider> = {},
 ): EngineProvider {
@@ -146,7 +147,7 @@ function fixedReverseProvider(
     available: options.available ?? (() => true),
     runtime: {
       kind: "reverse_image",
-      search: async (input, ctx) => await search(input, ctx),
+      search: async (input, ctx, sourceOptions) => await search(input, ctx, sourceOptions),
     },
   };
 }
@@ -601,6 +602,30 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     resolution: "1280 x 720",
     img_format: "jpeg",
     source: "TinEyeSite",
+  });
+
+  it("反图插件按声明召回，SearXNG 按页召回，最终数量不进入任一源", async () => {
+    const stub = stubSearxng([tinEye, imageCandidate({ title: "Second", category: "search_by_image" })]);
+    const seen: Array<SourceSearchOptions | undefined> = [];
+    setExternalEngineProviders([fixedReverseProvider("probe", (_input, _ctx, options) => {
+      seen.push(options);
+      return { ok: true, latencyMs: 1, results: [] };
+    }, {
+      capabilities: () => [{ category: "search_by_image", recall: { mode: "count", defaultLimit: 7 } }],
+    })]);
+    const metrics: SearchMetrics[] = [];
+    const svc = makeSvc({ search: reverseImageSearchConfig(["probe"]), metricsSink: (m) => metrics.push(m) });
+    for (const [numResults, recallLimit] of [[1, undefined], [8, 1]] as const) {
+      const result = await svc.search({ query: IMG, categories: "search_by_image", numResults, recallLimit });
+      expect(result.ok, result.text).toBe(true);
+      expect(parseRenderedResults(result.text)).toHaveLength(1);
+    }
+    expect(seen.map((o) => o?.recallLimit)).toEqual([7, 1]);
+    expect(seen[0]?.signal).toBeInstanceOf(AbortSignal);
+    const pages = metrics.map((m) => m.sourceMetrics?.find((s) => s.sourceId === "searxng"));
+    expect(pages.map((s) => s?.rawCount)).toEqual([2, 1]);
+    expect(pages.map((s) => s?.recallLimit)).toEqual([undefined, 1]);
+    expect(stub.calls.filter((c) => new URL(c.url).pathname === "/search")).toHaveLength(2);
   });
 
   it("内置 tracemoe 与 SearXNG 混合：固定候选、rerank 开关、图片来源与输入 URL 保留", async () => {

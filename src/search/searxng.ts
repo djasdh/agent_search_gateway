@@ -1,5 +1,7 @@
 import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
 import { isRetiredCommercialSearxngEngine } from "../engines/searxng-policy.js";
+import type { SourceSearchOptions } from "../engines/provider.js";
+import { normalizeRecallCount } from "./recall.js";
 
 export interface SearxngResult {
   url?: string;
@@ -49,26 +51,12 @@ export interface SearxngResponse {
   unresponsive_engines?: Array<[string, string]>;
 }
 
-export interface SearchRequest {
+/** 分页源只按显式召回目标截取当前页，不向远端透传数量。 */
+export interface SearchRequest extends Pick<SourceSearchOptions, "language" | "safeSearch" | "recallLimit"> {
   query: string;
-  language?: string;
-  safeSearch?: string;
   categories?: string;
   engines?: string;
   pageno?: number;
-  /**
-   * 显式源内召回目标（page 模式，语义同 SourceSearchOptions.recallLimit）。
-   * 仅用于本地截取返回的单页候选，不补默认值、不发送给 SearXNG、不触发翻页；
-   * 截取后的 results.length 是本地候选数，不等同于远端原始返回条数。
-   */
-  recallLimit?: number;
-}
-
-/** page 召回目标归一化：仅接受正的有限值并向下取整；缺省/非法值不产生截取。 */
-function normalizePageRecallLimit(value: number | undefined): number | undefined {
-  if (value === undefined || !Number.isFinite(value)) return undefined;
-  const normalized = Math.floor(value);
-  return normalized >= 1 ? normalized : undefined;
 }
 
 export interface SearchCallError {
@@ -156,7 +144,7 @@ export async function searchSearxng(
     if (!Array.isArray(data.results)) {
       data.results = [];
     }
-    const recallLimit = normalizePageRecallLimit(req.recallLimit);
+    const recallLimit = normalizeRecallCount(req.recallLimit);
     if (recallLimit !== undefined) {
       // 仅截取本地单页候选：远端原始条数以 SearXNG 响应体为准，不向上游发送数量参数，
       // 不追加 pageno 请求；answers/corrections 等其余原始元数据保持不变。
