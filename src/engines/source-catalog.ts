@@ -8,7 +8,12 @@
  * - 运行期搜索、CLI 查询与展示都消费同一份结构。
  */
 
-import type { EngineProvider, EngineProviderContext, SourceCapability } from "./provider.js";
+import type {
+  EngineProvider,
+  EngineProviderContext,
+  RecallCapability,
+  SourceCapability,
+} from "./provider.js";
 import { allProviders } from "./registry.js";
 import {
   NATIVE_CATEGORIES,
@@ -25,6 +30,8 @@ export interface ResolvedSourceCapability {
   requiresQuery: boolean;
   options: readonly string[];
   multiCategory: boolean;
+  /** 归一化后的召回量声明；未声明或非法声明被隔离时缺省。 */
+  recall?: RecallCapability;
 }
 
 export interface CategoryDefinitionEntry {
@@ -89,6 +96,48 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** 召回数量归一化：undefined 表示未声明，null 表示声明非法。 */
+function normalizeRecallLimit(value: unknown): number | undefined | null {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const normalized = Math.floor(value);
+  return normalized >= 1 ? normalized : null;
+}
+
+/** 校验并归一化召回量声明；非法声明只返回警告，由调用方隔离。 */
+function normalizeRecallCapability(raw: unknown): { recall?: RecallCapability; warning?: string } {
+  if (raw === undefined) return {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { warning: "recall 声明必须是对象" };
+  }
+  const declaration = raw as Record<string, unknown>;
+  if (declaration.mode === "page" || declaration.mode === "source") {
+    return { recall: { mode: declaration.mode } };
+  }
+  if (declaration.mode !== "count") {
+    return { warning: "recall.mode 必须是 count、page 或 source" };
+  }
+  const defaultLimit = normalizeRecallLimit(declaration.defaultLimit);
+  if (defaultLimit === null) return { warning: "recall.defaultLimit 必须是正整数" };
+  const maxLimit = normalizeRecallLimit(declaration.maxLimit);
+  if (maxLimit === null) return { warning: "recall.maxLimit 必须是正整数" };
+  if (declaration.adjustable !== undefined && typeof declaration.adjustable !== "boolean") {
+    return { warning: "recall.adjustable 必须是布尔值" };
+  }
+  const recall: {
+    mode: "count";
+    defaultLimit?: number;
+    maxLimit?: number;
+    adjustable?: boolean;
+  } = { mode: "count" };
+  if (defaultLimit !== undefined) {
+    recall.defaultLimit = maxLimit !== undefined ? Math.min(defaultLimit, maxLimit) : defaultLimit;
+  }
+  if (maxLimit !== undefined) recall.maxLimit = maxLimit;
+  if (declaration.adjustable !== undefined) recall.adjustable = declaration.adjustable;
+  return { recall };
+}
+
 function safeRouting(provider: EngineProvider, ctx: EngineProviderContext): string[] {
   try {
     const value = provider.routing(ctx);
@@ -119,21 +168,21 @@ function safePlanHot(
 function resolveProviderCapabilities(
   provider: EngineProvider,
   ctx: EngineProviderContext,
-): { capabilities: ResolvedSourceCapability[]; warning?: string } {
+): { capabilities: ResolvedSourceCapability[]; warnings: string[] } {
   const raw: SourceCapability[] = [];
   if (typeof provider.capabilities === "function") {
     try {
       const declared = provider.capabilities(ctx);
       if (Array.isArray(declared)) raw.push(...declared);
     } catch (err) {
-      return { capabilities: [], warning: `provider ${provider.id} capabilities 抛错：${messageOf(err)}` };
+      return { capabilities: [], warnings: [`provider ${provider.id} capabilities 抛错：${messageOf(err)}`] };
     }
   } else {
     let routing: string[] = [];
     try {
       routing = provider.routing(ctx);
     } catch (err) {
-      return { capabilities: [], warning: `provider ${provider.id} routing 抛错：${messageOf(err)}` };
+      return { capabilities: [], warnings: [`provider ${provider.id} routing 抛错：${messageOf(err)}`] };
     }
     for (const item of Array.isArray(routing) ? routing : []) {
       if (typeof item !== "string") continue;
@@ -156,6 +205,7 @@ function resolveProviderCapabilities(
 
   const seen = new Set<string>();
   const capabilities: ResolvedSourceCapability[] = [];
+  const warnings: string[] = [];
   for (const item of raw) {
     if (!item || typeof item.category !== "string") continue;
     const category = normalizeCategory(item.category);
@@ -163,15 +213,22 @@ function resolveProviderCapabilities(
     seen.add(category);
     const nativeDef = nativeCategoryDefinition(category);
     const own = item.own ?? !isNativeCategory(category);
+    const recallResult = normalizeRecallCapability(item.recall);
+    if (recallResult.warning) {
+      warnings.push(
+        `provider ${provider.id} 类别 ${category} 的 ${recallResult.warning}，已忽略该召回声明`,
+      );
+    }
     capabilities.push({
       category,
       own,
       requiresQuery: item.requiresQuery ?? nativeDef?.requiresQuery ?? true,
       options: Array.isArray(item.options) ? item.options : [],
       multiCategory: item.multiCategory === true,
+      ...(recallResult.recall ? { recall: recallResult.recall } : {}),
     });
   }
-  return { capabilities };
+  return { capabilities, warnings };
 }
 
 function providerState(
@@ -246,9 +303,10 @@ export function buildSourceCatalog(
               multiCategory: false,
             },
           ],
+          warnings: [],
         }
       : resolveProviderCapabilities(provider, ctx);
-    if (capsResult.warning) warnings.push(capsResult.warning);
+    warnings.push(...capsResult.warnings);
     const state = providerState(provider, ctx);
     if (state.warning) warnings.push(state.warning);
     if (isReverseImage) {
@@ -331,6 +389,7 @@ export function buildSourceCatalog(
       requiresQuery: def?.requiresQuery ?? true,
       options: [],
       multiCategory: true,
+      recall: { mode: "page" },
     });
   };
   for (const def of NATIVE_CATEGORIES) addSearxngCap(def.name, false);
@@ -499,6 +558,7 @@ export function withLegacySearxngSources(
           requiresQuery: true,
           options: [],
           multiCategory: true,
+          recall: { mode: "page" },
         },
       ],
       enabled: true,

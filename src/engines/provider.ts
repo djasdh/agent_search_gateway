@@ -30,6 +30,23 @@ export interface GatewaySearchPlan {
   hot: boolean;
 }
 
+/** 搜索源的召回量声明（P1 公共契约）。 */
+export type RecallCapability =
+  | {
+      /** count = 按数量召回，网关可解析出显式召回数量。 */
+      mode: "count";
+      /** 源默认召回数量；缺省时使用网关独立默认值。 */
+      defaultLimit?: number;
+      /** 源可接受的最大召回数量。 */
+      maxLimit?: number;
+      /** false = 不使用调用方显式值覆盖源默认值；缺省按 true（可调）处理。 */
+      adjustable?: boolean;
+    }
+  | {
+      /** page = 仅透传显式目标，不补默认值、不触发翻页；source = 由源自行决定，不传召回数。 */
+      mode: "page" | "source";
+    };
+
 /** 搜索源的能力声明（M-03）：类别、输入要求与可处理的请求选项。 */
 export interface SourceCapability {
   /** 类别名（不带 `category:` 前缀；大小写不敏感）。 */
@@ -42,18 +59,29 @@ export interface SourceCapability {
   options?: readonly string[];
   /** 源能在一次调用里同时满足多个互斥模式时为 true；缺省 false。 */
   multiCategory?: boolean;
+  /** 召回量声明；缺省按 count、可调处理。 */
+  recall?: RecallCapability;
 }
 
-export interface GatewaySearchOptions {
-  hot: boolean;
-  limit: number;
-  /** 本次命中的规范类别（原生新闻检索等需要按类别转换原生参数）。 */
+/** 普通搜索与通用上游共用的请求选项（P1 公共契约）。 */
+export interface SourceSearchOptions {
+  /** 调用方显式请求的召回数量；与最终展示条数 `limit` 独立。 */
+  recallLimit?: number;
+  /** 本次命中的规范类别（原生检索等需要按类别转换原生参数）。 */
   category?: string;
   categories?: readonly string[];
   language?: string;
   safeSearch?: string;
+  /** 源内最低分（由 provider 按自身能力处理）。 */
+  minScore?: number;
   /** 请求预算/取消信号；源应在支持的情况下传给上游 fetch。 */
   signal?: AbortSignal;
+}
+
+export interface GatewaySearchOptions extends SourceSearchOptions {
+  hot: boolean;
+  /** 独立的结果条数约束；不是召回量（召回量见 recallLimit）。 */
+  limit: number;
   /** 本次源级超时上限（ms，含队列后的剩余预算）。 */
   timeoutMs?: number;
 }
@@ -86,16 +114,16 @@ export type GatewaySearchResult =
 
 export interface ReverseImageRuntime {
   kind: "reverse_image";
-  search(input: ImageInput, ctx: EngineProviderContext): Promise<SourceCall>;
+  search(
+    input: ImageInput,
+    ctx: EngineProviderContext,
+    options?: SourceSearchOptions,
+  ): Promise<SourceCall>;
 }
 
-export interface GatewayUpstreamOptions {
+export interface GatewayUpstreamOptions extends SourceSearchOptions {
+  /** 独立的结果条数约束；不是召回量（召回量见 recallLimit）。 */
   limit: number;
-  minScore?: number;
-  language?: string;
-  safeSearch?: string;
-  category?: string;
-  signal?: AbortSignal;
   timeoutMs?: number;
 }
 
