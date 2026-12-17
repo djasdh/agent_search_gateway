@@ -437,7 +437,9 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           .int()
           .min(1)
           .optional()
-          .describe("返回结果条数上限（系统单一上限见 search.max_results_cap；超出按上限截断，不报错）"),
+          .describe("最终返回条数上限，超过 search.max_results_cap 时截断；不影响各源召回数量"),
+        recall_limit: z.number().int().min(1).max(1000).optional()
+          .describe("单个搜索源的召回目标，省略时使用源默认行为；是否可调及实际数量取决于源能力"),
         fanout: z
           .number()
           .int()
@@ -458,6 +460,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         fanout: args.fanout,
         minScore: args.min_score,
         numResults: args.num_results,
+        recallLimit: args.recall_limit,
       });
       return {
         content: [{ type: "text" as const, text: result.text }],

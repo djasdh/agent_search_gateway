@@ -74,6 +74,8 @@ export interface SearchParams {
   fanout?: number;
   minScore?: number;
   numResults?: number;
+  /** 显式请求的单源召回数量；缺省时由源能力决定。 */
+  recallLimit?: number;
   /** 反向图搜（ADR-0011）：本地图片路径；与 query 里的图片 URL 互斥。 */
   imagePath?: string;
   /** 可选请求级取消信号（S-05）。 */

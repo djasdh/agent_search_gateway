@@ -187,6 +187,8 @@ export const searchSchema = z
     max_results: z.number().int().positive().max(50).default(10),
     // num_results 的单一上限：agent 请求超过即按此截断（不报错），末尾附加说明
     max_results_cap: z.number().int().positive().max(1000).default(50),
+    // 仅供未声明默认数量的计数型源使用，独立于最终输出上限。
+    recall_limit: z.number().int().positive().max(1000).default(10),
     max_result_chars: z.number().int().positive().default(500),
     cache_ttl_ms: z.number().int().positive().default(300000),
     cache_max_entries: z.number().int().positive().default(200),

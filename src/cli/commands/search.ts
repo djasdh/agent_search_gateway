@@ -21,7 +21,7 @@ import {
 
 const USAGE =
   "用法: asg search [query] [--categories <a,b>] [--engines <a,b>] [--language <code>] " +
-  "[--safesearch 0|1|2] [--num-results <n>] [--fanout 1-4] [--min-score 0-1] " +
+  "[--safesearch 0|1|2] [--num-results <n>] [--recall-limit <n>] [--fanout 1-4] [--min-score 0-1] " +
   "[--image-path <文件>] [--timeout <秒>]";
 
 const VALUE_FLAGS = [
@@ -30,6 +30,7 @@ const VALUE_FLAGS = [
   "--language",
   "--safesearch",
   "--num-results",
+  "--recall-limit",
   "--fanout",
   "--min-score",
   "--image-path",
@@ -46,6 +47,7 @@ export const run: CommandFn = async ({ root, rest }) => {
   const language = optionString(values, "--language");
   const safesearch = optionString(values, "--safesearch");
   const numResults = optionInteger(values, "--num-results", 1, 1000);
+  const recallLimit = optionInteger(values, "--recall-limit", 1, 1000);
   const fanout = optionInteger(values, "--fanout", 1, 4);
   const minScore = optionNumber(values, "--min-score", 0, 1);
   const timeoutSeconds = optionTimeoutSeconds(values);
@@ -65,6 +67,7 @@ export const run: CommandFn = async ({ root, rest }) => {
   if (language !== undefined) args.language = language;
   if (safesearch !== undefined) args.safesearch = safesearch;
   if (numResults !== undefined) args.num_results = numResults;
+  if (recallLimit !== undefined) args.recall_limit = recallLimit;
   if (fanout !== undefined) args.fanout = fanout;
   if (minScore !== undefined) args.min_score = minScore;
   if (imagePath !== undefined) args.image_path = imagePath;

@@ -47,6 +47,7 @@ function fakeMcpServer(): McpServer {
         engines: z.string().optional(),
         min_score: z.number().optional(),
         num_results: z.number().optional(),
+        recall_limit: z.number().optional(),
         fanout: z.number().optional(),
       },
     },
@@ -180,6 +181,8 @@ describe("asg search / fetch 数据面命令", () => {
       "1",
       "--num-results",
       "5",
+      "--recall-limit",
+      "20",
       "--fanout",
       "2",
       "--min-score",
@@ -203,6 +206,7 @@ describe("asg search / fetch 数据面命令", () => {
       language: "zh-CN",
       safesearch: "1",
       num_results: 5,
+      recall_limit: 20,
       fanout: 2,
       min_score: 0.4,
     });
@@ -324,6 +328,7 @@ describe("asg search / fetch 数据面命令", () => {
 
   it("负数值仍走范围校验而不是未知选项", async () => {
     const root = makeRoot();
+    await expect(asSearch(root, ["x", "--recall-limit", "0"])).rejects.toMatchObject({ exitCode: 2 });
     await expect(asSearch(root, ["x", "--num-results", "-1"])).rejects.toMatchObject({
       code: "UNEXPECTED",
       exitCode: 2,
