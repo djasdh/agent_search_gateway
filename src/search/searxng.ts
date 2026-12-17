@@ -56,6 +56,19 @@ export interface SearchRequest {
   categories?: string;
   engines?: string;
   pageno?: number;
+  /**
+   * 显式源内召回目标（page 模式，语义同 SourceSearchOptions.recallLimit）。
+   * 仅用于本地截取返回的单页候选，不补默认值、不发送给 SearXNG、不触发翻页；
+   * 截取后的 results.length 是本地候选数，不等同于远端原始返回条数。
+   */
+  recallLimit?: number;
+}
+
+/** page 召回目标归一化：仅接受正的有限值并向下取整；缺省/非法值不产生截取。 */
+function normalizePageRecallLimit(value: number | undefined): number | undefined {
+  if (value === undefined || !Number.isFinite(value)) return undefined;
+  const normalized = Math.floor(value);
+  return normalized >= 1 ? normalized : undefined;
 }
 
 export interface SearchCallError {
@@ -142,6 +155,12 @@ export async function searchSearxng(
     }
     if (!Array.isArray(data.results)) {
       data.results = [];
+    }
+    const recallLimit = normalizePageRecallLimit(req.recallLimit);
+    if (recallLimit !== undefined) {
+      // 仅截取本地单页候选：远端原始条数以 SearXNG 响应体为准，不向上游发送数量参数，
+      // 不追加 pageno 请求；answers/corrections 等其余原始元数据保持不变。
+      data.results = data.results.slice(0, recallLimit);
     }
     return { ok: true, data, latencyMs };
   } catch (err) {
