@@ -43,6 +43,8 @@ export interface SourceExecutionMetric {
   /** 相对请求开始的起止时间（ms），用于复原并发重叠（T-04）。 */
   startedAtMs?: number;
   endedAtMs?: number;
+  /** 交给源适配器的召回目标，不代表远端返回量；自主召回时缺省。 */
+  recallLimit?: number;
   rawCount?: number;
   cleanedCount?: number;
   /** 按正式去重规则仅由该源提供的候选数。 */
