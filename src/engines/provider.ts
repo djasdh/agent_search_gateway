@@ -30,7 +30,7 @@ export interface GatewaySearchPlan {
   hot: boolean;
 }
 
-/** 搜索源的召回量声明（P1 公共契约）。 */
+/** 搜索源的召回量声明。 */
 export type RecallCapability =
   | {
       /** count = 按数量召回，网关可解析出显式召回数量。 */
@@ -63,9 +63,9 @@ export interface SourceCapability {
   recall?: RecallCapability;
 }
 
-/** 普通搜索与通用上游共用的请求选项（P1 公共契约）。 */
+/** 各类搜索源共用的请求选项，不含最终返回条数。 */
 export interface SourceSearchOptions {
-  /** 调用方显式请求的召回数量；与最终展示条数 `limit` 独立。 */
+  /** 按当前源能力解析的召回目标；自主召回时省略。 */
   recallLimit?: number;
   /** 本次命中的规范类别（原生检索等需要按类别转换原生参数）。 */
   category?: string;
@@ -80,7 +80,7 @@ export interface SourceSearchOptions {
 
 export interface GatewaySearchOptions extends SourceSearchOptions {
   hot: boolean;
-  /** 独立的结果条数约束；不是召回量（召回量见 recallLimit）。 */
+  /** 数字型召回量，等于 recallLimit 或独立网关默认值；自主召回源自行决定数量。 */
   limit: number;
   /** 本次源级超时上限（ms，含队列后的剩余预算）。 */
   timeoutMs?: number;
@@ -122,7 +122,7 @@ export interface ReverseImageRuntime {
 }
 
 export interface GatewayUpstreamOptions extends SourceSearchOptions {
-  /** 独立的结果条数约束；不是召回量（召回量见 recallLimit）。 */
+  /** 数字型召回量，含义同 GatewaySearchOptions.limit。 */
   limit: number;
   timeoutMs?: number;
 }

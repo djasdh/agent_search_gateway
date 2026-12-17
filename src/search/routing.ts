@@ -615,7 +615,7 @@ function routeSignature(plan: RoutePlan, catalog: SourceCatalog): string {
       candidate.enabled,
       candidate.available,
       candidate.skipReason ?? "",
-      source?.capabilities.map((cap) => `${cap.category}:${cap.own ? "own" : "native"}:${cap.requiresQuery ? "q" : "noq"}`).join("|") ?? "",
+      source?.capabilities.map((cap) => [cap.category, cap.own, cap.requiresQuery, cap.recall]),
     ];
   });
   const policy = plan.policy
