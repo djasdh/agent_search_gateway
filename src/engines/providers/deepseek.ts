@@ -1,5 +1,6 @@
 /**
- * DeepSeek 通用上游 provider：仅在 general 查询中与 searxng 并发。
+ * DeepSeek 通用上游 provider：仅声明 general 类别能力；
+ * 是否与 SearXNG 并发由类别角色策略（routing）决定，而非硬编码。
  *
  * - `raw`：调用 DeepSeek Search API，官方 rerank_score 用于源内排序 / min_score；
  * - `harness`：模拟 DeepSeek Harness 的 Messages + `deepseek_web_search`，无原始分。
@@ -10,7 +11,6 @@
 import type {
   EngineProvider,
   EngineProviderContext,
-  GatewayUpstreamOptions,
   RecallCapability,
 } from "../provider.js";
 import { asObject, dig, nonEmptyString, numberOr } from "../values.js";
@@ -54,12 +54,10 @@ export const deepseekProvider: EngineProvider = {
   displayName: "DeepSeek",
   account: "deepseek",
   aliases: ["deepseek"],
-  routing: () => ["general"],
   capabilities: (ctx) => [
     {
       category: "general",
       requiresQuery: true,
-      options: ["language", "safeSearch", "limit", "minScore"],
       recall: countRecall(ctx),
     },
   ],
@@ -78,7 +76,7 @@ export const deepseekProvider: EngineProvider = {
   authHint: "在 secrets.yaml 配置 search.deepseek.api_key，或设置 DEEPSEEK_API_KEY 环境变量。",
   runtime: {
     kind: "upstream",
-    search(query: string, options: GatewayUpstreamOptions, ctx) {
+    search(query, options, ctx) {
       const config = deepseekConfig(ctx);
       const apiKey = secret(ctx);
       if (!apiKey) {
@@ -90,7 +88,8 @@ export const deepseekProvider: EngineProvider = {
       }
 
       // 配置里的 limit 是单源默认量与保护上限；调度器传入的召回目标可显式调低。
-      const limit = clampLimit(options.recallLimit ?? options.limit, 1, configuredLimit(ctx));
+      const maxLimit = configuredLimit(ctx);
+      const limit = clampLimit(options.recallLimit ?? maxLimit, 1, maxLimit);
 
       if (config.mode === "harness") {
         const harness = asObject(config.harness);
@@ -98,15 +97,12 @@ export const deepseekProvider: EngineProvider = {
         return searchDeepSeekHarness(query, {
           baseUrl: nonEmptyString(harness.base_url) ?? DEFAULT_HARNESS_BASE_URL,
           apiKey,
-          timeoutMs:
-            options.timeoutMs !== undefined
-              ? Math.max(1, Math.min(configuredTimeout, options.timeoutMs))
-              : configuredTimeout,
+          timeoutMs: configuredTimeout,
           limit,
           model: nonEmptyString(harness.model) ?? "deepseek-flash",
           maxTokens: numberOr(harness.max_tokens, 4096),
           apiVersion: nonEmptyString(harness.api_version) ?? "2023-06-01",
-          ...(options.signal ? { signal: options.signal } : {}),
+          signal: options.signal,
         });
       }
 
@@ -115,15 +111,11 @@ export const deepseekProvider: EngineProvider = {
       return searchDeepSeekRaw(query, {
         baseUrl: nonEmptyString(api.base_url) ?? DEFAULT_RAW_BASE_URL,
         apiKey,
-        timeoutMs:
-          options.timeoutMs !== undefined
-            ? Math.max(1, Math.min(configuredTimeout, options.timeoutMs))
-            : configuredTimeout,
+        timeoutMs: configuredTimeout,
         limit,
         needContent: api.need_content === true,
         localization: nonEmptyString(api.localization) ?? "",
-        minScore: options.minScore,
-        ...(options.signal ? { signal: options.signal } : {}),
+        signal: options.signal,
       });
     },
   },

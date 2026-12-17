@@ -204,12 +204,11 @@ describe("baiduProvider 召回声明与 signal", () => {
 
   it("按当前自定义反图类别声明 count，max_results 为默认与保护上限", () => {
     const ctx = providerCtx(5, "custom_rev");
-    expect(baiduProvider.capabilities!(ctx)).toEqual([
+    expect(baiduProvider.capabilities(ctx)).toEqual([
       {
         category: "custom_rev",
         own: false,
         requiresQuery: false,
-        options: [],
         multiCategory: false,
         recall: { mode: "count", defaultLimit: 5, maxLimit: 5 },
       },
@@ -226,11 +225,13 @@ describe("baiduProvider 召回声明与 signal", () => {
     const runtime = baiduProvider.runtime;
     expect(runtime?.kind).toBe("reverse_image");
     if (!runtime || runtime.kind !== "reverse_image") return;
-    const lowered = await runtime.search(input, providerCtx(8), { recallLimit: 1 });
+    const query = `http://127.0.0.1:${port}/img.jpg`;
+    const options = { categories: ["search_by_image"], signal: new AbortController().signal };
+    const lowered = await runtime.search(query, { ...options, recallLimit: 1 }, providerCtx(8));
     expect(lowered.ok).toBe(true);
     if (lowered.ok) expect(lowered.results).toHaveLength(1);
 
-    const capped = await runtime.search(input, providerCtx(1), { recallLimit: 5 });
+    const capped = await runtime.search(query, { ...options, recallLimit: 5 }, providerCtx(1));
     expect(capped.ok).toBe(true);
     if (capped.ok) expect(capped.results).toHaveLength(1);
   });

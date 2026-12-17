@@ -60,7 +60,7 @@ describe("getHealth", () => {
     expect(h.flaresolverr.status).toBe("down");
   });
 
-  it("语义层可用时 embedding/corpus 报告 up", async () => {
+  it("语义层可用时 embedding 报告 up 且不包含 corpus", async () => {
     const cfg = healthDeps(
       makeSettings({
         searxng: { url: `http://127.0.0.1:${upPort}` },
@@ -72,13 +72,12 @@ describe("getHealth", () => {
       embeddingUp: true,
       model: "BAAI/bge-m3",
       dim: 1024,
-      corpus: { namespace: "openai:BAAI/bge-m3@1024", entries: 170 },
     });
     expect(h.embedding).toEqual({ status: "up", model: "BAAI/bge-m3", dim: 1024 });
-    expect(h.corpus).toEqual({ namespace: "openai:BAAI/bge-m3@1024", entries: 170 });
+    expect("corpus" in h).toBe(false);
   });
 
-  it("embedding 启用但没有语义层快照时报告 down", async () => {
+  it("embedding 启用但没有语义层快照时报告 down 且不包含 corpus", async () => {
     const cfg = healthDeps(
       makeSettings({
         searxng: { url: `http://127.0.0.1:${upPort}` },
@@ -88,6 +87,6 @@ describe("getHealth", () => {
     );
     const h = await getHealth(cfg, Date.now());
     expect(h.embedding?.status).toBe("down");
-    expect(h.corpus).toBeUndefined();
+    expect("corpus" in h).toBe(false);
   });
 });

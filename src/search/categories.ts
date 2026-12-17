@@ -64,7 +64,7 @@ export function isKnownNativeAlias(name: string): boolean {
 }
 
 export interface ParsedCategoryToken {
-  /** 规范化后的类别名。 */
+  /** 规范化后的类别名；已注册源限定缺少类别时为空，由调用方显式校验拒绝。 */
   category: string;
   /** 原始请求 token（保留大小写，转发 SearXNG 时用）。 */
   raw: string;
@@ -79,8 +79,6 @@ export interface ParsedCategories {
   /** 限定到的源（若有多个相互冲突的限定则列入 ambiguousSources）。 */
   sourceFilters: string[];
   ambiguousSources: string[];
-  /** 是否含非 general 类别（ADR-0008 兼容）。 */
-  hasNonGeneral: boolean;
 }
 
 function splitRaw(value: string | undefined): string[] {
@@ -116,16 +114,22 @@ export function parseCategories(
       }
     }
     const category = normalizeCategory(rest);
-    if (!category) continue;
+    if (!category) {
+      // 已注册源限定但缺少类别时保留 token，交给调用方拒绝，避免静默丢弃限定后改投默认源。
+      if (sourceId) tokens.push({ category, raw, sourceId });
+      continue;
+    }
     tokens.push({ category, raw, ...(sourceId ? { sourceId } : {}) });
   }
   const normalized: string[] = [];
   for (const token of tokens) {
-    if (!normalized.includes(token.category)) normalized.push(token.category);
+    if (token.category && !normalized.includes(token.category)) normalized.push(token.category);
   }
   const sourceFilters: string[] = [];
   for (const token of tokens) {
-    if (token.sourceId && !sourceFilters.includes(token.sourceId)) sourceFilters.push(token.sourceId);
+    if (token.sourceId && token.category && !sourceFilters.includes(token.sourceId)) {
+      sourceFilters.push(token.sourceId);
+    }
   }
   const ambiguousSources = sourceFilters.length > 1 ? sourceFilters : [];
   return {
@@ -133,11 +137,5 @@ export function parseCategories(
     normalized,
     sourceFilters,
     ambiguousSources,
-    hasNonGeneral: tokens.some((token) => token.category !== "general"),
   };
-}
-
-/** 原始类别列表（保留大小写，不解析限定）——兼容旧调用。 */
-export function splitCategoryList(value: string | undefined): string[] {
-  return splitRaw(value);
 }

@@ -2,31 +2,37 @@ import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
-import type { Logger } from "../src/logger.js";
-import { createSearchService } from "../src/search/service.js";
+import { Logger } from "../src/logger.js";
+import { createSearchService, type SearchMetrics } from "../src/search/service.js";
 import type { SearchSettingsDeps } from "../src/search/service.js";
 import type { Settings } from "../src/settings/index.js";
 import { deepMerge, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
-import { FakeCorpusStore, FakeEmbeddingProvider } from "./helpers/fakes.js";
+import { FakeEmbeddingProvider } from "./helpers/fakes.js";
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = new Logger("error");
+silentLogger.error = () => {};
 
 // mock searxng：返回固定 JSON，记录收到的 query
 let mockServer: ReturnType<typeof createHttpServer>;
 let searxngPort = 0;
 let lastQuery = "";
 let requestCount = 0;
+let repeatResponseIndex = 0;
 
 beforeAll(async () => {
   mockServer = createHttpServer((req, res) => {
-    requestCount++;
     const url = new URL(req.url ?? "/", "http://localhost");
+    if (url.pathname === "/config") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          engines: [{ name: "mock", enabled: true }],
+          categories: ["general", "images"],
+        }),
+      );
+      return;
+    }
+    requestCount++;
     lastQuery = url.searchParams.get("q") ?? "";
     if (lastQuery.startsWith("img:")) {
       const body = {
@@ -54,6 +60,47 @@ beforeAll(async () => {
             img_src: "https://img.example/b.jpg",
             score: 1,
           },
+        ],
+        answers: [],
+        corrections: [],
+        suggestions: [],
+        infoboxes: [],
+        unresponsive_engines: [],
+      };
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(body));
+      return;
+    }
+    if (lastQuery === "repeat query") {
+      repeatResponseIndex++;
+      const fresh = repeatResponseIndex > 1;
+      const body = {
+        query: url.searchParams.get("q") ?? "",
+        results: [
+          {
+            url: `https://repeat.example/${fresh ? "new" : "old"}`,
+            title: fresh ? "History New" : "History Old",
+            content: fresh ? "new content" : "old content",
+            engine: "ddg",
+            score: 0.9,
+          },
+        ],
+        answers: [],
+        corrections: [],
+        suggestions: [],
+        infoboxes: [],
+        unresponsive_engines: [],
+      };
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(body));
+      return;
+    }
+    if (lastQuery.startsWith("semantic-")) {
+      const body = {
+        query: lastQuery,
+        results: [
+          { url: "https://semantic.example/low", title: "zzzzzzzz", content: "", engine: "ddg", score: 0.9 },
+          { url: "https://semantic.example/high", title: lastQuery, content: "", engine: "ddg", score: 0.1 },
         ],
         answers: [],
         corrections: [],
@@ -107,7 +154,10 @@ const domainFilter: DomainFilter = {
 
 describe("createSearchService", () => {
   it("全链路：调 searxng + 广告过滤 + 去重 + md 渲染", async () => {
-    const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
+    const metrics: SearchMetrics[] = [];
+    const svc = createSearchService(makeConfig(), domainFilter, silentLogger, {
+      metricsSink: (m) => metrics.push(m),
+    });
     const r = await svc.search({ query: "test query" });
     expect(r.ok).toBe(true);
     const text = r.text;
@@ -127,15 +177,28 @@ describe("createSearchService", () => {
     // 抑制不可用引擎提示（静默降级，对用户隐藏）
     expect(text).not.toContain("brave");
     expect(text).not.toContain("部分引擎暂不可用");
+
+    // sourceMetrics 保留当次调用与清洗计数。
+    const m = await svc.search({ query: "metrics query" });
+    expect(m.ok).toBe(true);
+    expect(metrics.at(-1)?.sourceMetrics?.find((item) => item.sourceId === "searxng")).toMatchObject({
+      called: true,
+      status: "success",
+    });
   });
 
-  it("缓存：第二次命中", async () => {
+  it("重复查询每次都重新出站，且不混入历史结果", async () => {
+    repeatResponseIndex = 0;
     const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
-    const r1 = await svc.search({ query: "cached query" });
-    const r2 = await svc.search({ query: "cached query" });
-    expect(r1.ok && r1.cacheHit).toBe(false);
-    expect(r2.ok && r2.cacheHit).toBe(true);
-    expect(r1.ok && r2.ok && r1.text === r2.text).toBe(true);
+    const before = requestCount;
+    const r1 = await svc.search({ query: "repeat query" });
+    const r2 = await svc.search({ query: "repeat query" });
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(requestCount - before).toBe(2);
+    expect(r1.text).toContain("History Old");
+    expect(r2.text).toContain("History New");
+    expect(r2.text).not.toContain("History Old");
   });
 
   it("域过滤器 getter：每次搜索现取，刷新后无需重建服务即可生效", async () => {
@@ -163,14 +226,6 @@ describe("createSearchService", () => {
     expect(calls).toBe(2);
   });
 
-  it("不同参数不同缓存键", async () => {
-    const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
-    await svc.search({ query: "k1" });
-    await svc.search({ query: "k1", numResults: 5 });
-    const r2 = await svc.search({ query: "k1" });
-    expect(r2.ok && r2.cacheHit).toBe(true);
-  });
-
   it("searxng 失败返回结构化错误文本而非崩溃", async () => {
     // 指向一个不存在的端口
     const cfg = makeConfig({ searxng: { url: "http://127.0.0.1:1" } });
@@ -178,6 +233,18 @@ describe("createSearchService", () => {
     const r = await svc.search({ query: "x" });
     expect(r.ok).toBe(false);
     expect(r.text).toContain("搜索失败");
+  });
+
+  it("上游失败时不返回本地语料兜底结果", async () => {
+    const provider = new FakeEmbeddingProvider(4);
+    const cfg = makeConfig({ searxng: { url: "http://127.0.0.1:1" } });
+    const svc = createSearchService(cfg, domainFilter, silentLogger, { embeddingProvider: provider });
+    const r = await svc.search({ query: "x" });
+    expect(r.ok).toBe(false);
+    expect(r.text).toContain("搜索失败");
+    expect(r.text).not.toContain("本地语料");
+    expect(r.text).not.toContain("本地缓存");
+    expect(r.text).not.toContain("## 结果");
   });
 });
 
@@ -212,53 +279,45 @@ describe("createSearchService + 结果上限/截断说明", () => {
   });
 });
 
-describe("createSearchService + 语义语料", () => {
-  it("语料命中并入结果并标注来源", async () => {
+describe("createSearchService + 当次语义与无历史语料召回", () => {
+  it("当次候选参与语义重排，只嵌入当前请求结果且无历史混入", async () => {
     const provider = new FakeEmbeddingProvider(4);
-    const corpus = new FakeCorpusStore();
-    corpus.put([
-      { url: "https://cache.example/hit", title: "Cached Hit", content: "cached", fetchedAt: Date.now(), vec: provider.vecFor("test query") },
-    ]);
     const svc = createSearchService(makeConfig(), domainFilter, silentLogger, {
       embeddingProvider: provider,
-      corpus,
-      recallK: 5,
     });
-    const r = await svc.search({ query: "test query" });
+    const r = await svc.search({ query: "semantic-match" });
     expect(r.ok).toBe(true);
-    expect(r.text).toContain("Cached Hit");
-    expect(r.text).toContain("本地缓存");
+    expect(r.text.indexOf("https://semantic.example/high")).toBeLessThan(
+      r.text.indexOf("https://semantic.example/low"),
+    );
+    expect(provider.calls).toHaveLength(2);
+    expect(provider.calls[0]).toEqual(["semantic-match"]);
+    expect(provider.calls[1]).toHaveLength(2);
+    expect(provider.calls[1]?.join("\n")).toContain("semantic-match");
+    expect(provider.calls[1]?.join("\n")).toContain("zzzzzzzz");
   });
 
-  it("上游失败时返回错误码并附语料结果", async () => {
-    const provider = new FakeEmbeddingProvider(4);
-    const corpus = new FakeCorpusStore();
-    corpus.put([
-      { url: "https://cache.example/hit", title: "Cached Hit", content: "cached", fetchedAt: Date.now(), vec: provider.vecFor("x") },
-    ]);
-    const cfg = makeConfig({ searxng: { url: "http://127.0.0.1:1" } });
-    const svc = createSearchService(cfg, domainFilter, silentLogger, {
-      embeddingProvider: provider,
-      corpus,
-      recallK: 5,
-    });
-    const r = await svc.search({ query: "x" });
-    expect(r.ok).toBe(false);
-    expect(r.text).toContain("搜索失败");
-    expect(r.text).toContain("## 结果（本地语料）");
-    expect(r.text).toContain("Cached Hit");
-  });
-
-  it("图片类别：渲染图片直链，且不 embedding / 不写语料 / 不混文本召回", async () => {
-    const provider = new FakeEmbeddingProvider(4);
-    const corpus = new FakeCorpusStore();
-    corpus.put([
-      { url: "https://cache.example/hit", title: "Cached Hit", content: "cached", fetchedAt: Date.now(), vec: provider.vecFor("img:cat") },
-    ]);
+  it("当次向量失败回退融合排序并标记 degraded", async () => {
+    const provider = new FakeEmbeddingProvider(4, true);
+    const metrics: SearchMetrics[] = [];
     const svc = createSearchService(makeConfig(), domainFilter, silentLogger, {
       embeddingProvider: provider,
-      corpus,
-      recallK: 5,
+      metricsSink: (m) => metrics.push(m),
+    });
+    const r = await svc.search({ query: "failure fallback query" });
+    expect(r.ok).toBe(true);
+    expect(r.text).toContain("Good A");
+    expect(r.text).toContain("Good B");
+    expect(r.text.indexOf("Good A")).toBeLessThan(r.text.indexOf("Good B"));
+    const m = metrics.at(-1)!;
+    expect(m.degraded).toBe(true);
+    expect(m.semanticStatus).toBe("degraded");
+  });
+
+  it("图片类别：渲染图片直链，且不 embedding / 不混文本召回", async () => {
+    const provider = new FakeEmbeddingProvider(4);
+    const svc = createSearchService(makeConfig(), domainFilter, silentLogger, {
+      embeddingProvider: provider,
     });
     const r = await svc.search({ query: "img:cat", categories: "images" });
     expect(r.ok).toBe(true);
@@ -268,9 +327,7 @@ describe("createSearchService + 语义语料", () => {
     expect(r.text).toContain("800 x 600");
     // 不 embedding（连 query 向量都不发起）
     expect(provider.calls).toHaveLength(0);
-    // 不写语料（只有预热的那条），也不把文本语料召回进图片结果
-    expect(corpus.stats().entries).toBe(1);
-    expect(r.text).not.toContain("Cached Hit");
+    expect(r.text).not.toContain("本地缓存");
   });
 });
 

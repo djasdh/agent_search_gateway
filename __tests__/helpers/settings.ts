@@ -5,10 +5,10 @@ import type { DirectFetchDeps } from "../../src/fetch/direct.js";
 import type { FetchServiceDeps } from "../../src/fetch/service.js";
 import type { HealthSettings } from "../../src/health.js";
 import type { SearchSettingsDeps } from "../../src/search/service.js";
+import { searchServiceDepsFromSettings } from "../../src/search/runtime-service.js";
 import {
   defaultSecrets,
   defaultSettings,
-  getSecretAtPath,
   ssrfOf,
   type Secrets,
   type Settings,
@@ -62,31 +62,20 @@ export function browserToolDeps(settings: Settings): BrowserToolSettings {
   return { browser: settings.browser, ssrf: ssrfOf(settings.fetch) };
 }
 
-export function directDeps(settings: Settings, secrets: Secrets = makeSecrets()): DirectFetchDeps {
+export function directDeps(settings: Settings): DirectFetchDeps {
   return {
     fetch: settings.fetch,
-    plugins: {
-      settings: { fetch: settings.fetch },
-      secrets: {},
-      getSecret: (path) => getSecretAtPath(secrets, path),
-    },
+    plugins: {},
   };
 }
 
-export function fetchServiceDeps(
-  settings: Settings,
-  secrets: Secrets = makeSecrets(),
-): FetchServiceDeps {
+export function fetchServiceDeps(settings: Settings): FetchServiceDeps {
   return {
     fetch: settings.fetch,
     flaresolverr: settings.flaresolverr,
     browser: settings.browser,
     files_base_url: filesBaseUrl(settings),
-    plugins: {
-      settings: { fetch: settings.fetch },
-      secrets: {},
-      getSecret: (path) => getSecretAtPath(secrets, path),
-    },
+    plugins: {},
   };
 }
 
@@ -98,18 +87,7 @@ export function searchServiceDeps(
   settings: Settings,
   secrets: Secrets = makeSecrets(),
 ): SearchSettingsDeps {
-  return {
-    search: settings.search,
-    rerank: settings.rerank,
-    searxng: settings.searxng,
-    saucenao_api_key: secrets.search.reverse_image.saucenao.api_key,
-    deepseek_api_key: secrets.search.deepseek.api_key,
-    exa_api_key: secrets.search.exa.api_key,
-    tavily_api_key: secrets.search.tavily.api_key,
-    firecrawl_api_key: secrets.search.firecrawl.api_key,
-    zhihu_api_key: secrets.search.zhihu.api_key,
-    secrets: secrets as unknown as Record<string, unknown>,
-  };
+  return searchServiceDepsFromSettings(settings, secrets);
 }
 
 export function healthDeps(settings: Settings): HealthSettings {

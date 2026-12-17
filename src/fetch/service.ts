@@ -6,7 +6,7 @@ import { FetchCache, type RenderMode } from "./cache.js";
 import { baseContentType, formatBytes, renderTextBody } from "./convert.js";
 import { analyzeJsShell, countVisibleChars } from "./content.js";
 import { parseDataImage } from "./data-uri.js";
-import { directFetch, type DirectFetchResult } from "./direct.js";
+import { directFetch, findFetchProvider, type DirectFetchResult } from "./direct.js";
 import { createFlareSolverrClient, type FlareSolverrClient } from "./flaresolverr.js";
 import { htmlToMarkdown } from "./html2md.js";
 import { pdfToText } from "./pdf.js";
@@ -15,8 +15,6 @@ import type { FetchProviderRegistry } from "./plugins/registry.js";
 import {
   ssrfOf,
   type BrowserSettings,
-  type FetchPluginSecrets,
-  type FetchPluginSettings,
   type FetchSettings,
   type FlaresolverrSettings,
 } from "../settings/index.js";
@@ -49,9 +47,6 @@ export interface FetchServiceDeps {
   /** `/files/<id>` 的对外基址（由根节点按 gateway.host/port 计算）。 */
   files_base_url: string;
   plugins: {
-    settings: FetchPluginSettings;
-    secrets: FetchPluginSecrets;
-    getSecret: (path: string) => string | undefined;
     /** 进程级合并后的注册表（含外部扩展）；缺省用内置注册表。 */
     registry?: FetchProviderRegistry;
   };
@@ -368,30 +363,40 @@ export function createFetchService(
     // 入口统一脱敏一次；后续各路径的 URL 都经过 directFetch 的凭据检查，不会带 userinfo。
     const logUrl = redactUrl(params.url);
 
+    // 插件接管判定先于缓存：避免按 URL 回放通用缓存绕过插件；插件结果也不写回通用缓存。
+    const matchedProvider = findFetchProvider(params.url, deps.plugins.registry);
+
     // 缓存按模式隔离：auto 缓存“最终选中的结果”，always 只复用渲染结果。
-    if (mode === "auto") {
-      const hit = cachedGet("auto", params.url, maxChars);
-      if (hit !== undefined) {
-        logger.debug(`fetch cache hit (auto): ${logUrl}`);
-        return { ok: true, text: hit };
-      }
-    } else if (mode === "never") {
-      const hit = cachedGet("direct", params.url, maxChars);
-      if (hit !== undefined) {
-        logger.debug(`fetch cache hit (direct): ${logUrl}`);
-        return { ok: true, text: hit };
-      }
-    } else {
-      const hit =
-        cachedGet("playwright", params.url, maxChars) ?? cachedGet("flaresolverr", params.url, maxChars);
-      if (hit !== undefined) {
-        logger.debug(`fetch cache hit (always): ${logUrl}`);
-        return { ok: true, text: hit + RENDER_NOTE };
+    if (!matchedProvider) {
+      if (mode === "auto") {
+        const hit = cachedGet("auto", params.url, maxChars);
+        if (hit !== undefined) {
+          logger.debug(`fetch cache hit (auto): ${logUrl}`);
+          return { ok: true, text: hit };
+        }
+      } else if (mode === "never") {
+        const hit = cachedGet("direct", params.url, maxChars);
+        if (hit !== undefined) {
+          logger.debug(`fetch cache hit (direct): ${logUrl}`);
+          return { ok: true, text: hit };
+        }
+      } else {
+        const hit =
+          cachedGet("playwright", params.url, maxChars) ?? cachedGet("flaresolverr", params.url, maxChars);
+        if (hit !== undefined) {
+          logger.debug(`fetch cache hit (always): ${logUrl}`);
+          return { ok: true, text: hit + RENDER_NOTE };
+        }
       }
     }
 
-    // ① direct
-    const direct = await directFetch({ fetch: fetchSettings, plugins: deps.plugins }, params.url, logger);
+    // ① direct（已选路由时不再进入插件选择）
+    const direct = await directFetch(
+      { fetch: fetchSettings, plugins: { registry: deps.plugins.registry } },
+      params.url,
+      logger,
+      matchedProvider ? { provider: matchedProvider } : { skipProviderSelection: true },
+    );
 
     // 非 HTML 的直出路径：不走 FlareSolverr / playwright（那些是给 HTML 反爬的）
     if (direct.ok && direct.kind === "binary") {
@@ -401,9 +406,14 @@ export function createFetchService(
       return renderText(direct, params.url, maxChars);
     }
 
-    // ② direct 失败：HTTP 状态命中 trigger_status → 浏览器反爬链路
+    // ② direct 失败：插件已接管的错误不交给浏览器或通用抓取；
+    //    通用直连失败且 HTTP 状态命中 trigger_status → 浏览器反爬链路。
     if (!direct.ok) {
-      if (mode !== "never" && shouldUpgradeToFlareSolverr(deps.flaresolverr, direct)) {
+      if (
+        direct.plugin === undefined &&
+        mode !== "never" &&
+        shouldUpgradeToFlareSolverr(deps.flaresolverr, direct)
+      ) {
         return await renderBlocked(params.url, maxChars);
       }
 
@@ -481,7 +491,9 @@ export function createFetchService(
         return { ok: true, text };
       }
 
-      cachedSet(mode === "auto" ? "auto" : "direct", params.url, directFull, maxChars);
+      if (direct.plugin === undefined) {
+        cachedSet(mode === "auto" ? "auto" : "direct", params.url, directFull, maxChars);
+      }
       logger.debug(`fetch done: ${logUrl} (${md.text.length} chars, render=${mode})`);
       return { ok: true, text: directFull };
     }

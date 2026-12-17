@@ -62,7 +62,7 @@ export interface ResolvedPolicy {
 export interface PlanCandidate {
   sourceId: string;
   displayName: string;
-  role: RoutingRole | "explicit" | "reverse_image";
+  role: RoutingRole | "explicit";
   /** 轮换批次号（1-based）；resident/fallback 为 0。 */
   batch: number;
   /** 角色内优先级（越小越靠前）。 */
@@ -94,7 +94,7 @@ export interface RoutePlan {
   fallback: string[];
   /** 显式指定的 SearXNG 引擎名（仅显式 engines 路径）。 */
   searxngEngines?: string[];
-  /** 本次路由的稳定签名，用于缓存键与复现（R-05 / C-06）。 */
+  /** 本次路由的稳定签名，用于诊断与复现。 */
   signature: string;
 }
 
@@ -278,7 +278,6 @@ export function resolvePolicy(
   const rawPolicies = routing?.categories ?? {};
   const rawKey = Object.keys(rawPolicies).find((key) => normalizeCategory(key) === category);
   const p = rawKey ? rawPolicies[rawKey]! : {};
-  const issues: RoutingIssue[] = [];
   const roles: Record<string, RoutingRole> = {};
   for (const role of ["resident", "rotating", "fallback"] as const) {
     for (const ref of asArray(p[role])) {
@@ -296,7 +295,6 @@ export function resolvePolicy(
     const found = lookupSource(catalog, ref);
     if (found.ok && !order.includes(found.source.id)) order.push(found.source.id);
   }
-  void issues;
   const mode: "auto" | "explicit" = p.mode === "explicit" ? "explicit" : "auto";
   const defaultRole: RoutingRole =
     p.default_role ?? routing?.default_role ?? "rotating";
@@ -327,7 +325,7 @@ export interface PlanRouteInput {
   sourceFilters?: string[];
   fanout?: number;
   defaultFanout?: number;
-  /** 是否允许未知类别透传 SearXNG（兼容旧语义）。 */
+  /** 是否允许透传 SearXNG 自身的长尾类别。 */
   allowUnknownPassthrough?: boolean;
 }
 
@@ -356,9 +354,9 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
     });
   }
 
-  const sourceById = catalog.byId;
   const supports = (source: SourceDescriptor, categoryList: readonly string[]): boolean => {
     if (categoryList.length === 0) return false;
+    if (ownedInvolved.some((entry) => entry.owner !== source.id)) return false;
     if (sourceSupportsCategories(source, categoryList)) return true;
     if (!source.isSearxng || source.searxngEngine) return false;
     if (!input.allowUnknownPassthrough) return false;
@@ -371,10 +369,9 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
     });
   };
 
-  const missingSourceIds = new Set<string>();
   const makeCandidate = (
     source: SourceDescriptor,
-    role: RoutingRole | "explicit" | "reverse_image",
+    role: RoutingRole | "explicit",
     batch: number,
     priority: number,
     reason: string,
@@ -399,6 +396,20 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
   // ---- 显式路由：engines 或限定类别 ----
   const explicitSourceIds = input.explicit?.sourceIds ?? [];
   const sourceFilters = input.sourceFilters ?? [];
+  const explicitEngines = input.explicit?.searxngEngines ?? [];
+  const filterRef = sourceFilters.length === 1 ? sourceFilters[0]! : undefined;
+  const explicitHasSearxng =
+    explicitEngines.length > 0 ||
+    explicitSourceIds.some((id) => catalog.byId.get(id)?.isSearxng === true);
+  if (input.explicit && filterRef !== undefined &&
+      (filterRef === "searxng" ? !explicitHasSearxng : !explicitSourceIds.includes(filterRef))) {
+    issues.push({
+      path: "engines",
+      category: primaryCategory,
+      reason: "multiple_sources",
+      message: `限定类别的源 ${filterRef} 不在显式选源集合中`,
+    });
+  }
   if (sourceFilters.length > 1) {
     issues.push({
       path: "categories",
@@ -409,17 +420,43 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
   }
   const explicitMode =
     explicitSourceIds.length > 0 ||
-    (input.explicit?.searxngEngines?.length ?? 0) > 0 ||
+    explicitEngines.length > 0 ||
     sourceFilters.length > 0;
 
   if (explicitMode) {
     const candidates: PlanCandidate[] = [];
     const requestedIds = new Set<string>();
-    const refs: Array<{ ref: string; id: string }> = [];
-    for (const ref of sourceFilters.length > 0 ? sourceFilters : explicitSourceIds) {
+    const searxngEngines = sourceFilters.length && !sourceFilters.includes("searxng") ? [] : explicitEngines;
+    const namedSearxngIds = (ids: readonly string[]): string[] =>
+      ids.filter((id) => catalog.byId.get(id)?.searxngEngine !== undefined);
+    let refs: string[];
+    if (filterRef === "searxng") {
+      if (!input.explicit) {
+        refs = ["searxng"];
+      } else {
+        const named = namedSearxngIds(explicitSourceIds);
+        refs = [...named];
+        if (
+          searxngEngines.length > 0 ||
+          (named.length === 0 && explicitSourceIds.includes("searxng"))
+        ) {
+          refs.push("searxng");
+        }
+      }
+    } else if (sourceFilters.length > 0) {
+      refs = [...sourceFilters];
+    } else {
+      refs = explicitSourceIds.filter((id) => id !== "searxng");
+      if (
+        searxngEngines.length > 0 ||
+        (namedSearxngIds(explicitSourceIds).length === 0 && explicitSourceIds.includes("searxng"))
+      ) {
+        refs.push("searxng");
+      }
+    }
+    for (const ref of refs) {
       const found = lookupSource(catalog, ref);
       if (!found.ok) {
-        missingSourceIds.add(ref);
         issues.push({
           path: "engines",
           category: primaryCategory,
@@ -434,7 +471,6 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
       }
       if (requestedIds.has(found.source.id)) continue;
       requestedIds.add(found.source.id);
-      refs.push({ ref, id: found.source.id });
       const source = found.source;
       // SearXNG（虚拟或具名）不得抢占已注册的插件自有类别；具名源只放行原生类别或当前类别策略明确分配给它的类别。
       const explicitCategoryAllowed = ((): boolean => {
@@ -462,26 +498,6 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
       }
       candidates.push(makeCandidate(source, "explicit", 1, candidates.length, "显式指定"));
     }
-    const searxngEngines = input.explicit?.searxngEngines ?? [];
-    if (searxngEngines.length > 0) {
-      const searxng = sourceById.get("searxng");
-      if (searxng && !requestedIds.has(searxng.id)) {
-        if (!supports(searxng, categories)) {
-          issues.push({
-            path: "engines",
-            category: primaryCategory,
-            source: searxng.id,
-            reason: "unsupported_category",
-            message: `源 ${searxng.id} 不支持请求类别 ${categories.join(",")}`,
-          });
-        } else {
-          requestedIds.add(searxng.id);
-          candidates.push(makeCandidate(searxng, "explicit", 1, candidates.length, "显式 SearXNG 引擎"));
-        }
-      }
-    } else if (sourceFilters.length === 0 && explicitSourceIds.length > 0 && refs.length === 0) {
-      // 全部显式源未知：保持无候选并由 issues 报告参数错误。
-    }
     const plan: RoutePlan = {
       category: primaryCategory,
       categories,
@@ -507,9 +523,7 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
     if (source.group === "gateway.reverse_image" && !input.reverseImageSources?.includes(source.id)) continue;
     if (restrictToOwner && source.id !== restrictToOwner) continue;
     if (ownedEntry?.kind === "owned" && !restrictToOwner) continue;
-    const namedSearxngAssigned =
-      Boolean(source.isSearxng && source.searxngEngine) && policy.roles[source.id] !== undefined;
-    if (!supports(source, categories) && !namedSearxngAssigned) continue;
+    if (source.searxngEngine ? !policy.roles[source.id] : !supports(source, categories)) continue;
     eligibleSources.push(source);
   }
 
@@ -601,11 +615,7 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
           : source.isSearxng
             ? `SearXNG 默认兜底（routing.searxng_role=${policy.searxngRole}）`
             : `自动发现，默认角色 ${role}（${primaryCategory}）`;
-      const candidate = makeCandidate(source, role, batch, index, explicitReason);
-      if (role === "resident" && source.skipReason && source.skipReason !== "missing_credentials") {
-        // 保留原 skipReason；缺失凭据由调用方按统一口径报告。
-      }
-      candidates.push(candidate);
+      candidates.push(makeCandidate(source, role, batch, index, explicitReason));
     });
   };
   addRoleCandidates(residentOrdered, "resident");

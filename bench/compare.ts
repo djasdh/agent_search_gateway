@@ -1,4 +1,4 @@
-/** 基线对比：列出负载/配置/缓存/源可用性差异，并禁止把快速空返回当作性能提升。 */
+/** 基线对比：列出负载/配置/源可用性差异，并禁止把快速空返回当作性能提升。 */
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -34,7 +34,6 @@ export interface ComparisonResult {
   differences: {
     load: DiffEntry[];
     configuration: DiffEntry[];
-    cache: DiffEntry[];
     sourceAvailability: DiffEntry[];
   };
   comparability: { comparable: boolean; reasons: string[] };
@@ -126,7 +125,6 @@ function collectSourceAvailabilityDiff(baseline: RunManifest, candidate: RunMani
       "embedding.enabledActual",
       "embedding.probed",
       "embedding.probeOk",
-      "corpus.enabledActual",
       "extensions.loadedFetch",
       "extensions.loadedEngines",
       "extensions.errors",
@@ -184,7 +182,6 @@ function collectMetricDeltas(baseline: RunSummary, candidate: RunSummary): Metri
     ["overall.realtimeUpstreamResultRate", baseline.overall.realtimeUpstreamResultRate.rate, candidate.overall.realtimeUpstreamResultRate.rate],
     ["overall.finalNonEmptyRate", baseline.overall.finalNonEmptyRate.rate, candidate.overall.finalNonEmptyRate.rate],
     ["overall.fullQuotaRate", baseline.overall.fullQuotaRate.rate, candidate.overall.fullQuotaRate.rate],
-    ["overall.cacheHitRate", baseline.overall.cacheHitRate.rate, candidate.overall.cacheHitRate.rate],
     ["overall.timeoutRate", baseline.overall.timeoutRate.rate, candidate.overall.timeoutRate.rate],
     ["overall.rateLimitRate", baseline.overall.rateLimitRate.rate, candidate.overall.rateLimitRate.rate],
     ["overall.degradedRate", baseline.overall.degradedRate.rate, candidate.overall.degradedRate.rate],
@@ -204,7 +201,6 @@ function collectMetricDeltas(baseline: RunSummary, candidate: RunSummary): Metri
     "totalMs",
     "queueMs",
     "upstreamMs",
-    "generalWaitMs",
     "localMs",
     "mergeMs",
     "renderMs",
@@ -277,28 +273,10 @@ export function compareRuns(baselineDir: string, candidateDir: string): Comparis
     configuration.push({ path: "config.overrides", baseline: bOverrides, candidate: cOverrides });
   }
 
-  const cache: DiffEntry[] = [];
-  const bTtl = (bm.config.effectiveSettings as { search?: { cache_ttl_ms?: number } })?.search?.cache_ttl_ms;
-  const cTtl = (cm.config.effectiveSettings as { search?: { cache_ttl_ms?: number } })?.search?.cache_ttl_ms;
-  if (bTtl !== cTtl) cache.push({ path: "effectiveSettings.search.cache_ttl_ms", baseline: bTtl, candidate: cTtl });
-  const bCacheOverride = bm.config.overrides.find((o) => o.path === "search.cache_ttl_ms");
-  const cCacheOverride = cm.config.overrides.find((o) => o.path === "search.cache_ttl_ms");
-  if (JSON.stringify(bCacheOverride) !== JSON.stringify(cCacheOverride)) {
-    cache.push({ path: "config.overrides.search.cache_ttl_ms", baseline: bCacheOverride ?? null, candidate: cCacheOverride ?? null });
-  }
-  if (baseline.summary.overall.cacheHitRate.rate !== candidate.summary.overall.cacheHitRate.rate) {
-    cache.push({
-      path: "summary.overall.cacheHitRate.rate",
-      baseline: baseline.summary.overall.cacheHitRate.rate,
-      candidate: candidate.summary.overall.cacheHitRate.rate,
-    });
-  }
-
   const sourceAvailability = collectSourceAvailabilityDiff(bm, cm);
   const reasons: string[] = [];
   if (load.length > 0) reasons.push("负载或测量边界存在差异");
   if (configuration.length > 0) reasons.push("配置存在差异");
-  if (cache.length > 0) reasons.push("缓存配置或命中率存在差异");
   if (sourceAvailability.length > 0) reasons.push("源可用性或依赖状态存在差异");
   if (bm.status !== "completed" || cm.status !== "completed") reasons.push("至少一侧运行未完成");
   if (baseline.summary.sampleCounts.completed !== candidate.summary.sampleCounts.completed) {
@@ -308,7 +286,6 @@ export function compareRuns(baselineDir: string, candidateDir: string): Comparis
   const warnings: string[] = [];
   if (load.length > 0) warnings.push("负载或测量边界不一致，不能直接比较性能。");
   if (configuration.length > 0) warnings.push("配置不一致，比较前需先核对配置覆盖项。");
-  if (cache.length > 0) warnings.push("缓存配置或缓存命中率不一致，定量结果不可直接对照。");
   if (sourceAvailability.length > 0) warnings.push("源可用性或依赖状态不一致（可能由引擎失效/缺密钥/扩展变化导致）。");
   if (bm.status !== "completed" || cm.status !== "completed") warnings.push("运行状态不是 completed，存在缺失样本，比较仅供参考。");
 
@@ -334,7 +311,7 @@ export function compareRuns(baselineDir: string, candidateDir: string): Comparis
 
   const comparable = reasons.length === 0;
   const conclusion = comparable
-    ? "负载、配置、缓存与源可用性未发现差异；可按本报告所列指标对照，但非空率不能代替相关性/时效性，且性能差异不构成因果结论。"
+    ? "负载、配置与源可用性未发现差异；可按本报告所列指标对照，但非空率不能代替相关性/时效性，且性能差异不构成因果结论。"
     : "存在差异，不能直接得出性能提升或回退结论；请先核对上述差异，且不得将引擎失效导致的快速空返回解释为性能提升。";
   return {
     schemaVersion: 1,
@@ -342,7 +319,7 @@ export function compareRuns(baselineDir: string, candidateDir: string): Comparis
     baseline: { runDir: baselineDir, runId: bm.runId, status: bm.status, boundary: bm.measurementBoundary },
     candidate: { runDir: candidateDir, runId: cm.runId, status: cm.status, boundary: cm.measurementBoundary },
     sampleCounts: { baseline: baseline.summary.sampleCounts, candidate: candidate.summary.sampleCounts },
-    differences: { load, configuration, cache, sourceAvailability },
+    differences: { load, configuration, sourceAvailability },
     comparability: { comparable, reasons },
     metricDeltas: collectMetricDeltas(baseline.summary, candidate.summary),
     warnings,
@@ -379,7 +356,6 @@ export function renderComparisonMarkdown(result: ComparisonResult): string {
   const sections: Array<[string, DiffEntry[]]> = [
     ["负载差异", result.differences.load],
     ["配置差异", result.differences.configuration],
-    ["缓存差异", result.differences.cache],
     ["源可用性差异", result.differences.sourceAvailability],
   ];
   for (const [title, entries] of sections) {
@@ -399,7 +375,6 @@ export function renderComparisonMarkdown(result: ComparisonResult): string {
     "overall.realtimeUpstreamResultRate",
     "overall.finalNonEmptyRate",
     "overall.fullQuotaRate",
-    "overall.cacheHitRate",
     "overall.timeoutRate",
     "overall.rateLimitRate",
     "overall.degradedRate",
@@ -411,7 +386,6 @@ export function renderComparisonMarkdown(result: ComparisonResult): string {
     "overall.latency.wallMs.p95",
     "overall.latency.queueMs.avg",
     "overall.latency.upstreamMs.avg",
-    "overall.latency.generalWaitMs.avg",
     "overall.latency.upstreamWorkMs.avg",
     "overall.latency.upstreamSpanMs.avg",
     "overall.latency.criticalPathWallMs.avg",

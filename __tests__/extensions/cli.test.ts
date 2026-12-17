@@ -9,6 +9,10 @@ import {
   setStdinReaderForTests,
 } from "../../src/cli/commands/extensions.js";
 import type { Reporter } from "../../src/cli/output.js";
+import type {
+  InstallExtensionOptions,
+  InstalledExtensionInfo,
+} from "../../src/extensions/index.js";
 import {
   configPaths,
   getYamlPath,
@@ -123,13 +127,18 @@ afterEach(() => {
 describe("asg extensions install", () => {
   it("解析 owner/repo@version 并提示重启后生效", async () => {
     const events: Array<Record<string, unknown>> = [];
-    const install = vi.fn(async () => ({
-      id: "demo-fetch",
-      version: "1.0.0",
-      name: "Demo Fetch",
-      provides: ["fetch"],
-      path: "/root/data/extensions/demo-fetch",
-    }));
+    const install = vi.fn<(options: InstallExtensionOptions) => Promise<InstalledExtensionInfo>>(
+      async () => ({
+        id: "demo-fetch",
+        version: "1.0.0",
+        name: "Demo Fetch",
+        provides: ["fetch"],
+        backends: [],
+        fetch_channels: [],
+        search_engines: [],
+        path: "/root/data/extensions/demo-fetch",
+      }),
+    );
     setExtensionsApiForTests({ install });
 
     const result = await run({
@@ -148,8 +157,8 @@ describe("asg extensions install", () => {
     expect(result.human).toContain("demo-fetch");
     expect(result.data).toMatchObject({ id: "demo-fetch", provides: ["fetch"] });
 
-    const options = install.mock.calls[0]![0] as { logger: (message: string) => void };
-    options.logger("下载中");
+    const options = install.mock.calls[0]![0];
+    options.logger?.("下载中");
     expect(events[0]).toMatchObject({ event: "log", service: "extensions", message: "下载中" });
   });
 
@@ -320,10 +329,11 @@ describe("asg extensions remove", () => {
 
     expect(remove).toHaveBeenCalledWith(root, "demo-fetch");
     expect(result.human).toContain("已卸载");
+    expect(result.data).not.toHaveProperty("backends");
     expect(result.data).toMatchObject({
       id: "demo-fetch",
       removed: true,
-      backends: [],
+      backend_ids: [],
       data_removed: false,
     });
   });

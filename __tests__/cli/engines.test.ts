@@ -11,8 +11,8 @@ import {
   parseEngineRef,
   readLocalEngines,
   setEngines,
-  type EngineInfo,
-} from "../../src/cli/config/engines.js";
+} from "../../src/cli/engines/catalog.js";
+import type { EngineRecord } from "../../src/engines/types.js";
 import {
   run as enginesRun,
   setRestartForTests,
@@ -119,10 +119,10 @@ function writeSearchExtension(
   options: {
     dir: string;
     name: string;
-    requires?: string[];
     requiresV2?: string[];
-    enabledPath?: string[];
-    enabledPathV2?: string[];
+    enabledPathV2?: string[] | null;
+    legacyRequires?: string[];
+    legacyEnabledPath?: string[];
   },
 ): void {
   const dir = path.join(root, "data", "extensions", options.dir);
@@ -139,12 +139,10 @@ function writeSearchExtension(
     }),
     "utf8",
   );
-  const enabledPath = options.enabledPath ?? [
-    "extensions",
-    options.dir,
-    "config",
-    "enabled",
-  ];
+  const enabledPathV2 =
+    options.enabledPathV2 === null
+      ? undefined
+      : options.enabledPathV2 ?? ["extensions", options.dir, "config", "enabled"];
   const lines = [
     "export const engine = {",
     `  id: "gateway.search:${options.name}",`,
@@ -152,20 +150,24 @@ function writeSearchExtension(
     `  name: ${JSON.stringify(options.name)},`,
     '  kind: "gateway",',
     `  displayName: ${JSON.stringify(`Demo ${options.name}`)},`,
-    "  routing: () => ['category:demo'],",
+    "  capabilities: () => [",
+    "    { category: 'demo', own: true, requiresQuery: true },",
+    "    { category: 'demo_hot', own: true, requiresQuery: false },",
+    "  ],",
     "  available: () => true,",
-    "  enabled: () => true,",
-    `  enabledPath: ${JSON.stringify(enabledPath)},`,
+    "  enabled: (ctx) => ctx.pluginConfig?.enabled !== false && ctx.pluginConfig?.search?.enabled !== false,",
   ];
-  if (options.enabledPathV2) {
-    lines.push(`  enabledPathV2: ${JSON.stringify(options.enabledPathV2)},`);
+  if (enabledPathV2 !== undefined) {
+    lines.push(`  enabledPathV2: ${JSON.stringify(enabledPathV2)},`);
   }
-  if (options.requires) lines.push(`  requires: ${JSON.stringify(options.requires)},`);
   if (options.requiresV2) lines.push(`  requiresV2: ${JSON.stringify(options.requiresV2)},`);
+  if (options.legacyEnabledPath) {
+    lines.push(`  enabledPath: ${JSON.stringify(options.legacyEnabledPath)},`);
+  }
+  if (options.legacyRequires) lines.push(`  requires: ${JSON.stringify(options.legacyRequires)},`);
   lines.push(
     "  runtime: {",
     '    kind: "search",',
-    "    plan: () => undefined,",
     "    search: async () => ({ ok: false, error: { kind: 'api', message: 'x' }, latencyMs: 0 }),",
     "  },",
     "};",
@@ -197,7 +199,7 @@ function writeReverseImageExtension(root: string, dir: string, name: string): vo
     `  name: ${JSON.stringify(name)},`,
     '  kind: "gateway",',
     `  displayName: ${JSON.stringify(name)},`,
-    '  routing: () => ["source"],',
+    "  capabilities: () => [{ category: 'search_by_image', own: false, requiresQuery: false }],",
     "  available: () => true,",
     "  runtime: {",
     '    kind: "reverse_image",',
@@ -316,7 +318,7 @@ describe("engines list（本地视图）", () => {
       kind: "gateway",
       enabled: true,
       available: true,
-      routing: ["source"],
+      routing: ["search_by_image"],
     });
     expect(byId.get("gateway.reverse_image:baidu")).toMatchObject({ kind: "gateway", enabled: true, available: true });
 
@@ -325,7 +327,7 @@ describe("engines list（本地视图）", () => {
       kind: "gateway",
       enabled: false,
       available: false,
-      routing: ["source"],
+      routing: ["search_by_image"],
     });
     expect(saucenao.requires).toEqual(["secrets.search.reverse_image.saucenao.api_key"]);
     expect(engines.every((engine) => engine.source === undefined)).toBe(true);
@@ -1127,7 +1129,7 @@ describe("第三方扩展密钥键（manifest id / engineId）", () => {
     writeSearchExtension(root, {
       dir: "demo-search",
       name: "demo",
-      requires: ["secret:cookie"],
+      requiresV2: ["secret:cookie"],
     });
     writeExtensionSecrets(root, ["  demo-search:", `    cookie: env:${ENV_KEY}`]);
     process.env[ENV_KEY] = "cookie-value";
@@ -1148,7 +1150,7 @@ describe("第三方扩展密钥键（manifest id / engineId）", () => {
     writeSearchExtension(root, {
       dir: "demo-search",
       name: "demo",
-      requires: ["secret:cookie"],
+      requiresV2: ["secret:cookie"],
     });
     writeExtensionSecrets(root, ["  demo-search:", `    cookie: env:${ENV_KEY}`]);
     process.env[ENV_KEY] = "";
@@ -1164,7 +1166,7 @@ describe("第三方扩展密钥键（manifest id / engineId）", () => {
     writeSearchExtension(root, {
       dir: "demo-search",
       name: "demo",
-      requires: ["secret:cookie"],
+      requiresV2: ["secret:cookie"],
     });
     writeExtensionSecrets(root, [
       `  ${JSON.stringify("gateway.search:demo")}:`,
@@ -1181,7 +1183,7 @@ describe("第三方扩展密钥键（manifest id / engineId）", () => {
     writeSearchExtension(root, {
       dir: "demo-search",
       name: "demo",
-      requires: ["secret:cookie"],
+      requiresV2: ["secret:cookie"],
     });
     writeExtensionSecrets(root, [
       "  demo-search:",
@@ -1197,13 +1199,13 @@ describe("第三方扩展密钥键（manifest id / engineId）", () => {
   });
 });
 
-describe("扩展引擎 V2 元数据（0.4.0 过渡）", () => {
-  it("同时有旧/新 enabledPath 时写 V2 路径", async () => {
+describe("扩展引擎 V2 元数据", () => {
+  it("enabledPathV2 写回 extensions 路径，旧 enabledPath 被忽略", async () => {
     const root = makeRoot();
     writeSearchExtension(root, {
       dir: "weibo",
       name: "weibo",
-      enabledPath: ["search", "weibo", "enabled"],
+      legacyEnabledPath: ["search", "weibo", "enabled"],
       enabledPathV2: ["extensions", "weibo", "config", "search", "enabled"],
     });
 
@@ -1215,32 +1217,39 @@ describe("扩展引擎 V2 元数据（0.4.0 过渡）", () => {
     };
     expect(config.extensions.weibo!.config.search.enabled).toBe(false);
     expect(config.search.weibo).toBeUndefined();
+
+    const listed = await enginesRun({ root, reporter, rest: ["list"] });
+    const engine = (listed.data as { engines: EngineRecord[] }).engines.find(
+      (item) => item.id === "gateway.search:weibo",
+    )!;
+    expect(engine.enabled).toBe(false);
   });
 
-  it("只有旧 enabledPath 时仍写旧路径", async () => {
+  it("只有旧 enabledPath 而不声明 enabledPathV2 时无法写回开关", async () => {
     const root = makeRoot();
     writeSearchExtension(root, {
       dir: "legacy",
       name: "legacy",
-      enabledPath: ["extensions", "legacy", "config", "enabled"],
+      enabledPathV2: null,
+      legacyEnabledPath: ["extensions", "legacy", "config", "enabled"],
     });
 
-    await enginesRun({ root, reporter, rest: ["disable", "gateway.search:legacy"] });
-
-    const config = parse(root, "gateway.yaml") as {
-      extensions: Record<string, { config: { enabled: boolean } }>;
-    };
-    expect(config.extensions.legacy!.config.enabled).toBe(false);
+    const before = read(root, "gateway.yaml");
+    await expect(
+      enginesRun({ root, reporter, rest: ["disable", "gateway.search:legacy"] }),
+    ).rejects.toMatchObject({ message: expect.stringContaining("enabledPath") });
+    expect(read(root, "gateway.yaml")).toBe(before);
+    expect(restartCalls).toHaveLength(0);
   });
 
-  it("requires 优先取 requiresV2", async () => {
+  it("requires 只认 requiresV2，忽略旧 requires", async () => {
     const root = makeRoot();
     writeSearchExtension(root, {
       dir: "weibo",
       name: "weibo",
-      requires: ["config:search.weibo.enabled"],
+      legacyRequires: ["config:search.weibo.enabled"],
       requiresV2: ["config:extensions.weibo.config.ready"],
-      enabledPath: ["search", "weibo", "enabled"],
+      legacyEnabledPath: ["search", "weibo", "enabled"],
       enabledPathV2: ["extensions", "weibo", "config", "search", "enabled"],
     });
 
@@ -1264,6 +1273,72 @@ describe("扩展引擎 V2 元数据（0.4.0 过渡）", () => {
     await expect(
       enginesRun({ root, reporter, rest: ["enable", "gateway.search:weibo"] }),
     ).resolves.toMatchObject({ data: { changed: ["gateway.search:weibo"] } });
+  });
+
+  it("带点号的 manifest id 按整段读取自有 config: 依赖并写回 enabledPath", async () => {
+    const root = makeRoot({
+      config:
+        gatewayConfig("http://127.0.0.1:1") +
+        ["extensions:", "  demo.plugin:", "    config:", "      enabled: true", "      ready: true", ""].join(
+          "\n",
+        ),
+    });
+    writeSearchExtension(root, {
+      dir: "demo.plugin",
+      name: "dotted",
+      requiresV2: ["config:extensions.demo.plugin.config.ready"],
+    });
+
+    await enginesRun({ root, reporter, rest: ["disable", "gateway.search:dotted"] });
+    type DottedConfig = {
+      extensions: Record<string, { config: Record<string, unknown> }>;
+    };
+    let config = parse(root, "gateway.yaml") as DottedConfig;
+    expect(config.extensions["demo.plugin"]!.config.enabled).toBe(false);
+    expect(config.extensions["demo.plugin"]!.config.ready).toBe(true);
+    expect(config.extensions.demo).toBeUndefined();
+
+    await enginesRun({ root, reporter, rest: ["enable", "gateway.search:dotted"] });
+    config = parse(root, "gateway.yaml") as DottedConfig;
+    expect(config.extensions["demo.plugin"]!.config.enabled).toBe(true);
+  });
+
+  it("越界 requiresV2 的插件被加载器隔离，CLI 不会当作内置密钥写回", async () => {
+    const root = makeRoot();
+    writeSearchExtension(root, {
+      dir: "bad-builtin",
+      name: "badbuiltin",
+      requiresV2: ["secrets.search.deepseek.api_key"],
+    });
+    writeSearchExtension(root, {
+      dir: "bad-searxng",
+      name: "badsearxng",
+      requiresV2: ["searxng.engines.mojeek.api_key"],
+    });
+
+    const listed = await enginesRun({ root, reporter, rest: ["list"] });
+    const engines = (listed.data as { engines: EngineRecord[] }).engines;
+    expect(engines.find((item) => item.id === "gateway.search:badbuiltin")).toBeUndefined();
+    expect(engines.find((item) => item.id === "gateway.search:badsearxng")).toBeUndefined();
+
+    await expect(
+      enginesRun({ root, reporter, rest: ["secret", "gateway.search:badbuiltin", "--stdin"] }),
+    ).rejects.toMatchObject({ code: "ENGINE_NOT_FOUND", exitCode: 4 });
+    expect(restartCalls).toHaveLength(0);
+  });
+
+  it("只有旧 requires 时不会触发依赖检查", async () => {
+    const root = makeRoot();
+    writeSearchExtension(root, {
+      dir: "legacy",
+      name: "legacy",
+      legacyRequires: ["config:search.legacy.ready"],
+    });
+
+    await expect(
+      enginesRun({ root, reporter, rest: ["enable", "gateway.search:legacy"] }),
+    ).resolves.toMatchObject({ data: { changed: ["gateway.search:legacy"] } });
+    expect(restartCalls).toEqual([root]);
   });
 });
 
@@ -1332,7 +1407,7 @@ describe("engines secret", () => {
     writeSearchExtension(root, {
       dir: "multi-search",
       name: "multi",
-      requires: ["secret:cookie", "secret:token"],
+      requiresV2: ["secret:cookie", "secret:token"],
     });
 
     await expect(
@@ -1356,7 +1431,7 @@ describe("engines secret", () => {
     writeSearchExtension(root, {
       dir: "demo-search",
       name: "demo",
-      requires: ["secret:cookie"],
+      requiresV2: ["secret:cookie"],
     });
 
     await expect(
@@ -1382,7 +1457,7 @@ describe("engines secret", () => {
     writeSearchExtension(root, {
       dir: "demo-search",
       name: "demo",
-      requires: ["secret:cookie"],
+      requiresV2: ["secret:cookie"],
     });
 
     await enginesRun({ root, reporter, rest: ["secret", "gateway.search:demo", "--stdin"] });
@@ -1456,7 +1531,7 @@ describe("engines secret", () => {
     writeSearchExtension(root, {
       dir: "demo-search",
       name: "demo",
-      requires: ["secret:cookie"],
+      requiresV2: ["secret:cookie"],
     });
 
     const before = await enginesRun({ root, reporter, rest: ["list"] });
@@ -1532,14 +1607,14 @@ describe("已退出的 SearXNG 商业源", () => {
 describe("gateway.upstream（DeepSeek 通用上游）", () => {
   const DEEPSEEK_ID = "gateway.upstream:deepseek";
 
-  function deepseekRecord(root: string): EngineInfo {
+  function deepseekRecord(root: string): EngineRecord {
     return readLocalEngines(root).find((engine) => engine.id === DEEPSEEK_ID)!;
   }
 
   it("asg engines list 包含 deepseek，routing / requires 正确且默认关闭", async () => {
     const root = makeRoot();
     const listed = await enginesRun({ root, reporter, rest: ["list"] });
-    const engines = (listed.data as { engines: EngineInfo[] }).engines;
+    const engines = (listed.data as { engines: EngineRecord[] }).engines;
     const record = engines.find((engine) => engine.id === DEEPSEEK_ID)!;
 
     expect(record).toMatchObject({
@@ -1652,21 +1727,22 @@ describe("gateway.upstream（DeepSeek 通用上游）", () => {
     expect(restartCalls).toEqual([root]);
   });
 
-  it("route 报通用上游不支持类别路由", async () => {
+  it("route 缺少或多余角色时按用法报错", async () => {
     const root = makeRoot();
     const configBefore = read(root, "gateway.yaml");
 
-    await expect(
-      enginesRun({
-        root,
-        reporter,
-        rest: ["route", DEEPSEEK_ID, "--category", "foo"],
-      }),
-    ).rejects.toMatchObject({
-      code: "ENGINE_NO_ROUTING",
-      exitCode: 4,
-      message: expect.stringContaining("不支持类别路由"),
-    });
+    for (const [rest, message] of [
+      [["route", DEEPSEEK_ID, "--category", "general"], "用法: asg engines route"],
+      [["route", DEEPSEEK_ID, "--category", "general", "resident", "extra"], "用法: asg engines route"],
+      [["route", DEEPSEEK_ID, "--category", "general", "--clear", "resident"], "--clear 不能与角色同时使用"],
+      [["route", DEEPSEEK_ID, "resident"], "用法: asg engines route"],
+    ] as const) {
+      await expect(enginesRun({ root, reporter, rest: [...rest] })).rejects.toMatchObject({
+        code: "UNEXPECTED",
+        exitCode: 2,
+        message: expect.stringContaining(message),
+      });
+    }
 
     expect(read(root, "gateway.yaml")).toBe(configBefore);
     expect(restartCalls).toHaveLength(0);

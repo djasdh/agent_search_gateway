@@ -59,7 +59,6 @@ function groupOverviewRow(label: string, stats: RequestGroupStats): unknown[] {
     fmtRate(stats.realtimeUpstreamResultRate),
     fmtRate(stats.finalNonEmptyRate),
     fmtRate(stats.fullQuotaRate),
-    fmtRate(stats.cacheHitRate),
     fmtRate(stats.timeoutRate),
     fmtRate(stats.rateLimitRate),
     fmtRate(stats.degradedRate),
@@ -164,8 +163,6 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
         ["未发起上游数/原因", `${overall.noUpstreamCount} (${formatCounts(overall.noUpstreamReasons)})`],
         ["最终非空率", fmtRate(overall.finalNonEmptyRate)],
         ["满额率", fmtRate(overall.fullQuotaRate)],
-        ["缓存命中率", fmtRate(overall.cacheHitRate)],
-        ["仅本地召回数", String(overall.localOnlyCount)],
         ["超时", fmtRate(overall.timeoutRate)],
         ["限流", fmtRate(overall.rateLimitRate)],
         ["降级/不完整", `${fmtRate(overall.degradedRate)}；不完整 ${fmtRate(overall.incompleteRate)}`],
@@ -191,7 +188,6 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
         statsRow("preMs", overall.latency.preMs),
         statsRow("排队 queueMs", overall.latency.queueMs),
         statsRow("上游 upstreamMs", overall.latency.upstreamMs),
-        statsRow("通用上游等待 generalWaitMs", overall.latency.generalWaitMs),
         statsRow("本地过滤/重排 localMs", overall.latency.localMs),
         statsRow("合并 mergeMs", overall.latency.mergeMs),
         statsRow("渲染 renderMs", overall.latency.renderMs),
@@ -213,7 +209,7 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
   lines.push(
     ...table(
       [
-        "类别", "样本", "成功率", "实时上游有结果率", "最终非空率", "满额率", "缓存命中率",
+        "类别", "样本", "成功率", "实时上游有结果率", "最终非空率", "满额率",
         "超时", "限流", "降级", "取消", "平均墙钟", "中位墙钟", "P95墙钟", "最大墙钟", "吞吐 req/s", "缺失指标",
       ],
       Object.values(summary.byCategory).map((stats) => groupOverviewRow(stats.group, stats)),
@@ -253,7 +249,7 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
   lines.push("");
   const cp = summary.criticalPathSummary;
   lines.push(
-    `- 来源：metrics=${cp.metricsOriginCount}，legacy 回退=${cp.legacyOriginCount}，单源=${cp.singleOriginCount}` +
+    `- 来源：metrics=${cp.metricsOriginCount}，单源=${cp.singleOriginCount}，缺失=${cp.missingOriginCount}` +
       `　·　检测到并发重叠请求数：${cp.overlapDetectedCount}　·　源时间区间数：${cp.sourceIntervalCount}`,
   );
   lines.push("- 口径：墙钟耗时、源调用累计工作量（upstreamWorkMs）与关键路径分别统计；并行源耗时不相加作为端到端耗时；子阶段不重复计入上游等待。");
@@ -342,18 +338,13 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
         [
           "search",
           `max_results=${dep.search?.maxResults ?? "—"} cap=${dep.search?.maxResultsCap ?? "—"} ` +
-            `max_concurrent=${dep.search?.maxConcurrent ?? "—"} cache_ttl_ms=${dep.search?.cacheTtlMs ?? "—"}`,
+            `max_concurrent=${dep.search?.maxConcurrent ?? "—"}`,
         ],
         [
           "embedding",
           `requested=${dep.embedding?.enabledRequested ?? "—"} actual=${dep.embedding?.enabledActual ?? "—"} ` +
             `model=${dep.embedding?.model ?? "—"} probed=${dep.embedding?.probed ?? "—"} ok=${dep.embedding?.probeOk ?? "—"}` +
             `${dep.embedding?.detail ? ` detail=${dep.embedding.detail}` : ""}`,
-        ],
-        [
-          "corpus",
-          `requested=${dep.corpus?.enabledRequested ?? "—"} actual=${dep.corpus?.enabledActual ?? "—"} ` +
-            `path=${dep.corpus?.path ?? "—"} entries=${dep.corpus?.entries ?? "—"}`,
         ],
         [
           "extensions",

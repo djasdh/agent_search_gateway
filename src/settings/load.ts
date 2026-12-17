@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import YAML from "yaml";
 import { settingsSchema } from "./schema.js";
@@ -7,18 +6,11 @@ import { applySecretEnv, defaultSecrets, secretsPermissionWarning, secretsSchema
 import { resolveSecretTree } from "./secret-ref.js";
 import type { Settings } from "./types.js";
 
-/** 展开路径开头的 `~` 为当前用户 home（配置文件里的可读写法）。 */
-function expandHome(p: string): string {
-  if (p === "~") return homedir();
-  if (p.startsWith("~/")) return resolve(homedir(), p.slice(2));
-  return p;
-}
-
 function stripTrailingSlashes(url: string): string {
   return url.replace(/\/+$/, "");
 }
 
-/** 旧版把密钥写在 gateway.yaml 的字段路径；出现即提示迁移。 */
+/** 旧版把密钥写在 gateway.yaml 的字段路径；出现即拒绝（含空值）。 */
 const LEGACY_SECRET_PATHS: Array<{ path: string[]; hint: string }> = [
   { path: ["gateway", "token"], hint: "secrets.yaml 的 gateway.token" },
   { path: ["embedding", "api_key"], hint: "secrets.yaml 的 embedding.api_key" },
@@ -29,13 +21,13 @@ const LEGACY_SECRET_PATHS: Array<{ path: string[]; hint: string }> = [
   { path: ["search", "deepseek", "api_key"], hint: "secrets.yaml 的 search.deepseek.api_key" },
   {
     path: ["bilibili", "http", "token"],
-    hint: "secrets.yaml 的 extensions.bilibili.token（迁移脚本只存在于 0.3.11：node scripts/migrations/0.3.x.mjs --phase config）",
+    hint: "secrets.yaml 的 extensions.bilibili.token",
   },
   { path: ["browser", "proxy_password"], hint: "secrets.yaml 的 browser.proxy_password" },
 ];
 
 /**
- * 0.4.0 已从 schema 删除的旧平台段；出现时给出可执行的迁移提示。
+ * 0.4.0 已从 schema 删除的旧平台段；出现即拒绝。
  *
  * 注意只匹配顶层 `bilibili` / `weibo` 与 `search.weibo`，不会误判
  * `extensions.<id>.config` 下的同名键。
@@ -46,9 +38,6 @@ const LEGACY_PLATFORM_SECTIONS: Array<{ path: string[]; target: string }> = [
   { path: ["search", "weibo"], target: "extensions.weibo.config.search" },
 ];
 
-const LEGACY_PLATFORM_HINT =
-  "该迁移脚本只存在于 0.3.11：请先用 0.3.11 运行 node scripts/migrations/0.3.x.mjs --phase config，或手工把该段迁到 extensions.<id>.config。";
-
 /** 运行时已移除的旧搜索路由字段；出现即拒绝，包括空列表、空对象与空值。 */
 const LEGACY_SEARCH_CONFIG_FIELDS = [
   ["search", "engines"],
@@ -56,27 +45,15 @@ const LEGACY_SEARCH_CONFIG_FIELDS = [
   ["search", "quota_tight_threshold"],
 ] as const;
 
-const LEGACY_SEARCH_CONFIG_HINT =
-  "运行时已不再接受旧版搜索路由配置；请先离线迁移：使用新版 CLI 运行 `asg migrate search-sources` 预览，确认后运行 `asg migrate search-sources --apply`。回滚恢复旧格式后需使用兼容旧配置的版本启动。";
-
 /** secrets.yaml 里 0.4.0 已删除的旧段。 */
 function assertNoLegacySecrets(raw: JsonObject, secretsPath: string): void {
   if (!Object.prototype.hasOwnProperty.call(raw, "bilibili")) return;
   throw new Error(
-    `${secretsPath} 仍包含旧版 bilibili 段：0.4.0 已移除该段，请迁移到 secrets.yaml 的 extensions.bilibili.token。${LEGACY_PLATFORM_HINT}`,
+    `${secretsPath} 仍包含旧版 bilibili 段：请改用 secrets.yaml 的 extensions.bilibili.token。`,
   );
 }
 
 type JsonObject = Record<string, unknown>;
-
-function dig(obj: unknown, path: string[]): unknown {
-  let cur: unknown = obj;
-  for (const key of path) {
-    if (!cur || typeof cur !== "object") return undefined;
-    cur = (cur as JsonObject)[key];
-  }
-  return cur;
-}
 
 /** 路径存在性（值为 null / 空对象也算存在，旧段不能被静默忽略）。 */
 function hasPath(obj: unknown, path: string[]): boolean {
@@ -90,44 +67,31 @@ function hasPath(obj: unknown, path: string[]): boolean {
   return true;
 }
 
-function removePath(obj: unknown, path: string[]): void {
-  if (!obj || typeof obj !== "object") return;
-  const parent = dig(obj, path.slice(0, -1));
-  if (!parent || typeof parent !== "object") return;
-  delete (parent as JsonObject)[path[path.length - 1]!];
-}
-
 /**
- * 迁移期保护：
- * - 旧密钥字段仍非空 → 直接报错（绝不能静默忽略，否则网关可能变成未鉴权）；
- * - 旧密钥字段为空 → 忽略并给 warning（照抄旧示例的配置不会因此启动失败）；
- * - 旧搜索路由字段（任何形态，包括空列表/空对象）→ 直接拒绝并提示离线迁移。
+ * 拒绝旧版配置：
+ * - 旧密钥字段（任何形态，包括空值）→ 直接报错（绝不能静默忽略，否则网关可能变成未鉴权）；
+ * - 旧平台配置段 → 直接报错；
+ * - 旧搜索路由字段（任何形态，包括空列表/空对象）→ 直接拒绝。
  */
-function migrateLegacyFormat(raw: JsonObject, warnings: string[]): void {
+function rejectLegacyFormat(raw: JsonObject): void {
   for (const { path, hint } of LEGACY_SECRET_PATHS) {
-    const value = dig(raw, path);
-    if (value === undefined) continue;
-    if (typeof value === "string" && value.length === 0) {
-      removePath(raw, path);
-      warnings.push(`gateway.yaml 中的旧字段 ${path.join(".")} 已为空，已忽略；密钥请迁移到 ${hint}。`);
-      continue;
-    }
+    if (!hasPath(raw, path)) continue;
     throw new Error(
-      `检测到旧版密钥字段 ${path.join(".")}：请将其迁移到 ${hint}，gateway.yaml 不再接受密钥。`,
+      `检测到旧版密钥字段 ${path.join(".")}：gateway.yaml 不再接受密钥，请改用 ${hint}。`,
     );
   }
 
   for (const { path, target } of LEGACY_PLATFORM_SECTIONS) {
     if (!hasPath(raw, path)) continue;
     throw new Error(
-      `检测到旧版平台配置段 ${path.join(".")}：0.4.0 已移除该段，请迁移到 ${target}。${LEGACY_PLATFORM_HINT}`,
+      `检测到旧版平台配置段 ${path.join(".")}：当前版本已移除该段，请改用 ${target}。`,
     );
   }
 
   for (const path of LEGACY_SEARCH_CONFIG_FIELDS) {
     if (!hasPath(raw, [...path])) continue;
     throw new Error(
-      `检测到旧版搜索配置字段 ${path.join(".")}（包括空列表、空对象与空值等任何旧形态）。${LEGACY_SEARCH_CONFIG_HINT}`,
+      `检测到旧版搜索配置字段 ${path.join(".")}（包括空列表、空对象与空值等任何旧形态）；当前版本已不再接受旧版搜索路由配置，请改用 search.routing.categories。`,
     );
   }
 }
@@ -150,7 +114,7 @@ function readYaml(path: string, required: boolean): unknown {
   return raw;
 }
 
-/** 归一化：URL 去尾斜杠、路径展开 `~`（与旧版行为保持一致）。 */
+/** 归一化：URL 去尾斜杠。 */
 function normalizeSettings(settings: Settings): Settings {
   settings.searxng.url = stripTrailingSlashes(settings.searxng.url);
   settings.flaresolverr.url = stripTrailingSlashes(settings.flaresolverr.url);
@@ -163,7 +127,6 @@ function normalizeSettings(settings: Settings): Settings {
   settings.search.reverse_image.baidu.url = stripTrailingSlashes(
     settings.search.reverse_image.baidu.url,
   );
-  settings.search.quota_ledger_path = expandHome(settings.search.quota_ledger_path);
   settings.embedding.base_url = stripTrailingSlashes(settings.embedding.base_url);
   return settings;
 }
@@ -222,7 +185,7 @@ export function loadSettingsFrom(
   if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error(`${configPath} 内容为空或格式非法`);
   }
-  migrateLegacyFormat(raw as JsonObject, warnings);
+  rejectLegacyFormat(raw as JsonObject);
 
   const parsed = settingsSchema.safeParse(raw);
   if (!parsed.success) {

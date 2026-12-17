@@ -24,7 +24,6 @@ import { vi } from "vitest";
 import type {
   EngineProvider,
   GatewaySearchError,
-  GatewaySearchOptions,
   GatewaySearchResult,
   RecallCapability,
 } from "../../src/engines/provider.js";
@@ -57,9 +56,14 @@ import {
 export type RerankSourceVia = "builtin" | "plugin" | "searxng";
 export type RerankCandidate = SearxngResult;
 
+export interface ObservedSearchOptions {
+  categories?: readonly string[];
+  recallLimit?: number;
+}
+
 export interface ObservedSourceCall {
   query: string;
-  options: Omit<Partial<GatewaySearchOptions>, "signal">;
+  options: ObservedSearchOptions;
   /** runtime 收到的 options 是否实际包含 `recallLimit` 键（不是只判断值非空）。 */
   hasRecallLimit: boolean;
 }
@@ -183,7 +187,7 @@ function sourceNameOf(spec: RerankSourceSpec): string {
 }
 
 function requestedPoolCount(
-  options: Partial<GatewaySearchOptions> | undefined,
+  options: Partial<ObservedSearchOptions> | undefined,
   poolSize: number,
 ): number {
   const recallLimit = options?.recallLimit;
@@ -193,7 +197,7 @@ function requestedPoolCount(
 
 function responseFor(
   spec: RerankSourceSpec,
-  options?: Partial<GatewaySearchOptions>,
+  options?: Partial<ObservedSearchOptions>,
 ): GatewaySearchResult {
   const latencyMs = spec.latencyMs ?? 1;
   if (spec.failure) {
@@ -214,8 +218,8 @@ function responseFor(
   };
 }
 
-function serializeObservedOptions(options: Partial<GatewaySearchOptions> | undefined): {
-  options: Omit<Partial<GatewaySearchOptions>, "signal">;
+function serializeObservedOptions(options: (Partial<ObservedSearchOptions> & { signal?: AbortSignal }) | undefined): {
+  options: ObservedSearchOptions;
   hasRecallLimit: boolean;
 } {
   const hasRecallLimit =
@@ -228,7 +232,7 @@ function serializeObservedOptions(options: Partial<GatewaySearchOptions> | undef
 function recordObservedCall(
   logPath: string,
   query: string,
-  options: Partial<GatewaySearchOptions> | undefined,
+  options: (Partial<ObservedSearchOptions> & { signal?: AbortSignal }) | undefined,
 ): void {
   const observed = serializeObservedOptions(options);
   appendFileSync(
@@ -278,10 +282,6 @@ function pluginModuleSource(spec: RerankSourceSpec, callLogPath: string): string
     "const FAILURE = " + JSON.stringify(Boolean(spec.failure)) + ";",
     "const RECALL = " + JSON.stringify(spec.recall ?? null) + ";",
     "const CATEGORIES = " + JSON.stringify(categories) + ";",
-    "const matches = (raw) => {",
-    "  const wanted = String(raw ?? '').split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);",
-    "  return wanted.some((item) => CATEGORIES.map((c) => c.toLowerCase()).includes(item));",
-    "};",
     "const recordCall = (query, options) => {",
     "  const hasRecallLimit = Boolean(",
     "    options && typeof options === 'object' && Object.prototype.hasOwnProperty.call(options, 'recallLimit'),",
@@ -312,7 +312,6 @@ function pluginModuleSource(spec: RerankSourceSpec, callLogPath: string): string
     "  name: " + JSON.stringify(name) + ",",
     "  kind: 'gateway',",
     "  displayName: " + JSON.stringify(displayName) + ",",
-    "  routing: () => [...CATEGORIES],",
     "  capabilities: () => CATEGORIES.map((category) => ({",
     "    category,",
     "    requiresQuery: true,",
@@ -322,7 +321,6 @@ function pluginModuleSource(spec: RerankSourceSpec, callLogPath: string): string
     "  enabled: () => true,",
     "  runtime: {",
     "    kind: 'search',",
-    "    plan: (categories) => (categories === undefined ? { hot: false } : matches(categories) ? { hot: false } : undefined),",
     "    async search(query, options) {",
     "      recordCall(query, options);",
     "      return buildResponse(options);",
@@ -338,17 +336,12 @@ function makeBuiltinProvider(spec: RerankSourceSpec, callLogPath: string): Engin
   const name = sourceNameOf(spec);
   const categories = spec.categories ?? ["general"];
   const displayName = spec.displayName ?? `Rerank builtin ${spec.name}`;
-  const matches = (raw: string | undefined): boolean => {
-    const wanted = String(raw ?? "").split(",").map((item) => item.trim().toLowerCase()).filter(Boolean);
-    return wanted.some((item) => categories.map((c) => c.toLowerCase()).includes(item));
-  };
   return {
     id,
     group: "gateway.search",
     name,
     kind: "gateway",
     displayName,
-    routing: () => [...categories],
     capabilities: () =>
       categories.map((category) => ({
         category,
@@ -359,7 +352,6 @@ function makeBuiltinProvider(spec: RerankSourceSpec, callLogPath: string): Engin
     enabled: () => true,
     runtime: {
       kind: "search",
-      plan: (raw) => (raw === undefined ? { hot: false } : matches(raw) ? { hot: false } : undefined),
       async search(query, options) {
         recordObservedCall(callLogPath, query, options);
         return responseFor(spec, options);
@@ -634,8 +626,6 @@ export async function createSourceRerankFixture(
       searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: true, engine_boost: {} },
       search: {
-        quota_enabled: false,
-        cache_ttl_ms: 600_000,
         max_concurrent: 4,
         source_max_concurrent: 8,
         request_timeout_ms: 1_000,
@@ -647,7 +637,6 @@ export async function createSourceRerankFixture(
       } as DeepPartial<Settings["search"]>,
       ad_filter: { enabled: false, level: "off" },
       embedding: { enabled: false },
-      corpus: { enabled: false },
     } as DeepPartial<Settings>;
     let merged: DeepPartial<Settings> = base;
     if (options.rerank) merged = deepMerge(merged, { rerank: options.rerank });

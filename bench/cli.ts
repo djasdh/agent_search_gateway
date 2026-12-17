@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 测试设施命令行入口：
- *   npx tsx bench/cli.ts run --out <dir> [--rounds=20] [--cache=disable] ...
+ *   npx tsx bench/cli.ts run --out <dir> [--rounds=20] [--embedding=disable] ...
  *   npx tsx bench/cli.ts matrix --out <dir> [--concurrency=2,3,5]
  *   npx tsx bench/cli.ts single --source <id> --query <text> [--out <dir>]
  *   npx tsx bench/cli.ts compare --baseline <dir> --candidate <dir> [--out <dir>]
@@ -17,8 +17,8 @@ import { generateRunId } from "./util.js";
 import type { BenchOverrides } from "./types.js";
 
 const USAGE = `用法：
-  bench/cli.ts run      --out <dir> [--rounds=20] [--cache=inherit|disable] [--embedding=inherit|enable|disable]
-                        [--corpus=inherit|temp|disable|path:<file>] [--concurrency=<n>] [--num-results=<n>] [--recall-limit=<n>]
+  bench/cli.ts run      --out <dir> [--rounds=20] [--embedding=inherit|enable|disable]
+                        [--concurrency=<n>] [--num-results=<n>] [--recall-limit=<n>]
                         [--config=<gateway.yaml>] [--secrets=<secrets.yaml>] [--resume]
   bench/cli.ts matrix   --out <dir> [--concurrency=2,3,5] [--rounds=20] [其他 run 选项]
   bench/cli.ts single   --source <源标识> --query <关键词> [--out <dir>] [--language=<code>] [--categories=<a,b>]
@@ -26,7 +26,7 @@ const USAGE = `用法：
   bench/cli.ts compare  --baseline <dir> --candidate <dir> [--out <dir>]
   bench/cli.ts report   --run <dir>
 
-说明：默认复用正式 gateway.yaml/secrets.yaml 加载链；--cache=disable 等覆盖项会写入运行清单。
+说明：默认复用正式 gateway.yaml/secrets.yaml 加载链；--embedding 等覆盖项会写入运行清单。
 真实联网调用必须显式执行；自动化测试使用注入工厂/fetch stub，不消耗商业额度。`;
 
 interface ParsedArgs {
@@ -70,29 +70,12 @@ function parseIntArg(values: Map<string, string>, key: string, fallback?: number
 
 function parseOverrides(values: Map<string, string>, options: { includeConcurrency?: boolean } = {}): BenchOverrides {
   const overrides: BenchOverrides = {};
-  const cache = values.get("cache");
-  if (cache !== undefined) {
-    if (cache !== "inherit" && cache !== "disable") throw new Error("--cache 只支持 inherit|disable");
-    if (cache === "disable") overrides.cache = cache;
-  }
   const embedding = values.get("embedding");
   if (embedding !== undefined) {
     if (embedding !== "inherit" && embedding !== "enable" && embedding !== "disable") {
       throw new Error("--embedding 只支持 inherit|enable|disable");
     }
     if (embedding !== "inherit") overrides.embedding = embedding;
-  }
-  const corpus = values.get("corpus");
-  if (corpus !== undefined) {
-    if (corpus === "inherit") {
-      /* 不覆盖 */
-    } else if (corpus === "temp" || corpus === "disable") {
-      overrides.corpus = corpus;
-    } else if (corpus.startsWith("path:") && corpus.length > 5) {
-      overrides.corpus = { path: corpus.slice(5) };
-    } else {
-      throw new Error("--corpus 只支持 inherit|temp|disable|path:<file>");
-    }
   }
   if (options.includeConcurrency !== false) {
     const concurrency = parseIntArg(values, "concurrency");
@@ -220,11 +203,6 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (!sourceId || !query) throw new Error("single 需要 --source 与 --query");
       const outDir = resolve(parsed.values.get("out") ?? defaultOutDir("single"));
       const numResults = parseIntArg(parsed.values, "num-results");
-      const minScoreRaw = parsed.values.get("min-score");
-      const minScore = minScoreRaw === undefined ? undefined : Number(minScoreRaw);
-      if (minScore !== undefined && (!Number.isFinite(minScore) || minScore < 0 || minScore > 1)) {
-        throw new Error("--min-score 须在 0..1");
-      }
       const signal = setupSignals();
       try {
         const result = await runSingleSource({
@@ -235,7 +213,6 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           ...(parsed.values.get("categories") ? { categories: parsed.values.get("categories")! } : {}),
           ...(numResults !== undefined ? { numResults } : {}),
           recallLimit,
-          ...(minScore !== undefined ? { minScore } : {}),
           ...(parsed.values.get("safe-search") ? { safeSearch: parsed.values.get("safe-search")! } : {}),
           overrides: parseOverrides(parsed.values),
           load: loadOptionsFrom(parsed.values),

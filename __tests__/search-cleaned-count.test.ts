@@ -7,8 +7,6 @@ import {
 import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { Logger } from "../src/logger.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
-import { collectRequestRecord } from "../bench/collect.js";
-import { FakeCorpusStore, FakeEmbeddingProvider } from "./helpers/fakes.js";
 import { makeFetchStub } from "./helpers/network.js";
 import { makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
 
@@ -40,13 +38,11 @@ function searxngResult(index: number, host = "ok.example") {
   };
 }
 
-function legacySettings(extraSearch: Record<string, unknown> = {}) {
+function searxngSettings(extraSearch: Record<string, unknown> = {}) {
   return makeSettings({
     searxng: { url: "http://searxng.test", timeout_ms: 200 },
     rerank: { enabled: false, engine_boost: {} },
     search: {
-      quota_enabled: false,
-      cache_ttl_ms: 60_000,
       routing: {
         categories: {
           general: { mode: "explicit", rotating: ["searxng"], fanout: 1 },
@@ -58,13 +54,11 @@ function legacySettings(extraSearch: Record<string, unknown> = {}) {
 }
 
 function makeSvc(
-  settings: ReturnType<typeof legacySettings>,
+  settings: ReturnType<typeof searxngSettings>,
   options: {
     filter?: DomainFilter;
     metrics?: SearchMetrics[];
     secrets?: ReturnType<typeof makeSecrets>;
-    provider?: FakeEmbeddingProvider;
-    corpus?: FakeCorpusStore;
   } = {},
 ) {
   return createSearchService(
@@ -73,14 +67,12 @@ function makeSvc(
     silentLogger,
     {
       ...(options.metrics ? { metricsSink: (m) => options.metrics!.push(m) } : {}),
-      ...(options.provider ? { embeddingProvider: options.provider } : {}),
-      ...(options.corpus ? { corpus: options.corpus, recallK: 5 } : {}),
     },
   );
 }
 
-describe("legacy SearXNG 清洗后条数（T-09）", () => {
-  it("全部结果被过滤且语料召回兜底时 cleanedCount 为 0 并标记仅本地来源", async () => {
+describe("SearXNG 清洗后条数与来源独立计数（T-09）", () => {
+  it("全部结果被过滤时 cleanedCount 为 0 且不返回本地/历史结果", async () => {
     vi.stubGlobal(
       "fetch",
       makeFetchStub((url) => {
@@ -88,7 +80,9 @@ describe("legacy SearXNG 清洗后条数（T-09）", () => {
           return json({ engines: [{ name: "mock", enabled: true }], categories: ["general"] });
         }
         if (url.startsWith("http://searxng.test/search")) {
-          return json({ results: [searxngResult(1, "blocked.example")] });
+          return json({
+            results: [{ ...searxngResult(1, "blocked.example"), title: "Blocked Old" }],
+          });
         }
         throw new Error(`unexpected fetch ${url}`);
       }).fetch,
@@ -99,53 +93,22 @@ describe("legacy SearXNG 清洗后条数（T-09）", () => {
       allowlist: new Set(),
       count: 1,
     };
-    const provider = new FakeEmbeddingProvider(4);
-    const corpus = new FakeCorpusStore();
-    const query = "all filtered with corpus";
-    corpus.put([
-      {
-        url: "https://local.example/hit",
-        title: "Local Fallback",
-        content: "local",
-        fetchedAt: Date.now(),
-        vec: provider.vecFor(query),
-      },
-    ]);
     const metrics: SearchMetrics[] = [];
-    const svc = makeSvc(legacySettings(), {
+    const svc = makeSvc(searxngSettings(), {
       filter: blockedFilter,
       metrics,
-      provider,
-      corpus,
     });
-    const outcome = await svc.search({ query });
+    const outcome = await svc.search({ query: "all filtered query" });
     expect(outcome.ok).toBe(true);
+    expect(outcome.text).not.toContain("Blocked Old");
+    expect(outcome.text).not.toContain("本地缓存");
+    expect(outcome.text).not.toContain("本地语料");
     const m = metrics.at(-1)!;
     const searxng = m.sourceMetrics?.find((item) => item.sourceId === "searxng");
-    expect(searxng).toMatchObject({ called: true, rawCount: 1, cleanedCount: 0 });
-    expect(m.finalCount).toBe(1);
-    expect(m.outcome).toBe("local_only");
-    expect(m.localOnly).toBe(true);
-    expect(m.resultSources).toEqual(["corpus"]);
-    const record = collectRequestRecord({
-      runId: "run",
-      requestId: "req-filtered-corpus",
-      queryId: "q1",
-      query,
-      params: { query },
-      submittedAt: new Date(Date.now() - 2).toISOString(),
-      finishedAt: new Date().toISOString(),
-      wallMs: 2,
-      outcome,
-      metrics: m,
-      round: 1,
-      slot: 0,
-      submitOrder: 0,
-      requestedLimit: 5,
-      effectiveLimit: 5,
-      semanticEnabled: true,
-    });
-    expect(record.realtimeUpstreamHit).toBe(false);
+    expect(searxng).toMatchObject({ called: true, rawCount: 1, cleanedCount: 0, status: "empty" });
+    expect(m.finalCount).toBe(0);
+    expect(m.outcome).toBe("filtered_empty");
+    expect(m.resultSources).toEqual([]);
   });
 
   it("截断场景 cleanedCount 取清洗后完整条数而不是最终截断条数", async () => {
@@ -162,7 +125,7 @@ describe("legacy SearXNG 清洗后条数（T-09）", () => {
       }).fetch,
     );
     const metrics: SearchMetrics[] = [];
-    const svc = makeSvc(legacySettings(), { metrics });
+    const svc = makeSvc(searxngSettings(), { metrics });
     const outcome = await svc.search({ query: "truncated cleaned count", numResults: 2 });
     expect(outcome.ok).toBe(true);
     const m = metrics.at(-1)!;
@@ -188,7 +151,7 @@ describe("legacy SearXNG 清洗后条数（T-09）", () => {
       }).fetch,
     );
     const metrics: SearchMetrics[] = [];
-    const svc = makeSvc(legacySettings(), { metrics });
+    const svc = makeSvc(searxngSettings(), { metrics });
     const outcome = await svc.search({ query: "empty cleaned count" });
     expect(outcome.ok).toBe(true);
     const m = metrics.at(-1)!;
@@ -240,7 +203,7 @@ describe("legacy SearXNG 清洗后条数（T-09）", () => {
       count: 1,
     };
     const metrics: SearchMetrics[] = [];
-    const settings = legacySettings({
+    const settings = searxngSettings({
       deepseek: {
         enabled: true,
         mode: "raw",
@@ -280,7 +243,7 @@ describe("legacy SearXNG 清洗后条数（T-09）", () => {
       name: "baidu",
       kind: "gateway",
       displayName: "Baidu Fake",
-      routing: () => ["source"],
+      capabilities: () => [{ category: "search_by_image", own: false, requiresQuery: false }],
       available: () => true,
       runtime: {
         kind: "reverse_image",
@@ -317,8 +280,6 @@ describe("legacy SearXNG 清洗后条数（T-09）", () => {
       searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
       search: {
-        quota_enabled: false,
-        cache_ttl_ms: 60_000,
         reverse_image: { enabled: true, category: "search_by_image", sources: ["baidu"] },
       },
     });

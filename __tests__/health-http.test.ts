@@ -1,17 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { Logger } from "../src/logger.js";
+import { Logger } from "../src/logger.js";
 import { createServer, startHttpServer } from "../src/server.js";
 import { makeSecrets, makeSettings } from "./helpers/settings.js";
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = new Logger("error");
 
 /** 本地假 embedding 服务：按输入条数返回固定维度向量。 */
 const mockEmbedding = createHttpServer((req, res) => {
@@ -59,7 +53,6 @@ describe("GET /health 与 MCP health 共用语义层状态", () => {
         dim: 0,
         timeout_ms: 3000,
       },
-      corpus: { enabled: false },
     });
 
     const http = await startHttpServer({ settings, secrets: makeSecrets(), logger: silentLogger }, createServer);

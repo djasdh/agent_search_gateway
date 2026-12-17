@@ -185,19 +185,3 @@ export function parseToolFailure(text: string, fallbackCode: string): ToolFailur
   const message = text.slice(match[0].length);
   return { code: match[1]!, message: message.length > 0 ? message : text };
 }
-
-/**
- * 兼容旧网关：0.3.5 及以前的 MCP 工具不返回 `isError`，错误只体现在 `[CODE]` 前缀。
- * 只识别数据面错误码前缀，避免把抓取到的正文（如以 `[INFO]` 开头的文本）误判为失败。
- */
-const DATA_PLANE_ERROR_PREFIXES = [
-  "SEARCH_",
-  "FETCH_",
-  "BROWSER_",
-] as const;
-
-export function looksLikeToolFailure(text: string): boolean {
-  const match = /^\[([A-Z][A-Z0-9_]*)\]/.exec(text);
-  if (!match) return false;
-  return DATA_PLANE_ERROR_PREFIXES.some((prefix) => match[1]!.startsWith(prefix));
-}

@@ -3,6 +3,7 @@
 import type { EngineProvider } from "../provider.js";
 import { nonEmptyString, numberOr } from "../values.js";
 import { reverseConfig, reverseRecall } from "./reverse-recall.js";
+import { searchReverse } from "./reverse.js";
 import { searchTraceMoe, searchTraceMoeUpload } from "../../search/reverse-image.js";
 
 const DEFAULT_URL = "https://api.trace.moe";
@@ -15,18 +16,17 @@ export const tracemoeProvider: EngineProvider = {
   name: "tracemoe",
   kind: "gateway",
   displayName: "trace.moe",
-  routing: () => ["source"],
   capabilities: recall.capabilities,
   available: () => true,
   runtime: {
     kind: "reverse_image",
-    search(input, ctx, options) {
+    search(query, options, ctx) {
       const reverse = reverseConfig(ctx);
       const baseUrl = nonEmptyString(reverse.tracemoe_url) ?? DEFAULT_URL;
       const timeoutMs = numberOr(reverse.tracemoe_timeout_ms, DEFAULT_TIMEOUT_MS);
-      const maxResults = recall.maxResults(reverse, options?.recallLimit);
+      const maxResults = recall.maxResults(reverse, options.recallLimit);
 
-      return input.kind === "bytes"
+      return searchReverse(query, ctx, (input) => input.kind === "bytes"
         ? searchTraceMoeUpload(
             baseUrl,
             timeoutMs,
@@ -34,9 +34,9 @@ export const tracemoeProvider: EngineProvider = {
             input.filename,
             input.mime,
             maxResults,
-            options?.signal,
+            options.signal,
           )
-        : searchTraceMoe(baseUrl, timeoutMs, input.url, maxResults, options?.signal);
+        : searchTraceMoe(baseUrl, timeoutMs, input.url, maxResults, options.signal));
     },
   },
 };

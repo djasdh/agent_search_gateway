@@ -1,31 +1,27 @@
 import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
-import type { Logger } from "../src/logger.js";
+import { Logger } from "../src/logger.js";
 import { createSearchService } from "../src/search/service.js";
 import type { SearchSettingsDeps } from "../src/search/service.js";
 import type { Settings } from "../src/settings/index.js";
-import { deepMerge, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
+import { deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = new Logger("error");
+silentLogger.error = () => {};
 
 const domainFilter: DomainFilter = { enabled: false, blocked: new Set(), allowlist: new Set(), count: 0 };
 
 // 记录每次 /search 收到的 engines 参数；新调度器按源调用，每次只点名一个免费 SearXNG 引擎
 let engineParams: string[] = [];
+let configCalls = 0;
+let configMode: "ok" | "http500" = "ok";
 
 function makeConfig(port: number, overrides: DeepPartial<Settings> = {}): SearchSettingsDeps {
   const base: DeepPartial<Settings> = {
     searxng: { url: `http://127.0.0.1:${port}`, timeout_ms: 3000 },
     search: {
-      cache_ttl_ms: 60000,
       fanout_default: 1,
       routing: {
         categories: {
@@ -40,7 +36,7 @@ function makeConfig(port: number, overrides: DeepPartial<Settings> = {}): Search
     },
     rerank: { enabled: false, engine_boost: {} },
   };
-  return searchServiceDeps(makeSettings(deepMerge(base, overrides)));
+  return searchServiceDeps(makeSettings(deepMerge(base, overrides)), makeSecrets());
 }
 
 // mock searxng：bing 返回空；bilibili 返回一条结果 + unresponsive 噪声；
@@ -53,6 +49,12 @@ beforeAll(async () => {
     const url = new URL(req.url ?? "/", "http://localhost");
     res.setHeader("Content-Type", "application/json");
     if (url.pathname === "/config") {
+      configCalls++;
+      if (configMode === "http500") {
+        res.statusCode = 500;
+        res.end("{}");
+        return;
+      }
       res.end(
         JSON.stringify({
           engines: [
@@ -96,6 +98,11 @@ afterAll(() => {
   mockServer.close();
 });
 
+afterEach(() => {
+  configMode = "ok";
+  configCalls = 0;
+});
+
 describe("createSearchService 新类别路由引擎选择 + 静默降级", () => {
   it("首个轮换源空结果时静默换下一批；每个源只调用一次，降级噪声不暴露", async () => {
     engineParams = [];
@@ -129,13 +136,16 @@ describe("createSearchService 新类别路由引擎选择 + 静默降级", () =>
     expect(r.text).toContain("Bilibili Free Hit");
   });
 
-  it("fanout 写入缓存键：fanout=1 与 fanout=2 不互相命中", async () => {
+  it("相同请求重复调用会真实再次访问上游，不重放缓存", async () => {
     engineParams = [];
-    const svc = createSearchService(makeConfig(mockPort, { search: { cache_ttl_ms: 60000 } }), domainFilter, silentLogger);
-    const r1 = await svc.search({ query: "cachekey", fanout: 1 });
-    const r2 = await svc.search({ query: "cachekey", fanout: 2 });
-    expect(r1.cacheHit).toBe(false);
-    expect(r2.cacheHit).toBe(false);
+    const svc = createSearchService(makeConfig(mockPort), domainFilter, silentLogger);
+    const r1 = await svc.search({ query: "repeatable", fanout: 1 });
+    const r2 = await svc.search({ query: "repeatable", fanout: 1 });
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(r1.text).toContain("Bilibili Free Hit");
+    expect(r2.text).toContain("Bilibili Free Hit");
+    expect(engineParams).toEqual(["bing", "bilibili", "bing", "bilibili"]);
   });
 
   it("常驻源有结果但首批轮换空 → 仍换下一个轮换候选，且常驻源只调用一次", async () => {
@@ -187,5 +197,36 @@ describe("createSearchService 新类别路由引擎选择 + 静默降级", () =>
     expect(r.ok).toBe(true);
     expect([...engineParams].sort()).toEqual(["bing", "duckduckgo"]);
     expect(r.text).toContain("Resident DuckDuckGo Hit");
+  });
+
+  it("配置探测失败不写入跨请求缓存：下一次请求重新探测并恢复显式校验", async () => {
+    engineParams = [];
+    configCalls = 0;
+    configMode = "http500";
+    const svc = createSearchService(makeConfig(mockPort), domainFilter, silentLogger);
+    const first = await svc.search({ query: "probe-fail", engines: "ghost" });
+    // 当次探测失败按既有语义跳过校验，且显式校验与调度源共用这一次失败探测。
+    expect(first.ok).toBe(true);
+    expect(configCalls).toBe(1);
+    expect(engineParams).toEqual(["ghost"]);
+
+    configMode = "ok";
+    const second = await svc.search({ query: "probe-recover", engines: "ghost" });
+    expect(second.ok).toBe(false);
+    expect(second.code).toBe("SEARCH_INVALID");
+    expect(configCalls).toBe(2);
+    expect(engineParams).toEqual(["ghost"]);
+  });
+
+  it("同次多个具名引擎共用一次 /config 探测（探测失败也不重复请求）", async () => {
+    engineParams = [];
+    configCalls = 0;
+    configMode = "http500";
+    const svc = createSearchService(makeConfig(mockPort), domainFilter, silentLogger);
+    const r = await svc.search({ query: "multi-named-probe" });
+    expect(r.ok).toBe(true);
+    expect(r.text).toContain("Bilibili Free Hit");
+    expect(configCalls).toBe(1);
+    expect(engineParams).toEqual(["bing", "bilibili"]);
   });
 });

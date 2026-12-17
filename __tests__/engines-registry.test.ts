@@ -26,11 +26,10 @@ function fakeProvider(overrides: Partial<EngineProvider> = {}): EngineProvider {
     name: "demo",
     kind: "gateway",
     displayName: "Demo",
-    routing: () => ["category:demo"],
+    capabilities: () => [{ category: "demo", own: true, requiresQuery: true }],
     available: () => true,
     runtime: {
       kind: "search",
-      plan: () => undefined,
       search: async () => ({ ok: false, error: { kind: "api", message: "stub" }, latencyMs: 0 }),
     },
     ...overrides,
@@ -113,7 +112,7 @@ describe("外部引擎 provider overlay", () => {
       name: "baidu",
       kind: "gateway",
       displayName: "外部百度",
-      runtime: { kind: "reverse_image", search: async () => ({ ok: false, error: { kind: "api", message: "stub" } }) },
+      runtime: { kind: "reverse_image", search: async () => ({ ok: false, latencyMs: 0, error: { kind: "api", message: "stub" } }) },
     });
 
     setExternalEngineProviders([external]);

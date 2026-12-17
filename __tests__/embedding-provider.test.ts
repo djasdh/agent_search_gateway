@@ -46,6 +46,26 @@ function stubEchoFetch(): Captured[] {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("EmbeddingProvider (openai)", () => {
+  it("取消后中断当前向量请求，不发起后续批次", async () => {
+    const controller = new AbortController();
+    const request = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_, reject) => {
+      init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    }));
+    vi.stubGlobal("fetch", request);
+    const provider = createEmbeddingProvider({ ...openaiOpts, concurrency: 1, batchSize: 1 });
+    const result = provider.embed(["first", "second"], "passage", controller.signal);
+    controller.abort();
+    await expect(result).resolves.toMatchObject({ ok: false });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]![1].signal?.aborted).toBe(true);
+  });
+
+  it("批次向量缺项时返回错误，不用部分向量替换融合顺序", async () => {
+    vi.stubGlobal("fetch", async () => jsonResponse({ data: [{ index: 0, embedding: [1, 0] }] }));
+    const result = await createEmbeddingProvider(openaiOpts).embed(["a", "b"], "passage");
+    expect(result).toMatchObject({ ok: false, error: { kind: "invalid" } });
+  });
+
   it("解析 data，按 index 排序，归一化，并打对端点", async () => {
     const calls: Captured[] = [];
     vi.stubGlobal(

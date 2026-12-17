@@ -11,24 +11,14 @@ import type {
   FetchProviderResult,
 } from "../src/fetch/plugins/types.js";
 import { directFetch } from "../src/fetch/direct.js";
-import { getSecretAtPath } from "../src/settings/index.js";
 import {
   deepMerge,
   directDeps,
-  makeSecrets,
   makeSettings,
-  type DeepPartial,
 } from "./helpers/settings.js";
-import type { Settings } from "../src/settings/index.js";
 
-function ctx(overrides: DeepPartial<Settings> = {}): FetchProviderContext {
-  const settings = makeSettings(overrides);
-  const secrets = makeSecrets();
-  return {
-    settings: { fetch: settings.fetch },
-    secrets: {},
-    getSecret: (path) => getSecretAtPath(secrets, path),
-  };
+function ctx(): FetchProviderContext {
+  return {};
 }
 
 function fakeProvider(
@@ -152,6 +142,62 @@ describe("directFetch provider 回退", () => {
       expect(result.errorKind).toBe("network");
       expect(result.errorMessage).toContain("stub network");
       expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("插件只拿到自身上下文，不接收宿主 settings/secrets/getSecret/logger", async () => {
+    let seenKeys: string[] = [];
+    const provider = fakeProvider("probe", () => true, {
+      async fetch(_url, ctx) {
+        seenKeys = Object.keys(ctx as unknown as Record<string, unknown>).sort();
+        return { ok: true, status: 200, contentType: "text/plain", bytes: Buffer.from("ok") };
+      },
+    });
+    const settings = makeSettings({ fetch: { block_private_ips: false } });
+    const deps = directDeps(settings);
+    deps.plugins.registry = createFetchProviderRegistry([provider]);
+
+    const result = await directFetch(deps, "https://example.com/probe");
+    expect(result.ok).toBe(true);
+    expect(result.plugin).toBe("probe");
+    expect(seenKeys).toEqual([]);
+  });
+
+  it("插件错误（403/405/429 或自定义码）不回退通用抓取", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      for (const [status, code] of [
+        [403, undefined],
+        [405, undefined],
+        [429, undefined],
+        [403, "CUSTOM_DENIED"],
+      ] as const) {
+        let calls = 0;
+        const provider = fakeProvider("blocked", () => true, {
+          async fetch() {
+            calls += 1;
+            return {
+              ok: false,
+              status,
+              ...(code ? { errorCode: code } : {}),
+              errorMessage: "插件拒绝",
+            };
+          },
+        });
+        const deps = directDeps(makeSettings({ fetch: { block_private_ips: false } }));
+        deps.plugins.registry = createFetchProviderRegistry([provider]);
+
+        const result = await directFetch(deps, "https://plugin.example/blocked");
+        expect(calls).toBe(1);
+        expect(result.ok).toBe(false);
+        expect(result.plugin).toBe("blocked");
+        expect(result.errorKind).toBe("http");
+        expect(result.status).toBe(status);
+        expect(result.errorCode).toBe(code);
+        expect(fetchSpy).not.toHaveBeenCalled();
+      }
     } finally {
       fetchSpy.mockRestore();
     }

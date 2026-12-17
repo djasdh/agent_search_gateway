@@ -21,7 +21,7 @@ export interface EmbeddingProvider {
   dim(): Promise<number>;
 
   /** 批量嵌入；空数组应返回空 vectors。 */
-  embed(texts: string[], kind: EmbedKind): Promise<EmbedResult>;
+  embed(texts: string[], kind: EmbedKind, signal?: AbortSignal): Promise<EmbedResult>;
 
   /** 启动探针：可达性 + 维度；失败不抛异常。 */
   probe(): Promise<{ ok: boolean; dim?: number; detail?: string }>;
@@ -81,7 +81,7 @@ export function createEmbeddingProvider(
     return prefix + truncate(text, opts.maxInputChars);
   }
 
-  async function postJson(url: string, body: unknown): Promise<
+  async function postJson(url: string, body: unknown, signal?: AbortSignal): Promise<
     { ok: true; json: unknown } | { ok: false; error: EmbedError }
   > {
     const timeout = startTimeout(opts.timeoutMs);
@@ -92,7 +92,7 @@ export function createEmbeddingProvider(
         method: "POST",
         headers,
         body: JSON.stringify(body),
-        signal: timeout.signal,
+        signal: signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal,
       });
       if (!res.ok) {
         await res.body?.cancel().catch(() => {});
@@ -120,9 +120,9 @@ export function createEmbeddingProvider(
   }
 
   /** 单批请求（≤ batchSize 条）。 */
-  async function requestBatch(inputs: string[]): Promise<BatchResult | { ok: false; error: EmbedError }> {
+  async function requestBatch(inputs: string[], signal?: AbortSignal): Promise<BatchResult | { ok: false; error: EmbedError }> {
     if (opts.provider === "ollama") {
-      const r = await postJson(`${baseUrl}/api/embed`, { model: opts.model, input: inputs });
+      const r = await postJson(`${baseUrl}/api/embed`, { model: opts.model, input: inputs }, signal);
       if (!r.ok) return r;
       const embeddings = (r.json as { embeddings?: number[][] })?.embeddings;
       if (!Array.isArray(embeddings)) {
@@ -136,7 +136,7 @@ export function createEmbeddingProvider(
       model: opts.model,
       input: inputs,
       encoding_format: "float",
-    });
+    }, signal);
     if (!r.ok) return r;
     const data = (r.json as { data?: Array<{ embedding?: number[]; index?: number }> })?.data;
     if (!Array.isArray(data)) {
@@ -153,7 +153,7 @@ export function createEmbeddingProvider(
     return { ok: true, vectors };
   }
 
-  async function embed(texts: string[], kind: EmbedKind): Promise<EmbedResult> {
+  async function embed(texts: string[], kind: EmbedKind, signal?: AbortSignal): Promise<EmbedResult> {
     if (texts.length === 0) {
       return { ok: true, vectors: [], dim: resolvedDim };
     }
@@ -169,15 +169,24 @@ export function createEmbeddingProvider(
     const worker = async (): Promise<void> => {
       for (;;) {
         if (failure) return;
+        if (signal?.aborted) {
+          failure = { ok: false, error: { kind: "timeout", message: "向量请求已取消或超时" } };
+          return;
+        }
         const idx = nextBatch++;
         if (idx >= batchCount) return;
         const start = idx * batchSize;
-        const r = await requestBatch(inputs.slice(start, start + batchSize));
+        const batch = inputs.slice(start, start + batchSize);
+        const r = await requestBatch(batch, signal);
         if (!r.ok) {
           if (!failure) {
             failure = r;
             logger?.debug(`embedding 失败: ${r.error.kind} ${r.error.message}`);
           }
+          return;
+        }
+        if (r.vectors.length !== batch.length) {
+          failure = { ok: false, error: { kind: "invalid", message: "返回向量数与输入文本数不一致" } };
           return;
         }
         for (let j = 0; j < r.vectors.length; j++) vectors[start + j] = r.vectors[j];

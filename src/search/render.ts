@@ -79,16 +79,6 @@ function renderMetadata(data: SearxngResponse): string[] {
   return sections;
 }
 
-function originLabel(r: CleanedResult): string {
-  if (r.origin !== "corpus") return "";
-  if (!r.fetchedAt) return " · 本地缓存";
-  try {
-    return ` · 本地缓存 ${new Date(r.fetchedAt).toISOString().slice(0, 10)}`;
-  } catch {
-    return " · 本地缓存";
-  }
-}
-
 /** markdown 链接/图片题注里需转义的字符（标题可能自带 `[`/`]`）。 */
 function escapeLabel(s: string): string {
   return s.replace(/[[\]]/g, (m) => `\\${m}`);
@@ -110,14 +100,14 @@ function renderImageResult(r: CleanedResult, index: number, meta: string): strin
   return `${index + 1}. ![${label}](${src})${thumbNote}\n   ${details.join(" · ")}${meta}${body}`;
 }
 
-/** 渲染结果列表为 md（导出以便服务层在错误分支复用）。 */
+/** 渲染本次搜索的结果列表。 */
 export function renderResults(results: CleanedResult[]): string {
   if (results.length === 0) {
     return "*没有找到结果。*\n\n可以尝试：\n- 换更短或更宽泛的关键词\n- 去掉时间/语言过滤\n- 检查拼写";
   }
   return results
     .map((r, i) => {
-      const meta = `${engineLabel(r.engines)}${dateLabel(r.publishedDate)}${scoreLabel(r.score)}${originLabel(r)}`;
+      const meta = `${engineLabel(r.engines)}${dateLabel(r.publishedDate)}${scoreLabel(r.score)}`;
       const src = r.imgSrc ?? r.thumbnailSrc;
       if (src && isImageResult(r)) return renderImageResult(r, i, meta);
       const head = `${i + 1}. [${escapeLabel(r.title)}](${r.url})${meta}`;

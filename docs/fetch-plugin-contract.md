@@ -3,10 +3,10 @@
 本文定义抓取插件（fetch provider）与抓取通道（fetch channel）的统一契约：
 平台 ID、`match` / `enabled` / `available` 语义、密钥引用与结果 helper。
 
-> 0.4.0 起只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）；运行期类型
-> 统一叫 `FetchProvider`（0.3.x 文档里的 `FetchPlugin` 已更名，字段语义不变）。
-> 第三方插件只读 `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends`，
-> 不再有 V1 的 `ctx.settings` 外部契约。
+> 现行契约只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）；运行期类型统一为
+> `FetchProvider`。第三方插件的身份来自 manifest，配置、密钥与后端只读
+> `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends`，不注入宿主
+> `settings` / `secrets` / `getSecret` / `logger`。
 
 ## 平台与通道由扩展声明
 
@@ -60,20 +60,14 @@ export const exampleProvider: FetchProvider = {
 
 `channels` 是维护面/通道层的元数据，不参与 `find`。
 
-### `asg plugins` 的 NAME 与通道
-
-`asg plugins` 已在 0.4.1 删除；0.3.11–0.4.0 中它只是兼容 facade。旧命令的 `NAME`
-来自扩展 manifest 的 `backends[].aliases[0]` 或 `backend.id`；`PLATFORM` / `CHANNEL`
-字段为空字符串。通道信息以 `asg extensions list` 的 `CHANNELS` 为准。
-
 ## Provider 契约
 
 ```ts
 interface FetchProvider {
-  id: string;                 // 扩展 ID；由 manifest.id 覆盖
-  platform?: string;          // 可选回退值；缺省从 fetch_channels 前缀派生
-  name: string;               // 兼容旧日志/结果标注
-  displayName: string;
+  id: string;                 // 由 manifest.id 覆盖
+  platform?: string;          // 可选回退值；缺省从 fetch_channels[0].id 前缀或 manifest.id 派生
+  name: string;               // 由 manifest.id 覆盖
+  displayName: string;        // 由 manifest.name 覆盖
   aliases?: readonly string[];
   capabilities: readonly string[];
   requires?: readonly FetchProviderRequirement[];
@@ -86,16 +80,24 @@ interface FetchProvider {
 }
 ```
 
+Loader 统一从 V2 manifest 派生外部 provider 的身份：`id` / `name` 取 `manifest.id`，
+`displayName` 取 `manifest.name`；`platform` 优先级为入口 `platform` > `fetch_channels[0].id`
+前缀 > `manifest.id`。
+
 三个方法的分工：
 
 | 方法 | 语义 | 是否参与 `find` |
 | --- | --- | --- |
 | `match(url)` | 纯 URL 判断是否由该插件接管；不读配置、不抛错 | 是 |
 | `enabled(ctx)` | 统一开关（如 `ctx.pluginConfig?.enabled`）；返回 false 即跳过并回退通用抓取 | 是 |
-| `available(ctx)` | 维护面可用性（健康检查 / 列表 / 后续 `asg plugins`） | **否** |
+| `available(ctx)` | 维护面可用性（健康检查 / 列表） | **否** |
 
 注册表 `find` 的顺序固定为：`enabled` → `match`，任一抛错都视为不接管，
 不会影响后续插件，也不会影响通用抓取路径。
+
+插件**已接管**后，其失败结果（包括 `fetch` 抛错、返回 `ok: false`，或 HTTP 403 / 429 等）直接返回，
+不再回退通用抓取，也不会升级 FlareSolverr / 浏览器渲染；只有未匹配或 `enabled(ctx)` 返回 false 时
+才走通用抓取链路。插件匹配发生在通用缓存之前，插件结果不写入通用抓取缓存。
 
 ```ts
 const provider = fetchProviderRegistry.find(url, ctx);
@@ -106,8 +108,7 @@ if (provider) return await fetchViaProvider(provider, url, ctx);
 ### 上下文
 
 ```ts
-interface FetchProviderContext extends ChannelContext {
-  logger?: Logger;
+interface FetchProviderContext {
   pluginConfig?: Readonly<Record<string, unknown>>; // 外部插件私有配置
   pluginSecrets?: Record<string, string>;           // 外部插件密钥
   pluginBackends?: PluginBackends;                  // V2 声明 backends 时注入
@@ -115,16 +116,19 @@ interface FetchProviderContext extends ChannelContext {
 ```
 
 - 外部插件只读 `ctx.pluginConfig` / `ctx.pluginSecrets`；声明了 `backends` 时还可以读
-  `ctx.pluginBackends`。三者都属于 V2 契约。
+  `ctx.pluginBackends`。loader 总是隔离开关与调用上下文，不注入宿主
+  `settings` / `secrets` / `getSecret` / `logger`。
 - `pluginConfig` 来自 `gateway.yaml → extensions.<manifest id>.config`，由 manifest 的
   `config_schema` 校验并补齐默认值，递归冻结。声明了 schema 时即使没有用户配置也会注入。
 - `pluginSecrets` 来自 `secrets.yaml → extensions.<manifest id>.<name>`；`env:NAME` 已解析，
   空值不注入。
 - `pluginBackends` 提供 `ids` / `dir(id)` / `state(id)`，只在 manifest 声明了非空
   `backends` 时存在。
-- `match(url)` **不注入配置**：只能看 URL；只有 `enabled` / `available` / `fetch` 能读配置。
-- 未声明 `config_schema` 且没有非空配置/密钥时，provider 不会被包装，
-  `ctx.pluginConfig` / `ctx.pluginSecrets` 可能为 `undefined`，插件应自己给默认值。
+- `match(url)` **不注入配置也不包装**：只能看 URL；只有 `enabled` / `available` / `fetch`
+  能读配置。
+- loader 总是隔离包装外部 provider 的 `enabled` / `available` / `fetch`（即使没有私有配置或
+  密钥）；`ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends` 在对应数据缺失时
+  可能为 `undefined`，插件应自己给默认值。
 
 ```ts
 export const exampleProvider: FetchProvider = {
@@ -189,9 +193,8 @@ errorResult(code, message, { status?, finalUrl?, hint? });
 
 ## 新增一个抓取 Provider
 
-官方插件仓库：`djasdh/agent-search-gateway-plugin-{bilibili,weibo,cnki}`，
-0.4.0 配套版本为 bilibili / cnki `0.2.0`、weibo `0.2.2`。
-第三方插件按 `docs/extensions.md` 的 manifest 与单文件 ESM 约定发布，核心不再内置平台实现。
+官方插件仓库：`djasdh/agent-search-gateway-plugin-{bilibili,weibo,cnki}`。
+第三方插件按 `docs/extensions.md` 的 manifest 与单文件 ESM 约定发布，核心不内置平台实现。
 
 1. 不需要改核心平台表：V2 manifest 用 `fetch_channels[].id` 声明平台/通道，
    平台前缀由第一段派生。
@@ -202,7 +205,7 @@ errorResult(code, message, { status?, finalUrl?, hint? });
    `available(ctx)` 与 `requires`；在 `channels` 里声明该平台实际使用的通道。
 4. 在 `asg-extension.json` 的 `config_schema` 里声明私有配置；用户用
    `asg extensions config <id> --set key=value` 修改，密钥用
-   `asg extensions secret <id> --name <name> --stdin` 写入。**不再**需要改核心
+   `asg extensions secret <id> --name <name> --stdin` 写入。不需要改核心
    `settings/schema.ts`。platform 从 `fetch_channels[0].id` 前缀派生。
 5. 插件入口导出命名 `fetch`，由 `asg extensions install` 安装到
    `data/extensions/<id>/`；网关启动时自动加载。声明 `backends` 时，运行时用

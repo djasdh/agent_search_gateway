@@ -154,12 +154,50 @@ function resolveRecords(
   });
 }
 
+function dependencyPresent(value: unknown): boolean {
+  return (
+    value === true ||
+    (typeof value === "string" && value.trim().length > 0) ||
+    (Array.isArray(value) && value.length > 0)
+  );
+}
+
+/** 外部插件的 config: 依赖必须按 manifest id 整段寻址，id 本身允许包含点号。 */
+function pluginConfigRequirementPath(
+  requirement: string,
+  pluginId: string,
+): string[] | undefined {
+  const prefix = `extensions.${pluginId}.config.`;
+  const rawPath = requirement.slice("config:".length);
+  if (!rawPath.startsWith(prefix)) return undefined;
+  const segments = rawPath.slice(prefix.length).split(".");
+  if (segments.length === 0 || segments.some((segment) => segment.length === 0)) {
+    return undefined;
+  }
+  return ["extensions", pluginId, "config", ...segments];
+}
+
 function requirementSatisfied(
   requirement: string,
   ctx: EngineContext,
-  engineId: string,
   pluginId?: string,
 ): boolean {
+  // 外部插件的依赖边界与 loader 一致：只认自己的私有密钥和私有配置。
+  if (pluginId) {
+    if (requirement.startsWith("secret:")) {
+      const name = requirement.slice("secret:".length);
+      if (!name) return false;
+      const value = dig(ctx.secrets, ["extensions", pluginId, name]);
+      // secrets.yaml 支持 env:NAME；判断“是否配置”必须看解析后的值。
+      return typeof value === "string" && resolveSecretValue(value, process.env).trim().length > 0;
+    }
+    if (requirement.startsWith("config:")) {
+      const path = pluginConfigRequirementPath(requirement, pluginId);
+      return path !== undefined && dependencyPresent(dig(ctx.configPlain, path));
+    }
+    return false;
+  }
+
   if (requirement.startsWith("secrets.")) {
     const path = requirement.split(".").slice(1);
     const value = dig(ctx.secrets, path);
@@ -172,12 +210,7 @@ function requirementSatisfied(
     return envName !== undefined && (process.env[envName] ?? "").trim().length > 0;
   }
   if (requirement.startsWith("secret:")) {
-    const name = requirement.slice("secret:".length);
-    // 0.4.0 起只认 manifest id；engineId 仅用于 routing。
-    const key = pluginId ?? engineId;
-    const value = dig(ctx.secrets, ["extensions", key, name]);
-    // secrets.yaml 支持 env:NAME；判断“是否配置”必须看解析后的值。
-    return typeof value === "string" && resolveSecretValue(value, process.env).trim().length > 0;
+    return false;
   }
   const searxngEngine = parseSearxngSecretRequirement(requirement);
   if (searxngEngine !== undefined) {
@@ -190,11 +223,7 @@ function requirementSatisfied(
   }
   if (requirement.startsWith("config:")) {
     const value = dig(ctx.configPlain, requirement.slice("config:".length).split("."));
-    return (
-      value === true ||
-      (typeof value === "string" && value.trim().length > 0) ||
-      (Array.isArray(value) && value.length > 0)
-    );
+    return dependencyPresent(value);
   }
   return false;
 }
@@ -203,7 +232,7 @@ function checkRequirements(records: readonly EngineRecord[], ctx: EngineContext)
   const missing: Array<{ engine: string; requires: string[] }> = [];
   for (const record of records) {
     const lacks = (record.requires ?? []).filter(
-      (requirement) => !requirementSatisfied(requirement, ctx, record.id, record.pluginId),
+      (requirement) => !requirementSatisfied(requirement, ctx, record.pluginId),
     );
     if (lacks.length > 0) missing.push({ engine: record.id, requires: lacks });
   }

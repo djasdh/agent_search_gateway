@@ -33,6 +33,6 @@ export interface EngineRecord {
   capabilities?: Array<{ category: string; own?: boolean; requiresQuery?: boolean }>;
   /** 共享计费/额度账户标识。 */
   account?: string;
-  /** 旧 SearXNG 引擎名别名。 */
+  /** 搜索源别名。 */
   aliases?: string[];
 }

@@ -15,7 +15,7 @@ import {
   buildSourceCatalog,
   lookupSource,
   sourceSupportsCategories,
-  withLegacySearxngSources,
+  addNamedSearxngSource,
   type SourceCatalog,
 } from "../../engines/source-catalog.js";
 import { normalizeCategory } from "../../search/categories.js";
@@ -74,6 +74,7 @@ async function loadCatalog(root: string, reporter: Reporter): Promise<{
     });
     setExternalEngineProviders(loaded.engines);
   } catch (error) {
+    setExternalEngineProviders([]);
     reporter.event({
       event: "log",
       service: "extensions",
@@ -90,17 +91,6 @@ async function loadCatalog(root: string, reporter: Reporter): Promise<{
     secrets: ctx.secrets,
   };
   const catalog = buildSourceCatalog(providerCtx, { reverseCategory });
-  const routingCategories = asObject(asObject(search.routing).categories);
-  const legacyEngineRefs: string[] = [];
-  for (const rawPolicy of Object.values(routingCategories)) {
-    const policy = asObject(rawPolicy);
-    for (const key of ["resident", "rotating", "fallback", "exclude", "order"]) {
-      for (const item of stringArray(policy[key])) {
-        if (item.startsWith("searxng:")) legacyEngineRefs.push(item);
-      }
-    }
-  }
-  withLegacySearxngSources(catalog, legacyEngineRefs);
   return { ctx, catalog };
 }
 
@@ -283,7 +273,7 @@ export async function applyCategoryRoute(
     !catalog.byId.has(`searxng:${requestedSearxng}`) &&
     ctx.searxng.some((engine) => engine.name === requestedSearxng)
   ) {
-    withLegacySearxngSources(catalog, [`searxng:${requestedSearxng}`]);
+    addNamedSearxngSource(catalog, requestedSearxng);
   }
   const found = lookupSource(catalog, sourceRaw);
   if (!found.ok) {

@@ -2,6 +2,7 @@
 
 import type { EngineProvider } from "../provider.js";
 import { reverseConfig, reverseRecall } from "./reverse-recall.js";
+import { searchReverse } from "./reverse.js";
 import { asObject, nonEmptyString, numberOr } from "../values.js";
 import { searchBaiduReverse } from "../../search/baidu-reverse.js";
 
@@ -14,7 +15,6 @@ export const baiduProvider: EngineProvider = {
   name: "baidu",
   kind: "gateway",
   displayName: "百度识图",
-  routing: () => ["source"],
   capabilities: recall.capabilities,
   available: (ctx) => {
     const reverse = reverseConfig(ctx);
@@ -22,11 +22,11 @@ export const baiduProvider: EngineProvider = {
   },
   runtime: {
     kind: "reverse_image",
-    search(input, ctx, options) {
+    search(query, options, ctx) {
       const reverse = reverseConfig(ctx);
       const baidu = asObject(reverse.baidu);
-      const maxResults = recall.maxResults(reverse, options?.recallLimit);
-      return searchBaiduReverse(
+      const maxResults = recall.maxResults(reverse, options.recallLimit);
+      return searchReverse(query, ctx, (input) => searchBaiduReverse(
         {
           baseUrl: nonEmptyString(baidu.url),
           timeoutMs: numberOr(baidu.timeout_ms, 15_000),
@@ -34,8 +34,8 @@ export const baiduProvider: EngineProvider = {
           maxBytes: numberOr(reverse.local_max_bytes, DEFAULT_MAX_BYTES),
         },
         input,
-        options?.signal,
-      );
+        options.signal,
+      ));
     },
   },
 };

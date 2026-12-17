@@ -3,15 +3,11 @@
 本文说明第三方插件（extension）的 manifest、`setup` 钩子、安装/数据目录与
 `asg extensions` 命令。
 
-> **0.4.0 起只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）。**
-> V1 manifest（`asg-plugin.json`）与 V1 运行期加载已移除；旧插件需先按
-> [`../skills/asg-plugin-authoring/v2skills.md`](../skills/asg-plugin-authoring/v2skills.md)
-> 迁移。0.3.x 的 V1 说明只保留在
-> [`../skills/asg-plugin-authoring/legacy/`](../skills/asg-plugin-authoring/legacy/)。
+> **只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）。**
 >
-> V2 的 `fetch_channels` 用于派生 fetch platform，`search_engines` 用于补搜索源展示名；
+> V2 的 `fetch_channels` 用于派生 fetch platform；`search_engines` 可选，仅用于补搜索源展示名；
 > 声明了 `backends` 时，插件运行时可以通过 `ctx.pluginBackends` 拿到自己安装的后端
-> 目录与状态。官方插件版本：bilibili / cnki `0.2.0`，weibo `0.2.2`。
+> 目录与状态。
 >
 > 安装、setup、卸载都不会自动重启网关；`config` / `secret` 仍会整栈重启。
 
@@ -21,7 +17,6 @@
 | --- | --- | --- |
 | `<root>/data/extensions/<id>/` | 已安装插件目录：`asg-extension.json`（V2）、入口与插件自带只读资源 | 否 |
 | `<root>/data/extension-data/<id>/` | 插件数据目录：`state.json`、`backends.json`、`backends/<backend-id>/`、`tmp/` | 是 |
-| `<root>/data/backends/<name>/` | 0.3.x 旧后端目录；0.4.1 起不再读取，可自行清理 | 否 |
 | `<root>/gateway.yaml` | 网关配置；`extensions.<id>.config` 由 CLI 或 setup 配置 API 写入 | 仅 config API |
 | `<root>/secrets.yaml` | 密钥；由 `asg extensions secret` 写入 | setup 无写接口 |
 
@@ -32,27 +27,22 @@
   `data/extension-data/<id>`**，否则更新会丢数据。
 - `data/extension-data/<id>` 与插件安装目录分离：更新/重装插件不会删除它；
   `asg extensions remove <id>` 默认会删除它，`--keep-data` 保留。
-- `data/backends` 是 0.3.x 旧安装器的目录；**0.4.1 起 CLI、setup 宿主与运行时都不再读取**。
-  需要保留的数据请自行复制到 `data/extension-data/<id>/backends/<backend-id>`；CLI 不会
-  删除旧目录。
 - `asg extensions list` 遇到损坏的安装目录时只把该条标记为错误（JSON 里有 `error`
   字段），不会让整条命令失败；`backends.json` 损坏只告警并按“未安装”展示。
 
 `bilibili`、`weibo`、`cnki` 是官方插件 id：核心不再内置对应实现，需通过
 `asg extensions install` 安装官方插件仓库；安装后由扩展机制加载。它们与其他插件一样
-使用本文的 manifest、setup 与数据布局。0.4.0 配套版本：bilibili / cnki `0.2.0`，
-weibo `0.2.2`。
+使用本文的 manifest、setup 与数据布局。
 
 ## 2. manifest
 
 文件发现：
 
 ```text
-0.4.0+: 只接受 asg-extension.json（api_version: 2）
-0.3.x: 优先 asg-extension.json，缺失时回退 asg-plugin.json
+asg-extension.json（api_version: 2）
 ```
 
-安装 Release 时同样只按这个规则选择资产。**`asg-plugin.json` 在 0.4.0 起不再加载。**
+安装 Release 时同样只选择 `asg-extension.json` 资产。
 
 | 字段 | 版本 | 必填 | 规则 |
 | --- | --- | --- | --- |
@@ -66,13 +56,12 @@ weibo `0.2.2`。
 | `config_schema` | V2 | 否 | 私有配置的 JSON Schema 子集，见第 4 节 |
 | `backends` | V2 | 否 | 后端声明，见 2.1 |
 | `fetch_channels` | V2 | 否 | 抓取通道声明，见 2.2 |
-| `search_engines` | V2 | 否 | 搜索源声明，见 2.3 |
+| `search_engines` | V2 | 否 | 搜索源声明；可选、仅用于展示，见 2.3 |
 
-`platform` 是 0.3.x V1 manifest 的字段，0.4.0 不再接受；V2 的 platform 从
-`fetch_channels[].id` 前缀派生。
+platform 从 `fetch_channels[].id` 前缀派生。
 
 本版本仍按字段类型、必填项和路径安全约束校验；未知字段会被忽略，但不要依赖这一点。
-`api_version` 不是 `2` 的 manifest 会被拒绝，不再进入运行时。
+`api_version` 不是 `2` 的 manifest 会被拒绝，不进入运行时。
 
 ### 2.1 `backends`
 
@@ -103,6 +92,9 @@ weibo `0.2.2`。
 | `id` | 是 | `gateway.search:<name>` 或 `gateway.reverse_image:<name>` |
 | `name` | 否 | 显示名，缺省用 `id` |
 | `description` | 否 | 人类可读摘要 |
+
+`search_engines` 可省略；声明时仅用于展示：按 `id` 匹配入口导出的 `engine` 补展示名，
+运行时以入口导出的 `engine` 为准。
 
 ### 2.4 完整示例
 
@@ -144,10 +136,8 @@ weibo `0.2.2`。
 
 ### 2.5 `api_version`
 
-| 版本 | 0.4.0 行为 |
-| --- | --- |
-| `1` | 拒绝，不再加载；`asg-plugin.json` 也不会被发现 |
-| `2` | 唯一受支持的版本；platform 从 `fetch_channels[0].id` 前缀派生；`search_engines` 补展示名；`backends` 注入 `ctx.pluginBackends` |
+`api_version` 固定为 `2`：platform 从 `fetch_channels[0].id` 前缀派生；`search_engines` 可选、
+仅补展示名；`backends` 注入 `ctx.pluginBackends`。
 
 声明了 `backends` 的插件应在入口导出 `setup`（见第 5 节）；安装时不会检查该导出。
 
@@ -155,12 +145,13 @@ weibo `0.2.2`。
 
 | 值 | 含义 | 运行时约定 |
 | --- | --- | --- |
-| `search` | 提供搜索源/搜索计划 | 从 `entry` 读取命名导出 `engine` |
+| `search` | 提供搜索源 | 从 `entry` 读取命名导出 `engine` |
 | `fetch` | 提供抓取实现 | 从 `entry` 读取命名导出 `fetch` |
 | `["search", "fetch"]` | 同时提供两类能力 | 同一文件可同时导出 `engine` 与 `fetch` |
 
 `provides` 同时决定运行时校验：`fetch` 必须导出带 `match` / `fetch` 函数的对象，
-`search` 必须导出带 `id` / `group` / `name` / `runtime` 的对象。导出缺失或类型不符时，
+`search` 必须导出带 `id` / `group` / `name` / `runtime.search` / `capabilities` 的对象，
+`id` 必须为 `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`。导出缺失或类型不符时，
 该插件会被跳过并在日志中告警，不影响其它插件与内置实现。
 
 `setup` 是**独立于 `provides` 的第三个可选导出**：只在 CLI 安装/更新/卸载插件时由
@@ -172,7 +163,7 @@ setup worker 读取，网关运行时不调用它，也不因缺少它而影响 
 `gateway.yaml → extensions.<manifest id>.config`，补齐默认值，再把结果以只读对象注入
 `ctx.pluginConfig`；密钥则单独走 `secrets.yaml` 与 `ctx.pluginSecrets`。
 
-没有 `config_schema` 的旧 manifest 行为不变：`config` 原样透传（必须是对象），空对象不注入。
+没有 `config_schema` 的 manifest 行为不变：`config` 原样透传（必须是对象），空对象不注入。
 
 ### 4.1 manifest 示例
 
@@ -181,7 +172,7 @@ setup worker 读取，网关运行时不调用它，也不因缺少它而影响 
   "id": "example-fetch",
   "name": "Example Fetch Plugin",
   "version": "0.1.0",
-  "api_version": 1,
+  "api_version": 2,
   "provides": ["fetch"],
   "entry": "index.mjs",
   "config_schema": {
@@ -215,7 +206,7 @@ extensions:
 - 键是 **manifest 的 `id`**（安装目录名），不是 `gateway.search:weibo` 这类 engineId。
 - 默认值只在运行期补齐，不写回 `gateway.yaml`；`asg extensions config` 也只落盘用户显式设置的值。
 - 读取完整配置（含默认值）：`asg extensions config example-fetch`。
-- 插件也可以在 setup 里通过 `ctx.config` 读写同一段配置；规则见 5.7。
+- 插件也可以在 setup 里通过 `ctx.config` 读写同一段配置；规则见 5.5。
 
 ### 4.3 支持的 JSON Schema 子集
 
@@ -249,10 +240,10 @@ extensions:
 ```ts
 ctx.pluginConfig?: Readonly<Record<string, unknown>>; // 已补默认值并递归冻结
 ctx.pluginSecrets?: Record<string, string>;           // 已解析 env:，空值不注入
-ctx.pluginBackends?: PluginBackends;                  // 仅 V2 声明 backends 时注入
+ctx.pluginBackends?: PluginBackends;                  // 仅 manifest 声明 backends 时注入
 ```
 
-`pluginBackends` 只有 V2 manifest 声明了 `backends` 才存在：
+`pluginBackends` 只有 manifest 声明了 `backends` 才存在：
 
 ```ts
 interface PluginBackends {
@@ -275,13 +266,17 @@ interface PluginBackendState {
   路径。
 - `pluginConfig` 来自 `extensions.<manifest id>.config`；声明了 `config_schema` 时即使
   用户没写配置也会注入补齐默认值后的对象。
-- `pluginSecrets` 只读 `extensions.<manifest id>.<name>`；0.4.0 起不再兼容
-  `extensions.<engineId>.<name>`。
+- `pluginSecrets` 只读 `extensions.<manifest id>.<name>`；`extensions.<engineId>.<name>` 不读取。
 - fetch 的 `match(url)` **不注入配置**：只能看 URL；`enabled` / `available` / `fetch` 才能读 `ctx.pluginConfig`。
-- `ctx.config` / `ctx.secrets` 是核心内置实现使用的配置切片，不属于第三方扩展的
-  稳定契约；第三方扩展只读 `pluginConfig` / `pluginSecrets`。0.4.0 起平台专属切片
-  已从 `ctx.settings` 删除，外部插件不应再依赖它。
-- `requires: ["secret:<name>"]` 只声明依赖；缺失时宿主强制 `available()` 返回 false。
+- 第三方扩展的配置、密钥与后端只通过 `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends` 获取；
+  `ctx.config` / `ctx.secrets` 仅供内置源使用，第三方搜索插件收到的是空对象。
+  `ctx.logger` 可选，仅搜索端提供；fetch 不提供 `logger`。
+- 外部 `search` 入口用 `requiresV2` 声明依赖（限 `secret:<name>` 或
+  `config:extensions.<manifest id>.config.<path>`），用 `enabledPathV2` 声明开关路径（指向
+  `extensions.<manifest id>.config.<path>`）；所需密钥缺失时宿主强制 `available()` 返回 false。
+  loader 加载时把它们归一化为内部 `requires` / `enabledPath`。
+- 反图搜索插件处理 `file@...` 时，用 `ctx.files.get(ref)` 同步取得 `{ ref, name, contentType, size }`，
+  用 `ctx.files.openReadStream(ref)` 读流；`ctx.files` 仅对本次请求有效。
 
 ### 4.6 密钥
 
@@ -292,8 +287,7 @@ extensions:
     api_key: env:EXAMPLE_API_KEY
 ```
 
-- 密钥键固定为 `extensions.<manifest id>.<name>`；`extensions.<engineId>.<name>` 在
-  0.4.0 起不再读取。
+- 密钥键固定为 `extensions.<manifest id>.<name>`；`extensions.<engineId>.<name>` 不读取。
 - `asg extensions secret <id> --name <name> --stdin` 与
   `asg engines secret <engine> --name <name> --stdin` 都写 manifest id 键；
   engineId 仅用于 `extensions.<engineId>.routing`。
@@ -350,8 +344,6 @@ CLI 在以下时机启动独立子进程执行它：
 | `asg extensions setup <id> --status` | `status` |
 | `asg extensions setup <id> --uninstall` | `uninstall` |
 | `asg extensions remove <id>`（默认，先卸载后端） | `uninstall` |
-
-> `asg plugins install/remove <name>` 只在 0.3.11–0.4.0 存在；0.4.1 已删除，不再触达 setup。
 
 `update` 是契约预留的 action：插件应像 `install` 一样幂等处理，但当前 CLI 不会主动传
 `update`（升级插件仓库时传的是 `install`）。不要依赖某个 action 只出现一次。
@@ -452,7 +444,6 @@ interface SetupContext {
   `extract` / 下载目标 / `copy` 目标）只能落在 `dataDir` 或 `tempDir` 内，
   且会检查真实路径，符号链接逃逸会被拒绝。`rename` 的源路径也必须是可写路径。
 - `pluginDir` 只能读，不能写。
-- 0.4.1 起不再提供 `paths.legacyBackendDir(id)`：旧 `data/backends` 需要由用户自行迁移。
 
 ### 5.3 文件与下载
 
@@ -505,13 +496,13 @@ if (result.code !== 0) {
 - `ctx.backendState.read(id)` / `write(id, state)` / `clear(id)` 操作
   `data/extension-data/<id>/backends.json` 中按 backend id 索引的记录；
   `read` 缺省返回 `null`，`clear` 对不存在的 id 是空操作。
-- `asg extensions list` 与 `asg plugins list` 只读 `backends.json` 与后端目录是否存在，
+- `asg extensions list` 只读 `backends.json` 与后端目录是否存在，
   不会执行插件代码。建议写入 `{ installed: true, enabled: true, version, path }` 这类字段；
   状态缺失时若 `data/extension-data/<id>/backends/<backend-id>/` 存在，仍按已安装展示；
   形状不合法时按未安装展示。
 - `state` / `backendState` 的值必须是可 JSON 序列化的数据，`undefined` 会被拒绝。
 
-### 5.7 幂等、可重跑与旧目录迁移
+### 5.7 幂等与可重跑
 
 插件作者必须假设 setup 会被反复执行：
 
@@ -520,9 +511,7 @@ if (result.code !== 0) {
 - 安装前先检查目标目录/版本；下载到 `tempDir`，校验后 `rename` 到最终位置；
   失败时不要留下半个可用目录。
 - `uninstall` 只删自己安装在 `backendDir(id)` 下的内容，不要把整个
-  `data/extension-data/<id>` 或 `data/backends` 删掉；用户数据是否保留由 CLI 决定。
-- 兼容旧后端时，`data/backends/<name>` 是**只读迁移源**：只复制到新目录，
-  不移动、不改写、不删除。重复执行时“目标已存在”应视为成功或按版本升级。
+  `data/extension-data/<id>` 删掉；用户数据是否保留由 CLI 决定。
 
 一个中性的最小示例（`example-plugin`，后端 `example-cli`）：
 
@@ -532,7 +521,6 @@ import path from "node:path";
 export async function setup(ctx) {
   const id = "example-cli";
   const target = ctx.paths.backendDir(id);
-  const legacy = ctx.paths.legacyBackendDir(id);
 
   if (ctx.action === "status") {
     const installed = await ctx.exists(target);
@@ -556,12 +544,6 @@ export async function setup(ctx) {
   }
 
   await ctx.mkdir(target, { recursive: true });
-
-  // 0.3.x 旧目录只读复制，不移动、不删除。
-  if ((await ctx.exists(legacy)) && !(await ctx.exists(path.join(target, "example-cli")))) {
-    await ctx.copy(legacy, target);
-    ctx.log(`已从旧目录复制 example-cli：${legacy}`);
-  }
 
   if (!(await ctx.exists(path.join(target, "example-cli")))) {
     const archive = path.join(ctx.paths.tempDir, "example-cli.tar.gz");
@@ -610,7 +592,7 @@ export async function setup(ctx) {
 
 | 资产 | 必填 | 说明 |
 | --- | --- | --- |
-| `asg-extension.json` | 是 | V2 manifest 本体（`api_version: 2`）；0.4.0 不再回退 `asg-plugin.json` |
+| `asg-extension.json` | 是 | V2 manifest 本体（`api_version: 2`） |
 | `index.mjs`（或 manifest `entry` 指定的文件名） | 是 | 单文件 ESM 产物；不能依赖同目录其它文件；可同时导出 `fetch` / `engine` / `setup` |
 | `SHA256SUMS` | 是 | `sha256sum` 格式，必须覆盖 manifest 与 entry |
 
@@ -626,7 +608,7 @@ gh release create v0.2.0 index.mjs asg-extension.json SHA256SUMS
 安装器会：
 
 1. 解析 GitHub Release（指定版本时先查 `v<version>`，再回退到 `<version>`；否则查 `latest`）。
-2. 下载 `asg-extension.json`，到 staging 并校验；缺失即失败，不再回退 V1 manifest。
+2. 下载 `asg-extension.json`，到 staging 并校验；缺失即失败。
 3. 再下载 `entry` 与 `SHA256SUMS`。
 4. 用 `SHA256SUMS` 校验 manifest 与 entry；缺失或不匹配立即失败并清理 staging。
 5. 旧目录移到 `.trash-*`，staging 原子换到 `data/extensions/<id>/`；失败时回滚旧目录。
@@ -673,8 +655,9 @@ setup: 已完成（action=install，后端 example-api, example-cli）
 重启网关后生效。
 ```
 
-JSON（`--json`）的 `data` 包含安装结果、`backends`（manifest 声明的全部 id）与
-`setup` 报告；`setup.backends` 是本次实际执行的后端。
+JSON（`--json`）的 `data` 包含安装结果、`backend_ids`（manifest 声明的全部 id）与
+`setup` 报告；顶层不再输出兼容别名 `backends`。`setup.backends` 保留在 setup 报告内部，
+表示本次实际执行的后端（传 `--backend` 时为子集）。
 
 ### 7.2 `setup`
 
@@ -684,6 +667,9 @@ JSON（`--json`）的 `data` 包含安装结果、`backends`（manifest 声明�
 - 插件没有声明后端时直接报 `CONFIG_INVALID`（退出码 4），不启动子进程。
 - 失败返回 `PLUGIN_FAILED`（退出码 1）；成功也不会自动重启网关。
 - action 的语义由插件定义；推荐 `status` 只读并返回可读状态，`uninstall` 只删后端。
+- JSON（`--json`）的 `data` 包含 `id` / `plugin_id` / `action` / `backend_ids`（本次选中并
+  传给 setup 的后端）/ `ok` / `result` / `setup` 报告 / `restarted`；顶层不含 `backends`，
+  实际执行列表见 `setup.backends`。
 
 ### 7.3 `list`
 
@@ -692,13 +678,13 @@ JSON（`--json`）的 `data` 包含安装结果、`backends`（manifest 声明�
 - `BACKENDS` 每个后端渲染为 `<id>@<version>`（`backends.json` 有版本时）、
   `<id>`（已安装但无版本）或 `<id>(未安装)`；没有声明后端时显示 `-`。
 - `CHANNELS` / `ENGINES` 输出 V2 manifest 的 `fetch_channels[].id` /
-  `search_engines[].id`；0.4.0 不再有 V1 条目。
+  `search_engines[].id`。
 - 读取 `data/extension-data/<id>/backends.json`，**不执行任何插件代码**。
 - 状态文件缺失按“未安装”处理；损坏时在 stderr/`reporter.info` 告警，列表仍可用。
 - JSON 返回 `{ "extensions": [...] }`；每个后端条目包含 manifest 的
   `id` / `name` / `description` / `aliases`，并附加
   `installed` / `enabled`，有值时附加 `version` / `path`。
-- 扩展同时返回 `fetch_channels` 与 `search_engines`；0.4.0 不再有 V1 条目。
+- 扩展同时返回 `fetch_channels` 与 `search_engines`。
 
 ### 7.4 `remove`
 
@@ -708,8 +694,10 @@ JSON（`--json`）的 `data` 包含安装结果、`backends`（manifest 声明�
 - 插件目录删除后，默认删除 `data/extension-data/<id>`；`--keep-data` 保留。
 - 不修改 `gateway.yaml` / `secrets.yaml`；`extensions.<id>.config` 与密钥会保留，
   需要时手动清理。
-- 不会删除 `data/backends`（旧目录）。
 - 不自动重启网关。
+- JSON（`--json`）的 `data` 包含卸载结果、`plugin_id` / `backend_ids`（manifest 声明的全部
+  id）/ `setup`（未执行卸载 setup 时为 `null`）/ `data_removed` / `restarted`；顶层不含
+  `backends`；执行卸载 setup 时，实际执行列表见 `setup.backends`。
 
 ### 7.5 `config` / `secret`
 
@@ -725,32 +713,16 @@ JSON（`--json`）的 `data` 包含安装结果、`backends`（manifest 声明�
 - 两者都是**先整体校验、再写一次文件、最后整栈重启一次**；校验失败不落盘、不重启。
   `secret` 写入的 `secrets.yaml` 权限固定为 `0600`。
 
-### 7.6 `asg plugins`（0.4.1 起已删除）
-
-`asg plugins list|install|remove` 在 0.3.11–0.4.0 作为兼容 facade 存在；**0.4.1 已连同
-`scripts/backends/` 与 `data/backends` 默认读取一起删除**，CLI 不再接受该命令。
-
-后端统一由插件 manifest 的 `backends` 声明，并通过 `setup(ctx)` 安装/更新/卸载：
-
-```bash
-asg extensions install <owner/repo>[@version]
-asg extensions setup <id> [--backend <id>]... [--status] [--uninstall]
-```
-
-旧安装名仍可写在 `backends[].aliases` 里，供扩展命令与历史配置识别；但不会再回退到
-`scripts/backends/cli.mjs`。
-
-### 7.7 重启矩阵
+### 7.6 重启矩阵
 
 | 命令 | 自动重启 |
 | --- | --- |
 | `extensions install` / `setup` / `remove` | 否，重启网关后生效 |
 | `extensions config` / `secret` | 是，整栈重启一次 |
 
-所有子命令都支持全局 `--json`（输出单个 result 对象）；`config` / `secret` 的 JSON 字段
-见 `docs/cli-contract.md` 5.6.1。
+所有子命令都支持全局 `--json`（输出单个 result 对象）。
 
-### 7.8 GitHub API 限流
+### 7.7 GitHub API 限流
 
 `search` 以及私有仓库的 Release 查询会读取 `GITHUB_TOKEN`（或 `GH_TOKEN`）。
 未设置 token 时 GitHub 对匿名请求限制较严；遇到 403 / 429 时请设置 token 后重试：
@@ -770,13 +742,13 @@ export GITHUB_TOKEN=ghp_xxx
 - 只接受 https 资产地址，并用 `SHA256SUMS` 校验 manifest 与 entry；setup 下载同样只允许 https，
   推荐始终提供 `sha256`。
 - 官方 id（`bilibili` / `weibo` / `cnki`）与普通第三方 id 一样安装/卸载。
-- 插件代码在网关进程内 import，**没有沙箱**；可读取宿主注入的
-  `ctx.pluginConfig` / `ctx.pluginSecrets`（内置实现另用 `ctx.settings` / `ctx.secrets` / `getSecret()`）。
-  只安装可信来源。
+- 插件代码在网关进程内 import，**没有沙箱**；第三方插件只通过宿主注入的
+  `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends` 获取自身信息，不暴露宿主完整
+  `settings` / `secrets` / `getSecret`。第三方搜索插件的 `ctx.config` / `ctx.secrets` 为空对象，
+  `ctx.logger` 可选；fetch 不提供 `logger`。搜索反图需要读 `file@...` 时另通过 `ctx.files`
+  读取，且仅对本次请求有效。只安装可信来源。
 - setup 在独立子进程中运行，但同样**不是安全沙箱**；它继承用户权限，可执行任意命令。
   宿主只限制通过 `ctx` API 的写入路径，不限制插件直接使用 Node 能力。
-- `data/backends` 是旧安装目录：通过 `ctx` API 只能读/复制，不能写入；CLI 不会主动删除。
-  但 setup 子进程不是沙箱，插件不应绕过 `ctx` 去改旧目录。
 - `config_schema` / `extensions.<id>.config` **不放密钥**；密钥一律写
   `secrets.yaml → extensions.<id>.<name>`，用 `asg extensions secret --stdin` 输入，
   不进 argv、不回显。
@@ -787,7 +759,7 @@ export GITHUB_TOKEN=ghp_xxx
 会扫描 `data/extensions`：
 
 1. 发现 `data/extensions/<id>/asg-extension.json`（`api_version: 2`），
-   目录名必须等于 `manifest.id`；`asg-plugin.json` 在 0.4.0 不再被发现。
+   目录名必须等于 `manifest.id`。
 2. 按 manifest id 读取 `gateway.yaml → extensions.<manifest id>.config`，
    用 `config_schema` 校验并补默认值；非法配置直接跳过该插件（不 import 入口）。
 3. 解析 `secrets.yaml → extensions.<id>.<name>`（只按 manifest id），解析
@@ -797,20 +769,23 @@ export GITHUB_TOKEN=ghp_xxx
 5. 按 `provides` 读取命名导出：
    - `fetch`：`FetchProvider` 对象（`match` / `enabled` / `available` / `fetch`），manifest 覆盖 `id` / `name` / `displayName`；
      platform 优先级为入口 `platform` > `fetch_channels[0].id` 前缀 > `manifest.id`；
-   - `engine`：搜索源对象（`id` / `group` / `name` / `runtime` 等）；用匹配的
-     `search_engines[].name` 补 `displayName`。扩展引擎的启用路径与依赖优先读
-     `enabledPathV2` / `requiresV2`（指向 `extensions.<id>.*`），旧 `enabledPath` /
-     `requires` 只用于 0.3.x 兼容。
-6. V2 声明了 `backends` 时，构造 `pluginBackends`（`ids` / `dir` / `state`）；
+     插件已接管后的失败结果直接返回，不再回退通用抓取或升级浏览器渲染；插件结果不写通用抓取缓存；
+   - `engine`：搜索源对象（必填 `id` / `group` / `name` / `runtime.search` / `capabilities`，
+     `id` 必须为 `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`）；
+     用匹配的 `search_engines[].id` 的 `name` 补 `displayName`（`search_engines` 可选、仅作展示）。
+     扩展入口元数据只读 `enabledPathV2`（指向 `extensions.<manifest id>.config.<path>`）与
+     `requiresV2`（限 `secret:<name>` 或 `config:extensions.<manifest id>.config.<path>`），
+     加载时归一化为内部 `enabledPath` / `requires`。
+6. 声明了 `backends` 时，构造 `pluginBackends`（`ids` / `dir` / `state`）；
 7. 注入上下文：包装 `enabled` / `available` / `fetch` / `runtime`，把 `pluginConfig`
    （递归冻结）、`pluginSecrets` 与 `pluginBackends` 放进 `FetchProviderContext` /
-   `EngineProviderContext`。`match(url)` 保持原函数，不读上下文。
+   `EngineProviderContext`。`FetchProviderContext` 只含这三个字段，不提供 `logger`；
+   第三方搜索上下文的 `ctx.config` / `ctx.secrets` 为空对象，`ctx.logger` 可选，反图所需的
+   `ctx.files` 仅对本次请求有效。`match(url)` 保持原函数，不读上下文。
 8. 同一批外部插件内 id 重复视为扩展自身错误；重复插件会被跳过并记录错误。
 9. 单个插件加载失败只影响该插件，不影响网关启动与其它插件。
 
-只有声明了 `config_schema`，或存在非空 `config` / 非空密钥 / 路由覆盖 / `secret:` 依赖，
-或 V2 声明了 `backends` 时，provider 才会被包装；没有这些内容的插件保持原对象，
-行为与插件自身实现完全一致。
+加载器为每个插件单独构造上下文，没有私有配置或凭据时也不会透传宿主配置或密钥树。
 
 引擎插件的用户级覆盖进 `extensions` 段，键的语义不同：
 
@@ -821,34 +796,16 @@ asg extensions config weibo --set limit=20
 asg extensions secret weibo --name cookie --stdin
 ```
 
-- `routing` 写入 `gateway.yaml` 的 `extensions.<engineId>.routing`，覆盖插件的 `routing()` / `plan()`；
+- `routing` 写入 `gateway.yaml` 的 `extensions.<engineId>.routing`，只对 `gateway.search` 扩展源生效；
+  类别覆盖只能绑定插件 `capabilities(ctx)` 实际声明的类别，不存在 `routing()` / `runtime.plan()` 覆盖；
 - 私有配置写入 `gateway.yaml` 的 `extensions.<manifest id>.config`，运行期通过
   `ctx.pluginConfig` 注入；
 - 密钥写入 `secrets.yaml` 的 `extensions.<manifest id>.<name>`，支持 `env:NAME`，
-  运行期通过 `ctx.pluginSecrets` 注入；插件用 `requires: ["secret:<name>"]` 声明依赖。
+  运行期通过 `ctx.pluginSecrets` 注入；外部插件用 `requiresV2` 声明依赖（限 `secret:<name>` 或
+  `config:extensions.<manifest id>.config.<path>`，loader 归一化为内部 `requires`）。
   `asg engines enable` 的依赖检查也只认 manifest id 键。
 
 插件不得 import 网关内部模块，也不得依赖宿主 `node_modules` 中的非内置包；
 需要跨进程能力时应通过 CLI / HTTP 自行实现。
 
 插件模板见 [`examples/asg-plugin/`](../examples/asg-plugin/)，发布时请给仓库加 `asg-plugin` topic。
-
-## 10. 迁移与兼容（0.3.x → 0.4.x）
-
-- **升级顺序**：先升到 0.3.11，运行 `scripts/migrations/0.3.x.mjs`（至少 `--phase config`），
-  把官方插件升到 0.2.x，再安装 0.4.0 或更高版本。迁移脚本只存在于 0.3.11–0.4.0。
-- **旧后端目录**：0.3.x 的插件后端在 `data/backends/<name>`。新契约下后端由插件 setup
-  安装到 `data/extension-data/<id>/backends/<backend-id>`；**0.4.1 起不再读取旧目录**，
-  也不主动删除，需要时请自行迁移或清理。
-- **旧 CLI 名称**：`asg plugins install/remove <name>` 只在 0.3.11–0.4.0 存在；
-  **0.4.1 已删除 `asg plugins`、`scripts/backends/` 与 `data/backends` 默认读取。**
-- **临时迁移脚本**：`scripts/migrations/0.3.x.mjs` 按
-  `preflight → plugins → backends → config → restart` 执行；`config` 阶段把
-  `bilibili` / `weibo` / `search.weibo` 与旧 bilibili 密钥迁到 `extensions.<id>`。
-  **0.4.1 已删除整个目录**；已升级到 0.4.1 的用户只能手工迁移，或临时回到 0.3.11。
-- **已发生的清理**：0.4.0 移除 V1 manifest / V1 加载、旧平台配置键与
-  `secrets.yaml` 的旧 bilibili 段；0.4.1 再移除 `asg plugins`、`scripts/backends/`、
-  `scripts/migrations/`、setup 的 `legacyBackendDir` 与 `data/backends` 默认迁移读取。
-
-相关决策见 `docs/adr/0022-plugin-owned-backends-and-setup-hook.md`；旧的后端安装脚本
-背景见 `docs/adr/0016-backend-install-and-self-update.md`（已由 0022 过渡接管）。

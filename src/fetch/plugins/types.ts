@@ -11,9 +11,15 @@
  * - `available(ctx)` 只用于维护面（健康检查 / 列表），**不参与** `find`。
  */
 import type { PluginBackends } from "../../extensions/paths.js";
-import type { ChannelContext, FetchChannel } from "../channels/types.js";
+import type { FetchChannel } from "../channels/types.js";
 
-export interface FetchProviderContext extends ChannelContext {
+/**
+ * 取件插件运行期上下文（V2）。
+ *
+ * 只向插件暴露其自身的私有配置、密钥与后端；宿主完整 settings / secrets /
+ * getSecret / logger 不进入该上下文。配置注入由扩展加载器的包装层完成。
+ */
+export interface FetchProviderContext {
   /** 外部扩展密钥（extensions.<manifest id>.<name>，已解析 env:，空值不注入）。 */
   pluginSecrets?: Record<string, string>;
   /** 外部扩展的私有配置（extensions.<manifest id>.config；未声明 schema 时原样透传）。 */

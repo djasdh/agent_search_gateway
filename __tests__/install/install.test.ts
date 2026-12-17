@@ -1,38 +1,15 @@
 // @ts-expect-error 纯 JS 安装脚本没有类型声明
-import {
-  assertNoLegacyPlatformConfig,
-  prepareConfig,
-  readGatewayPort,
-} from "../../scripts/install/config.mjs";
+import { assertNoLegacyConfig, prepareConfig, readGatewayPort } from "../../scripts/install/config.mjs";
 // @ts-expect-error 纯 JS 安装脚本没有类型声明
-import {
-  launchFile,
-  readLaunchJson,
-  writeLaunchJson,
-} from "../../scripts/install/launch.mjs";
+import { launchFile, readLaunchJson, writeLaunchJson } from "../../scripts/install/launch.mjs";
 // @ts-expect-error 纯 JS 安装脚本没有类型声明
-import {
-  parseArgs,
-  platformTag,
-  refreshLaunchWithGateway,
-} from "../../scripts/install/cli.mjs";
+import { parseArgs, platformTag, refreshLaunchWithGateway } from "../../scripts/install/cli.mjs";
 // @ts-expect-error 纯 JS 安装脚本没有类型声明
-import {
-  buildSettings,
-  installSearxng,
-  removeLegacyCommercialFiles,
-} from "../../scripts/install/deps/searxng.mjs";
+import { buildSettings, installSearxng, removeLegacyCommercialFiles } from "../../scripts/install/deps/searxng.mjs";
 // @ts-expect-error 纯 JS 安装脚本没有类型声明
 import { buildHeaders, formatDownloadFailure, proxyEnvName, sha256File, verifySha256 } from "../../scripts/install/http.mjs";
 // @ts-expect-error 纯 JS 安装脚本没有类型声明
-import {
-  disableBundledReadline,
-  findXvfb,
-  isReadlineConflict,
-  prependPath,
-  summarizeSmokeFailure,
-  xvfbCandidateDirs,
-} from "../../scripts/install/flaresolverr.mjs";
+import { disableBundledReadline, findXvfb, isReadlineConflict, prependPath, summarizeSmokeFailure, xvfbCandidateDirs } from "../../scripts/install/flaresolverr.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -397,34 +374,32 @@ describe("配置生成", () => {
 });
 
 describe("旧平台配置守卫", () => {
-  const LEGACY_HINT = /0\.3\.11.*0\.3\.x\.mjs --phase config/;
-
   it("gateway.yaml 顶层 bilibili 段报错", async () => {
     const root = tmp();
     writeFileSync(join(root, "gateway.yaml"), "bilibili:\n  enabled: true\n");
 
-    await expect(assertNoLegacyPlatformConfig(root)).rejects.toThrow(/gateway\.yaml.*bilibili/);
-    await expect(assertNoLegacyPlatformConfig(root)).rejects.toThrow(
+    await expect(assertNoLegacyConfig(root)).rejects.toThrow(/gateway\.yaml.*bilibili/);
+    await expect(assertNoLegacyConfig(root)).rejects.toThrow(
       /extensions\.bilibili\.config/,
     );
-    await expect(assertNoLegacyPlatformConfig(root)).rejects.toThrow(LEGACY_HINT);
+    await expect(assertNoLegacyConfig(root)).rejects.toThrow(/旧版平台配置段/);
   });
 
   it("gateway.yaml 顶层 weibo 段报错", async () => {
     const root = tmp();
     writeFileSync(join(root, "gateway.yaml"), "weibo:\n  enabled: true\n");
 
-    await expect(assertNoLegacyPlatformConfig(root)).rejects.toThrow(/extensions\.weibo\.config/);
+    await expect(assertNoLegacyConfig(root)).rejects.toThrow(/extensions\.weibo\.config/);
   });
 
   it("gateway.yaml 的 search.weibo 段报错", async () => {
     const root = tmp();
     writeFileSync(join(root, "gateway.yaml"), "search:\n  weibo:\n    enabled: true\n");
 
-    await expect(assertNoLegacyPlatformConfig(root)).rejects.toThrow(
+    await expect(assertNoLegacyConfig(root)).rejects.toThrow(
       /gateway\.yaml.*search\.weibo/,
     );
-    await expect(assertNoLegacyPlatformConfig(root)).rejects.toThrow(
+    await expect(assertNoLegacyConfig(root)).rejects.toThrow(
       /extensions\.weibo\.config\.search/,
     );
   });
@@ -433,8 +408,8 @@ describe("旧平台配置守卫", () => {
     const root = tmp();
     writeFileSync(join(root, "secrets.yaml"), "bilibili:\n  http:\n    token: old\n");
 
-    await expect(assertNoLegacyPlatformConfig(root)).rejects.toThrow(/secrets\.yaml.*bilibili/);
-    await expect(assertNoLegacyPlatformConfig(root)).rejects.toThrow(/extensions\.bilibili/);
+    await expect(assertNoLegacyConfig(root)).rejects.toThrow(/secrets\.yaml.*bilibili/);
+    await expect(assertNoLegacyConfig(root)).rejects.toThrow(/extensions\.bilibili/);
   });
 
   it("只有 extensions.* 配置时通过", async () => {
@@ -448,23 +423,23 @@ describe("旧平台配置守卫", () => {
       ["extensions:", "  bilibili:", "    token: new-token", ""].join("\n"),
     );
 
-    await expect(assertNoLegacyPlatformConfig(root)).resolves.toBeUndefined();
+    await expect(assertNoLegacyConfig(root)).resolves.toBeUndefined();
   });
 
   it("文件缺失或为空时通过", async () => {
     const root = tmp();
-    await expect(assertNoLegacyPlatformConfig(root)).resolves.toBeUndefined();
+    await expect(assertNoLegacyConfig(root)).resolves.toBeUndefined();
 
     writeFileSync(join(root, "gateway.yaml"), "# 只有注释\n");
     writeFileSync(join(root, "secrets.yaml"), "");
-    await expect(assertNoLegacyPlatformConfig(root)).resolves.toBeUndefined();
+    await expect(assertNoLegacyConfig(root)).resolves.toBeUndefined();
   });
 
   it("YAML 无法解析时给出明确错误（不静默放过）", async () => {
     const root = tmp();
     writeFileSync(join(root, "gateway.yaml"), "gateway: [\n");
 
-    await expect(assertNoLegacyPlatformConfig(root)).rejects.toThrow(/解析失败/);
+    await expect(assertNoLegacyConfig(root)).rejects.toThrow(/解析失败/);
   });
 
   it("cli 正常安装路径命中旧配置时退出且不切换 current", () => {
@@ -487,7 +462,7 @@ describe("旧平台配置守卫", () => {
     );
 
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("0.3.11");
+    expect(result.stderr).toContain("旧版平台配置段");
     expect(result.stderr).toContain("extensions.weibo.config");
     expect(existsSync(join(root, "data", "current.json"))).toBe(false);
     expect(existsSync(join(root, "data", "current"))).toBe(false);

@@ -27,10 +27,6 @@ export interface CleanedResult {
   imgFormat?: string;
   /** 图片结果：来源标注（searxng `source`）。 */
   imgSource?: string;
-  /** 结果来源：上游或本地语料召回，由语义层标注。 */
-  origin?: "upstream" | "corpus";
-  /** 语料条目的抓取时间（corpus 来源才有）。 */
-  fetchedAt?: number;
 }
 
 /** 取非空字符串字段（searxng 字段可能缺失或为其它类型）。 */
@@ -78,14 +74,6 @@ function decodeHtmlEntities(s: string): string {
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&nbsp;/g, " ");
-}
-
-function hostnameOf(url: string): string | null {
-  try {
-    return new URL(url).hostname.toLowerCase();
-  } catch {
-    return null;
-  }
 }
 
 function truncate(s: string, max: number): string {

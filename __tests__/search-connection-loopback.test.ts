@@ -133,9 +133,6 @@ function searchSettings(searxngUrl: string, overrides: Parameters<typeof makeSet
   return makeSettings({
     searxng: { url: searxngUrl, timeout_ms: 120 },
     search: {
-      quota_enabled: false,
-      cache_ttl_ms: 300_000,
-      cache_max_entries: 50,
       max_concurrent: 1,
       max_results: 10,
       max_results_cap: 50,
@@ -444,7 +441,6 @@ describe("真实 loopback：HTTP 接口搜索稳定性、断流恢复与客户�
       ad_filter: { enabled: false, level: "off" },
       browser: { enabled: false },
       embedding: { enabled: false },
-      corpus: { enabled: false },
     });
 
     httpServer = await startHttpServer(
@@ -509,26 +505,28 @@ describe("真实 loopback：插件调用边界（真实扩展模块 → 真实 H
     '  name: "connprobe",',
     '  kind: "gateway",',
     '  displayName: "Conn Probe",',
-    '  routing: () => ["connprobe"],',
+    "  capabilities: () => [{",
+    '    category: "connprobe",',
+    "    own: true,",
+    "    requiresQuery: true,",
+    '    recall: { mode: "count", defaultLimit: 20 },',
+    "  }],",
+    '  requiresV2: ["config:extensions.conn-plugin.config.endpoint"],',
+    '  enabledPathV2: ["extensions", "conn-plugin", "config", "enabled"],',
     "  available: () => true,",
     "  runtime: {",
     '    kind: "search",',
-    "    plan: (categories) =>",
-    '      String(categories ?? "")',
-    "        .split(\",\")",
-    "        .map((item) => item.trim())",
-    '        .includes("connprobe")',
-    "        ? { hot: false }",
-    "        : undefined,",
     "    async search(query, options, ctx) {",
     "      const endpoint = ctx.pluginConfig?.endpoint;",
     "      const timeoutMs = ctx.pluginConfig?.timeout_ms ?? 1000;",
+    "      const categories = Array.isArray(options.categories) ? options.categories : [];",
+    "      const recallLimit = typeof options.recallLimit === 'number' ? options.recallLimit : 10;",
     '      if (!endpoint) return { ok: false, error: { kind: "invalid", message: "missing endpoint" }, latencyMs: 0 };',
     '      if (query === "plugin-throw") throw new Error("plugin sync boom");',
     '      if (query === "plugin-reject") return Promise.reject(new Error("plugin async boom"));',
     "      const started = Date.now();",
     "      try {",
-    "        const res = await fetch(`${endpoint}/search?q=${encodeURIComponent(query)}&limit=${options.limit}`, {",
+    "        const res = await fetch(`${endpoint}/search?q=${encodeURIComponent(query)}&limit=${recallLimit}&categories=${encodeURIComponent(categories.join(','))}`, {",
     "          signal: AbortSignal.timeout(timeoutMs),",
     "        });",
     "        const text = await res.text();",
@@ -616,7 +614,7 @@ describe("真实 loopback：插件调用边界（真实扩展模块 → 真实 H
     return createSearchService(searchServiceDeps(settings), domainFilter, silentLogger);
   }
 
-  it("真实插件出站数量与返回数量独立，热重放不重复出站", async () => {
+  it("真实插件出站数量与返回数量独立，重复请求每次重新出站且不混入历史结果", async () => {
     const limits: string[] = [];
     loopback = await startLoopback((_req, res, url) => {
       const limit = url.searchParams.get("limit") ?? "";
@@ -633,7 +631,7 @@ describe("真实 loopback：插件调用边界（真实扩展模块 → 真实 H
       expect(out.ok, out.text).toBe(true);
       expect(out.text.match(/RecallHit:/g)).toHaveLength(count);
     }
-    expect(limits).toEqual(["7", "7", "3"]);
+    expect(limits).toEqual(["7", "7", "3", "3"]);
   });
 
   it("真实插件成功、断流失败后恢复、超时释放并发槽且后续请求成功", async () => {

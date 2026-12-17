@@ -9,7 +9,7 @@ import { run as fetchRunRaw } from "../../src/cli/commands/fetch.js";
 import { run as searchRunRaw } from "../../src/cli/commands/search.js";
 import { resolveDataPlane } from "../../src/cli/dataplane.js";
 import { Reporter } from "../../src/cli/output.js";
-import type { Logger } from "../../src/logger.js";
+import { Logger } from "../../src/logger.js";
 import { startHttpServer } from "../../src/server.js";
 import { makeSecrets, makeSettings } from "../helpers/settings.js";
 
@@ -17,13 +17,8 @@ const TOKEN = "test-token";
 const reporter = new Reporter({ json: true, jsonl: false });
 const roots: string[] = [];
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = new Logger("error");
+silentLogger.error = () => {};
 
 let lastCall: { tool: string; args: Record<string, unknown> } | undefined;
 let server: Awaited<ReturnType<typeof startHttpServer>>;
@@ -59,9 +54,9 @@ function fakeMcpServer(): McpServer {
           isError: true,
         };
       }
-      if (args.query === "legacy-fail") {
-        // 旧网关没有 isError，只有文本前缀。
-        return { content: [{ type: "text" as const, text: "[SEARCH_TIMEOUT] old gateway" }] };
+      if (args.query === "text-prefix") {
+        // 未标记 isError 时，即使文本以错误码样式开头也按成功处理（不做文本推断）。
+        return { content: [{ type: "text" as const, text: "[SEARCH_TIMEOUT] not an error" }] };
       }
       return { content: [{ type: "text" as const, text: JSON.stringify(args) }] };
     },
@@ -388,22 +383,24 @@ describe("asg search / fetch 数据面命令", () => {
     });
   });
 
-  it("fetch 工具失败同样透传错误码", async () => {
+  it("fetch 的失败同样只由 isError 决定", async () => {
     const root = makeRoot();
     const result = await asFetch(root, ["https://fail.example"]);
-    const data = result.data as any;
-
     expect(result.ok).toBe(false);
     expect(result.exitCode).toBe(1);
-    expect(data).toMatchObject({ tool: "fetch", ok: false, code: "FETCH_BLOCKED" });
+    expect((result.data as any).code).toBe("FETCH_BLOCKED");
   });
 
-  it("兼容旧网关：没有 isError 时按数据面错误码前缀判失败", async () => {
+  it("只凭 isError 判失败：文本带错误码样式但没有 isError 时按成功处理", async () => {
     const root = makeRoot();
-    const result = await asSearch(root, ["legacy-fail"]);
-    expect(result.ok).toBe(false);
-    expect(result.exitCode).toBe(1);
-    expect((result.data as any).code).toBe("SEARCH_TIMEOUT");
+    const result = await asSearch(root, ["text-prefix"]);
+    expect(result.ok).toBeUndefined();
+    expect(result.exitCode).toBeUndefined();
+    expect(result.data as any).toMatchObject({
+      ok: true,
+      code: null,
+      text: "[SEARCH_TIMEOUT] not an error",
+    });
   });
 
   it("正文以普通 [INFO] 开头时仍按成功处理", async () => {

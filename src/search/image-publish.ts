@@ -69,13 +69,24 @@ export type LoadImageResult = { ok: true; image: LocalImage } | { ok: false; err
  * 读取并校验一张本地图片：必须是**常规文件**、大小在上限内、**magic bytes 是图片**。
  * 三重校验合起来保证不可能把任意本地文件（配置、密钥…）发到公网。
  */
-export async function loadLocalImage(path: string, maxBytes: number): Promise<LoadImageResult> {
+export async function loadLocalImage(
+  path: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<LoadImageResult> {
+  const aborted = (): LoadImageResult => ({
+    ok: false,
+    error: { kind: "timeout", message: `读取 ${path} 已取消或超时` },
+  });
+  if (signal?.aborted) return aborted();
   let st;
   try {
     st = await stat(path);
   } catch (err) {
+    if (signal?.aborted || isAbortLikeError(err)) return aborted();
     return { ok: false, error: { kind: "not_found", message: `无法读取 ${path}：${err instanceof Error ? err.message : String(err)}` } };
   }
+  if (signal?.aborted) return aborted();
   if (!st.isFile()) {
     return { ok: false, error: { kind: "not_file", message: `${path} 不是常规文件` } };
   }
@@ -87,8 +98,9 @@ export async function loadLocalImage(path: string, maxBytes: number): Promise<Lo
   }
   let bytes: Buffer;
   try {
-    bytes = await readFile(path);
+    bytes = await readFile(path, { signal });
   } catch (err) {
+    if (signal?.aborted || isAbortLikeError(err)) return aborted();
     return { ok: false, error: { kind: "not_found", message: `读取失败：${err instanceof Error ? err.message : String(err)}` } };
   }
   const mime = detectImageMime(bytes);

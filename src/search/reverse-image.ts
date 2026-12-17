@@ -1,4 +1,3 @@
-import { normalizeUrlKey, resultEngines } from "./clean.js";
 import type { SearxngResult } from "./searxng.js";
 import { classifyFetchError, type SourceCall, type SourceError } from "./sources.js";
 import { createDeadline, type Deadline, withAbortSignal } from "../engines/native/shared.js";
@@ -71,10 +70,6 @@ export interface TraceMoeResponse {
   result?: TraceMoeMatch[];
 }
 
-/** trace.moe 的返回形状 = 统一的附加源契约（ADR-0012）。 */
-export type TraceMoeError = SourceError;
-export type TraceMoeCall = SourceCall;
-
 /** 秒 → `mm:ss` / `hh:mm:ss`。 */
 function formatTime(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
@@ -130,7 +125,7 @@ function toSearxngResult(m: TraceMoeMatch): SearxngResult {
  * trace.moe 响应 → 候选列表：按相似度降序取前 N。
  *
  * 同一帧常被多个压制组各自收录（similarity 相同、AniList id 相同），后续
- * `unionResults`/`cleanResults` 会按 URL 去重，因此这里只需保证**高分在前**，
+ * `cleanResults` 会按 URL 去重，因此这里只需保证**高分在前**，
  * 让去重后留下的是最像的那条。
  */
 export function traceMoeToResults(resp: TraceMoeResponse, maxResults: number): SearxngResult[] {
@@ -143,7 +138,7 @@ export function traceMoeToResults(resp: TraceMoeResponse, maxResults: number): S
     .map(toSearxngResult);
 }
 
-function traceMoeFailure(err: unknown, deadline: Deadline, timeoutMs: number): TraceMoeError {
+function traceMoeFailure(err: unknown, deadline: Deadline, timeoutMs: number): SourceError {
   if (!deadline.timedOut() && deadline.canceled()) {
     return { kind: "timeout", message: "trace.moe 请求已取消或超时" };
   }
@@ -160,7 +155,7 @@ async function callTraceMoe(
   init: RequestInit,
   maxResults: number,
   externalSignal?: AbortSignal,
-): Promise<TraceMoeCall> {
+): Promise<SourceCall> {
   const start = Date.now();
   if (externalSignal?.aborted) {
     return { ok: false, error: { kind: "timeout", message: "trace.moe 请求已取消或超时" } };
@@ -217,7 +212,7 @@ export function searchTraceMoe(
   imageUrl: string,
   maxResults: number,
   externalSignal?: AbortSignal,
-): Promise<TraceMoeCall> {
+): Promise<SourceCall> {
   const params = new URLSearchParams();
   params.set("url", imageUrl);
   params.set("anilistInfo", "1");
@@ -239,74 +234,11 @@ export function searchTraceMoeUpload(
   mime: string,
   maxResults: number,
   externalSignal?: AbortSignal,
-): Promise<TraceMoeCall> {
+): Promise<SourceCall> {
   const params = new URLSearchParams();
   params.set("anilistInfo", "1");
   const url = `${baseUrl.replace(/\/+$/, "")}/search?${params.toString()}`;
   const form = new FormData();
   form.append("image", new Blob([bytes as BlobPart], { type: mime }), filename);
   return callTraceMoe(url, timeoutMs, { method: "POST", body: form }, maxResults, externalSignal);
-}
-
-function hasReverseImageFields(result: SearxngResult): boolean {
-  return Boolean(
-    result.img_src ||
-      result.thumbnail_src ||
-      result.resolution ||
-      result.img_format ||
-      result.source,
-  );
-}
-
-/**
- * 重复 URL 的图片元数据补齐：目标无图片信息时整体接收来源字段；
- * 双方都有图片信息时，仅同一图片身份（img_src/thumbnail_src 一致）才补缺，避免拼接不同图片的字段。
- */
-function mergeReverseImageFields(target: SearxngResult, incoming: SearxngResult): void {
-  if (!hasReverseImageFields(incoming)) return;
-  if (!hasReverseImageFields(target)) {
-    if (incoming.img_src) target.img_src = incoming.img_src;
-    if (incoming.thumbnail_src) target.thumbnail_src = incoming.thumbnail_src;
-    if (incoming.resolution) target.resolution = incoming.resolution;
-    if (incoming.img_format) target.img_format = incoming.img_format;
-    if (incoming.source) target.source = incoming.source;
-    if (incoming.category) target.category = incoming.category;
-    return;
-  }
-  const targetId = target.img_src ?? target.thumbnail_src;
-  const incomingId = incoming.img_src ?? incoming.thumbnail_src;
-  if (!targetId || !incomingId || targetId !== incomingId) return;
-  if (!target.img_src && incoming.img_src) target.img_src = incoming.img_src;
-  if (!target.thumbnail_src && incoming.thumbnail_src) {
-    target.thumbnail_src = incoming.thumbnail_src;
-  }
-  if (!target.resolution && incoming.resolution) target.resolution = incoming.resolution;
-  if (!target.img_format && incoming.img_format) target.img_format = incoming.img_format;
-  if (!target.source && incoming.source) target.source = incoming.source;
-  if (!target.category && incoming.category) target.category = incoming.category;
-}
-
-/**
- * 合并多源候选：按规范化 URL 去重，同 URL 的**引擎归属取并集**
- * （写进 `engines[]`，`engine` 保留首个）。顺序稳定：主源在前，附加源在后。
- */
-export function unionResults(base: SearxngResult[], extra: SearxngResult[]): SearxngResult[] {
-  const out: SearxngResult[] = [];
-  const index = new Map<string, number>();
-  for (const r of [...base, ...extra]) {
-    const key = normalizeUrlKey(String(r.url ?? ""));
-    const at = index.get(key);
-    if (at === undefined) {
-      index.set(key, out.length);
-      out.push(r);
-      continue;
-    }
-    const merged: SearxngResult = {
-      ...out[at],
-      engines: [...new Set([...resultEngines(out[at]), ...resultEngines(r)])],
-    };
-    mergeReverseImageFields(merged, r);
-    out[at] = merged;
-  }
-  return out;
 }

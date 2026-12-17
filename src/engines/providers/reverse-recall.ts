@@ -19,7 +19,6 @@ export function reverseRecall(readLimit: (config: Record<string, unknown>) => un
       category: nonEmptyString(config.category) ?? "search_by_image",
       own: false,
       requiresQuery: false,
-      options: [],
       multiCategory: false,
       recall: { mode: "count", defaultLimit: limit, maxLimit: limit },
     }];

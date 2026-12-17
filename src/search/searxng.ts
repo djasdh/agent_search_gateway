@@ -1,6 +1,5 @@
 import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
 import { isRetiredCommercialSearxngEngine } from "../engines/searxng-policy.js";
-import type { SourceSearchOptions } from "../engines/provider.js";
 import { normalizeRecallCount } from "./recall.js";
 
 export interface SearxngResult {
@@ -52,8 +51,11 @@ export interface SearxngResponse {
 }
 
 /** 分页源只按显式召回目标截取当前页，不向远端透传数量。 */
-export interface SearchRequest extends Pick<SourceSearchOptions, "language" | "safeSearch" | "recallLimit"> {
+export interface SearchRequest {
   query: string;
+  language?: string;
+  safeSearch?: string;
+  recallLimit?: number;
   categories?: string;
   engines?: string;
   pageno?: number;
@@ -152,7 +154,6 @@ export async function searchSearxng(
     }
     return { ok: true, data, latencyMs };
   } catch (err) {
-    const latencyMs = Date.now() - start;
     const aborted =
       timeout.timedOut() ||
       externallyAborted ||

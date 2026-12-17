@@ -31,7 +31,7 @@ export interface SourceBillingMetric {
 
 export interface SourceExecutionMetric {
   sourceId: string;
-  role: "resident" | "rotating" | "fallback" | "explicit" | "reverse_image" | "searxng";
+  role: "resident" | "rotating" | "fallback" | "explicit" | "searxng";
   batch?: number;
   planned: boolean;
   called: boolean;
@@ -116,6 +116,7 @@ export function computeCriticalPath(
     }));
   const upstreamWorkMs = sources.reduce((sum, source) => sum + (source.called ? source.callMs ?? 0 : 0), 0);
   let upstreamSpanMs = 0;
+  let concurrencyPeak = 0;
   if (intervals.length > 0) {
     const events: Array<[number, number]> = [];
     for (const interval of intervals) {
@@ -125,33 +126,18 @@ export function computeCriticalPath(
     // 同一时刻先处理结束再处理开始，峰值不会把首尾相接误算为重叠。
     events.sort((a, b) => (a[0] === b[0] ? a[1] - b[1] : a[0] - b[0]));
     let active = 0;
-    let peak = 0;
     let span = 0;
     let lastStart: number | undefined;
     for (const [time, delta] of events) {
       if (active === 0 && delta > 0) lastStart = time;
       active += delta;
-      peak = Math.max(peak, active);
+      concurrencyPeak = Math.max(concurrencyPeak, active);
       if (active === 0 && lastStart !== undefined) {
         span += Math.max(0, time - lastStart);
         lastStart = undefined;
       }
     }
     upstreamSpanMs = span;
-    void peak;
-  }
-  // 并发峰值按离散扫描单独算（上面事件线程被合并，重新计算）。
-  let concurrencyPeak = 0;
-  const edges: Array<[number, number]> = [];
-  for (const interval of intervals) {
-    edges.push([interval.startMs, 1]);
-    edges.push([interval.endMs, -1]);
-  }
-  edges.sort((a, b) => (a[0] === b[0] ? a[1] - b[1] : a[0] - b[0]));
-  let active = 0;
-  for (const [, delta] of edges) {
-    active += delta;
-    concurrencyPeak = Math.max(concurrencyPeak, active);
   }
 
   let blockingStage = "route";

@@ -50,7 +50,6 @@ function initialAccount(account: string): AccountState {
 export class SourceRuntimeState {
   private readonly accounts = new Map<string, AccountState>();
   private readonly sourceInFlight = new Map<string, number>();
-  private readonly ledgerExhaustedAccounts = new Set<string>();
 
   accountState(account: string): AccountState {
     let state = this.accounts.get(account);
@@ -93,7 +92,7 @@ export class SourceRuntimeState {
   endCall(
     account: string,
     sourceId: string,
-    result: GatewaySearchResult | { ok: false; error: GatewaySearchError; billing?: GatewayBillingInfo },
+    result: GatewaySearchResult,
     now = Date.now(),
   ): void {
     const state = this.accountState(account);
@@ -120,7 +119,6 @@ export class SourceRuntimeState {
     };
     // 不得仅凭 HTTP 429 推断月度额度耗尽；额度耗尽需要上游明确标记（或支付必需）。
     if (err.quotaExhausted === true || err.status === 402) {
-      this.ledgerExhaustedAccounts.delete(account);
       state.quotaExhausted = true;
       state.quotaReason = err.message || "上游额度/支付耗尽";
       state.health = "quota_exhausted";
@@ -134,44 +132,6 @@ export class SourceRuntimeState {
       return;
     }
     state.health = "degraded";
-  }
-
-  /** 手动标记账户额度耗尽/冷却（测试与外部账本对接使用）。 */
-  markQuotaExhausted(account: string, reason = "额度已耗尽"): void {
-    const state = this.accountState(account);
-    this.ledgerExhaustedAccounts.delete(account);
-    state.quotaExhausted = true;
-    state.quotaReason = reason;
-    state.health = "quota_exhausted";
-  }
-
-  /**
-   * 按旧 SearXNG 配额台账同步额度耗尽状态（P-06 / A-08）。
-   * 台账恢复（窗口滚动/清零）时只清除由台账设置的标记，不影响上游明确返回的额度耗尽。
-   */
-  syncLedgerQuotaExhausted(account: string, exhausted: boolean, reason = "配额台账显示额度已耗尽"): void {
-    const state = this.accountState(account);
-    if (exhausted) {
-      if (!state.quotaExhausted) {
-        state.quotaExhausted = true;
-        state.quotaReason = reason;
-        state.health = "quota_exhausted";
-        this.ledgerExhaustedAccounts.add(account);
-      }
-      return;
-    }
-    if (!this.ledgerExhaustedAccounts.has(account)) return;
-    this.ledgerExhaustedAccounts.delete(account);
-    state.quotaExhausted = false;
-    state.quotaReason = undefined;
-    if (state.health === "quota_exhausted") state.health = "ok";
-  }
-
-  markCooldown(account: string, untilMs: number, reason = "限流冷却"): void {
-    const state = this.accountState(account);
-    state.cooldownUntil = untilMs;
-    state.cooldownReason = reason;
-    state.health = "rate_limited";
   }
 
   inFlightFor(sourceId: string): number {
@@ -203,17 +163,14 @@ export function isRateLimited(err: GatewaySearchError): boolean {
 }
 
 /** 从结果提取计费度量（供 SearchMetrics 源级记录）。 */
-export function billingMetric(
-  state: AccountState | undefined,
-  result: GatewaySearchResult | undefined,
-): {
+export function billingMetric(result: GatewaySearchResult): {
   calls: number;
   billedCalls?: number;
   estimatedCostUsd?: number;
   billingKnown: boolean;
   quotaExhausted?: boolean;
 } {
-  const billing = result?.billing;
+  const billing = result.billing;
   const billed = billing?.billedCalls;
   const cost = billing?.estimatedCostUsd;
   const known =
@@ -221,14 +178,9 @@ export function billingMetric(
     (typeof billed === "number" && Number.isFinite(billed)) ||
     (typeof cost === "number" && Number.isFinite(cost));
   return {
-    calls: state?.calls ?? 1,
-    ...(typeof state?.billedCalls === "number" ? { billedCalls: state.billedCalls } : typeof billed === "number" ? { billedCalls: billed } : {}),
-    ...(typeof state?.estimatedCostUsd === "number"
-      ? { estimatedCostUsd: state.estimatedCostUsd }
-      : typeof cost === "number"
-        ? { estimatedCostUsd: cost }
-        : {}),
-    billingKnown: state?.billingKnown ?? known,
-    ...(state?.quotaExhausted ? { quotaExhausted: true } : {}),
+    calls: 1,
+    ...(Number.isFinite(billed) ? { billedCalls: billed } : {}),
+    ...(Number.isFinite(cost) ? { estimatedCostUsd: cost } : {}),
+    billingKnown: known,
   };
 }

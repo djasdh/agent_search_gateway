@@ -10,8 +10,8 @@
 | 网关原生引擎 | `gateway.reverse_image` / `gateway.search` / `gateway.upstream` | gateway（Node） | 内置源写 `gateway.yaml` 的 `search.*`；扩展源写 `extensions.<id>.config` |
 
 - **searxng 引擎**由 searxng 自己执行；网关只负责改 settings.yml，然后把引擎名转发给 searxng。
-- **网关原生引擎**由 gateway 自己执行。provider 同时提供 CLI 需要的元数据（名称、可用性、routing、requires）和运行期需要的调用实现。
-- **通用上游**（`gateway.upstream`）是网关原生引擎中的特殊一类：不按类别路由，只在 general 查询与 searxng 并发，产出候选后交给跨源融合（ADR-0023）。
+- **网关原生引擎**由 gateway 自己执行。provider 同时提供 CLI 需要的元数据（名称、能力、可用性、requires）和运行期需要的调用实现。
+- **通用上游**（`gateway.upstream`）与其它网关原生源一样通过 `capabilities(ctx)` 声明类别，并进入能力目录按类别角色策略调度；内置 `deepseek` 声明 `general`，不硬编码为仅 general 并发。
 
 CLI 与运行期共享 `src/engines/types.ts` 里的 `EngineKind` / `EngineGroup` / `EngineRecord`；`src/cli/engines/types.ts` 只是重新导出这些公共类型，并保留 CLI 专属的 `EngineStore` 契约。
 
@@ -22,39 +22,54 @@ CLI 与运行期共享 `src/engines/types.ts` 里的 `EngineKind` / `EngineGroup
 ```ts
 interface EngineProvider {
   id: string;              // `${group}:${name}`
+  pluginId?: string;       // 外部 search 插件对应的 manifest id；内置 provider 不设置
   group: EngineGroup;
   name: string;
   kind: EngineKind;
   displayName: string;     // 面向用户/错误文案
-  routing(ctx): string[];
-  requires?: string[];     // secrets.… / secret:<name> / config:…（0.3.x 内置/兼容）
-  requiresV2?: string[];   // 0.4.0 优先：扩展引擎的 V2 依赖声明
+  capabilities(ctx: EngineProviderContext): readonly SourceCapability[]; // 必填；类别/召回声明
+  requires?: readonly string[];    // secrets.… / secret:<name> / config:…（外部扩展的 requiresV2 归一化结果）
   available(ctx): boolean; // 前置条件（密钥 / 上游能力开关）
   enabled?(ctx): boolean;  // 引擎自身的启用状态
-  enabledPath?: string[];  // 仅 0.3.x 兼容：gateway.search / gateway.upstream 写回 gateway.yaml 的布尔路径
-  enabledPathV2?: string[]; // 0.4.0 优先：扩展引擎写回 extensions.<id>.config 的布尔路径
+  enabledPath?: readonly string[]; // gateway.search / gateway.upstream 写回 gateway.yaml 的布尔路径（外部扩展的 enabledPathV2 归一化结果）
   runtime?: EngineRuntime;
-  authHint?: string;
-
-  // 搜索源能力/路由/运行状态（0.5+，全部可选，旧扩展缺省时按 routing() 兼容推导）
-  capabilities?(ctx): Array<{
-    category: string;
-    own?: boolean;          // 自有类别；false/缺省认领原生类别
-    requiresQuery?: boolean;// 热榜等自有类别可为 false
-    options?: readonly string[];
-    recall?: { mode: "count"; defaultLimit?: number; maxLimit?: number; adjustable?: boolean }
-           | { mode: "page" | "source" };
-    multiCategory?: boolean;// 是否能一次调用满足多个类别
-  }>;
-  account?: string;         // 共享计费/额度账户（如知乎站内/全网共用 zhihu）
-  aliases?: readonly string[]; // 旧 SearXNG 引擎别名（迁移与防重复计费）
+  account?: string;        // 共享计费/额度账户（如知乎站内/全网共用 zhihu）
+  aliases?: readonly string[]; // 同一搜索源的别名
   timeoutMs?(ctx): number | undefined; // 源默认超时，服务层再与请求剩余预算取最小
+  authHint?: string;
+}
+
+interface SourceCapability {
+  category: string;
+  own?: boolean;          // 自有类别；false/缺省认领原生类别
+  requiresQuery?: boolean;// 热榜等自有类别可为 false
+  multiCategory?: boolean;// 是否能一次调用满足多个类别
+  recall?: { mode: "count"; defaultLimit?: number; maxLimit?: number; adjustable?: boolean }
+         | { mode: "page" | "source" };
+  // 没有 options 字段；内部字段统一 camelCase
+}
+
+interface SourceSearchOptions {
+  categories: readonly string[]; // 本次请求类别（只读）
+  recallLimit?: number;          // 按当前源能力解析的召回目标；自主召回时省略
+  signal: AbortSignal;           // 请求取消信号
+}
+
+interface EngineRuntime {
+  kind: "search" | "upstream" | "reverse_image";
+  search(
+    query: string,
+    options: SourceSearchOptions,
+    ctx: EngineProviderContext,
+  ): Promise<GatewaySearchResult>;
 }
 ```
 
-`enabledPathV2` / `requiresV2` 是 0.4.0 的优先字段：扩展引擎的开关写到
-`extensions.<id>.config.enabled`，依赖检查读 `extensions.<id>.*`。旧的 `enabledPath` /
-`requires` 只在 0.3.x 兼容路径上使用；新插件不要只写旧字段。
+外部扩展入口只声明 V2 元数据字段 `requiresV2` / `enabledPathV2`；loader 加载时把它们归一化为内部
+`EngineProvider.requires` / `enabledPath`。CLI、能力目录与运行期只消费归一化后的内部字段。
+loader 对 `provides: ["search"]` 的入口只接受 `gateway.search` / `gateway.reverse_image` 两组、
+`runtime.kind` 为 `search` / `reverse_image`，固定 `kind: "gateway"` 与 `pluginId: manifest.id`，
+只保留 `EngineProvider` 接口中的字段，未知字段不会透传。
 
 `EngineProviderContext` 是 provider 唯一的输入：
 
@@ -64,19 +79,28 @@ interface EngineProvider {
   secrets: Record<string, unknown>;  // 与 secrets.yaml 同形的切片（内置实现使用）
   pluginConfig?: Readonly<Record<string, unknown>>; // 第三方 search 插件私有配置
   pluginSecrets?: Record<string, string>; // 第三方 search 插件密钥（已解析）
+  pluginBackends?: PluginBackends;   // V2 声明 backends 时注入
+  files?: {
+    get(ref: string): { ref: string; name: string; contentType: string; size: number } | undefined;
+    openReadStream(ref: string): Readable | undefined;
+  };
   logger?: Logger;
 }
 ```
 
-- CLI 传原始 `configPlain`（整份 gateway.yaml）与 secrets。
-- 运行期传 `{ search }` 与 `{ search: { reverse_image: { saucenao: { api_key } }, deepseek: { api_key } } }`；
-  扩展插件走 `pluginConfig` / `pluginSecrets`，不再读顶层平台段。
+- CLI 向内置 provider 传原始 `configPlain`（整份 gateway.yaml）与 secrets；运行期内置源只接收搜索配置、
+  当次请求参数和 `secrets.search`。
+- loader 对所有外部搜索插件统一隔离宿主上下文：`ctx.config` 与 `ctx.secrets` 恒为 `{}`，不会看到宿主
+  配置或密钥；按条件注入自身的 `pluginConfig`（有 `config_schema` 或非空配置）、`pluginSecrets`（解析后
+  非空）与 `pluginBackends`（manifest 声明 `backends`），并透传 `ctx.files` 与 `ctx.logger`。
 - provider 内部一律用 `asObject` / `dig` 读取，不依赖完整 schema 类型，因此两种调用方可以共用。
-- 第三方 search 插件读取 `ctx.pluginConfig`：来源是 `gateway.yaml` 的
+- 外部 search 插件读取 `ctx.pluginConfig`：来源是 `gateway.yaml` 的
   `extensions.<manifest id>.config`，已按 manifest 的 `config_schema` 校验并补齐默认值，递归冻结。
-- 第三方 search 插件读取 `ctx.pluginSecrets`：来源是 `secrets.yaml` 的
-  `extensions.<manifest id>.<name>`，`env:NAME` 已解析，空值不注入。
-  0.4.0 起不再读取 `extensions.<engineId>.<name>`。
+- 外部 search 插件读取 `ctx.pluginSecrets`：来源是 `secrets.yaml` 的
+  `extensions.<manifest id>.<name>`，`env:NAME` 已解析，空值过滤后非空时才注入；密钥只认 manifest id，
+  不读取 `extensions.<engineId>.<name>`。
+- 反图插件读取 `ctx.files.get(ref)` 同步取得 `{ ref, name, contentType, size }`，需要字节内容时用
+  `ctx.files.openReadStream(ref)` 读流。
 
 `requires` 支持以下依赖：
 
@@ -90,15 +114,19 @@ interface EngineProvider {
 `searxng.engines.<name>.api_key`（`about.require_api_key: false` 可显式关闭），
 由 `asg engines enable` 按 `MISSING_SECRET` 处理；网关 provider 一般不需要声明它。
 
-扩展引擎（`data/extensions` 加载的 provider）在 0.4.0 优先读 `requiresV2`：依赖路径以
-`extensions.<manifest id>.*` 为准；只有插件没有提供 `requiresV2` 时才回退旧的
-`requires`（0.3.x 兼容）。CLI 的 `asg engines enable` 使用同一优先级。
+扩展入口用 `requiresV2` 声明依赖（路径以 `extensions.<manifest id>.*` 为准），用
+`enabledPathV2` 声明开关路径；两者在加载时归一化为内部 `requires` / `enabledPath`。CLI 的
+`asg engines enable` 使用同一归一化结果。
 
-运行期分三种：
+运行期统一使用 `EngineRuntime`（没有 `routing()` 或 `runtime.plan()`）：
 
-- `ReverseImageRuntime`：`kind: "reverse_image"`，`search(input, ctx, options?)` 返回统一的 `SourceCall`。前两参位置不变。
-- `GatewaySearchRuntime`：`kind: "search"`，`plan(categories, ctx)` 判断类别是否命中，`search(query, options, ctx)` 返回 `GatewaySearchResult`。
-- `GatewayUpstreamRuntime`：`kind: "upstream"`，`search(query, options, ctx)` 返回 `GatewaySearchResult`；没有 `plan()`，参与条件由运行期统一判断（见 3.2）。
+- `kind` 仍为 `search` / `upstream` / `reverse_image`，但三者共用
+  `search(query, options, ctx)`，成功都返回 `GatewaySearchResult`。
+- 文本与通用上游的 `query` 是查询字符串；反图源的 `query` 是图片 URL 或 `file@...` 引用，
+  插件通过 `ctx.files.get(ref)` 同步读取元数据、`ctx.files.openReadStream(ref)` 读取文件流。
+- `options` 仅包含 `categories`、可选的 `recallLimit` 和必填的 `signal`；没有 `limit` /
+  `hot` / `timeoutMs`。源级超时由 provider 自身配置决定，协作取消使用 `signal`。
+- 当前成功返回的 `results` 仍是现行网页数据项（`SearxngResult`），字段与上层 MCP 输出沿用现状。
 
 ### 2.1 召回与最终返回（0.5.1）
 
@@ -118,30 +146,34 @@ capabilities(ctx) {
 - `page`：只传显式目标。SearXNG 按原请求取一页，有目标时只保留该页前若干候选，不添加远端条数参数或自动翻页。
 - `source`：不传 `recallLimit`，由源决定获取整榜、单页等。网关仍限制最终输出。
 
-文本和搜图插件继续收到数字 `options.limit`，值为已解析的召回目标，目标缺省时为网关独立默认量。自主或分页源应使用 `options.recallLimit` 判断是否有目标。`options.signal` 可用于协作取消；插件自有超时由插件配置决定。反图与文本源共用这些可选字段，输入仍是 `ImageInput` 与查询串各自的原生形态。
+所有搜索源（文本、搜图、反图、通用上游）统一收到 `search(query, options, ctx)`；`options` 只包含
+`categories: readonly string[]`、可选 `recallLimit?: number` 与 `signal: AbortSignal`，不含
+`limit` / `hot` / `timeoutMs`。自主或分页源应使用 `options.recallLimit` 判断是否有显式目标，缺省时由源自行决定；
+`options.signal` 可用于协作取消，插件自有超时由插件配置决定。反图与文本源共用这些可选字段，反图 `query`
+仍是图片 URL 或 `file@...` 字符串，文件通过 `ctx.files.get(ref)` / `ctx.files.openReadStream(ref)` 读取。
 
 ## 3. 新增一个网关原生引擎
 
 以新增「example 反查源」为例：
 
-1. **同步源清单**（仅以图搜图源需要）
-   - 在 `src/settings/gateway-sources.ts` 的 `GATEWAY_SOURCES` 与 `GATEWAY_SOURCE_SPECS` 加名字；
-   - `settings/schema.ts` 的 `reverse_image.sources` 枚举会自动接受它。
+1. **同步内置源清单**（仅内置以图搜图源需要；第三方插件源名由注册表发现，无需改核心 schema）
+   - 在 `src/settings/gateway-sources.ts` 的 `GATEWAY_SOURCES` 与 `GATEWAY_SOURCE_SPECS` 加名字，用于默认 `sources` 与依赖声明；
+   - `settings/schema.ts` 的 `reverse_image.sources` 接受任意有效非空短名，并非内置枚举；其默认值才来自 `GATEWAY_SOURCES`。
 2. **新建 provider 文件**
    - 路径：`src/engines/providers/example.ts`；
-   - 导出 `exampleProvider: EngineProvider`，实现 `id/group/name/kind/displayName/routing/available` 与 `runtime`；
+   - 导出 `exampleProvider: EngineProvider`，实现 `id/group/name/kind/displayName/capabilities/available` 与 `runtime`；
    - 配置读取走 `ctx.config.search.reverse_image...`，密钥读取走 `ctx.secrets...`。
 3. **注册**
    - 在 `src/engines/registry.ts` 的 `ENGINE_PROVIDERS` 数组加一行 `exampleProvider`；
    - 模块加载时会检查 id 唯一，重复直接抛错。
 
-不需要改 CLI 命令、`GatewayStore` 或 `service.ts`。CLI 的 `asg engines list` 会通过 `providersForGroup("gateway.reverse_image")` 自动出现该源，运行期也会按 `search.reverse_image.sources` 自动分发。
+不需要改 CLI 命令、`GatewayStore` 或 `service.ts`。CLI 的 `asg engines list` 从 `buildSourceCatalog` 的目录条目自动出现该源，运行期也会按 `search.reverse_image.sources` 自动分发。
 
-文本源（`gateway.search`）同理：新建 provider、在 registry 注册，并声明 `enabled(ctx)` 与
-`enabledPathV2`（0.4.0 扩展源如 `["extensions","weibo","config","enabled"]`；旧
-`enabledPath` 仅用于 0.3.x 兼容）。CLI 的 `GatewayStore` 会按 `enabledPathV2` 自动读写，
-运行期按 `providersForGroup("gateway.search")` 依次询问 `enabled()` / `plan()`，不需要再改
-store 或 `service.ts`。**内置 provider** 如果带独立配置段，仍需在 `settings/schema.ts`
+文本源（`gateway.search`）同理：新建 provider、在 registry 注册，并实现 `capabilities(ctx)`、`available(ctx)` 与
+`enabled(ctx)` / `enabledPath`（内置源写 `search.*`；扩展入口声明 `enabledPathV2`，由 loader 归一化为内部
+`enabledPath`）。CLI 的 `GatewayStore` 通过 `buildSourceCatalog` 获取能力并按归一化后的 `enabledPath`
+自动读写；运行期也由 `buildSourceCatalog` 调用 `capabilities(ctx)` / `enabled(ctx)` 现建能力目录并调度，
+不需要再改 store 或 `service.ts`。**内置 provider** 如果带独立配置段，仍需在 `settings/schema.ts`
 增加对应 schema；复用现有配置段则不必。第三方扩展不需要改核心 schema：用 manifest 的
 `config_schema` 声明私有配置（见 3.1）。
 
@@ -161,32 +193,35 @@ extensions:
       hot_category: news_hot
 ```
 
-- `routing` 按 **engineId** 读取，只对 `group: "gateway.search"` 的文本源生效；
-  图搜源的 `routing()` 固定为 `source`，不会被覆盖。
+- `routing` 按 **engineId** 读取，只对 `group: "gateway.search"` 的文本源类别覆盖生效；
+  类别覆盖绑定插件 `capabilities(ctx)` 中对应角色的声明，不会凭空生成能力；图搜源不参与覆盖。
 - `config` 按 **manifest id** 读取，交给 manifest 的 `config_schema` 校验并补默认值，
-  再以 `ctx.pluginConfig` 注入插件的 `routing()` / `available()` / `enabled()` / `runtime`。
+  再以 `ctx.pluginConfig` 注入插件的 `capabilities()` / `available()` / `enabled()` / `runtime`。
   配置未声明 schema 时原样透传；空对象不注入。
 - `secrets` 只认 manifest id：`extensions.<manifest id>.<name>`（见第 2 节 `secret:<name>`）。
 
-有 `routing.category` / `routing.hot_category` 时，loader 包装 provider：
+有 `routing.category` / `routing.hot_category` 时，loader 包装 provider 的类别/能力声明：
+按普通/热榜角色从 `capabilities(ctx)` 选择声明（同角色只有一个时绑定它，多个时按类别名唯一命中），
+把类别名改为覆盖值并保留原声明的召回等字段；不生成 `routing()` 或 `runtime.plan()`，也不会在缺少
+对应角色声明时补造能力。类别匹配大小写不敏感。调用 `runtime.search` 时，loader 再把网关侧覆盖类别
+反向映射回插件声明的类别，插件实际收到的是自身声明的类别名，目录与展示仍使用覆盖值；有覆盖时
+若声明失效或请求类别无法唯一映射，直接返回 `ok: false`、`error.kind: "invalid"` 的结果且不调用
+插件运行时。原始 `query`、`options.recallLimit` 与 `options.signal` 保持不变，
+且不修改调用方传入的 `options` 数组。
 
-- `routing()` 返回已设置的 `category:<值>`（不再调用插件自身的 `routing()`）；
-- `runtime.kind === "search"` 时由宿主生成的 `plan()` 覆盖插件 plan，优先级为
-  **hot 命中 → `{ hot: true }`，普通类别命中 → `{ hot: false }`，都不中 → `undefined`**；
-- 类别匹配大小写不敏感、按逗号分隔，与插件 SDK 的 `hasCategory` 一致。
-
-0.4.0 的扩展引擎用 `enabledPathV2` / `requiresV2` 指向自己的私有配置，让
-`asg engines enable/disable` 直接写回 `gateway.yaml`（`GatewayStore` 只按路径写布尔值，
-不关心它属于哪个段）：
+扩展引擎入口用 `enabledPathV2` / `requiresV2` 指向自己的私有配置，loader 加载时归一化为内部
+`enabledPath` / `requires`，让 `asg engines enable/disable` 直接写回 `gateway.yaml`（`GatewayStore`
+只按路径写布尔值，不关心它属于哪个段）：
 
 ```ts
 enabledPathV2: ["extensions", "example", "config", "enabled"],
-requiresV2: ["config:extensions.example.config.enabled"],
 enabled: (ctx) => ctx.pluginConfig?.enabled !== false,
 ```
 
 对应 `config_schema` 里声明 `enabled: { "type": "boolean", "default": true }`，
 用户也可以直接用 `asg extensions config example --set enabled=false` 修改同一个开关。
+`requiresV2` 只声明额外前置依赖（如 `secret:<name>` 或独立开关），不要把 `enabledPathV2`
+指向的开关本身列为必需依赖，否则关闭后 `asg engines enable` 会因依赖不满足无法重新启用。
 
 官方微博插件（0.2.2）的等价写法：搜索源开关是 `search.enabled`，但依赖插件总开关
 `config.enabled`：
@@ -196,49 +231,35 @@ enabledPathV2: ["extensions", "weibo", "config", "search", "enabled"],
 requiresV2: ["config:extensions.weibo.config.enabled"],
 ```
 
-旧的 `enabledPath` / `requires` 只在 0.3.x 兼容路径上使用；0.4.0 起新插件不要只写旧字段。
+外部插件只声明 `enabledPathV2` / `requiresV2`；`enabledPath` / `requires` 是 loader 归一化后的内部字段。
+`requiresV2: ["secret:<name>"]` 会在加载时按 manifest id 解析密钥依赖。
 
-`--clear` 会删除 `extensions.<engineId>.routing`，插件恢复自己的默认 `routing()` 与 `plan()`。
-没有路由 / 配置 / 密钥的插件不会被包装，行为与插件自身实现完全一致。
+`--clear` 会删除 `extensions.<engineId>.routing`，插件恢复自身 `capabilities(ctx)` 声明。
 
 ### 3.2 通用上游（`gateway.upstream`）
 
-当前内置 `gateway.upstream:deepseek` 只认领 `general`，按类别角色调度，直接请求上游（ADR-0023）。
+当前内置 `gateway.upstream:deepseek` 通过 `capabilities(ctx)` 认领 `general`（`account: "deepseek"`），
+与其它网关原生源一样进入 `buildSourceCatalog`，按类别角色策略调度并直接请求上游；不硬编码“仅 general
+与 SearXNG 并发”。未配置类别策略时按统一路由模型参与；要在某类别与 SearXNG 并发，需在类别策略中将两者
+列入常驻等角色。
 
-```ts
-interface GatewayUpstreamOptions extends SourceSearchOptions {
-  limit: number;
-  minScore?: number;
-  language?: string;
-  safeSearch?: string;
-}
+通用上游与其它源共用 `EngineRuntime` 和 `SourceSearchOptions`，没有独立的 `options` 扩展；同样只有
+`categories`、可选 `recallLimit` 与必填 `signal`，不携带 `limit` / `hot` / `timeoutMs`。
 
-interface GatewayUpstreamRuntime {
-  kind: "upstream";
-  search(
-    query: string,
-    options: GatewayUpstreamOptions,
-    ctx: EngineProviderContext,
-  ): Promise<GatewaySearchResult>;
-}
-```
-
-参与条件（全部满足才调用）：
+是否调用由统一路由与调度器决定：
 
 1. `enabled(ctx) === true`；
 2. `available(ctx) === true`（密钥解析后非空）；
-3. 不是反向图搜；
-4. `query.trim() !== ""`；
-5. `categories` 为空，或规范化后只包含 `general`；
-6. 类别策略或显式源选择允许本次调用。
+3. `capabilities(ctx)` 覆盖本次请求类别（DeepSeek 只声明 `general`）；
+4. `query.trim() !== ""`（无需关键词类别按统一规则例外）；
+5. 类别角色策略或显式源选择允许本次调用。
 
 provider 的 `available()` 必须先用 `resolveSecretValue` 解析 `env:` 再判空（CLI 传入的
 可能是 `env:DEEPSEEK_API_KEY` 原文）；`enabled()` 严格要求
 `search.deepseek.enabled === true`，缺省为 false。
 
-`minScore` 由 provider 在**源内**处理：raw 按 `rerank_score / 3 >= minScore` 过滤，
-harness 忽略它；服务层不再对上游结果做全局 `minScore` 过滤。空结果返回
-`ok: true, results: []`；调用失败返回 `ok: false`，由服务层静默降级并追加说明。
+`options` 不携带 `minScore` / `language` / `safeSearch` 等源内参数，需要的参数由 provider 自身配置决定。
+空结果返回 `ok: true, results: []`；调用失败返回 `ok: false`，由服务层静默降级并追加说明。
 
 融合规则：
 
@@ -246,18 +267,17 @@ harness 忽略它；服务层不再对上游结果做全局 `minScore` 过滤。
 - 按规范化 URL 去重合并：`engines` 取并集，`content` / `title` /
   `publishedDate` 空则补齐，`score` 取较大值；
 - 最终按 `score × engine_boost` 稳定降序；`engine_boost` 先看 `engines`，再看
-  `engine`。多上游分支不再调用 `rerankResults`，避免二次 boost；
-- raw 的官方 `rerank_score` 只用于源内排序与源内 `min_score`；harness 没有原始分，
-  不参与 `min_score`，但同样通过名次归一化获得跨源可比的分数；
+  `engine`，不调用 `rerankResults` 做二次 boost；
+- raw 的官方 `rerank_score` 只用于源内排序；harness 没有原始分，
+  但同样通过名次归一化获得跨源可比的分数；
 - 部分源失败时保留可用候选并提示；SearXNG 失败且其他源均无有效候选时返回错误；
-- 启用但不可用（如未配 key）或任一源失败时，本次结果**不写缓存**；
-- `SearchMetrics.generalUpstreams` 记录每个通用上游的 `id / ok / results / ms /
-  error`（仅多上游分支填充）。
+- 结果只来自当次调用，不自动写回或召回历史语料，也不自动缓存最终文本；
+- 通用上游的执行记录并入统一 `SearchMetrics.sourceMetrics`（包含 `called` / `status` / 原始与清洗计数等），没有独立的 `generalUpstreams` 指标。
 
 CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg categories route` 管理。该组只允许内置 provider。
 
 新增内置通用上游需要：provider 文件、`registry.ts` 注册行、`settings/schema.ts` 的
-配置段与 `settings/secrets.ts` 的密钥段；运行期参与条件与融合逻辑由服务层统一处理。
+配置段与 `settings/secrets.ts` 的密钥段；运行期按统一能力目录/类别角色策略调度，融合逻辑由服务层统一处理。
 
 ## 4. CLI 与运行期如何消费
 
@@ -265,18 +285,20 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
 
 `src/cli/engines/stores/gateway.ts`：
 
-- 遍历 `providersForGroup("gateway.reverse_image")` 生成记录：`id/name/kind` 直接取 provider，`enabled` 由 `search.reverse_image.sources` 决定，`available/routing/requires` 调 provider；
-- 遍历 `providersForGroup("gateway.search")` 生成记录，`enabled` / `available` / `routing` / `requires` 全部来自 provider（含 loader 施加的 `extensions` 覆盖）；
-- 遍历 `providersForGroup("gateway.upstream")` 生成记录，`enabled` 按 provider 的 `enabledPath`（内置源，如 `search.deepseek.enabled`）读取；
-- **写入仍由 store 负责**：reverse_image 增删 `sources` 数组；文本源按 `enabledPathV2`（扩展）/ `enabledPath`（内置）写布尔值，通用上游按 `enabledPath` 写。provider 不碰 YAML。
+- `list` 调用 `buildSourceCatalog({ config, secrets })`，从目录条目生成 reverse_image / search / upstream 记录：
+  `id/name/kind/enabled/available/capabilities/routing/requires/account/aliases` 等取目录结果（能力含
+  `capabilities(ctx)` 声明、loader 类别覆盖与归一化，以及冲突拒绝/反图 `sources` 启用状态）。
+- **写入仍由 store 负责**：reverse_image 增删 `sources` 数组；文本源与通用上游按 provider 的内部
+  `enabledPath` 写布尔值（外部插件的 `enabledPathV2` 已由 loader 归一化为 `enabledPath`）。provider 不碰 YAML。
 
 ### 运行期
 
 `src/search/service.ts`：
 
 - 内置源与插件由同一注册表进入能力目录、类别计划和调度器。显式指定源时仅执行所选集合；类别配置的 `mode: explicit` 限定允许集合，集合内仍按常驻、轮换及兜底规则执行。
-- 搜图插件通过 `gateway.search` 声明原生 `images` 能力；反图插件通过 `gateway.reverse_image` 接收 URL 或本地图片字节，在 `search.reverse_image.sources` 中使用注册短名。未设置反图类别策略时，配置的反图源与 SearXNG 默认并发。仅指定插件时不调用 SearXNG。
-- 清洗后只有一个贡献源时保留原始分，另一源为空不会改变排序。反图保留原始匹配分，其他多源按名次融合。图片与反图不进行文本向量召回；文本聚合支持语义重排、语料召回和 MMR。可替换源的对照测试见 `__tests__/source-rerank-{text,image,semantic}.test.ts`。
+- 显式 `engines` 引用先按能力目录解析：已注册网关源（含短名/完整 id）即使不支持请求类别也按网关源报错，不改投同名 SearXNG；调用同名 SearXNG 内部引擎必须显式写 `searxng:<name>`。
+- 搜图插件通过 `gateway.search` 声明原生 `images` 能力；反图插件通过 `gateway.reverse_image` 接收图片 URL 或 `file@...` 字符串（本地图片通过 `ctx.files.get(ref)` / `ctx.files.openReadStream(ref)` 读取），在 `search.reverse_image.sources` 中使用注册短名。未设置反图类别策略时，配置的反图源与 SearXNG 默认并发。仅指定插件时不调用 SearXNG。
+- 清洗后只有一个贡献源时保留原始分，另一源为空不会改变排序。反图保留原始匹配分，其他多源按名次融合。图片与反图不进行文本向量重排；文本聚合支持基于当次候选的语义重排与 MMR，不自动写入或召回历史语料，也不自动缓存最终文本。可替换源的对照测试见 `__tests__/source-rerank-{text,image,semantic}.test.ts`。
 
 ## 5. 注册边界
 
@@ -286,17 +308,17 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
 - id 重复属于编程错误，模块加载即 throw；
 - 内置 provider 没有动态发现；第三方扩展通过 `data/extensions` 加载 search 引擎（见 `docs/extensions.md`），再以 overlay 形式合并进注册表。
 
-`extensions.<engineId>.routing` 只覆盖路由/类别判断，不改变 provider 的启用状态；启用/禁用
-仍由 `asg engines enable/disable` 按 provider 的 `enabledPathV2`（扩展）或 `enabledPath`
-（内置源写 `search.*`）写入。
+`extensions.<engineId>.routing` 只对类别覆盖生效，按 3.1 的规则绑定插件 `capabilities(ctx)` 中对应角色的声明，不改变 provider 的启用状态；启用/禁用
+仍由 `asg engines enable/disable` 按 provider 的 `enabledPath`（外部插件的 `enabledPathV2` 已归一化；
+内置源写 `search.*`）写入。
 
 当前已知边界：
 
 - 新文本源如果带独立配置段，**内置 provider** 仍需同步 `settings/schema.ts`；
   第三方扩展改用 manifest 的 `config_schema` + `extensions.<id>.config`，不再改核心 schema。
-- 通用上游（`gateway.upstream`）v1 只内置：`extensions/loader.ts` 不把该组加入第三方
-  allowlist；新增内置源需同时改 `settings/schema.ts` 与 `settings/secrets.ts`。
-- 以图搜图源仍需同步 `GATEWAY_SOURCES` / `GATEWAY_SOURCE_SPECS`，schema 枚举才能接受新名字。
+- 通用上游（`gateway.upstream`）只允许内置 provider：`extensions/loader.ts` 的 search 入口只接受
+  `gateway.search` / `gateway.reverse_image`；新增内置源需同时改 `settings/schema.ts` 与 `settings/secrets.ts`。
+- 内置以图搜图源仍需同步 `GATEWAY_SOURCES` / `GATEWAY_SOURCE_SPECS`（默认 `sources` 与依赖）；`reverse_image.sources` 本身接受插件有效非空短名，新增插件源不需要改核心 schema。
 
 ## 6. 能力目录、类别路由与调度（搜索源组件化）
 
@@ -306,11 +328,11 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
 |---|---|---|
 | 类别定义（M-01） | `src/search/categories.ts` | 原生类别清单（`general/news/finance/images/science/academic/...`）；自有类别来自源能力声明 |
 | 搜索源定义（M-02） | `EngineProvider` + `src/engines/registry.ts` | 沿用现有注册入口，无平行注册体系 |
-| 能力声明（M-03） | `EngineProvider.capabilities?()` | 缺省时从 `routing()` + `runtime.plan()` 兼容推导；扩展旧写法继续可用 |
+| 能力声明（M-03） | `EngineProvider.capabilities(ctx)`（必填） | 显式声明类别、输入要求与召回能力；没有 `routing()` / `runtime.plan()` 兼容推导 |
 | 生效类别/源索引（C-04） | `src/engines/source-catalog.ts` | 每次请求/CLI 查询现建；冲突声明被拒绝并报告冲突类别与涉及源 |
 | 路由策略（M-04） | `gateway.yaml → search.routing` | 只保存源标识/模式/角色/顺序/排除/扇出，不保存实例/凭据/健康/结果 |
 | 运行状态（M-05） | `src/search/source-state.ts` | 共享账户额度、限流冷却、并发占用、健康；临时故障不改写能力/偏好/角色 |
-| 请求执行计划（M-06） | `src/search/routing.ts → buildRoutePlan` | 每次请求生成候选、角色、批次、预算与跳过原因；可复现签名进缓存键 |
+| 请求执行计划（M-06） | `src/search/routing.ts → buildRoutePlan` | 每次请求生成候选、角色、批次、预算与跳过原因；可复现签名用于复现与观测 |
 | 执行记录（M-07/T-02..04） | `SearchMetrics.sourceMetrics / routePlan / criticalPath` | 测试与正式请求共用同一执行路径与回调 |
 
 ### 6.2 内置来源
@@ -324,9 +346,9 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
 - **DeepSeek**：继续使用 `gateway.upstream:deepseek`；提供 `capabilities`（general）与 `account`。
   未配置类别策略时也按统一路由模型参与。若需与 SearXNG 并发检索，在对应类别中将两者列为常驻源。
 - **SearXNG**：可选聚合源，在目录中以虚拟源 `searxng` 出现，默认 `fallback`；不探测 `/config` 除非
-  请求显式依赖 SearXNG（或它实际被调度执行）。可发现内部类别但不抢占扩展自有类别。
-- **平台扩展**：`gateway.search` 扩展沿用 manifest/loader（私有配置/密钥/路由覆盖）；无歧义短名、
-  旧 `routing()` 与 `runtime.plan()` 兼容路径保留。
+  请求显式依赖 SearXNG（或它实际被调度执行）。可发现内部类别但不抢占扩展自有类别；裸名未命中已注册网关源时仍可透传给 SearXNG，命中已注册网关源的同名裸名或完整 id 不会因类别冲突改投 SearXNG，要调用同名 SearXNG 内部引擎须显式写 `searxng:<name>`。
+- **平台扩展**：`gateway.search` 扩展沿用 manifest/loader（私有配置/密钥/后端/类别覆盖）；无歧义短名，
+  扩展源能力只来自 `capabilities(ctx)` 与 loader 归一化后的内部元数据，不保留 `routing()` / `runtime.plan()` 兼容路径。
 
 ### 6.3 调度语义
 
@@ -341,7 +363,7 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
   retryAfterMs/quotaExhausted`；对外沿用 `SEARCH_*` 码。`429` 只进入限流冷却；上游明确额度耗尽时按
   `account` 共享到后续请求。空结果成功不伪装成上游故障；部分失败保留失败源信息并标记不完整。
 
-### 6.4 配置、迁移与 CLI
+### 6.4 配置与 CLI
 
 ```yaml
 search:
@@ -361,7 +383,4 @@ search:
 
 - `asg categories list|explain|route|clear` 与运行期共用 `buildSourceCatalog` / `buildRoutePlan`；
   冲突（同源多角色、纳入并排除、已知源不支持类别、未知/歧义源）报告配置路径与原因。
-- `asg migrate search-sources` 检查/应用/回滚旧 `search.engines` 列表与 SearXNG 商业凭据：保留原选择范围
-  （显式模式）、无法映射旧引擎保留为 `searxng:<name>` 并告警、不同现有密钥不覆盖、幂等、备份文件 0600、
-  报告不输出密钥；应用时启用原生源并停用本地 SearXNG 重复商业引擎；回滚恢复原配置且额度台账不动。
 - 运行期/bench 统一用 `src/search/runtime-service.ts → createRuntimeSearchService` 创建服务。

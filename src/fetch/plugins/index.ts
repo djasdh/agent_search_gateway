@@ -20,10 +20,7 @@ export type {
 export { createFetchProviderRegistry };
 export type { FetchProviderRegistry };
 
-/** 内置抓取 provider：核心不再内置平台实现，保留空数组供测试/兼容使用。 */
-export const builtinProviders: readonly FetchProvider[] = [];
-
-export const fetchProviderRegistry = createFetchProviderRegistry(builtinProviders);
+export const fetchProviderRegistry = createFetchProviderRegistry([]);
 
 /** 返回接管该 URL 的 provider（已统一过滤 `enabled`，按注册顺序取第一个命中者）。 */
 export function findProvider(

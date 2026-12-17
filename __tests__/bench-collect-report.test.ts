@@ -4,10 +4,11 @@ import { ErrorCodes } from "../src/utils/errors.js";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
 import type { CriticalPathMetric } from "../src/search/metrics.js";
-import type { RequestRecord, RunManifest } from "../bench/types.js";
-import { collectRequestRecord, parseRenderedOutcome } from "../bench/collect.js";
+import type { RequestRecord, RunManifest, SingleSourceResult } from "../bench/types.js";
+import { collectRequestRecord, collectSingleSourceRecord } from "../bench/collect.js";
 import {
   computeRequestGroupStats,
+  computeSourceStats,
   computeSummary,
   QUANTILE_ALGORITHM,
   quantileSorted,
@@ -15,7 +16,7 @@ import {
 import { renderReport } from "../bench/report.js";
 import { makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
 import { delayWithSignal, makeFetchStub } from "./helpers/network.js";
-import { FakeCorpusStore, FakeEmbeddingProvider } from "./helpers/fakes.js";
+import { FakeEmbeddingProvider } from "./helpers/fakes.js";
 
 const silentLogger = new Logger("error");
 silentLogger.debug = () => {};
@@ -123,14 +124,12 @@ function makeStub(searxngMode: SearxngMode, deepseekMode: DeepseekMode) {
 
 function makeService(
   stubFetch: ReturnType<typeof makeFetchStub>["fetch"],
-  options: { semantic?: boolean; embedding?: FakeEmbeddingProvider; corpus?: FakeCorpusStore } = {},
+  options: { semantic?: boolean; embedding?: FakeEmbeddingProvider } = {},
 ) {
   vi.stubGlobal("fetch", stubFetch);
   const settings = makeSettings({
     searxng: { url: SEARXNG_URL, timeout_ms: 50 },
     search: {
-      quota_enabled: false,
-      cache_ttl_ms: 300000,
       max_concurrent: 2,
       max_results: 5,
       routing: { categories: { general: { resident: ["searxng", "gateway.upstream:deepseek"], order: ["searxng", "gateway.upstream:deepseek"] } } },
@@ -144,7 +143,6 @@ function makeService(
     rerank: { enabled: false, engine_boost: {} },
     ad_filter: { enabled: false, level: "off" },
     embedding: { enabled: options.semantic === true },
-    corpus: { enabled: options.semantic === true },
   });
   const captured: SearchMetrics[] = [];
   const svc = createSearchService(
@@ -153,7 +151,6 @@ function makeService(
     silentLogger,
     {
       ...(options.embedding ? { embeddingProvider: options.embedding } : {}),
-      ...(options.corpus ? { corpus: options.corpus } : {}),
       metricsSink: (metrics) => captured.push(metrics),
     },
   );
@@ -163,7 +160,7 @@ function makeService(
 async function runSimulatedCase(
   searxngMode: SearxngMode,
   deepseekMode: DeepseekMode,
-  options: { semantic?: boolean; embedding?: FakeEmbeddingProvider; corpus?: FakeCorpusStore } = {},
+  options: { semantic?: boolean; embedding?: FakeEmbeddingProvider } = {},
 ) {
   vi.useFakeTimers();
   vi.setSystemTime(1_000_000);
@@ -198,22 +195,17 @@ async function runSimulatedCase(
 }
 
 describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）", () => {
-  it("慢响应与正常返回：采集墙钟/队列/批次等原始打点，并标注缺失的主线增量指标", async () => {
+  it("慢响应与正常返回：直接采集当前 SearchMetrics 的源级与关键路径字段", async () => {
     const { outcome, metrics, record } = await runSimulatedCase("slow", "slow");
     expect(outcome.ok).toBe(true);
     expect(metrics).toBeDefined();
     expect(record.ok).toBe(true);
     expect(record.finalCount).toBe(2);
-    expect(record.localOnly).toBe(false);
     expect(record.upstreamInvoked).toBe(true);
     expect(record.realtimeUpstreamHit).toBe(true);
-    // 主线已提供 T-02/T-03/T-04 增量字段：直接消费 metrics，不再回退 legacy。
     expect(record.sourceMetricsOrigin).toBe("metrics");
     expect(record.sourceMetrics.some((s) => s.sourceId === "gateway.upstream:deepseek")).toBe(true);
     expect(record.sourceMetrics.some((s) => s.role === "searxng")).toBe(true);
-    expect(record.metrics?.queueMs).toEqual(expect.any(Number));
-    expect(record.metrics?.batchTimings).toBeInstanceOf(Array);
-    expect(record.metrics?.generalWaitMs).toEqual(expect.any(Number));
     expect(record.metrics?.query).toBeUndefined();
     expect(record.metricsMissing).toEqual([]);
     expect(record.criticalPathOrigin).toBe("metrics");
@@ -222,7 +214,12 @@ describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）",
     expect(record.metrics?.resultSources).toEqual(
       expect.arrayContaining(["searxng", "gateway.upstream:deepseek"]),
     );
-    expect(record.derivation).not.toContain("finalCount=rendered-text");
+    expect("cacheHit" in record).toBe(false);
+    expect("localOnly" in record).toBe(false);
+    expect("cacheHit" in (record.metrics ?? {})).toBe(false);
+    expect("cacheStatus" in (record.metrics ?? {})).toBe(false);
+    expect("batchTimings" in (record.metrics ?? {})).toBe(false);
+    expect("generalWaitMs" in (record.metrics ?? {})).toBe(false);
   });
 
   it("空结果：成功且候选为空不当作上游故障", async () => {
@@ -273,13 +270,11 @@ describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）",
     expect(record.sourceMetrics.some((s) => s.role === "searxng" && s.status === "success")).toBe(true);
   });
 
-  it("语义层失败：复用 FakeEmbeddingProvider/FakeCorpusStore，区分语义降级与配置关闭", async () => {
+  it("语义层失败：复用 FakeEmbeddingProvider，区分语义降级与配置关闭", async () => {
     const embedding = new FakeEmbeddingProvider(4, true);
-    const corpus = new FakeCorpusStore();
     const { record } = await runSimulatedCase("ok", "empty", {
       semantic: true,
       embedding,
-      corpus,
     });
     expect(embedding.probeCalls).toBe(0);
     expect(record.semanticStatus).toBe("degraded");
@@ -288,40 +283,19 @@ describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）",
   });
 
   it("降级统计：被路由策略排除/显式模式未列入的跳过不算降级", () => {
-    const metrics: SearchMetrics = {
+    const metrics = {
       query: "策略跳过",
-      cacheHit: false,
       totalMs: 4,
-      preMs: 1,
-      queueMs: 0,
-      batchTimings: [],
-      generalWaitMs: 0,
-      upstreamMs: 2,
-      upstreamBatches: 1,
-      upstreamRaw: 1,
-      engineCounts: { mock: 1 },
-      localMs: 1,
-      mergeMs: 0,
-      renderMs: 0,
-      residualMs: 1,
       semantic: null,
       degraded: false,
       requestId: "svc-policy-skip",
       category: "general",
       categories: ["general"],
-      cacheStatus: "miss",
-      resultLimit: 5,
-      totalBudgetMs: 1000,
-      routeMs: 0,
-      filterMs: 1,
-      fusionMs: 0,
-      semanticMs: 0,
       semanticStatus: "disabled",
       finalCount: 1,
       resultSources: ["gateway.search:ok"],
       outcome: "success",
       incomplete: false,
-      localOnly: false,
       sourceMetrics: [
         {
           sourceId: "gateway.search:ok",
@@ -354,7 +328,7 @@ describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）",
           skipReason: "not_allowed",
         },
       ],
-    };
+    } as SearchMetrics;
     const record = collectRequestRecord({
       runId: "run",
       requestId: "req-policy-skip",
@@ -390,40 +364,20 @@ describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）",
       stages: { route: 0, upstream: 4 },
       sourceIntervals: [{ sourceId: "gateway.upstream:demo", startMs: 0, endMs: 4 }],
     };
-    const metrics: SearchMetrics = {
+    const metrics = {
       query: "取消查询正文",
-      cacheHit: false,
       totalMs: 4,
-      preMs: 0,
       queueMs: 0,
-      batchTimings: [],
-      generalWaitMs: 0,
-      upstreamMs: 0,
-      upstreamBatches: 0,
-      upstreamRaw: 0,
-      engineCounts: {},
-      localMs: 0,
-      mergeMs: 0,
-      renderMs: 0,
-      residualMs: 0,
       semantic: null,
       degraded: false,
       requestId: "svc-req-1",
       category: "general",
       categories: ["general"],
-      cacheStatus: "miss",
-      resultLimit: 5,
-      totalBudgetMs: 1000,
-      routeMs: 0,
-      filterMs: 0,
-      fusionMs: 0,
-      semanticMs: 0,
       semanticStatus: "disabled",
       finalCount: 0,
       resultSources: [],
       outcome: "cancelled",
       incomplete: false,
-      localOnly: false,
       sourceMetrics: [
         {
           sourceId: "gateway.upstream:demo",
@@ -442,7 +396,7 @@ describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）",
         },
       ],
       criticalPath,
-    };
+    } as unknown as SearchMetrics;
     const record = collectRequestRecord({
       runId: "run",
       requestId: "req-cancel",
@@ -471,17 +425,176 @@ describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）",
     expect(stats.cancelRate).toEqual({ numerator: 1, denominator: 1, rate: 1 });
   });
 
-  it("渲染文本解析：区分本地召回与纯本地结果", () => {
-    const localOnly = parseRenderedOutcome(
-      "# Search: x\n\n*1 个结果*\n\n## 结果\n\n1. [A](https://a.example) · 本地缓存\n   正文",
-    );
-    expect(localOnly).toEqual({ finalCount: 1, localRecallCount: 1, localOnly: true });
-    const mixed = parseRenderedOutcome(
-      "# Search: x\n\n*2 个结果*\n\n## 结果\n\n1. [A](https://a.example) · 本地缓存\n\n2. [B](https://b.example)",
-    );
-    expect(mixed).toEqual({ finalCount: 2, localRecallCount: 1, localOnly: false });
-    const empty = parseRenderedOutcome("# Search: x\n\n*0 个结果*\n\n## 结果\n\n*没有找到结果。*");
-    expect(empty).toEqual({ finalCount: 0, localRecallCount: 0, localOnly: false });
+  it("不从渲染文本猜测 finalCount/realtimeUpstreamHit/localOnly", () => {
+    const metrics = {
+      query: "文本含本地标记",
+      totalMs: 3,
+      semantic: null,
+      degraded: false,
+      semanticStatus: "disabled",
+      finalCount: undefined,
+      resultSources: undefined,
+    } as unknown as SearchMetrics;
+    const record = collectRequestRecord({
+      runId: "run",
+      requestId: "req-no-guess",
+      queryId: "no-guess",
+      query: "文本含本地标记",
+      params: { query: "文本含本地标记" },
+      submittedAt: new Date(0).toISOString(),
+      finishedAt: new Date(3).toISOString(),
+      wallMs: 3,
+      outcome: {
+        ok: true,
+        text: "# Search: x\n\n*2 个结果*\n\n## 结果（本地语料）\n\n1. [A](https://a.example) · 本地缓存\n\n2. [B](https://b.example)",
+      },
+      metrics,
+      round: 1,
+      slot: 0,
+      submitOrder: 0,
+      requestedLimit: 5,
+      effectiveLimit: 5,
+      semanticEnabled: false,
+    });
+    expect(record.finalCount).toBeUndefined();
+    expect(record.realtimeUpstreamHit).toBeNull();
+    expect(record.sourceMetricsOrigin).toBe("none");
+    expect(record.sourceMetrics).toEqual([]);
+    expect(record.criticalPath).toBeUndefined();
+    expect(record.criticalPathOrigin).toBe("none");
+    expect(record.derivation).toEqual([]);
+  });
+});
+
+describe("单源诊断采集（规范化标识、真实调用状态与结构化限流/配额）", () => {
+  const base = {
+    runId: "run-single", query: "单源", submittedAt: new Date(0).toISOString(),
+    finishedAt: new Date(5).toISOString(), wallMs: 5, requestedLimit: 5, effectiveLimit: 5,
+  };
+  const resultOf = (overrides: Partial<SingleSourceResult> = {}): SingleSourceResult => ({
+    sourceId: "searxng:mock", sourceGroup: "searxng", called: true, ok: false, resultsCount: 0,
+    latencyMs: 4, code: ErrorCodes.SEARCH_UPSTREAM, errorKind: "network", ...overrides,
+  });
+  const collectSingle = (
+    sourceId: string, overrides: Partial<SingleSourceResult> = {}, thrown?: unknown,
+  ) => collectSingleSourceRecord({
+    ...base, sourceId, ...(thrown !== undefined ? { thrown } : { result: resultOf(overrides) }),
+  });
+
+  it("仅明确 called:true 才计出站；未调用无调用区间，角色只认 sourceGroup", () => {
+    const cases = [
+      ["searxng:mock", "searxng", false, ErrorCodes.SEARCH_INVALID, "invalid", false],
+      ["gateway.search:exa", "gateway.search", false, ErrorCodes.SEARCH_UPSTREAM, "disabled", false],
+      ["searxng:mock", "searxng", false, ErrorCodes.SEARCH_UPSTREAM, "cancelled", true],
+      ["searxng:mock", "searxng", undefined, ErrorCodes.SEARCH_UPSTREAM, "network", false],
+    ] as const;
+    for (const [sourceId, group, called, code, errorKind, cancelled] of cases) {
+      const record = collectSingle(sourceId, {
+        sourceId,
+        sourceGroup: group,
+        called: called as boolean,
+        cancelled,
+        code,
+        errorKind,
+        skipReason: errorKind,
+        latencyMs: cancelled ? 0 : 2,
+      });
+      const status = cancelled ? "cancelled" : "skipped";
+      expect(record).toMatchObject({
+        sourceId,
+        upstreamInvoked: false,
+        upstreamInvokedReason: errorKind,
+        realtimeUpstreamHit: false,
+        outcomeKind: cancelled ? "cancelled" : errorKind === "invalid" ? "invalid" : "upstream_error",
+      });
+      const metric = record.sourceMetrics[0]!;
+      expect(metric).toMatchObject({
+        sourceId,
+        role: group === "searxng" ? "searxng" : "explicit",
+        called: false,
+        status,
+        skipReason: errorKind,
+      });
+      expect(metric.callMs).toBeUndefined();
+      expect(metric.startedAtMs).toBeUndefined();
+      expect(metric.endedAtMs).toBeUndefined();
+      expect(record.criticalPath).toMatchObject({
+        sourceIntervals: [], upstreamWorkMs: 0, upstreamSpanMs: 0, concurrencyPeak: 0,
+      });
+      const ref = computeSourceStats("single", [{ requestId: record.requestId, source: metric }]);
+      expect(ref).toMatchObject({ calledCount: 0, callMs: { count: 0 } });
+    }
+    const thrownRecord = collectSingle("deepseek", {}, new Error("boom"));
+    expect(thrownRecord).toMatchObject({ sourceId: "deepseek", upstreamInvoked: false });
+    expect(thrownRecord.sourceMetrics[0]).toMatchObject({
+      sourceId: "deepseek", role: "explicit", called: false, status: "skipped", skipReason: "network",
+    });
+    expect(thrownRecord.criticalPath?.sourceIntervals).toEqual([]);
+    const noGroup = collectSingle("searxng:mock", {
+      sourceGroup: undefined, called: true, ok: true, resultsCount: 1, latencyMs: 1,
+    });
+    expect(noGroup.sourceMetrics[0]).toMatchObject({ role: "explicit", called: true });
+  });
+
+  it("裸别名采用规范化源标识与分组，实际调用记录调用区间", () => {
+    const record = collectSingle("deepseek", {
+      sourceId: "gateway.upstream:deepseek", sourceGroup: "gateway.upstream",
+      called: true, ok: true, resultsCount: 1, rawCount: 1, latencyMs: 4,
+    });
+    expect(record).toMatchObject({ sourceId: "gateway.upstream:deepseek", upstreamInvoked: true });
+    expect(record.sourceMetrics[0]).toMatchObject({
+      sourceId: "gateway.upstream:deepseek", role: "explicit", called: true, status: "success",
+      callMs: 4, startedAtMs: 0, endedAtMs: 5, cleanedCount: 1,
+    });
+    expect(record.criticalPath).toMatchObject({
+      sourceIntervals: [{ sourceId: "gateway.upstream:deepseek", startMs: 0, endMs: 5 }],
+      upstreamWorkMs: 4, upstreamSpanMs: 5,
+    });
+  });
+
+  it("限流/耗竭只按结构化状态及字段判定，普通错误文本不参与猜测", () => {
+    const textOnly = collectSingle("searxng:mock", {
+      errorMessage: "HTTP 429 rate limit 限流 额度已耗尽 quota exhausted 余额不足",
+    });
+    expect(textOnly).toMatchObject({ rateLimited: false, quotaExhausted: false });
+    const textRecord = collectRequestRecord({
+      runId: "run", requestId: "req-message-only", queryId: "message-only", query: "no guess",
+      params: { query: "no guess" }, submittedAt: new Date(0).toISOString(), finishedAt: new Date(1).toISOString(),
+      wallMs: 1, outcome: { ok: false, code: ErrorCodes.SEARCH_UPSTREAM, text: "failed" },
+      metrics: {
+        query: "no guess", totalMs: 1, semantic: null, degraded: false, semanticStatus: "disabled",
+        finalCount: 0, resultSources: [], outcome: "upstream_error",
+        sourceMetrics: [{
+          sourceId: "gateway.search:a", role: "explicit", planned: true, called: true, status: "failed",
+          error: { kind: "api", message: "HTTP 429 rate limit 限流 额度已耗尽 quota exhausted" },
+        }],
+      } as unknown as SearchMetrics,
+      round: 1, slot: 0, submitOrder: 0, requestedLimit: 5, effectiveLimit: 5, semanticEnabled: false,
+    });
+    expect(textRecord).toMatchObject({ rateLimited: false, quotaExhausted: false });
+    const textStats = computeSourceStats("s", textRecord.sourceMetrics.map((source) => ({
+      requestId: textRecord.requestId, source,
+    })));
+    expect(textStats).toMatchObject({ rateLimitedCount: 0, quotaExhaustedCount: 0 });
+
+    const structured = collectSingle("gateway.search:a", {
+      sourceId: "gateway.search:a", sourceGroup: "gateway.search", errorStatus: 429,
+      retryAfterMs: 750, upstreamCode: "TOO_MANY_REQUESTS", retryable: true,
+      quotaExhausted: true, errorMessage: "upstream rejected",
+    });
+    expect(structured).toMatchObject({ rateLimited: true, quotaExhausted: true });
+    expect(structured.sourceMetrics[0]?.error).toMatchObject({
+      status: 429, retryAfterMs: 750, upstreamCode: "TOO_MANY_REQUESTS", retryable: true, quotaExhausted: true,
+    });
+    for (const [skipReason, rateLimited, quotaExhausted] of [
+      ["rate_limited", true, false], ["quota_exhausted", false, true],
+    ] as const) {
+      const skipped = collectSingle("gateway.search:a", {
+        sourceId: "gateway.search:a", sourceGroup: "gateway.search",
+        called: false, errorKind: skipReason, skipReason, latencyMs: 0,
+      });
+      expect(skipped).toMatchObject({ rateLimited, quotaExhausted });
+    }
   });
 });
 
@@ -531,40 +644,22 @@ describe("主线条目 sourceMetrics/criticalPath 的统计与报告（T-02/T-03
   function baseMetrics(overrides: Partial<SearchMetrics>): SearchMetrics {
     return {
       query: "隐私查询词",
-      cacheHit: false,
       totalMs: 20,
-      preMs: 5,
       queueMs: 5,
-      batchTimings: [{ engines: "", ms: 5, results: 1 }],
-      generalWaitMs: 0,
-      upstreamMs: 5,
-      upstreamBatches: 1,
-      upstreamRaw: 2,
-      engineCounts: { mock: 1 },
-      localMs: 2,
-      mergeMs: 3,
-      renderMs: 1,
-      residualMs: 4,
       semantic: null,
       degraded: false,
       requestId: "svc-req",
       category: "general",
       categories: ["general"],
-      cacheStatus: "miss",
       resultLimit: 5,
       totalBudgetMs: 1000,
-      routeMs: 1,
-      filterMs: 2,
-      fusionMs: 3,
-      semanticMs: 0,
       semanticStatus: "disabled",
       finalCount: 2,
       resultSources: ["gateway.upstream:fast", "gateway.upstream:slow"],
       outcome: "success",
       incomplete: false,
-      localOnly: false,
       ...overrides,
-    };
+    } as SearchMetrics;
   }
 
   function makeRecord(overrides: {
@@ -765,6 +860,7 @@ describe("主线条目 sourceMetrics/criticalPath 的统计与报告（T-02/T-03
 
     const cp = summary.criticalPathSummary;
     expect(cp.metricsOriginCount).toBe(2);
+    expect(cp.missingOriginCount).toBe(0);
     expect(cp.upstreamWorkMs.avg).toBe(45);
     expect(cp.upstreamSpanMs.avg).toBe(40);
     expect(cp.overlapDetectedCount).toBe(1);
@@ -786,6 +882,10 @@ describe("主线条目 sourceMetrics/criticalPath 的统计与报告（T-02/T-03
     expect(report).toContain("独立=1 / 共享=0");
     expect(report).not.toContain("隐私查询词A");
     expect(report).not.toContain("隐私查询词B");
+    expect(report).not.toContain("缓存命中率");
+    expect(report).not.toContain("仅本地召回数");
+    expect(report).not.toContain("generalWaitMs");
+    expect(report).not.toContain("legacy 回退");
     expect(summary.missingMetrics).toEqual([]);
   });
 
@@ -797,150 +897,59 @@ describe("主线条目 sourceMetrics/criticalPath 的统计与报告（T-02/T-03
     expect(stats.latency.wallMs.avg).toBeNull();
   });
 
-  it("旧打点记录纳入统计时报告缺失指标（不伪造 sourceMetrics/criticalPath）", () => {
-    const legacyMetrics: SearchMetrics = {
+  it("缺少当前 sourceMetrics/criticalPath 时如实记录缺失，不推导旧指标", () => {
+    const incompleteMetrics = {
       query: "旧打点查询",
-      cacheHit: false,
       totalMs: 12,
-      preMs: 2,
-      queueMs: 1,
-      batchTimings: [{ engines: "", ms: 5, results: 1 }],
-      generalWaitMs: 0,
-      upstreamMs: 5,
-      upstreamBatches: 1,
-      upstreamRaw: 1,
-      engineCounts: { mock: 1 },
-      localMs: 2,
-      mergeMs: 1,
-      renderMs: 1,
-      residualMs: 1,
       semantic: null,
       degraded: false,
-    };
-    expect(legacyMetrics.sourceMetrics).toBeUndefined();
-    expect(legacyMetrics.criticalPath).toBeUndefined();
+    } as SearchMetrics;
     const record = makeRecord({
       requestId: "legacy-1",
       query: "旧打点查询",
       category: "general",
       wallMs: 12,
       ok: true,
-      text: "# Search: x\n\n*1 个结果*\n\n## 结果\n\n1. [A](https://a.example)",
-      metrics: legacyMetrics,
+      text: "# Search: x\n\n*1 个结果*\n\n## 结果\n\n1. [A](https://a.example) · 本地缓存",
+      metrics: incompleteMetrics,
     });
-    expect(record.sourceMetricsOrigin).toBe("legacy");
-    expect(record.sourceMetrics).toEqual([
-      {
-        sourceId: "searxng",
-        role: "searxng",
-        batch: 1,
-        planned: true,
-        called: true,
-        status: "success",
-        queueMs: 0,
-        callMs: 5,
-        startedAtMs: 2,
-        endedAtMs: 7,
-        rawCount: 1,
-        billing: { calls: 1, billingKnown: false },
-      },
-    ]);
-    expect(record.criticalPathOrigin).toBe("legacy");
-    expect(record.criticalPath).toEqual({
-      wallMs: 12,
-      upstreamWorkMs: 5,
-      upstreamSpanMs: 5,
-      globalQueueMs: 1,
-      concurrencyPeak: 1,
-      blockingStage: "upstream",
-      blockingSource: "searxng",
-      stages: {
-        route: 0,
-        global_queue: 1,
-        upstream: 5,
-        filter: 0,
-        fusion: 0,
-        semantic: 1,
-        render: 1,
-      },
-      sourceIntervals: [{ sourceId: "searxng", startMs: 2, endMs: 7 }],
-    });
-    expect(record.criticalPathMissing).toEqual([
-      "criticalPath",
-      "upstreamSpanMs",
-      "concurrencyPeak",
-      "sourceIntervals",
-    ]);
+    expect(record.sourceMetricsOrigin).toBe("none");
+    expect(record.sourceMetrics).toEqual([]);
+    expect(record.criticalPathOrigin).toBe("none");
+    expect(record.criticalPath).toBeUndefined();
+    expect(record.criticalPathMissing).toEqual(["criticalPath"]);
     expect(record.metricsMissing).toEqual([
-      "criticalPath",
-      "routeMs",
-      "filterMs",
-      "fusionMs",
-      "semanticStatus",
-      "cacheStatus",
       "sourceMetrics",
+      "criticalPath",
+      "semanticStatus",
       "finalCount",
       "resultSources",
     ]);
-    expect(record.metrics).toEqual({
-      cacheHit: false,
-      totalMs: 12,
-      preMs: 2,
-      queueMs: 1,
-      batchTimings: [{ engines: "", ms: 5, results: 1 }],
-      generalWaitMs: 0,
-      upstreamMs: 5,
-      upstreamBatches: 1,
-      upstreamRaw: 1,
-      engineCounts: { mock: 1 },
-      localMs: 2,
-      mergeMs: 1,
-      renderMs: 1,
-      residualMs: 1,
-      semantic: null,
-      degraded: false,
-    });
-    expect(record.derivation).toEqual([
-      "finalCount=rendered-text",
-      "localOnly=rendered-text",
-      "realtimeUpstreamHit=finalCount-vs-localRecall",
-    ]);
+    expect(record.derivation).toEqual([]);
+    expect(record.finalCount).toBeUndefined();
+    expect(record.realtimeUpstreamHit).toBeNull();
+    expect("cacheHit" in record).toBe(false);
+    expect("localOnly" in record).toBe(false);
+    expect("localRecallCount" in record).toBe(false);
     const manifest = makeManifest([record]);
     const summary = computeSummary(manifest, [record]);
     expect(summary.overall.missingMetrics).toEqual([
-      "cacheStatus",
       "criticalPath",
-      "criticalPath.concurrencyPeak",
-      "criticalPath.sourceIntervals",
-      "criticalPath.upstreamSpanMs",
-      "filterMs",
       "finalCount",
-      "fusionMs",
       "resultSources",
-      "routeMs",
       "semanticStatus",
       "sourceMetrics",
     ]);
     expect(summary.missingMetrics).toEqual([
-      "cacheStatus",
-      "concurrencyPeak",
       "criticalPath",
-      "criticalPath.concurrencyPeak",
-      "criticalPath.sourceIntervals",
-      "criticalPath.upstreamSpanMs",
-      "filterMs",
       "finalCount",
-      "fusionMs",
       "resultSources",
-      "routeMs",
       "semanticStatus",
-      "sourceIntervals",
       "sourceMetrics",
-      "upstreamSpanMs",
     ]);
-    expect(summary.criticalPathSummary.legacyOriginCount).toBe(1);
+    expect(summary.criticalPathSummary.missingOriginCount).toBe(1);
     expect(summary.criticalPathSummary.metricsOriginCount).toBe(0);
-    expect(summary.bySource.searxng?.missingMetrics).toContain("cleanedCount");
+    expect(summary.bySource).toEqual({});
     expect(renderReport(manifest, summary)).toContain("缺失指标");
   });
 });

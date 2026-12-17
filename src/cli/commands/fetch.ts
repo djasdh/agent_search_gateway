@@ -6,7 +6,7 @@
  */
 
 import type { CommandFn } from "../context.js";
-import { callGatewayTool, looksLikeToolFailure } from "../dataplane.js";
+import { callGatewayTool } from "../dataplane.js";
 import {
   optionInteger,
   optionString,
@@ -57,7 +57,7 @@ export const run: CommandFn = async ({ root, rest }) => {
   if (render !== undefined) args.render = render;
 
   const result = await callGatewayTool(root, "fetch", args, timeoutSeconds * 1000);
-  const outcome = result.isError || looksLikeToolFailure(result.text)
+  const outcome = result.isError
     ? toolFailure(result, "FETCH_FAILED")
     : toolSuccess(result);
   if (outcome.data && typeof outcome.data === "object" && !Array.isArray(outcome.data)) {

@@ -1,6 +1,6 @@
 /** T-09 统计汇总：总体/类别/源/批次分组、分位数（R-7）、比率与关键路径汇总。 */
 
-import type { CriticalPathMetric, SourceExecutionMetric } from "../src/search/metrics.js";
+import type { SourceExecutionMetric } from "../src/search/metrics.js";
 import type { RequestRecord, RunManifest } from "./types.js";
 
 export const QUANTILE_ALGORITHM = "linear interpolation (R-7 / type 7)";
@@ -40,9 +40,6 @@ export interface RequestGroupStats {
   noUpstreamReasons: Record<string, number>;
   finalNonEmptyRate: RateStat;
   fullQuotaRate: RateStat;
-  cacheHitRate: RateStat;
-  localOnlyCount: number;
-  cacheHitCount: number;
   timeoutRate: RateStat;
   rateLimitRate: RateStat;
   degradedRate: RateStat;
@@ -89,8 +86,8 @@ export interface SourceStats {
 
 export interface CriticalPathSummary {
   metricsOriginCount: number;
-  legacyOriginCount: number;
   singleOriginCount: number;
+  missingOriginCount: number;
   upstreamWorkMs: NumericStats;
   upstreamSpanMs: NumericStats;
   globalQueueMs: NumericStats;
@@ -185,10 +182,10 @@ function metricNumber(record: RequestRecord, key: string): number | undefined {
 
 function latencyValues(records: readonly RequestRecord[], key: string): Array<number | undefined> {
   if (key === "wallMs") return records.map((r) => finite(r.wallMs));
-  if (key === "upstreamWorkMs") return records.map((r) => finite(r.criticalPath.upstreamWorkMs));
-  if (key === "upstreamSpanMs") return records.map((r) => finite(r.criticalPath.upstreamSpanMs));
-  if (key === "criticalPathWallMs") return records.map((r) => finite(r.criticalPath.wallMs));
-  if (key === "concurrencyPeak") return records.map((r) => finite(r.criticalPath.concurrencyPeak));
+  if (key === "upstreamWorkMs") return records.map((r) => finite(r.criticalPath?.upstreamWorkMs));
+  if (key === "upstreamSpanMs") return records.map((r) => finite(r.criticalPath?.upstreamSpanMs));
+  if (key === "criticalPathWallMs") return records.map((r) => finite(r.criticalPath?.wallMs));
+  if (key === "concurrencyPeak") return records.map((r) => finite(r.criticalPath?.concurrencyPeak));
   return records.map((r) => metricNumber(r, key));
 }
 
@@ -224,7 +221,6 @@ export const LATENCY_KEYS = [
   "preMs",
   "queueMs",
   "upstreamMs",
-  "generalWaitMs",
   "localMs",
   "mergeMs",
   "renderMs",
@@ -282,9 +278,6 @@ export function computeRequestGroupStats(
       records.length,
     ),
     fullQuotaRate: rateStat(records.filter((r) => r.fullQuota === true).length, records.length),
-    cacheHitRate: rateStat(records.filter((r) => r.cacheHit).length, records.length),
-    localOnlyCount: records.filter((r) => r.localOnly).length,
-    cacheHitCount: records.filter((r) => r.cacheHit).length,
     timeoutRate: rateStat(records.filter((r) => r.timedOut).length, records.length),
     rateLimitRate: rateStat(records.filter((r) => r.rateLimited).length, records.length),
     degradedRate: rateStat(records.filter((r) => r.degraded).length, records.length),
@@ -298,19 +291,25 @@ export function computeRequestGroupStats(
   };
 }
 
-function isSourceRateLimited(source: SourceExecutionMetric): boolean {
+export function isSourceRateLimited(source: SourceExecutionMetric): boolean {
   const error = source.error;
-  if (!error) return false;
   return (
-    error.status === 429 ||
-    error.retryAfterMs !== undefined ||
-    /RATE_LIMIT|TOO_MANY_REQUESTS/i.test(error.upstreamCode ?? "") ||
-    /(?:HTTP\s*429|\b429\b|rate.?limit|too many requests|限流)/i.test(error.message)
+    source.skipReason === "rate_limited" ||
+    error?.kind === "rate_limited" ||
+    error?.status === 429 ||
+    error?.retryAfterMs !== undefined ||
+    /RATE_LIMIT|TOO_MANY_REQUESTS/i.test(error?.upstreamCode ?? "")
   );
 }
 
-function isSourceQuotaExhausted(source: SourceExecutionMetric): boolean {
-  return source.error?.quotaExhausted === true || source.billing?.quotaExhausted === true || source.error?.status === 402;
+export function isSourceQuotaExhausted(source: SourceExecutionMetric): boolean {
+  return (
+    source.skipReason === "quota_exhausted" ||
+    source.error?.kind === "quota_exhausted" ||
+    source.error?.quotaExhausted === true ||
+    source.billing?.quotaExhausted === true ||
+    source.error?.status === 402
+  );
 }
 
 export function computeSourceStats(
@@ -438,16 +437,20 @@ export function computeCriticalPathSummary(records: readonly RequestRecord[]): C
   const stageValues = new Map<string, Array<number | undefined>>();
   const missing = new Set<string>();
   let metricsOriginCount = 0;
-  let legacyOriginCount = 0;
   let singleOriginCount = 0;
+  let missingOriginCount = 0;
   let overlapDetectedCount = 0;
   let sourceIntervalCount = 0;
   for (const record of records) {
-    const cp: CriticalPathMetric = record.criticalPath;
+    for (const item of record.criticalPathMissing) missing.add(item);
+    const cp = record.criticalPath;
+    if (!cp) {
+      missingOriginCount += 1;
+      continue;
+    }
     if (record.criticalPathOrigin === "metrics") metricsOriginCount += 1;
     else if (record.criticalPathOrigin === "single-source") singleOriginCount += 1;
-    else legacyOriginCount += 1;
-    for (const item of record.criticalPathMissing) missing.add(item);
+    else missingOriginCount += 1;
     counterIncrement(blockingStageCounts, cp.blockingStage);
     if (cp.blockingSource) counterIncrement(blockingSourceCounts, cp.blockingSource);
     if (cp.sourceIntervals.length > 0) sourceIntervalCount += cp.sourceIntervals.length;
@@ -464,13 +467,13 @@ export function computeCriticalPathSummary(records: readonly RequestRecord[]): C
   }
   return {
     metricsOriginCount,
-    legacyOriginCount,
     singleOriginCount,
-    upstreamWorkMs: numericStats(records.map((r) => r.criticalPath.upstreamWorkMs)),
-    upstreamSpanMs: numericStats(records.map((r) => r.criticalPath.upstreamSpanMs)),
-    globalQueueMs: numericStats(records.map((r) => r.criticalPath.globalQueueMs)),
-    concurrencyPeak: numericStats(records.map((r) => r.criticalPath.concurrencyPeak)),
-    wallMs: numericStats(records.map((r) => r.criticalPath.wallMs)),
+    missingOriginCount,
+    upstreamWorkMs: numericStats(records.map((r) => r.criticalPath?.upstreamWorkMs)),
+    upstreamSpanMs: numericStats(records.map((r) => r.criticalPath?.upstreamSpanMs)),
+    globalQueueMs: numericStats(records.map((r) => r.criticalPath?.globalQueueMs)),
+    concurrencyPeak: numericStats(records.map((r) => r.criticalPath?.concurrencyPeak)),
+    wallMs: numericStats(records.map((r) => r.criticalPath?.wallMs)),
     blockingStageCounts,
     blockingSourceCounts,
     overlapDetectedCount,

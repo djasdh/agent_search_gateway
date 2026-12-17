@@ -17,35 +17,38 @@ export const engine = {
   name: "bbdemo",
   kind: "gateway",
   displayName: "BB Demo Search",
-  routing: () => ["category:bbdemo", "category:bbdemo_hot"],
+  capabilities: () => [
+    { category: "bbdemo", own: true, requiresQuery: true },
+    { category: "bbdemo_hot", own: true, requiresQuery: false },
+  ],
   available: () => true,
   enabled: (ctx) => ctx.pluginConfig?.enabled !== false,
-  requires: ["secret:token"],
+  requiresV2: ["secret:token"],
   runtime: {
     kind: "search",
-    plan: (categories) => {
-      if (hasCategory(categories, "bbdemo_hot")) return { hot: true };
-      if (hasCategory(categories, "bbdemo")) return { hot: false };
-      return undefined;
+    search: async (query, options, ctx) => {
+      const categories = Array.isArray(options.categories) ? options.categories : [];
+      const hot = hasCategory(categories.join(","), "bbdemo_hot");
+      const limit = options.recallLimit ?? 10;
+      return {
+        ok: true,
+        latencyMs: 1,
+        results: [
+          {
+            url: `https://bbdemo.example/${hot ? "hot" : "search"}`,
+            title: `${ctx.pluginConfig?.prefix ?? "demo"} ${hot ? "热榜" : "结果"}`,
+            content: [
+              `query=${query}`,
+              `hot=${hot}`,
+              `limit=${limit}`,
+              `prefix=${ctx.pluginConfig?.prefix ?? "none"}`,
+              `secret=${ctx.pluginSecrets?.token ? "present" : "absent"}`,
+            ].join(" "),
+            engine: "bbdemo",
+            score: 0.88,
+          },
+        ],
+      };
     },
-    search: async (query, options, ctx) => ({
-      ok: true,
-      latencyMs: 1,
-      results: [
-        {
-          url: `https://bbdemo.example/${options.hot ? "hot" : "search"}`,
-          title: `${ctx.pluginConfig?.prefix ?? "demo"} ${options.hot ? "热榜" : "结果"}`,
-          content: [
-            `query=${query}`,
-            `hot=${Boolean(options.hot)}`,
-            `limit=${options.limit}`,
-            `prefix=${ctx.pluginConfig?.prefix ?? "none"}`,
-            `secret=${ctx.pluginSecrets?.token ? "present" : "absent"}`,
-          ].join(" "),
-          engine: "bbdemo",
-          score: 0.88,
-        },
-      ],
-    }),
   },
 };

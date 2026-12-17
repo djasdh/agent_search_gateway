@@ -22,7 +22,7 @@ afterEach(() => {
   for (const root of tempRoots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function makeTempConfig(overrides: { deepseek?: boolean } = {}): { root: string; configPath: string; secretsPath: string } {
+function makeTempConfig(overrides: { deepseek?: boolean; tavily?: boolean } = {}): { root: string; configPath: string; secretsPath: string } {
   const root = mkdtempSync(join(tmpdir(), "asg-bench-test-"));
   tempRoots.push(root);
   const configPath = join(root, "gateway.yaml");
@@ -38,6 +38,17 @@ function makeTempConfig(overrides: { deepseek?: boolean } = {}): { root: string;
         "      timeout_ms: 100",
       ]
     : ["  deepseek:", "    enabled: false"];
+  const tavilyLines = overrides.tavily
+    ? [
+        "  tavily:",
+        "    enabled: true",
+        "    limit: 5",
+        "    timeout_ms: 100",
+      ]
+    : [];
+  const tavilySecretLines = overrides.tavily
+    ? ["  tavily:", '    api_key: "tv-run-secret"']
+    : [];
   writeFileSync(
     configPath,
     [
@@ -54,9 +65,7 @@ function makeTempConfig(overrides: { deepseek?: boolean } = {}): { root: string;
       "  enabled: false",
       "search:",
       "  max_results: 5",
-      "  cache_ttl_ms: 60000",
       "  max_concurrent: 2",
-      "  quota_enabled: false",
       "  routing:",
       "    categories:",
       "      general:",
@@ -67,6 +76,7 @@ function makeTempConfig(overrides: { deepseek?: boolean } = {}): { root: string;
       "    enabled: false",
       "    sources: []",
       ...deepseekLines,
+      ...tavilyLines,
       "rerank:",
       "  enabled: false",
       "ad_filter:",
@@ -75,8 +85,6 @@ function makeTempConfig(overrides: { deepseek?: boolean } = {}): { root: string;
       "browser:",
       "  enabled: false",
       "embedding:",
-      "  enabled: false",
-      "corpus:",
       "  enabled: false",
       "extensions:",
       "  demo:",
@@ -95,6 +103,7 @@ function makeTempConfig(overrides: { deepseek?: boolean } = {}): { root: string;
       "search:",
       "  deepseek:",
       '    api_key: "sk-run-secret"',
+      ...tavilySecretLines,
       "",
     ].join("\n"),
     { encoding: "utf8", mode: 0o600 },
@@ -185,7 +194,6 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
       const options = {
         outDir: join(root, `compare-${numResults}-${recallLimit}`),
         numResults, recallLimit, rounds: 20,
-        overrides: { cache: "disable" as const },
         load: { configPath, secretsPath, env: {} }, logger: silentLogger,
       };
       const run = await settleVirtual(runBenchmark(options), "5×20 对照");
@@ -213,7 +221,7 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
       runBenchmark({
         outDir,
         rounds: 2,
-        overrides: { cache: "disable", concurrency: 2 },
+        overrides: { concurrency: 2 },
         load: { configPath, secretsPath, env: {} },
         logger: silentLogger,
         codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
@@ -253,7 +261,7 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
       runBenchmark({
         outDir,
         rounds: 2,
-        overrides: { cache: "disable", concurrency: 2 },
+        overrides: { concurrency: 2 },
         load: { configPath, secretsPath, env: {} },
         logger: silentLogger,
         codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
@@ -276,8 +284,8 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     expect(resumed.records[0]!.sourceMetricsOrigin).toBe("metrics");
     expect(resumed.records[0]!.criticalPathOrigin).toBe("metrics");
     expect(typeof resumed.records[0]!.metrics?.queueMs).toBe("number");
-    expect(resumed.records[0]!.metrics?.batchTimings).toBeInstanceOf(Array);
-    expect(typeof resumed.records[0]!.metrics?.routeMs).toBe("number");
+    expect("batchTimings" in (resumed.records[0]!.metrics ?? {})).toBe(false);
+    expect("cacheHit" in (resumed.records[0]!.metrics ?? {})).toBe(false);
     const checkpointFinal = JSON.parse(readFileSync(join(outDir, "checkpoint.json"), "utf8")) as {
       completedCount: number;
       missingCount: number;
@@ -286,15 +294,16 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     expect(checkpointFinal).toMatchObject({ completedCount: 10, missingCount: 0, status: "completed" });
     const manifest = JSON.parse(readFileSync(join(outDir, "manifest.json"), "utf8")) as {
       measurementBoundary: string;
-      config: { overrides: Array<{ path: string }>; effectiveSettings: { search: { cache_ttl_ms: number; max_concurrent: number; engines?: unknown } } };
-      runtime: { dependencies: { search?: { engines?: unknown } } };
+      config: { overrides: Array<{ path: string }>; effectiveSettings: { search: { max_concurrent: number; engines?: unknown } } };
+      runtime: { dependencies: { search?: { maxConcurrent?: number; engines?: unknown } } };
     };
     expect(manifest.measurementBoundary).toBe("service");
     expect(manifest.runtime.dependencies.search?.engines).toBeUndefined();
+    expect(manifest.runtime.dependencies.search?.maxConcurrent).toBe(2);
     expect(manifest.config.overrides.map((item) => item.path)).toEqual(
-      expect.arrayContaining(["search.cache_ttl_ms", "search.max_concurrent"]),
+      expect.arrayContaining(["search.max_concurrent"]),
     );
-    expect(manifest.config.effectiveSettings.search).toMatchObject({ cache_ttl_ms: -1, max_concurrent: 2 });
+    expect(manifest.config.effectiveSettings.search).toMatchObject({ max_concurrent: 2 });
     const report = readFileSync(join(outDir, "report.md"), "utf8");
     expect(report).toContain("测量边界：**service**");
     expect(report).toContain("分位数算法");
@@ -315,7 +324,8 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     vi.setSystemTime(2_000_000);
     const { root, configPath, secretsPath } = makeTempConfig();
     const outDir = join(root, "single");
-    vi.stubGlobal("fetch", searxngStub({ resultCount: 1 }).fetch);
+    const stub = searxngStub({ resultCount: 1 });
+    vi.stubGlobal("fetch", stub.fetch);
     const result = await settleVirtual(
       runSingleSource({
         outDir,
@@ -323,13 +333,18 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
         query: "单源隐私关键词",
         language: "en",
         categories: "general",
-        overrides: { cache: "disable" },
         load: { configPath, secretsPath, env: {} },
         logger: silentLogger,
         codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
       }),
       "single run",
     );
+    expect(stub.calls).toHaveLength(1);
+    const searxngUrl = new URL(stub.calls[0]!.url);
+    expect(searxngUrl.pathname).toBe("/search");
+    expect(searxngUrl.searchParams.get("engines")).toBe("mock");
+    expect(searxngUrl.searchParams.has("categories")).toBe(false);
+    expect(searxngUrl.searchParams.get("language")).toBe("en");
     expect(result.manifest.status).toBe("completed");
     expect(result.manifest.measurementBoundary).toBe("single-source");
     expect(result.manifest.dataset.digest).toBe(singleQueryDataset("单源隐私关键词").digest);
@@ -341,6 +356,156 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     expect(result.summary.sampleCounts).toMatchObject({ planned: 1, completed: 1, missing: 0 });
     expect(readFileSync(join(outDir, "report.md"), "utf8")).toContain("单源=直接调用单个源");
     expect(readArtifacts(outDir)).not.toContain("单源隐私关键词");
+  });
+
+  it("单源 SearXNG 保留源限定类别语义并去掉源前缀", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(2_100_000);
+    const { root, configPath, secretsPath } = makeTempConfig();
+    const stub = searxngStub({ resultCount: 1 });
+    vi.stubGlobal("fetch", stub.fetch);
+    const result = await settleVirtual(
+      runSingleSource({
+        outDir: join(root, "single-qualified-searxng"),
+        sourceId: "searxng",
+        query: "限定类别",
+        categories: "searxng:News",
+        load: { configPath, secretsPath, env: {} },
+        logger: silentLogger,
+        codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
+      }),
+      "single qualified searxng",
+    );
+    expect(result.record.ok).toBe(true);
+    expect(stub.calls).toHaveLength(1);
+    const params = new URL(stub.calls[0]!.url).searchParams;
+    expect(params.get("categories")).toBe("News");
+    expect(params.has("engines")).toBe(false);
+  });
+
+  it("单源边界：空 searxng: 与冲突源限定类别直接 invalid 且不外发", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(2_200_000);
+    const { root, configPath, secretsPath } = makeTempConfig();
+    const stub = makeFetchStub(async (url) => {
+      throw new Error(`不应请求：${url}`);
+    });
+    vi.stubGlobal("fetch", stub.fetch);
+    const cases = [
+      { sourceId: "searxng:", categories: "general" },
+      { sourceId: "searxng:exa", categories: "general" },
+      { sourceId: "searxng:mock", categories: "gateway.search:exa:" },
+      { sourceId: "searxng:mock", categories: "gateway.search:exa:general" },
+      { sourceId: "searxng", categories: "gateway.search:exa:general" },
+    ];
+    for (const [index, item] of cases.entries()) {
+      const result = await settleVirtual(
+        runSingleSource({
+          outDir: join(root, `single-invalid-${index}`),
+          sourceId: item.sourceId,
+          categories: item.categories,
+          query: "边界",
+          load: { configPath, secretsPath, env: {} },
+          logger: silentLogger,
+          codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
+        }),
+        `single invalid ${index}`,
+      );
+      expect(result.record.ok).toBe(false);
+      expect(result.record.errorCode).toBe("SEARCH_INVALID");
+      expect(result.record.outcomeKind).toBe("invalid");
+      expect(result.record.upstreamInvoked).toBe(false);
+      expect(result.record.upstreamInvokedReason).toBe("invalid");
+      expect(result.record.realtimeUpstreamHit).toBe(false);
+      expect(result.record.sourceMetrics[0]).toMatchObject({
+        called: false,
+        status: "skipped",
+        skipReason: "invalid",
+        error: { kind: "invalid" },
+      });
+      expect(result.record.sourceMetrics[0]?.callMs).toBeUndefined();
+      expect(result.record.sourceMetrics[0]?.startedAtMs).toBeUndefined();
+      expect(result.record.sourceMetrics[0]?.endedAtMs).toBeUndefined();
+      expect(result.record.criticalPath?.sourceIntervals).toEqual([]);
+      expect(result.record.criticalPath?.upstreamWorkMs).toBe(0);
+      expect(result.record.criticalPath?.upstreamSpanMs).toBe(0);
+      expect(result.record.criticalPath?.concurrencyPeak).toBe(0);
+    }
+    expect(stub.calls).toHaveLength(0);
+  });
+
+  it("单源 provider 的源限定类别矛盾时直接 invalid 且不外发", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(2_300_000);
+    const { root, configPath, secretsPath } = makeTempConfig({ deepseek: true });
+    const stub = makeFetchStub(async (url) => {
+      throw new Error(`不应请求：${url}`);
+    });
+    vi.stubGlobal("fetch", stub.fetch);
+    const result = await settleVirtual(
+      runSingleSource({
+        outDir: join(root, "single-provider-mismatch"),
+        sourceId: "gateway.upstream:deepseek",
+        categories: "gateway.search:exa:general",
+        query: "矛盾",
+        load: { configPath, secretsPath, env: {} },
+        logger: silentLogger,
+        codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
+      }),
+      "single provider mismatch",
+    );
+    expect(result.record.ok).toBe(false);
+    expect(result.record.errorCode).toBe("SEARCH_INVALID");
+    expect(result.record.outcomeKind).toBe("invalid");
+    expect(result.record.upstreamInvoked).toBe(false);
+    expect(result.record.sourceMetrics[0]).toMatchObject({
+      called: false,
+      status: "skipped",
+      skipReason: "invalid",
+      error: { kind: "invalid" },
+    });
+    expect(result.record.sourceMetrics[0]?.callMs).toBeUndefined();
+    expect(result.record.criticalPath?.sourceIntervals).toEqual([]);
+    expect(result.record.criticalPath?.upstreamWorkMs).toBe(0);
+    expect(result.record.criticalPath?.upstreamSpanMs).toBe(0);
+    expect(stub.calls).toHaveLength(0);
+  });
+
+  it("单源 gateway provider 经 ctx.config.request 传递 language/safeSearch 且只外发一次", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(2_400_000);
+    const { root, configPath, secretsPath } = makeTempConfig({ tavily: true });
+    const stub = makeFetchStub(async (url, init) => {
+      if (url !== "https://api.tavily.com/search") throw new Error(`意外请求：${url}`);
+      const body = JSON.parse(String(init.body)) as { topic?: string; language?: string; safe_search?: boolean };
+      expect(body.topic).toBe("news");
+      expect(body.language).toBe("zh-CN");
+      expect(body.safe_search).toBe(true);
+      return new Response(
+        JSON.stringify({
+          results: [{ url: "https://tavily.example/one", title: "Tavily One", content: "c", score: 0.8 }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", stub.fetch);
+    const result = await settleVirtual(
+      runSingleSource({
+        outDir: join(root, "single-tavily"),
+        sourceId: "gateway.search:tavily",
+        query: "参数",
+        language: "zh-CN",
+        safeSearch: "2",
+        categories: "gateway.search:tavily:news",
+        load: { configPath, secretsPath, env: {} },
+        logger: silentLogger,
+        codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
+      }),
+      "single tavily",
+    );
+    expect(result.record.ok).toBe(true);
+    expect(result.record.finalCount).toBe(1);
+    expect(stub.calls).toHaveLength(1);
   });
 
   it("单源 provider 直接调用复用注册表与凭据解析，不经过 searxng", async () => {
@@ -374,13 +539,12 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     const result = await settleVirtual(
       runSingleSource({
         outDir,
-        sourceId: "gateway.upstream:deepseek",
+        sourceId: "deepseek",
         query: "单源 provider 隐私词",
         numResults: 1,
         recallLimit: 4,
         load: { configPath, secretsPath, env: {} },
         logger: silentLogger,
-        overrides: { cache: "disable" },
         codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
       }),
       "single provider",
@@ -419,7 +583,6 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
         recallLimit: 3,
         load: { configPath, secretsPath, env: {} },
         logger: silentLogger,
-        overrides: { cache: "disable" },
         codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
       }),
       "single timeout",
@@ -448,7 +611,6 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
         outDir,
         rounds: 1,
         limits: [2, 3, 5],
-        overrides: { cache: "disable" },
         load: { configPath, secretsPath, env: {} },
         logger: silentLogger,
         codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
@@ -482,13 +644,13 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     expect(comparison.warnings.join("\n")).toContain("配置不一致");
   });
 
-  it("对比：缓存/配置差异与快速空返回不得当作性能提升", async () => {
+  it("对比：配置差异与快速空返回不得当作性能提升", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(4_000_000);
     const { root, configPath, secretsPath } = makeTempConfig();
     const common = {
       rounds: 1,
-      overrides: { cache: "disable" as const, concurrency: 2 },
+      overrides: { concurrency: 2 },
       load: { configPath, secretsPath, env: {} },
       logger: silentLogger,
       codeVersion: { packageVersion: "test", gatewayVersion: "test", gitCommit: "abc", gitBranch: "test", gitDirty: false },
@@ -515,20 +677,21 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     expect(markdown).toContain("不能解释为性能提升");
     expect(markdown).toContain("eval/run_eval.py");
     expect(markdown).not.toContain("量子计算最新突破");
+    expect(markdown).not.toContain("缓存差异");
 
     vi.unstubAllGlobals();
-    const cacheDir = join(root, "candidate-cache-keep");
+    const configDir = join(root, "candidate-config-diff");
     vi.stubGlobal("fetch", searxngStub({ delayMs: 1, resultCount: 2 }).fetch);
     await settleVirtual(
-      runBenchmark({ ...common, overrides: { concurrency: 2 }, outDir: cacheDir }),
-      "candidate cache keep",
+      runBenchmark({ ...common, overrides: { concurrency: 3 }, outDir: configDir }),
+      "candidate config diff",
     );
-    const cacheComparison = compareRuns(baselineDir, cacheDir);
-    expect(cacheComparison.differences.cache.length).toBeGreaterThan(0);
-    expect(cacheComparison.differences.configuration.length).toBeGreaterThan(0);
-    expect(cacheComparison.comparability.comparable).toBe(false);
-    expect(cacheComparison.comparability.reasons.join("\n")).toContain("缓存");
-    const regenerated = regenerateRunReport(cacheDir);
+    const configComparison = compareRuns(baselineDir, configDir);
+    expect(configComparison.differences.configuration.length).toBeGreaterThan(0);
+    expect(configComparison.comparability.comparable).toBe(false);
+    expect(configComparison.comparability.reasons.join("\n")).toContain("配置");
+    expect("cache" in configComparison.differences).toBe(false);
+    const regenerated = regenerateRunReport(configDir);
     expect(regenerated.report).toContain("搜索性能与观测报告");
   });
 });

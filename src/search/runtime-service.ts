@@ -13,8 +13,6 @@ import {
   type SearchService,
   type SearchSettingsDeps,
 } from "./service.js";
-import type { EmbeddingProvider } from "./embedding/provider.js";
-import type { CorpusStore } from "./embedding/store.js";
 
 export function searchServiceDepsFromSettings(
   settings: Settings,
@@ -24,22 +22,12 @@ export function searchServiceDepsFromSettings(
     search: settings.search,
     rerank: settings.rerank,
     searxng: settings.searxng,
-    saucenao_api_key: secrets.search.reverse_image.saucenao.api_key,
-    deepseek_api_key: secrets.search.deepseek.api_key,
-    exa_api_key: secrets.search.exa.api_key,
-    tavily_api_key: secrets.search.tavily.api_key,
-    firecrawl_api_key: secrets.search.firecrawl.api_key,
-    zhihu_api_key: secrets.search.zhihu.api_key,
-    secrets: secrets as unknown as Record<string, unknown>,
+    secrets: { search: secrets.search },
   };
 }
 
-export interface RuntimeSearchServiceOptions {
+export interface RuntimeSearchServiceOptions extends SearchDeps {
   domainFilter?: DomainFilterSource;
-  embeddingProvider?: EmbeddingProvider | null;
-  corpus?: CorpusStore | null;
-  recallK?: number;
-  metricsSink?: (metrics: Parameters<NonNullable<SearchDeps["metricsSink"]>>[0]) => void;
 }
 
 /** 从正式 Settings/Secrets 创建搜索服务；默认使用正式配置构建域名过滤器。 */
@@ -63,11 +51,6 @@ export function createRuntimeSearchService(
     searchServiceDepsFromSettings(settings, secrets),
     domainFilter,
     logger,
-    {
-      ...(options.embeddingProvider !== undefined ? { embeddingProvider: options.embeddingProvider } : {}),
-      ...(options.corpus !== undefined ? { corpus: options.corpus } : {}),
-      ...(options.recallK !== undefined ? { recallK: options.recallK } : {}),
-      ...(options.metricsSink ? { metricsSink: options.metricsSink } : {}),
-    },
+    options,
   );
 }

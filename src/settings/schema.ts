@@ -190,8 +190,6 @@ export const searchSchema = z
     // 仅供未声明默认数量的计数型源使用，独立于最终输出上限。
     recall_limit: z.number().int().positive().max(1000).default(10),
     max_result_chars: z.number().int().positive().default(500),
-    cache_ttl_ms: z.number().int().positive().default(300000),
-    cache_max_entries: z.number().int().positive().default(200),
     max_concurrent: z.number().int().positive().max(16).default(2),
     /** 单源并发上限（与请求并发 max_concurrent 分开计数/排队）。 */
     source_max_concurrent: z.number().int().positive().max(32).default(2),
@@ -199,11 +197,9 @@ export const searchSchema = z
     source_concurrency: z.record(z.string(), z.number().int().positive().max(32)).default({}),
     /** 请求级统一时间预算（全局排队/源队列/上游/轮换/兜底共享）。 */
     request_timeout_ms: z.number().int().positive().default(60000),
-    /** 类别路由策略；categories 非空时启用新调度器。 */
+    /** 类别路由策略。 */
     routing: searchRoutingSchema.default(() => searchRoutingSchema.parse({})),
     fanout_default: z.number().int().min(1).max(8).default(1),
-    quota_enabled: z.boolean().default(true),
-    quota_ledger_path: z.string().default("~/.config/agent-search/quota.json"),
     // 类别感知超时（ADR-0008 / ADR-0013）：science 等类别的引擎更慢
     category_timeout_ms: z.record(z.string(), z.number().int().positive()).default({}),
     reverse_image: reverseImageSchema.default(() => reverseImageSchema.parse({})),
@@ -264,7 +260,7 @@ export const fetchSchema = z
     max_output_chars: z.number().int().positive().default(20000),
     cache_ttl_ms: z.number().int().positive().default(600000),
     cache_max_entries: z.number().int().positive().default(200),
-    // 非文本产物（PDF/图片/二进制）落盘：见 README 与 gateway.yaml.example
+    // 非文本产物（PDF/图片/二进制）落盘：见 gateway.yaml.example
     max_download_bytes: z.number().int().positive().default(1073741824),
     download_dir: z.string().default("data/downloads"),
     download_ttl_ms: z.number().int().positive().default(604800000),
@@ -313,16 +309,6 @@ export const embeddingSchema = z
   })
   .strict();
 
-export const corpusSchema = z
-  .object({
-    enabled: z.boolean().default(false),
-    store_path: z.string().default("data/corpus/corpus.db"),
-    ttl_ms: z.number().int().positive().default(2592000000),
-    recall_k: z.number().int().positive().max(100).default(10),
-    sweep_interval_ms: z.number().int().positive().default(3600000),
-  })
-  .strict();
-
 /**
  * 第三方扩展的网关配置（按完整 engineId 索引）。
  *
@@ -357,7 +343,6 @@ export const settingsSchema = z
     fetch: fetchSchema.default(() => fetchSchema.parse({})),
     browser: browserSchema.default(() => browserSchema.parse({})),
     embedding: embeddingSchema.default(() => embeddingSchema.parse({})),
-    corpus: corpusSchema.default(() => corpusSchema.parse({})),
     extensions: extensionsSchema,
   })
   .strict();

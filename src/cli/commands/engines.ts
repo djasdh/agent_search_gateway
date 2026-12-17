@@ -20,8 +20,7 @@ import {
   readLocalEngines,
   resolveEngineRecord,
   setEngines,
-  type EngineInfo,
-} from "../config/engines.js";
+} from "../engines/catalog.js";
 import { loadEngineContext } from "../engines/context.js";
 import { parseSearxngSecretRequirement } from "../engines/requirements.js";
 import {
@@ -100,6 +99,7 @@ async function applyExtensions(root: string, reporter: Reporter): Promise<void> 
     });
     setExternalEngineProviders(loaded.engines);
   } catch (error) {
+    setExternalEngineProviders([]);
     reporter.event({
       event: "log",
       service: "extensions",
@@ -109,7 +109,7 @@ async function applyExtensions(root: string, reporter: Reporter): Promise<void> 
   }
 }
 
-function renderTable(engines: EngineInfo[], withSource: boolean): string {
+function renderTable(engines: EngineRecord[], withSource: boolean): string {
   const header = withSource
     ? ["ID", "KIND", "ENABLED", "AVAILABLE", "ROUTING", "SOURCE", "REQUIRES"]
     : ["ID", "KIND", "ENABLED", "AVAILABLE", "ROUTING", "REQUIRES"];
@@ -182,7 +182,7 @@ async function runToggle(
   let knownSearxng: string[] = [];
   if (needsRemote.length > 0) {
     // 本地没有的名字可能是 searxng 默认引擎：在线时用 /config 全量列表校验。
-    let all: EngineInfo[];
+    let all: EngineRecord[];
     try {
       all = await listEngines(root, { all: true });
     } catch (error) {
@@ -339,34 +339,27 @@ async function runRoute(
     );
   }
 
-  if (record.group === "gateway.upstream") {
-    const upstreamRole = rest.length === 1 ? rest[0]! : undefined;
-    const hasUpstreamRole = upstreamRole !== undefined && ["resident", "rotating", "fallback", "exclude"].includes(upstreamRole);
-    if (category !== undefined && (hasUpstreamRole || (clear && rest.length === 0))) {
-      if (hotCategory !== undefined) usage("gateway.upstream 不支持 --hot-category");
-      if (!clear && !hasUpstreamRole) usage("用法: asg engines route <upstream> --category <类别> resident|rotating|fallback|exclude");
-      return applyCategoryRoute(root, reporter, record.id, category, upstreamRole, clear, restart);
-    }
-    throw new CliError(
-      "ENGINE_NO_ROUTING",
-      EXIT.INVALID,
-      `${record.id} 不支持类别路由；请使用 asg engines enable/disable 控制`,
-      { engine: record.id },
-    );
-  }
-
-  if (record.group === "gateway.search" && !record.pluginId) {
-    // 内置原生搜索源：类别角色策略（--category <类别> <角色> / --clear）
-    if (hotCategory !== undefined) usage("内置搜索源不支持 --hot-category");
-    if (category === undefined) {
-      usage("用法: asg engines route <原生生> --category <类别> resident|rotating|fallback|exclude");
-    }
+  if (record.group === "gateway.upstream" || (record.group === "gateway.search" && !record.pluginId)) {
+    // 内置原生搜索源与通用上游共用类别角色策略（--category <类别> <角色> / --clear）。
+    const roleUsage =
+      "用法: asg engines route <engine> --category <类别> resident|rotating|fallback|exclude";
+    const clearUsage = "用法: asg engines route <engine> --category <类别> --clear";
+    if (hotCategory !== undefined) usage(`${record.id} 不支持 --hot-category`);
+    if (rest.length > 1) usage(clear ? "--clear 不能与角色同时使用" : roleUsage);
     const role = rest.length === 1 ? rest[0] : undefined;
-    if (!clear && rest.length !== 1) {
-      usage("用法: asg engines route <原生源> --category <类别> resident|rotating|fallback|exclude");
+    if (clear) {
+      if (role !== undefined) usage("--clear 不能与角色同时使用");
+      if (category === undefined) usage(clearUsage);
+      return applyCategoryRoute(root, reporter, record.id, category, undefined, true, restart);
     }
-    if (clear && rest.length > 0) usage("--clear 不能与角色同时使用");
-    return applyCategoryRoute(root, reporter, record.id, category, role, clear, restart);
+    if (
+      category === undefined ||
+      role === undefined ||
+      !["resident", "rotating", "fallback", "exclude"].includes(role)
+    ) {
+      usage(roleUsage);
+    }
+    return applyCategoryRoute(root, reporter, record.id, category, role, false, restart);
   }
 
   if (record.group === "gateway.search") {
@@ -433,14 +426,15 @@ function secretDependencies(record: EngineRecord): SecretDependency[] {
       dep = { raw: requirement, kind: "builtin", path };
     } else if (requirement.startsWith("secret:")) {
       const name = requirement.slice("secret:".length);
-      // 0.4.0 起运行期只读 manifest id；engineId 仅用于 routing。
-      const owner = record.pluginId ?? record.id;
-      dep = {
-        raw: requirement,
-        kind: "extension",
-        path: ["extensions", owner, name],
-        name,
-      };
+      // 插件私有凭据只按 manifest id 寻址。
+      if (record.pluginId) {
+        dep = {
+          raw: requirement,
+          kind: "extension",
+          path: ["extensions", record.pluginId, name],
+          name,
+        };
+      }
     } else {
       const engineName = parseSearxngSecretRequirement(requirement);
       if (engineName !== undefined) {

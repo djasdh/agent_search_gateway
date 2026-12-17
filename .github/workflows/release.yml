@@ -62,7 +62,7 @@ jobs:
           mkdir -p "$STAGE"
           cp -r dist node_modules bin package.json package-lock.json \
             gateway.yaml.example secrets.yaml.example scripts runtime skills \
-            README.md LICENSE THIRD_PARTY_LICENSES.md "$STAGE/"
+            LICENSE THIRD_PARTY_LICENSES.md "$STAGE/"
           # 原生 searxng 安装所需资源（settings 模板 + 免费扩展引擎）
           mkdir -p "$STAGE/searxng-ext/searx/engines"
           cp searxng-ext/settings.template.yml "$STAGE/searxng-ext/"

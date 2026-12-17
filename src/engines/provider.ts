@@ -5,9 +5,9 @@
  * CLI 的 `asg engines` 与运行期搜索分发都会自动看到它。
  */
 
+import type { Readable } from "node:stream";
 import type { PluginBackends } from "../extensions/paths.js";
 import type { Logger } from "../logger.js";
-import type { ImageInput, SourceCall } from "../search/sources.js";
 import type { SearxngResult } from "../search/searxng.js";
 import type { EngineGroup, EngineKind } from "./types.js";
 
@@ -22,12 +22,12 @@ export interface EngineProviderContext {
   pluginSecrets?: Record<string, string>;
   /** 第三方 search 插件自己安装的后端；V2 manifest 声明 backends 时注入。 */
   pluginBackends?: PluginBackends;
+  /** 本次请求授权的文件，按引用读取，不暴露宿主路径。 */
+  files?: {
+    get(ref: string): { ref: string; name: string; contentType: string; size: number } | undefined;
+    openReadStream(ref: string): Readable | undefined;
+  };
   logger?: Logger;
-}
-
-export interface GatewaySearchPlan {
-  /** true = 热搜/热榜类查询，不需要关键词。 */
-  hot: boolean;
 }
 
 /** 搜索源的召回量声明。 */
@@ -47,7 +47,7 @@ export type RecallCapability =
       mode: "page" | "source";
     };
 
-/** 搜索源的能力声明（M-03）：类别、输入要求与可处理的请求选项。 */
+/** 搜索源显式声明的类别、输入要求与召回能力。 */
 export interface SourceCapability {
   /** 类别名（不带 `category:` 前缀；大小写不敏感）。 */
   category: string;
@@ -55,8 +55,6 @@ export interface SourceCapability {
   own?: boolean;
   /** 是否必须提供关键词；热榜等自有类别可为 false。 */
   requiresQuery?: boolean;
-  /** 可处理的请求选项（例如 ["language", "safeSearch", "limit"]）。 */
-  options?: readonly string[];
   /** 源能在一次调用里同时满足多个互斥模式时为 true；缺省 false。 */
   multiCategory?: boolean;
   /** 召回量声明；缺省按 count、可调处理。 */
@@ -67,23 +65,8 @@ export interface SourceCapability {
 export interface SourceSearchOptions {
   /** 按当前源能力解析的召回目标；自主召回时省略。 */
   recallLimit?: number;
-  /** 本次命中的规范类别（原生检索等需要按类别转换原生参数）。 */
-  category?: string;
-  categories?: readonly string[];
-  language?: string;
-  safeSearch?: string;
-  /** 源内最低分（由 provider 按自身能力处理）。 */
-  minScore?: number;
-  /** 请求预算/取消信号；源应在支持的情况下传给上游 fetch。 */
-  signal?: AbortSignal;
-}
-
-export interface GatewaySearchOptions extends SourceSearchOptions {
-  hot: boolean;
-  /** 数字型召回量，等于 recallLimit 或独立网关默认值；自主召回源自行决定数量。 */
-  limit: number;
-  /** 本次源级超时上限（ms，含队列后的剩余预算）。 */
-  timeoutMs?: number;
+  categories: readonly string[];
+  signal: AbortSignal;
 }
 
 export interface GatewaySearchError {
@@ -112,48 +95,14 @@ export type GatewaySearchResult =
   | { ok: true; results: SearxngResult[]; latencyMs: number; billing?: GatewayBillingInfo }
   | { ok: false; error: GatewaySearchError; latencyMs: number; billing?: GatewayBillingInfo };
 
-export interface ReverseImageRuntime {
-  kind: "reverse_image";
-  search(
-    input: ImageInput,
-    ctx: EngineProviderContext,
-    options?: SourceSearchOptions,
-  ): Promise<SourceCall>;
-}
-
-export interface GatewayUpstreamOptions extends SourceSearchOptions {
-  /** 数字型召回量，含义同 GatewaySearchOptions.limit。 */
-  limit: number;
-  timeoutMs?: number;
-}
-
-/**
- * 通用上游：按类别角色参与调度的直连搜索源。
- *
- * `minScore` 由 provider 在源内处理：raw 按官方分过滤，harness 无原始分时忽略；
- * 服务层不对上游结果做全局 minScore 过滤。
- */
-export interface GatewayUpstreamRuntime {
-  kind: "upstream";
+export interface EngineRuntime {
+  kind: "search" | "upstream" | "reverse_image";
   search(
     query: string,
-    options: GatewayUpstreamOptions,
+    options: SourceSearchOptions,
     ctx: EngineProviderContext,
   ): Promise<GatewaySearchResult>;
 }
-
-export interface GatewaySearchRuntime {
-  kind: "search";
-  /** 类别命中时返回计划；不命中返回 undefined。 */
-  plan(categories: string | undefined, ctx: EngineProviderContext): GatewaySearchPlan | undefined;
-  search(
-    query: string,
-    options: GatewaySearchOptions,
-    ctx: EngineProviderContext,
-  ): Promise<GatewaySearchResult>;
-}
-
-export type EngineRuntime = ReverseImageRuntime | GatewaySearchRuntime | GatewayUpstreamRuntime;
 
 export interface EngineProvider {
   /** `${group}:${name}` */
@@ -164,32 +113,20 @@ export interface EngineProvider {
   name: string;
   kind: EngineKind;
   displayName: string;
-  routing(ctx: EngineProviderContext): string[];
-  /** 能力声明（M-03）；缺省由 routing() + runtime.plan() 兼容推导。 */
-  capabilities?(ctx: EngineProviderContext): readonly SourceCapability[];
+  capabilities(ctx: EngineProviderContext): readonly SourceCapability[];
   /** 共享计费/额度账户标识（例如知乎站内与全网共用 `zhihu`）。 */
   account?: string;
-  /** 旧 SearXNG 引擎名别名（迁移与防重复计费使用）。 */
+  /** 同一源的可选别名。 */
   aliases?: readonly string[];
   /** 源默认超时（ms）；服务层再与全局预算取最小值。 */
   timeoutMs?: (ctx: EngineProviderContext) => number | undefined;
-  requires?: string[];
-  /**
-   * 0.4.0+ 优先使用的依赖声明；0.3.x 仍读 `requires`。
-   * 与 `requires` 并存是官方 weibo 0.2.2 的过渡形态。
-   */
-  requiresV2?: readonly string[];
+  requires?: readonly string[];
   /** 前置条件是否满足（密钥 / 上游能力开关）；不包含引擎自身的 enabled。 */
   available(ctx: EngineProviderContext): boolean;
   /** 引擎自身的启用状态；缺省视为 true（如以图搜图源由 sources 数组决定）。 */
   enabled?(ctx: EngineProviderContext): boolean;
   /** gateway.search / gateway.upstream 源的启用布尔值在 gateway.yaml 中的路径；由 GatewayStore 写回。 */
   enabledPath?: readonly string[];
-  /**
-   * 0.4.0+ 优先使用的启用路径；0.3.x 仍读 `enabledPath`。
-   * 与 `enabledPath` 并存是官方 weibo 0.2.2 的过渡形态。
-   */
-  enabledPathV2?: readonly string[];
   runtime?: EngineRuntime;
   /** auth 错误时追加的提示，如微博需要登录。 */
   authHint?: string;

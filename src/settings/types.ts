@@ -2,7 +2,6 @@ import type { z } from "zod";
 import type {
   adFilterSchema,
   browserSchema,
-  corpusSchema,
   embeddingSchema,
   fetchSchema,
   flaresolverrSchema,
@@ -27,15 +26,6 @@ export type FetchSettings = z.infer<typeof fetchSchema>;
 export type BrowserSettings = z.infer<typeof browserSchema>;
 export type ScreenshotSettings = BrowserSettings["screenshot"];
 export type EmbeddingSettings = z.infer<typeof embeddingSchema>;
-export type CorpusSettings = z.infer<typeof corpusSchema>;
 
 /** 跨组件共享的 SSRF 配置（来自 fetch 段，但浏览器/渲染/FlareSolverr 也需要）。 */
 export type SsrfSettings = Pick<FetchSettings, "block_private_ips" | "private_ip_exempt_cidrs">;
-
-/** 取件插件可见的设置切片（插件按需自取）。 */
-export interface FetchPluginSettings {
-  fetch: FetchSettings;
-}
-
-/** 取件插件可见的密钥切片；扩展密钥走 `pluginSecrets`。 */
-export type FetchPluginSecrets = Record<string, never>;

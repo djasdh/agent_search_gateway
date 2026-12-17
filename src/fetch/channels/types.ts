@@ -7,8 +7,7 @@
  *
  * `src/fetch/channels/` 是给外部插件依赖的稳定接口；运行时加载留到后续。
  */
-import type { Logger } from "../../logger.js";
-import type { FetchPluginSecrets, FetchPluginSettings } from "../../settings/index.js";
+import type { FetchProviderContext } from "../plugins/types.js";
 
 export type FetchChannelKind = "cli" | "http" | "session";
 
@@ -19,12 +18,7 @@ export interface ChannelProbe {
   message?: string;
 }
 
-export interface ChannelContext {
-  settings: FetchPluginSettings;
-  secrets: FetchPluginSecrets;
-  getSecret(path: string): string | undefined;
-  logger?: Logger;
-}
+export type ChannelContext = FetchProviderContext;
 
 export interface FetchChannel {
   /** 规范 ID：`${platform}:${channel}` */

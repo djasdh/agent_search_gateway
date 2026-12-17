@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createFetchService, redactUrl, capOutput } from "../src/fetch/service.js";
 import type { FetchServiceDeps } from "../src/fetch/service.js";
 import type { BrowserPool } from "../src/browser/pool.js";
@@ -13,15 +13,10 @@ import { FetchStore } from "../src/fetch/store.js";
 import { deepMerge, fetchServiceDeps, makeSettings, type DeepPartial } from "./helpers/settings.js";
 import { makeMinimalPdf } from "./helpers/pdf-fixture.js";
 import type { Settings } from "../src/settings/index.js";
-import type { Logger } from "../src/logger.js";
+import { Logger } from "../src/logger.js";
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = new Logger("error");
+silentLogger.error = () => {};
 
 function makeConfig(overrides: DeepPartial<Settings> = {}): FetchServiceDeps {
   const base: DeepPartial<Settings> = {
@@ -292,6 +287,144 @@ describe("createFetchService 路由", () => {
     if (!r.ok) {
       expect(r.code).toBeDefined();
       expect(r.text.startsWith("[")).toBe(true);
+    }
+  });
+});
+
+describe("插件接管与缓存 / 降级隔离", () => {
+  it.each([
+    [403, undefined],
+    [405, undefined],
+    [429, undefined],
+    [403, "CUSTOM_DENIED"],
+  ] as const)("插件返回错误（HTTP %s / %s）不触发浏览器、FlareSolverr 或通用抓取", async (status, code) => {
+    const cfg = makeConfig({ flaresolverr: { url: fsBase } });
+    const browser = makeFakeBrowser("<html><body><p>不应渲染</p></body></html>");
+    const provider: FetchProvider = {
+      id: "blocked-plugin",
+      platform: "blocked",
+      name: "blocked-plugin",
+      displayName: "Blocked Plugin",
+      capabilities: ["page"],
+      match: () => true,
+      fetch: async () => ({
+        ok: false,
+        status,
+        ...(code ? { errorCode: code } : {}),
+        errorMessage: "插件拒绝",
+      }),
+    };
+    cfg.plugins.registry = createFetchProviderRegistry([provider]);
+    const svc = createFetchService(cfg, silentLogger, browser.pool);
+    const beforeFs = fsCalled;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("不应走通用抓取"));
+    try {
+      const r = await svc.fetch({ url: "https://blocked.example/page" });
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        expect(r.code).toBe(code ?? "FETCH_HTTP_STATUS");
+        if (code) expect(r.text).toContain(`[${code}]`);
+        else expect(r.text).toContain(String(status));
+      }
+      expect(fsCalled).toBe(beforeFs);
+      expect(browser.calls).toBe(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("插件 HTML 成功结果不写通用缓存，连续调用都重新进入插件", async () => {
+    let calls = 0;
+    const provider: FetchProvider = {
+      id: "plugin-html",
+      platform: "plugin",
+      name: "plugin-html",
+      displayName: "Plugin HTML",
+      capabilities: ["page"],
+      match: () => true,
+      fetch: async () => {
+        calls += 1;
+        return {
+          ok: true,
+          status: 200,
+          contentType: "text/html; charset=utf-8",
+          html: `<html><head><title>插件页</title></head><body><article><h1>插件内容</h1><p>第 ${calls} 次</p></article></body></html>`,
+        };
+      },
+    };
+    const cfg = makeConfig({ flaresolverr: { url: fsBase } });
+    cfg.plugins.registry = createFetchProviderRegistry([provider]);
+    const browser = makeFakeBrowser("<html><body><p>不应渲染</p></body></html>");
+    const svc = createFetchService(cfg, silentLogger, browser.pool);
+    const beforeFs = fsCalled;
+
+    const first = await svc.fetch({ url: "https://plugin.example/page" });
+    const second = await svc.fetch({ url: "https://plugin.example/page" });
+
+    expect(calls).toBe(2);
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    if (first.ok && second.ok) {
+      expect(first.text).toContain("第 1 次");
+      expect(second.text).toContain("第 2 次");
+    }
+    expect(fsCalled).toBe(beforeFs);
+    expect(browser.calls).toBe(0);
+  });
+
+  it("通用缓存不绕过后来接管该 URL 的插件，插件结果也不覆盖通用缓存", async () => {
+    let enabled = false;
+    let pluginCalls = 0;
+    const pluginUrl = `${targetBase}/normal`;
+    const provider: FetchProvider = {
+      id: "takeover-plugin",
+      platform: "takeover",
+      name: "takeover-plugin",
+      displayName: "Takeover Plugin",
+      capabilities: ["page"],
+      match: (url) => url.href === pluginUrl,
+      enabled: () => enabled,
+      fetch: async () => {
+        pluginCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          contentType: "text/html; charset=utf-8",
+          html: "<html><head><title>接管页</title></head><body><article><h1>插件接管</h1><p>插件内容</p></article></body></html>",
+        };
+      },
+    };
+    const cfg = makeConfig({ flaresolverr: { url: fsBase } });
+    cfg.plugins.registry = createFetchProviderRegistry([provider]);
+    const svc = createFetchService(cfg, silentLogger);
+
+    const genericFirst = await svc.fetch({ url: pluginUrl });
+    expect(genericFirst.ok).toBe(true);
+    if (genericFirst.ok) expect(genericFirst.text).toContain("普通页");
+    expect(pluginCalls).toBe(0);
+
+    enabled = true;
+    const takenOver = await svc.fetch({ url: pluginUrl });
+    expect(pluginCalls).toBe(1);
+    expect(takenOver.ok).toBe(true);
+    if (takenOver.ok) {
+      expect(takenOver.text).toContain("插件接管");
+      expect(takenOver.text).not.toContain("普通页");
+    }
+
+    const secondPlugin = await svc.fetch({ url: pluginUrl });
+    expect(pluginCalls).toBe(2);
+    if (secondPlugin.ok) expect(secondPlugin.text).toContain("插件接管");
+
+    // 插件结果未写入通用缓存：再次禁用后仍回放原通用缓存，而不是插件输出。
+    enabled = false;
+    const genericAgain = await svc.fetch({ url: pluginUrl });
+    expect(pluginCalls).toBe(2);
+    expect(genericAgain.ok).toBe(true);
+    if (genericAgain.ok) {
+      expect(genericAgain.text).toContain("普通页");
+      expect(genericAgain.text).not.toContain("插件接管");
     }
   });
 });

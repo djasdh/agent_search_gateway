@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { StringCache } from "../src/search/cache.js";
+import { StringCache } from "../src/fetch/string-cache.js";
 
 describe("StringCache", () => {
   it("set 后可 get，未命中返回 undefined", () => {

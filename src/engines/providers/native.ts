@@ -9,15 +9,11 @@ import { nativeSearch, type NativeSearchSource } from "../native-clients.js";
 import type {
   EngineProvider,
   EngineProviderContext,
-  GatewaySearchOptions,
-  GatewaySearchPlan,
-  GatewaySearchResult,
   SourceCapability,
 } from "../provider.js";
 import { asObject, dig, nonEmptyString, numberOr } from "../values.js";
 import { resolveSecretValue } from "../../settings/secret-ref.js";
 import { secretEnvNameForPath } from "../../settings/secrets.js";
-import { parseCategories } from "../../search/categories.js";
 import { TAVILY_MAX_RESULTS } from "../native/tavily.js";
 import { clampLimit } from "../native/shared.js";
 
@@ -35,23 +31,6 @@ function configFor(ctx: EngineProviderContext, source: string): Record<string, u
   return asObject(asObject(ctx.config.search)[source]);
 }
 
-function supportedPlan(
-  providerId: string,
-  supported: readonly string[],
-  categories: string | undefined,
-): GatewaySearchPlan | undefined {
-  if (!categories) return undefined;
-  const parsed = parseCategories(categories, [providerId]);
-  if (parsed.normalized.length === 0) return undefined;
-  if (parsed.sourceFilters.length > 0 && (parsed.sourceFilters.length > 1 || parsed.sourceFilters[0] !== providerId)) {
-    return undefined;
-  }
-  // 原生组件一次调用只接受一个互斥模式（general/news/finance）。
-  if (parsed.normalized.length !== 1) return undefined;
-  const category = parsed.normalized[0]!;
-  return supported.includes(category) ? { hot: false } : undefined;
-}
-
 function makeNativeProvider(options: {
   source: NativeSearchSource;
   id: string;
@@ -66,7 +45,6 @@ function makeNativeProvider(options: {
   limit: (ctx: EngineProviderContext) => number;
   timeoutMs: (ctx: EngineProviderContext) => number;
 }): EngineProvider {
-  const categoryNames = options.categories.map((cap) => cap.category);
   return {
     id: options.id,
     group: "gateway.search",
@@ -75,7 +53,6 @@ function makeNativeProvider(options: {
     displayName: options.displayName,
     account: options.account ?? options.source,
     aliases: options.aliases,
-    routing: () => [...categoryNames],
     capabilities: (ctx) => {
       const limit = options.limit(ctx);
       return options.categories.map((cap) => ({
@@ -90,24 +67,18 @@ function makeNativeProvider(options: {
     authHint: `在 secrets.yaml 配置 search.${options.secretKey}.api_key，或设置对应环境变量。`,
     runtime: {
       kind: "search",
-      plan: (categories) => supportedPlan(options.id, categoryNames, categories),
-      search(query: string, searchOptions: GatewaySearchOptions, ctx): Promise<GatewaySearchResult> {
+      search(query, searchOptions, ctx) {
         const apiKey = secretFor(ctx, options.secretKey);
-        const category = searchOptions.category ?? categoryNames[0] ?? "general";
-        const limit = clampLimit(searchOptions.recallLimit ?? searchOptions.limit, 1, options.limit(ctx));
-        const timeoutMs = Math.max(
-          1,
-          Math.floor(searchOptions.timeoutMs ?? options.timeoutMs(ctx) ?? DEFAULT_TIMEOUT_MS),
-        );
-        const signal = searchOptions.signal ?? new AbortController().signal;
+        const maxLimit = options.limit(ctx);
+        const request = asObject(ctx.config.request);
         return nativeSearch(options.source, query, {
-          category,
-          limit,
+          category: searchOptions.categories[0],
+          limit: clampLimit(searchOptions.recallLimit ?? maxLimit, 1, maxLimit),
           apiKey,
-          signal,
-          ...(searchOptions.language ? { language: searchOptions.language } : {}),
-          ...(searchOptions.safeSearch ? { safeSearch: searchOptions.safeSearch } : {}),
-          timeoutMs,
+          signal: searchOptions.signal,
+          language: nonEmptyString(request.language),
+          safeSearch: nonEmptyString(request.safeSearch),
+          timeoutMs: options.timeoutMs(ctx),
         });
       },
     },
@@ -115,9 +86,9 @@ function makeNativeProvider(options: {
 }
 
 const GENERAL_NEWS_CAPS: readonly SourceCapability[] = [
-  { category: "general", requiresQuery: true, options: ["language", "safeSearch", "limit"] },
-  { category: "news", requiresQuery: true, options: ["language", "safeSearch", "limit"] },
-  { category: "finance", requiresQuery: true, options: ["language", "safeSearch", "limit"] },
+  { category: "general", requiresQuery: true },
+  { category: "news", requiresQuery: true },
+  { category: "finance", requiresQuery: true },
 ];
 
 export const exaProvider: EngineProvider = makeNativeProvider({
@@ -149,8 +120,8 @@ export const tavilyProvider: EngineProvider = makeNativeProvider({
 });
 
 const FIRECRAWL_CAPS: readonly SourceCapability[] = [
-  { category: "general", requiresQuery: true, options: ["language", "safeSearch", "limit"] },
-  { category: "news", requiresQuery: true, options: ["language", "safeSearch", "limit"] },
+  { category: "general", requiresQuery: true },
+  { category: "news", requiresQuery: true },
 ];
 
 export const firecrawlProvider: EngineProvider = makeNativeProvider({
@@ -168,7 +139,7 @@ export const firecrawlProvider: EngineProvider = makeNativeProvider({
 });
 
 const ZHIHU_CAPS: readonly SourceCapability[] = [
-  { category: "general", requiresQuery: true, options: ["language", "limit"] },
+  { category: "general", requiresQuery: true },
 ];
 
 function zhihuConfig(ctx: EngineProviderContext): Record<string, unknown> {

@@ -6,7 +6,6 @@ import {
 } from "../src/engines/registry.js";
 import {
   buildSourceCatalog,
-  withLegacySearxngSources,
 } from "../src/engines/source-catalog.js";
 
 afterEach(() => {
@@ -24,12 +23,10 @@ function testProvider(
     name,
     kind: "gateway",
     displayName: name,
-    routing: () => capabilities.map((cap) => cap.category),
     capabilities: () => capabilities,
     available: () => true,
     runtime: {
       kind: "search",
-      plan: () => ({ hot: false }),
       search: async () => ({ ok: true, latencyMs: 0, results: [] }),
     },
   };
@@ -120,19 +117,66 @@ describe("source-catalog recall 声明", () => {
     expect(catalog.byId.get("searxng")?.enabled).toBe(true);
   });
 
+  it("缺失或抛错的 capabilities 被隔离并记录警告，不按旧 routing / plan 推导", () => {
+    const id = "gateway.search:legacy_probe";
+    const legacy = {
+      ...testProvider(id, "legacy_probe", []),
+      capabilities: undefined,
+      routing: () => ["category:legacy_probe"],
+    } as unknown as EngineProvider;
+    (legacy.runtime as unknown as { plan: () => { hot: boolean } }).plan = () => ({ hot: false });
+    const missingCatalog = buildWithProvider(legacy);
+    expect(missingCatalog.byId.get(id)?.capabilities).toEqual([]);
+    expect(
+      missingCatalog.warnings.some(
+        (warning) => warning.includes(id) && warning.includes("capabilities"),
+      ),
+    ).toBe(true);
+
+    const throwing = {
+      ...testProvider(id, "legacy_probe", []),
+      capabilities: () => {
+        throw new Error("capabilities boom");
+      },
+    } as EngineProvider;
+    const throwingCatalog = buildWithProvider(throwing);
+    expect(throwingCatalog.byId.get(id)?.capabilities).toEqual([]);
+    expect(
+      throwingCatalog.warnings.some(
+        (warning) => warning.includes(id) && warning.includes("capabilities boom"),
+      ),
+    ).toBe(true);
+
+    const reverseId = "gateway.reverse_image:no_caps";
+    const reverse = {
+      ...testProvider(reverseId, "no_caps", []),
+      group: "gateway.reverse_image",
+      capabilities: undefined,
+    } as unknown as EngineProvider;
+    const reverseCatalog = buildWithProvider(reverse);
+    expect(reverseCatalog.byId.get(reverseId)?.capabilities).toEqual([]);
+    expect(
+      reverseCatalog.warnings.some(
+        (warning) => warning.includes(reverseId) && warning.includes("capabilities"),
+      ),
+    ).toBe(true);
+  });
+
   it("SearXNG 虚拟源与具名虚拟源显式声明 page", () => {
-    const catalog = buildSourceCatalog({ config: { search: {} }, secrets: {} });
+    const catalog = buildSourceCatalog({
+      config: { search: { routing: { categories: { general: { resident: ["searxng:brave", "searxng:"] } } } } },
+      secrets: {},
+    });
     const searxng = catalog.byId.get("searxng")!;
     expect(searxng.capabilities.length).toBeGreaterThan(0);
     for (const cap of searxng.capabilities) {
       expect(cap.recall).toEqual({ mode: "page" });
     }
 
-    withLegacySearxngSources(catalog, ["searxng:brave", "searxng:"]);
-    const legacy = catalog.byId.get("searxng:brave")!;
-    expect(legacy.searxngEngine).toBe("brave");
-    expect(legacy.capabilities).toHaveLength(1);
-    expect(legacy.capabilities[0]!.recall).toEqual({ mode: "page" });
+    const named = catalog.byId.get("searxng:brave")!;
+    expect(named.searxngEngine).toBe("brave");
+    expect(named.capabilities).toHaveLength(1);
+    expect(named.capabilities[0]!.recall).toEqual({ mode: "page" });
     expect(catalog.byId.has("searxng:")).toBe(false);
   });
 });

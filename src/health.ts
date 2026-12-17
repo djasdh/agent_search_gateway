@@ -12,7 +12,6 @@ export interface SemanticHealth {
   embeddingUp: boolean;
   model?: string;
   dim?: number;
-  corpus?: { namespace: string; entries: number };
 }
 
 export interface HealthReport {
@@ -20,7 +19,6 @@ export interface HealthReport {
   searxng: BackendProbe;
   flaresolverr: BackendProbe;
   embedding?: { status: "up" | "down"; model?: string; dim?: number };
-  corpus?: { namespace: string; entries: number };
 }
 
 /** 健康检查只关心各后端地址与 embedding 开关。 */
@@ -76,7 +74,6 @@ export async function getHealth(
       model: semantic?.model,
       dim: semantic?.dim,
     };
-    if (semantic?.corpus) report.corpus = semantic.corpus;
   }
   return report;
 }

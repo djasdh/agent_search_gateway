@@ -1,11 +1,14 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { Logger } from "../src/logger.js";
+import type { EmbeddingProvider } from "../src/search/embedding/provider.js";
+import type { EmbedKind, EmbedResult } from "../src/search/embedding/types.js";
 import { createRuntimeSearchService } from "../src/search/runtime-service.js";
 import type { SearchMetrics, SearchOutcome, SearchParams } from "../src/search/service.js";
 import type { SearxngResult } from "../src/search/searxng.js";
 import type { Settings } from "../src/settings/index.js";
-import { FakeCorpusStore, FakeEmbeddingProvider } from "./helpers/fakes.js";
+import { ErrorCodes } from "../src/utils/errors.js";
+import { FakeEmbeddingProvider } from "./helpers/fakes.js";
 import { makeSecrets, makeSettings, type DeepPartial } from "./helpers/settings.js";
 import {
   createSourceRerankFixture,
@@ -40,7 +43,7 @@ interface FixtureDoc {
 }
 
 /**
- * 固定语料。FakeEmbeddingProvider(64) 按字符位置派生归一化向量：
+ * 固定当次候选。FakeEmbeddingProvider(64) 按字符位置派生归一化向量：
  * 与 QUERY 的余弦分 high(0.7710) > mid(0.6342) > low(0.5994)；
  * duplicate 与 high 文本相同（余弦 1.0）；low 与 high 的文档相似度较低（0.8639），
  * 用于观察语义重排与 MMR 去冗余。
@@ -67,18 +70,6 @@ const duplicate: FixtureDoc = {
   url: "https://mirror.example/quantum-2",
   title: "Quantum Computing Advances",
   content: "quantum computing advances in hardware and algorithms",
-};
-
-const localHit: FixtureDoc = {
-  url: "https://cache.example/quantum-brief",
-  title: "Cached Quantum Brief",
-  content: "cached local quantum computing advances summary",
-};
-
-const localDecoy: FixtureDoc = {
-  url: "https://cache.example/decoy",
-  title: "Cached Decoy Brief",
-  content: "unrelated cached document",
 };
 
 interface ScoredDoc {
@@ -109,6 +100,7 @@ const fixtures: SourceRerankFixture[] = [];
 
 afterEach(() => {
   for (const fixture of fixtures.splice(0).reverse()) fixture.dispose();
+  vi.useRealTimers();
 });
 
 async function makeFixture(
@@ -145,9 +137,7 @@ function snap(outcome: SearchOutcome, metrics: SearchMetrics | undefined): Snaps
 }
 
 interface SemanticOptions {
-  provider: FakeEmbeddingProvider;
-  corpus: FakeCorpusStore;
-  recallK?: number;
+  provider: EmbeddingProvider;
   rerank?: DeepPartial<Settings["rerank"]>;
 }
 
@@ -165,8 +155,6 @@ function semanticSettings(
       ...(rerank ?? {}),
     },
     search: {
-      quota_enabled: false,
-      cache_ttl_ms: 0,
       max_concurrent: 4,
       source_max_concurrent: 8,
       request_timeout_ms: 1000,
@@ -200,24 +188,30 @@ async function searchOff(
   return snap(outcome, fixture.lastMetrics());
 }
 
-async function searchOn(
+function createSemanticService(
   fixture: SourceRerankFixture,
   semantic: SemanticOptions,
-  params: Partial<SearchParams> = {},
-): Promise<Snapshot> {
-  const metrics: SearchMetrics[] = [];
-  const service = createRuntimeSearchService(
+  metrics: SearchMetrics[],
+) {
+  return createRuntimeSearchService(
     semanticSettings(fixture, semantic.rerank),
     makeSecrets(),
     silentLogger,
     {
       domainFilter: openFilter,
       embeddingProvider: semantic.provider,
-      corpus: semantic.corpus,
-      recallK: semantic.recallK ?? 10,
       metricsSink: (metric) => metrics.push(metric),
     },
   );
+}
+
+async function searchOn(
+  fixture: SourceRerankFixture,
+  semantic: SemanticOptions,
+  params: Partial<SearchParams> = {},
+): Promise<Snapshot> {
+  const metrics: SearchMetrics[] = [];
+  const service = createSemanticService(fixture, semantic, metrics);
   const outcome = await service.search({
     query: QUERY,
     categories: "general",
@@ -227,26 +221,58 @@ async function searchOn(
   return snap(outcome, metrics.at(-1));
 }
 
-function semanticFixture(): { provider: FakeEmbeddingProvider; corpus: FakeCorpusStore } {
-  return {
-    provider: new FakeEmbeddingProvider(64),
-    corpus: new FakeCorpusStore(),
-  };
+function semanticFixture(): { provider: FakeEmbeddingProvider } {
+  return { provider: new FakeEmbeddingProvider(64) };
 }
 
-function putLocalCorpus(
-  provider: FakeEmbeddingProvider,
-  corpus: FakeCorpusStore,
-  docs: readonly (FixtureDoc & { queryVector?: boolean })[],
-): void {
-  corpus.put(
-    docs.map((doc) => ({
-      url: doc.url,
-      title: doc.title,
-      content: doc.content,
-      fetchedAt: 1_700_000_000_000,
-      vec: provider.vecFor(doc.queryVector ? QUERY : `${doc.title}\n${doc.content}`),
-    })),
+interface EmbedCall {
+  texts: string[];
+  kind: EmbedKind;
+  signal: AbortSignal | undefined;
+}
+
+/**
+ * query 向量立即成功、passage 向量永久悬挂的向量接口：
+ * 记录每次调用及收到的 AbortSignal，并用 passageStarted 表示当次候选已进入语义重排。
+ */
+function hangingPassageEmbedding() {
+  const base = new FakeEmbeddingProvider(64);
+  const calls: EmbedCall[] = [];
+  let markStarted!: () => void;
+  const passageStarted = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  const provider: EmbeddingProvider = {
+    name: "hanging-passage",
+    model: "hanging-passage-model",
+    dim: () => base.dim(),
+    probe: () => base.probe(),
+    embed(texts, kind, signal) {
+      calls.push({ texts: [...texts], kind, signal });
+      if (kind === "passage") {
+        markStarted();
+        return new Promise<EmbedResult>(() => {});
+      }
+      return base.embed(texts, kind);
+    },
+  };
+  return { provider, calls, passageStarted };
+}
+
+function fusedFixture(): Promise<SourceRerankFixture> {
+  return makeFixture(
+    [
+      sourceSpec(
+        BUILTIN_SOURCE,
+        "builtin",
+        candidates(BUILTIN_SOURCE, [
+          { doc: low, score: 0.9 },
+          { doc: high, score: 0.2 },
+        ]),
+      ),
+      sourceSpec("bravo", "builtin", candidates("bravo", [{ doc: mid, score: 0.8 }])),
+    ],
+    { fanout: 2 },
   );
 }
 
@@ -318,37 +344,6 @@ describe("统一源抽象下的语义重排：单源 / 多源 / 插件混合", (
     expect(on.outcome.ok).toBe(true);
     // duplicate 与 high 文本相同（余弦 1.0），MMR 在近重复与低相似候选之间选择后者。
     expect(on.urls).toEqual([high.url, low.url, duplicate.url]);
-  });
-
-  it("单源：语料召回开启后纳入本地高相似条目并遵守 recallK，关闭时不可见", async () => {
-    const fixture = await makeFixture([
-      sourceSpec(
-        "web",
-        "searxng",
-        candidates("mock", [
-          { doc: low, score: 0.9 },
-          { doc: mid, score: 0.7 },
-        ]),
-      ),
-    ]);
-
-    const off = await searchOff(fixture, { numResults: 3 });
-    expect(off.outcome.ok).toBe(true);
-    expect(off.urls).toEqual([low.url, mid.url]);
-    expect(off.text).not.toContain("本地缓存");
-
-    const semantic = semanticFixture();
-    putLocalCorpus(semantic.provider, semantic.corpus, [
-      { ...localHit, queryVector: true },
-      localDecoy,
-    ]);
-    const on = await searchOn(fixture, { ...semantic, recallK: 1 }, { numResults: 3 });
-    expect(on.outcome.ok).toBe(true);
-    expect(on.urls).toEqual([localHit.url, mid.url, low.url]);
-    expect(on.urls).not.toContain(localDecoy.url);
-    expect(on.text).toContain("本地缓存");
-    expect(on.metrics?.semanticStatus).toBe("ok");
-    expect(on.metrics?.resultSources).toEqual(["corpus", "searxng"]);
   });
 
   it("多源：两个独立内置源融合后按统一语义顺序重排，保留两个来源并关闭对照", async () => {
@@ -428,41 +423,6 @@ describe("统一源抽象下的语义重排：单源 / 多源 / 插件混合", (
     });
     expect(on.outcome.ok).toBe(true);
     expect(on.urls).toEqual([high.url, low.url, duplicate.url]);
-  });
-
-  it("多源：语料召回在多源合并结果中置顶并保留来源归属", async () => {
-    const fixture = await makeFixture(
-      [
-        sourceSpec(
-          BUILTIN_SOURCE,
-          "builtin",
-          candidates(BUILTIN_SOURCE, [{ doc: low, score: 0.9 }]),
-        ),
-        sourceSpec(
-          "bravo",
-          "builtin",
-          candidates("bravo", [{ doc: mid, score: 0.8 }]),
-        ),
-      ],
-      { fanout: 2 },
-    );
-
-    const off = await searchOff(fixture, { numResults: 3 });
-    expect(off.outcome.ok).toBe(true);
-    expect(new Set(off.urls)).toEqual(new Set([low.url, mid.url]));
-    expect(off.text).not.toContain("本地缓存");
-
-    const semantic = semanticFixture();
-    putLocalCorpus(semantic.provider, semantic.corpus, [{ ...localHit, queryVector: true }]);
-    const on = await searchOn(fixture, { ...semantic, recallK: 5 }, { numResults: 3 });
-    expect(on.outcome.ok).toBe(true);
-    expect(on.urls).toEqual([localHit.url, mid.url, low.url]);
-    expect(on.text).toContain("本地缓存");
-    expect(on.metrics?.resultSources).toEqual([
-      "corpus",
-      "gateway.search:alpha",
-      "gateway.search:bravo",
-    ]);
   });
 
   it("插件混合：真实 V2 搜索插件与内置源同批执行后按语义重排，插件高相关结果置顶", async () => {
@@ -552,44 +512,143 @@ describe("统一源抽象下的语义重排：单源 / 多源 / 插件混合", (
     ]);
   });
 
-  it("插件混合：语料召回与插件/内置结果共同排序且保留本地来源标注", async () => {
-    const fixture = await makeFixture(
-      [
-        sourceSpec(
-          BUILTIN_SOURCE,
-          "builtin",
-          candidates(BUILTIN_SOURCE, [{ doc: mid, score: 0.8 }]),
-        ),
-        sourceSpec(
-          PLUGIN_SOURCE,
-          "plugin",
-          candidates(PLUGIN_SOURCE, [{ doc: low, score: 0.9 }]),
-        ),
-      ],
-      { fanout: 2 },
-    );
-
-    const off = await searchOff(fixture, { numResults: 3 });
-    expect(off.outcome.ok).toBe(true);
-    expect(new Set(off.urls)).toEqual(new Set([low.url, mid.url]));
-    expect(off.text).not.toContain("本地缓存");
-
-    const semantic = semanticFixture();
-    putLocalCorpus(semantic.provider, semantic.corpus, [{ ...localHit, queryVector: true }]);
-    const on = await searchOn(fixture, { ...semantic, recallK: 5 }, { numResults: 3 });
-    expect(on.outcome.ok).toBe(true);
-    expect(on.urls).toEqual([localHit.url, mid.url, low.url]);
-    expect(on.text).toContain("本地缓存");
-    expect(on.metrics?.semanticStatus).toBe("ok");
-    expect(on.metrics?.resultSources).toEqual([
-      "corpus",
-      "gateway.search:alpha",
-      "gateway.search:omega",
+  it("连续搜索不写入/注入历史：每次只重排当次候选且不附加本地缓存来源", async () => {
+    const fixture = await makeFixture([
+      sourceSpec(
+        "web",
+        "searxng",
+        candidates("mock", [
+          { doc: low, score: 0.9 },
+          { doc: mid, score: 0.7 },
+        ]),
+      ),
     ]);
-    expect(
-      on.metrics?.sourceMetrics?.find(
-        (metric) => metric.sourceId === `gateway.search:${PLUGIN_SOURCE}`,
-      )?.status,
-    ).toBe("success");
+    const semantic = semanticFixture();
+    const metrics: SearchMetrics[] = [];
+    const service = createSemanticService(fixture, semantic, metrics);
+    const params: SearchParams = { query: QUERY, categories: "general", numResults: 10 };
+
+    const first = await service.search(params);
+    const second = await service.search(params);
+    const firstSnap = snap(first, metrics[0]);
+    const secondSnap = snap(second, metrics.at(-1));
+
+    expect(firstSnap.outcome.ok).toBe(true);
+    expect(secondSnap.outcome.ok).toBe(true);
+    expect(firstSnap.urls).toEqual([mid.url, low.url]);
+    expect(secondSnap.urls).toEqual(firstSnap.urls);
+    expect(secondSnap.text).not.toContain("本地缓存");
+    expect(secondSnap.metrics?.semanticStatus).toBe("ok");
+    expect(secondSnap.metrics?.resultSources).toEqual(["searxng"]);
+    expect(secondSnap.metrics?.semantic?.upstreamCount).toBe(2);
+    expect(secondSnap.metrics?.semantic?.mergedCount).toBe(2);
+    // 两次请求各自只有 query + 当次两条 passage 的嵌入，没有额外历史召回/写入。
+    expect(semantic.provider.calls).toHaveLength(4);
+    expect(semantic.provider.calls[0]).toEqual([QUERY]);
+    expect(semantic.provider.calls[1]).toEqual([
+      `${low.title}\n${low.content}`,
+      `${mid.title}\n${mid.content}`,
+    ]);
+    expect(semantic.provider.calls[2]).toEqual([QUERY]);
+    expect(semantic.provider.calls[3]).toEqual(semantic.provider.calls[1]);
+  });
+
+  it("向量失败：只退回本批次已有融合顺序（与关闭语义层一致）", async () => {
+    const fixture = await fusedFixture();
+
+    const off = await searchOff(fixture);
+    expect(off.outcome.ok).toBe(true);
+    expect(off.urls).toHaveLength(3);
+
+    const failingProvider = new FakeEmbeddingProvider(64, true);
+    const on = await searchOn(fixture, { provider: failingProvider });
+    expect(on.outcome.ok).toBe(true);
+    expect(on.urls).toEqual(off.urls);
+    expect(on.metrics?.semanticStatus).toBe("degraded");
+    expect(on.metrics?.degraded).toBe(true);
+    expect(on.metrics?.resultSources).toEqual(off.metrics?.resultSources);
+    expect(failingProvider.calls).toHaveLength(0);
+  });
+
+  it("已有本次源候选且向量接口悬挂时，外部取消立即结束且不返回候选", async () => {
+    const fixture = await fusedFixture();
+    vi.useFakeTimers();
+    const { provider, calls, passageStarted } = hangingPassageEmbedding();
+    const metrics: SearchMetrics[] = [];
+    const service = createSemanticService(fixture, { provider }, metrics);
+    const controller = new AbortController();
+    const pending = service.search({
+      query: QUERY,
+      categories: "general",
+      numResults: 10,
+      timeoutMs: 1_000,
+      signal: controller.signal,
+    });
+
+    await passageStarted;
+    // 悬挂发生在向量重排阶段，此时两个源已实际调用并产出 3 条当次候选。
+    expect(fixture.sourceCalls[BUILTIN_SOURCE]).toHaveLength(1);
+    expect(fixture.sourceCalls.bravo).toHaveLength(1);
+    expect(calls.map((call) => call.kind)).toEqual(["query", "passage"]);
+    expect(calls[1]?.texts).toHaveLength(3);
+    expect(calls[1]?.signal?.aborted).toBe(false);
+
+    controller.abort();
+    const result = snap(await pending, metrics.at(-1));
+    expect(result.outcome.ok).toBe(false);
+    expect(result.outcome.code).toBe(ErrorCodes.SEARCH_TIMEOUT);
+    expect(result.outcome.text).toContain("请求已取消");
+    expect(result.results).toEqual([]);
+    expect(result.metrics).toMatchObject({
+      outcome: "cancelled",
+      errorCode: ErrorCodes.SEARCH_TIMEOUT,
+      incomplete: true,
+      finalCount: 0,
+      resultSources: [],
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.signal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("仅总预算耗尽时保留本次融合结果、标不完整并停止悬挂的向量请求", async () => {
+    const fixture = await fusedFixture();
+    const off = await searchOff(fixture);
+    expect(off.outcome.ok).toBe(true);
+    expect(off.urls).toHaveLength(3);
+
+    vi.useFakeTimers();
+    const { provider, calls, passageStarted } = hangingPassageEmbedding();
+    const metrics: SearchMetrics[] = [];
+    const service = createSemanticService(fixture, { provider }, metrics);
+    const pending = service.search({
+      query: QUERY,
+      categories: "general",
+      numResults: 10,
+      timeoutMs: 100,
+    });
+
+    await passageStarted;
+    expect(calls.map((call) => call.kind)).toEqual(["query", "passage"]);
+    expect(calls[1]?.texts).toHaveLength(3);
+    expect(calls[1]?.signal?.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(100);
+    const result = snap(await pending, metrics.at(-1));
+    expect(result.outcome.ok).toBe(true);
+    expect(result.urls).toEqual(off.urls);
+    expect(result.text).toContain("请求预算已耗尽，结果可能不完整。");
+    expect(result.metrics).toMatchObject({
+      outcome: "success",
+      semanticStatus: "failed",
+      degraded: true,
+      incomplete: true,
+      finalCount: off.urls.length,
+      resultSources: off.metrics?.resultSources,
+    });
+    expect(result.metrics?.semantic).toBeNull();
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.signal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

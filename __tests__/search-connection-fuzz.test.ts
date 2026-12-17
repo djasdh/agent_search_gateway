@@ -442,9 +442,6 @@ function createWorld(): ConnectionWorld {
   const settings = makeSettings({
     searxng: { url: SEARXNG_URL, timeout_ms: SEARXNG_TIMEOUT_MS },
     search: {
-      quota_enabled: false,
-      cache_ttl_ms: 300_000,
-      cache_max_entries: 64,
       max_concurrent: MAX_CONCURRENT,
       max_results: 10,
       max_results_cap: 50,

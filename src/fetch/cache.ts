@@ -1,4 +1,4 @@
-import { StringCache } from "../search/cache.js";
+import { StringCache } from "./string-cache.js";
 
 export type RenderMode = "direct" | "flaresolverr" | "playwright" | "auto";
 

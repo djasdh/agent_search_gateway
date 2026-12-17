@@ -1,37 +1,27 @@
 import { randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
 import { startTimeout } from "../utils/timeout.js";
-import type { RerankSettings, SearchSettings, SearxngSettings } from "../settings/index.js";
+import type { RerankSettings, SearchSettings, SearxngSettings, Secrets } from "../settings/index.js";
 import type { DomainFilter } from "../filter/domain-filter.js";
 import { isRetiredCommercialSearxngEngine } from "../engines/searxng-policy.js";
+import type { SearxngScope } from "../engines/searxng-policy.js";
 import { isBlocked } from "../filter/domain-filter.js";
-import { readFileSync } from "node:fs";
 import type { Logger } from "../logger.js";
 import { ErrorCodes, withCode } from "../utils/errors.js";
 import { Semaphore } from "../utils/semaphore.js";
-import { StringCache } from "./cache.js";
-import { cleanResults, normalizeUrlKey, resultEngines, type CleanResult, type CleanedResult } from "./clean.js";
+import { cleanResults, resultEngines, type CleanResult, type CleanedResult } from "./clean.js";
 import type { EmbeddingProvider } from "./embedding/provider.js";
 import { mmrSelect, registeredDomainOfUrl } from "./embedding/diversity.js";
 import { mergeAndRank, type SemanticTimings } from "./embedding/semantic.js";
-import type { CorpusStore } from "./embedding/store.js";
 import type { EmbedResult } from "./embedding/types.js";
 import { mergeCleanedResults, rankNormalize, sortByWeightedScore } from "./fusion.js";
 import { loadLocalImage, publishImage, type LocalImage, type PublishResult } from "./image-publish.js";
-import { renderResults, renderSearchMarkdown } from "./render.js";
+import { renderSearchMarkdown } from "./render.js";
 import { extractImageUrl } from "./reverse-image.js";
-import type { ImageInput, SourceCall } from "./sources.js";
-import {
-  searchSearxng,
-  type SearchCallError,
-  type SearxngResult,
-  type SearxngResponse,
-} from "./searxng.js";
-import { providersForGroup } from "../engines/registry.js";
+import type { SearxngResult, SearxngResponse } from "./searxng.js";
 import {
   buildSourceCatalog,
   lookupSource,
-  sourceSupportsCategories,
-  withLegacySearxngSources,
   type SourceCatalog,
 } from "../engines/source-catalog.js";
 import { parseCategories, normalizeCategory } from "./categories.js";
@@ -41,7 +31,7 @@ import {
   type RoutePlan,
   type SearchRoutingConfig,
 } from "./routing.js";
-import { executeRoutePlan, type ScheduledSourceOutcome, type SchedulerRequest } from "./scheduler.js";
+import { executeRoutePlan, raceWithAbort, type ScheduledSourceOutcome, type SchedulerRequest } from "./scheduler.js";
 import { RequestBudget } from "./budget.js";
 import { SourceRuntimeState } from "./source-state.js";
 import {
@@ -51,19 +41,9 @@ import {
   type SourceExecutionMetric,
 } from "./metrics.js";
 import type {
-  EngineProvider,
   EngineProviderContext,
   GatewaySearchError,
-  GatewaySearchResult,
 } from "../engines/provider.js";
-
-/** 兼容旧导入路径：SearchMetrics 等类型继续从 service 导出。 */
-export type {
-  CriticalPathMetric,
-  RoutePlanMetric,
-  SourceExecutionMetric,
-  SourceMetricStatus,
-} from "./metrics.js";
 
 export interface SearchParams {
   query: string;
@@ -88,7 +68,6 @@ export interface SearchOutcome {
   ok: boolean;
   code?: (typeof ErrorCodes)[keyof typeof ErrorCodes];
   text: string;
-  cacheHit?: boolean;
 }
 
 /**
@@ -96,7 +75,7 @@ export interface SearchOutcome {
  * `auth` 是不可恢复的（需要用户登录），不能混进 `SEARCH_UPSTREAM`（语义是“稍后重试”）。
  */
 function errorCodeForKind(
-  kind: GatewaySearchError["kind"] | SearchCallError["kind"],
+  kind: GatewaySearchError["kind"],
 ): NonNullable<SearchOutcome["code"]> {
   switch (kind) {
     case "timeout":
@@ -104,7 +83,6 @@ function errorCodeForKind(
     case "auth":
       return ErrorCodes.SEARCH_AUTH_REQUIRED;
     case "invalid":
-    case "invalid_json":
       return ErrorCodes.SEARCH_INVALID;
     default:
       return ErrorCodes.SEARCH_UPSTREAM;
@@ -189,26 +167,12 @@ export interface SearchService {
 /**
  * 广告过滤器来源：固定值（单测/独立使用），或每次搜索时现取。
  * 进程级共享时用 getter，adlist 刷新后所有会话的 searchService 都能看到新过滤器，
- * 不必重建服务（重建会连带清空缓存和并发闸门）。
+ * 不必重建服务和并发闸门。
  */
 export type DomainFilterSource = DomainFilter | (() => DomainFilter);
 
-/** 配额台账里的单引擎条目（由 searxng 的 quota 插件写入）。 */
-export interface QuotaEntry {
-  type: "daily" | "monthly" | "once";
-  window: string;
-  limit: number;
-  used: number;
-}
-
-/** 引擎名 → 台账条目。 */
-export type QuotaLedger = Record<string, QuotaEntry>;
-
 /** searxng /config 的 enabled 引擎集合缓存时长。 */
 const ENABLED_ENGINES_TTL_MS = 60_000;
-
-/** 配额台账读取缓存时长；较短以便快速感知插件侧的计数变化。 */
-const QUOTA_LEDGER_TTL_MS = 10_000;
 
 /** 解析逗号分隔的 engines / categories（保留原始大小写；比较时再逐项小写）。 */
 function splitList(value: string | undefined): string[] {
@@ -219,67 +183,9 @@ function splitList(value: string | undefined): string[] {
     .filter((s) => s.length > 0);
 }
 
-/**
- * 网关自管类别（小写）：反向图搜类别（来自配置，不写死）+ 已注册 `gateway.search`
- * provider 通过 `routing()` 声明的类别。
- */
-function collectGatewayCategories(
-  search: SearchSettings,
-  ctx: EngineProviderContext,
-  logger: Logger,
-): Set<string> {
-  const cats = new Set<string>();
-  const reverseCategory = (search.reverse_image.category ?? "").trim().toLowerCase();
-  if (reverseCategory) cats.add(reverseCategory);
-  for (const p of providersForGroup("gateway.search")) {
-    try {
-      for (const c of p.routing(ctx)) {
-        const raw = c.trim().toLowerCase();
-        const name = raw.startsWith("category:") ? raw.slice("category:".length) : raw;
-        if (name) cats.add(name);
-      }
-    } catch (err) {
-      logger.debug(`gateway.search provider ${p.id} routing failed: ${String(err)}`);
-    }
-  }
-  return cats;
-}
-
 /** 可用引擎示例（按 /config 顺序取前 5 个，避免提示过长）。 */
 function availableEngineSample(engines: Set<string>): string {
   return [...engines].slice(0, 5).join(", ");
-}
-
-/** 校验并规整台账 JSON；结构非法时返回 undefined（调用方优雅降级）。 */
-export function parseQuotaLedger(raw: unknown): QuotaLedger | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const engines = (raw as { engines?: unknown }).engines;
-  if (!engines || typeof engines !== "object") return undefined;
-  const out: QuotaLedger = {};
-  for (const [name, value] of Object.entries(engines as Record<string, unknown>)) {
-    if (!value || typeof value !== "object") continue;
-    const e = value as Record<string, unknown>;
-    if (e.type !== "daily" && e.type !== "monthly" && e.type !== "once") continue;
-    const limit = Number(e.limit);
-    const used = Number(e.used);
-    if (!Number.isFinite(limit) || !Number.isFinite(used)) continue;
-    out[name] = { type: e.type, window: typeof e.window === "string" ? e.window : "", limit, used };
-  }
-  return out;
-}
-
-/** 台账判定引擎是否已耗尽。 */
-function isExhausted(entry: QuotaEntry | undefined): boolean {
-  return !!entry && entry.limit > 0 && entry.used >= entry.limit;
-}
-
-/** 请求类别是否含 `general` 以外的类别（ADR-0008 兼容语义）。 */
-export function hasNonGeneralCategory(categories: string | undefined): boolean {
-  return (categories ?? "")
-    .split(",")
-    .map((c) => c.trim())
-    .filter((c) => c.length > 0)
-    .some((c) => c !== "general");
 }
 
 /** 请求是否只要图片（显式 `images` 类别；非 general 类别即「只要这一类」）。 */
@@ -290,9 +196,6 @@ export function isImageQuery(categories: string | undefined, extra: string[] = [
     .map((c) => c.trim().toLowerCase())
     .some((c) => want.has(c));
 }
-
-/** 请求类别里是否出现指定类别名（大小写不敏感，按逗号分隔）。 */
-export { hasCategory } from "./category.js";
 
 /**
  * 反向图搜触发判定（ADR-0010）：请求类别里出现配置的类别名（大小写不敏感）。
@@ -357,11 +260,10 @@ export function resolveSearxngTimeout(
   return deps.searxng.timeout_ms;
 }
 
-/** 语义层可选依赖；缺省即关闭（行为与旧版一致）。 */
+/** 搜索只对本次候选使用向量计算。 */
 export interface SearchDeps {
   embeddingProvider?: EmbeddingProvider | null;
-  corpus?: CorpusStore | null;
-  recallK?: number;
+  files?: EngineProviderContext["files"];
   /** 结构化耗时打点回调；缺省时仅落一条 debug 日志。 */
   metricsSink?: (metrics: SearchMetrics) => void;
 }
@@ -369,12 +271,9 @@ export interface SearchDeps {
 /** 单次搜索的分阶段耗时（ms），供瓶颈定位。 */
 export interface SearchMetrics {
   query: string;
-  cacheHit: boolean;
   totalMs: number;
   preMs: number;
   queueMs?: number;
-  batchTimings?: Array<{ engines: string; ms: number; results: number; error?: string }>;
-  generalWaitMs?: number;
   upstreamMs: number;
   upstreamBatches: number;
   upstreamRaw: number;
@@ -385,25 +284,11 @@ export interface SearchMetrics {
   residualMs: number;
   semantic: SemanticTimings | null;
   degraded: boolean;
-  reverseImage?: {
-    sources: Array<{ name: string; ok: boolean; results: number; ms: number; error?: string }>;
-    ms: number;
-    published?: boolean;
-    publishMs?: number;
-  };
-  generalUpstreams?: Array<{
-    id: string;
-    ok: boolean;
-    results: number;
-    ms: number;
-    error?: string;
-  }>;
 
   // ---- 请求级/源级观测（T-02 / T-03 / T-04）----
   requestId?: string;
   category?: string;
   categories?: string[];
-  cacheStatus?: "hit" | "miss" | "disabled";
   resultLimit?: number;
   totalBudgetMs?: number;
   routeMs?: number;
@@ -419,8 +304,6 @@ export interface SearchMetrics {
     | "empty"
     | "filtered_empty"
     | "partial_empty"
-    | "local_only"
-    | "cache_hit"
     | "invalid"
     | "auth_required"
     | "timeout"
@@ -430,46 +313,20 @@ export interface SearchMetrics {
     | "no_source";
   errorCode?: string;
   incomplete?: boolean;
-  localOnly?: boolean;
   sourceMetrics?: SourceExecutionMetric[];
   routePlan?: RoutePlanMetric;
   criticalPath?: CriticalPathMetric;
 }
 
-/** 缓存文本同时保存终态观测所需的摘要字段（T-02）。 */
-interface SearchCacheMeta {
-  finalCount: number;
-  resultSources: string[];
-  localOnly: boolean;
-}
-
-/** 构造稳定缓存键（搜索参数 + 选中路由计划 + 语料命名空间）。 */
-function cacheKey(params: SearchParams, planSignature: string, semanticTag: string, defaultRecall: number): string {
-  return JSON.stringify([
-    params.query,
-    params.language ?? "",
-    params.safeSearch ?? "",
-    params.categories ?? "",
-    params.engines ?? "",
-    params.fanout ?? "",
-    [planSignature],
-    params.minScore ?? "",
-    params.numResults ?? "",
-    params.recallLimit ?? null,
-    defaultRecall,
-    semanticTag,
-  ]);
-}
-
 /** 加载 searxng `/config`（已启用引擎 + 类别声明），短期缓存避免重复打网络。 */
 function createSearxngConfigLoader(searxngUrl: string, logger: Logger) {
-  let cached: { at: number; config: SearxngConfigSnapshot | undefined } | undefined;
-  return async (): Promise<SearxngConfigSnapshot | undefined> => {
+  let cached: { at: number; config: SearxngConfigSnapshot } | undefined;
+  return async (signal: AbortSignal): Promise<SearxngConfigSnapshot | undefined> => {
     const now = Date.now();
     if (cached && now - cached.at < ENABLED_ENGINES_TTL_MS) return cached.config;
     const timeout = startTimeout(3000);
     try {
-      const res = await fetch(`${searxngUrl}/config`, { signal: timeout.signal });
+      const res = await fetch(`${searxngUrl}/config`, { signal: AbortSignal.any([signal, timeout.signal]) });
       if (!res.ok) {
         await res.body?.cancel().catch(() => {});
         throw new Error(`HTTP ${res.status}`);
@@ -481,8 +338,11 @@ function createSearxngConfigLoader(searxngUrl: string, logger: Logger) {
       };
       const engines = new Set<string>();
       const engineCategories = new Map<string, string[]>();
+      let hasEngineList = false;
       for (const e of data.engines ?? []) {
-        if (typeof e.name !== "string" || !e.name || !e.enabled) continue;
+        if (typeof e.name !== "string" || !e.name) continue;
+        hasEngineList = true;
+        if (!e.enabled) continue;
         engines.add(e.name);
         if (Array.isArray(e.categories)) {
           engineCategories.set(e.name, e.categories.filter((c): c is string => typeof c === "string"));
@@ -494,12 +354,12 @@ function createSearxngConfigLoader(searxngUrl: string, logger: Logger) {
           if (typeof c === "string" && c.length > 0) categories.add(c);
         }
       }
-      const config: SearxngConfigSnapshot = { engines, categories, engineCategories };
-      cached = { at: now, config };
+      const config: SearxngConfigSnapshot = { engines, categories, engineCategories, hasEngineList };
+      // 仅缓存成功且未被取消/超时的快照；失败与迟到结果留给下一次请求重新探测。
+      if (!signal.aborted && !timeout.timedOut()) cached = { at: now, config };
       return config;
     } catch (err) {
       logger.debug(`enabled engines fetch failed: ${String(err)}`);
-      cached = { at: now, config: undefined };
       return undefined;
     } finally {
       timeout.dispose();
@@ -507,30 +367,8 @@ function createSearxngConfigLoader(searxngUrl: string, logger: Logger) {
   };
 }
 
-/** 加载 searxng 插件写入的配额台账（JSON 文件）。 */
-function createQuotaLoader(search: SearchSettings, logger: Logger) {
-  let cached: { at: number; ledger: QuotaLedger | undefined } | undefined;
-  return async (): Promise<QuotaLedger | undefined> => {
-    if (!search.quota_enabled || !search.quota_ledger_path) return undefined;
-    const now = Date.now();
-    if (cached && now - cached.at < QUOTA_LEDGER_TTL_MS) return cached.ledger;
-    try {
-      const raw = JSON.parse(readFileSync(search.quota_ledger_path, "utf-8"));
-      const ledger = parseQuotaLedger(raw);
-      cached = { at: now, ledger };
-      return ledger;
-    } catch (err) {
-      logger.debug(`quota ledger read failed: ${String(err)}`);
-      cached = { at: now, ledger: undefined };
-      return undefined;
-    }
-  };
-}
-
 /** searxng `/config` 里与参数校验相关的部分。 */
-export interface SearxngConfigSnapshot {
-  engineCategories?: Map<string, string[]>;
-  engines: Set<string>;
+export interface SearxngConfigSnapshot extends SearxngScope {
   categories: Set<string>;
 }
 
@@ -541,14 +379,15 @@ export function validateExplicitFilters(
 ): SearchOutcome | undefined {
   if (!config) return undefined;
   const engines = splitList(params.engines);
-  if (engines.length > 0 && config.engines.size > 0) {
+  if (engines.length > 0 && (config.hasEngineList || config.engines.size > 0)) {
     if (!engines.some((e) => config.engines.has(e))) {
+      const available = availableEngineSample(config.engines) || "无";
       return {
         ok: false,
         code: ErrorCodes.SEARCH_INVALID,
         text: withCode(
           ErrorCodes.SEARCH_INVALID,
-          `指定引擎不可用：${engines.join(", ")}。当前可用：${availableEngineSample(config.engines)}`,
+          `指定引擎不可用：${engines.join(", ")}。当前可用：${available}`,
         ),
       };
     }
@@ -599,25 +438,29 @@ export interface SearchSettingsDeps {
   search: SearchSettings;
   rerank: RerankSettings;
   searxng: SearxngSettings;
-  saucenao_api_key: string;
-  deepseek_api_key: string;
-  exa_api_key?: string;
-  tavily_api_key?: string;
-  firecrawl_api_key?: string;
-  zhihu_api_key?: string;
-  secrets?: Record<string, unknown>;
+  secrets: Pick<Secrets, "search">;
 }
 
-function recordOf(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-/** 显式切片字段非空时优先（旧调用兼容），否则回退到完整 secrets 中对应键。 */
-function preferSecret(explicit: string | undefined, nested: unknown): string {
-  if (typeof explicit === "string" && explicit.trim().length > 0) return explicit;
-  return typeof nested === "string" ? nested : (explicit ?? "");
+/** 本地输入仅对持有本次引用的源可见，不把调用方路径交给插件。 */
+function requestFiles(
+  ref: string,
+  image: LocalImage | undefined,
+  files: EngineProviderContext["files"],
+  signal: AbortSignal,
+): NonNullable<EngineProviderContext["files"]> {
+  const unavailable = (key: string): boolean => signal.aborted || key !== ref;
+  return {
+    get(key) {
+      if (unavailable(key)) return undefined;
+      return image
+        ? { ref, name: image.filename, contentType: image.mime, size: image.size }
+        : files?.get(ref);
+    },
+    openReadStream(key) {
+      if (unavailable(key)) return undefined;
+      return image ? Readable.from([Buffer.from(image.bytes)]) : files?.openReadStream(ref);
+    },
+  };
 }
 
 export function createSearchService(
@@ -626,53 +469,11 @@ export function createSearchService(
   logger: Logger,
   searchDeps: SearchDeps = {},
 ): SearchService {
-  const { search, rerank, searxng, saucenao_api_key, deepseek_api_key } = deps;
-  const rawFullSecrets =
-    deps.secrets && typeof deps.secrets === "object" ? deps.secrets : {};
-  const rawSecretSearch = recordOf(rawFullSecrets.search);
-  const rawReverseImage = recordOf(rawSecretSearch.reverse_image);
-  const rawSaucenao = recordOf(rawReverseImage.saucenao);
-  const rawDeepseek = recordOf(rawSecretSearch.deepseek);
-  const rawExa = recordOf(rawSecretSearch.exa);
-  const rawTavily = recordOf(rawSecretSearch.tavily);
-  const rawFirecrawl = recordOf(rawSecretSearch.firecrawl);
-  const rawZhihu = recordOf(rawSecretSearch.zhihu);
-  const providerCtx: EngineProviderContext = {
-    config: { search: search as unknown },
-    secrets: {
-      ...rawFullSecrets,
-      search: {
-        ...rawSecretSearch,
-        reverse_image: {
-          ...rawReverseImage,
-          saucenao: {
-            ...rawSaucenao,
-            api_key: preferSecret(saucenao_api_key, rawSaucenao.api_key),
-          },
-        },
-        deepseek: {
-          ...rawDeepseek,
-          api_key: preferSecret(deepseek_api_key, rawDeepseek.api_key),
-        },
-        exa: { ...rawExa, api_key: preferSecret(deps.exa_api_key, rawExa.api_key) },
-        tavily: { ...rawTavily, api_key: preferSecret(deps.tavily_api_key, rawTavily.api_key) },
-        firecrawl: {
-          ...rawFirecrawl,
-          api_key: preferSecret(deps.firecrawl_api_key, rawFirecrawl.api_key),
-        },
-        zhihu: { ...rawZhihu, api_key: preferSecret(deps.zhihu_api_key, rawZhihu.api_key) },
-      },
-    },
-    logger,
-  };
-  const cache = new StringCache(search.cache_max_entries, search.cache_ttl_ms);
+  const { search, rerank, searxng } = deps;
   const sem = new Semaphore(search.max_concurrent);
   const resolveDomainFilter = typeof domainFilter === "function" ? domainFilter : () => domainFilter;
   const getSearxngConfig = createSearxngConfigLoader(searxng.url, logger);
-  const getQuota = createQuotaLoader(search, logger);
   const provider = searchDeps.embeddingProvider ?? null;
-  const corpus = searchDeps.corpus ?? null;
-  const recallK = searchDeps.recallK ?? 10;
   const diversity = {
     enabled: rerank.diversity.enabled,
     mmrLambda: rerank.diversity.mmr_lambda,
@@ -684,7 +485,6 @@ export function createSearchService(
   };
   const sourceState = new SourceRuntimeState();
   const sourceSemaphores = new Map<string, Semaphore>();
-  const lastGoodPlanByCategory = new Map<string, RoutePlan>();
   const loggedCatalogWarnings = new Set<string>();
   const metricsSink = searchDeps.metricsSink;
 
@@ -693,13 +493,10 @@ export function createSearchService(
     tStart: number;
     params: SearchParams;
     extra: Partial<SearchMetrics>;
-    emitted: boolean;
   }
 
-  function emitMetricsSafe(ctx: RequestMetricContext, partial: Partial<SearchMetrics>): void {
-    if (ctx.emitted) return;
-    ctx.emitted = true;
-    const totalMs = partial.totalMs ?? performance.now() - ctx.tStart;
+  function emitMetricsSafe(ctx: RequestMetricContext, outcome: SearchOutcome): void {
+    const totalMs = performance.now() - ctx.tStart;
     const extra = ctx.extra;
     const normalizedCategories = parseCategories(ctx.params.categories, []);
     const category =
@@ -710,9 +507,8 @@ export function createSearchService(
       (normalizedCategories.normalized.length > 0 ? normalizedCategories.normalized : [category]);
     const base: SearchMetrics = {
       query: ctx.params.query,
-      cacheHit: false,
       totalMs,
-      preMs: 0,
+      preMs: totalMs,
       upstreamMs: 0,
       upstreamBatches: 0,
       upstreamRaw: 0,
@@ -723,44 +519,31 @@ export function createSearchService(
       residualMs: 0,
       semantic: null,
       degraded: false,
-      ...partial,
+      outcome: outcome.ok ? "success" : outcomeForCode(outcome.code),
+      ...(outcome.code ? { errorCode: outcome.code } : {}),
+      finalCount: 0,
+      resultSources: [],
       ...extra,
       requestId: ctx.requestId,
       category,
       categories,
-      cacheStatus: extra.cacheStatus ?? (partial.cacheHit ? "hit" : "miss"),
       resultLimit: extra.resultLimit ?? ctx.params.numResults ?? search.max_results,
       totalBudgetMs: extra.totalBudgetMs ?? ctx.params.timeoutMs ?? search.request_timeout_ms,
     };
-    if (!base.outcome) {
-      base.outcome = base.cacheHit
-        ? "cache_hit"
-        : base.localOnly
-          ? "local_only"
-          : base.upstreamRaw > 0
-            ? "success"
-            : "empty";
-    }
-    if (base.totalMs !== undefined) {
-      const staged =
-        (base.preMs ?? 0) + (base.upstreamMs ?? 0) + (base.localMs ?? 0) + (base.mergeMs ?? 0) + (base.renderMs ?? 0);
-      if (partial.residualMs === undefined && extra.residualMs === undefined) {
-        base.residualMs = Math.max(0, base.totalMs - staged);
-      }
-    }
-    if (!base.criticalPath && base.sourceMetrics && base.sourceMetrics.length > 0) {
-      const upstreamWait = extra.upstreamMs ?? base.upstreamMs ?? 0;
+    const staged = base.preMs + base.upstreamMs + base.localMs + base.mergeMs + base.renderMs;
+    base.residualMs = Math.max(0, base.totalMs - staged);
+    if (base.sourceMetrics?.length) {
       const stages: Record<string, number> = {
         route: extra.routeMs ?? 0,
         global_queue: extra.queueMs ?? 0,
-        upstream: upstreamWait,
+        upstream: base.upstreamMs,
         filter: extra.filterMs ?? 0,
         fusion: extra.fusionMs ?? 0,
-        semantic: extra.semanticMs ?? base.mergeMs ?? 0,
-        render: base.renderMs ?? 0,
+        semantic: extra.semanticMs ?? 0,
+        render: base.renderMs,
       };
       base.criticalPath = computeCriticalPath(
-        base.totalMs ?? 0,
+        base.totalMs,
         extra.queueMs ?? 0,
         base.sourceMetrics,
         stages,
@@ -804,25 +587,35 @@ export function createSearchService(
   async function runUnifiedSearch(
     params: SearchParams,
     metricsCtx: RequestMetricContext,
+    budget: RequestBudget,
   ): Promise<SearchOutcome> {
     const tStart = metricsCtx.tStart;
     const requested = params.numResults ?? search.max_results;
     const limit = Math.min(requested, search.max_results_cap);
     metricsCtx.extra.resultLimit = limit;
-    metricsCtx.extra.totalBudgetMs = params.timeoutMs ?? search.request_timeout_ms;
+    metricsCtx.extra.totalBudgetMs = budget.totalMs;
+    const canceledOutcome = (reason: "cancelled" | "budget"): SearchOutcome => {
+      const code = ErrorCodes.SEARCH_TIMEOUT;
+      metricsCtx.extra.outcome = reason === "cancelled" ? "cancelled" : "timeout";
+      metricsCtx.extra.errorCode = code;
+      metricsCtx.extra.incomplete = true;
+      const message = reason === "cancelled" ? "请求已取消" : `请求预算耗尽（>${budget.totalMs}ms）`;
+      return {
+        ok: false,
+        code,
+        text: withCode(code, `搜索失败（timeout）：${message}\n\n请稍后重试，或更换关键词。`),
+      };
+    };
+    if (budget.canceled) return canceledOutcome("cancelled");
 
     // 反向图搜输入校验（顺序与文案保持既有契约）：图来自 query 里的 URL 或 image_path，互斥。
     const reverseCategory = search.reverse_image.category;
+    const providerCtx: EngineProviderContext = {
+      config: { search, request: { language: params.language, safeSearch: params.safeSearch } },
+      secrets: { search: deps.secrets.search },
+      logger,
+    };
     const catalog = buildSourceCatalog(providerCtx, { reverseCategory });
-    const namedEngines: string[] = [];
-    for (const policy of Object.values(search.routing?.categories ?? {})) {
-      for (const key of ["resident", "rotating", "fallback", "exclude", "order"] as const) {
-        for (const ref of policy[key] ?? []) {
-          if (ref.startsWith("searxng:")) namedEngines.push(ref);
-        }
-      }
-    }
-    withLegacySearxngSources(catalog, namedEngines);
     const parsed = parseCategories(params.categories, catalog.sources.map((source) => source.id));
     const normalized = parsed.normalized.join(",");
     const reverseIntent = isReverseImageQuery(normalized, reverseCategory);
@@ -833,9 +626,10 @@ export function createSearchService(
     const effParams: SearchParams =
       categoriesRaw === params.categories ? params : { ...params, categories: categoriesRaw };
     const imageQuery = isImageQuery(normalized, reverseImage ? [reverseCategory] : []);
-    const imageUrl = reverseImage ? extractImageUrl(effParams.query) : undefined;
+    const fileRef = reverseIntent && effParams.query.startsWith("file@") ? effParams.query : undefined;
+    const imageUrl = reverseImage && !fileRef ? extractImageUrl(effParams.query) : undefined;
     const imagePath = reverseImage ? effParams.imagePath : undefined;
-    if (reverseImage && imageUrl && imagePath) {
+    if ((imageUrl || fileRef) && imagePath) {
       return {
         ok: false,
         code: ErrorCodes.SEARCH_INVALID,
@@ -852,7 +646,7 @@ export function createSearchService(
         ),
       };
     }
-    if (reverseIntent && !imagePath) {
+    if (reverseIntent && !imagePath && !fileRef) {
       const queryText = (effParams.query ?? "").trim();
       if (queryText !== "" && !isHttpUrl(imageUrl ?? queryText)) {
         return {
@@ -869,14 +663,21 @@ export function createSearchService(
     // 本地图片读取 + 三重校验（常规文件 / 大小 / magic bytes）；失败直接拒绝，不进后续流程。
     let localImage: LocalImage | undefined;
     if (imagePath) {
-      const loaded = await loadLocalImage(imagePath, search.reverse_image.local_max_bytes);
+      const loaded = await loadLocalImage(imagePath, search.reverse_image.local_max_bytes, budget.signal);
       if (!loaded.ok) {
+        if (budget.canceled) return canceledOutcome("cancelled");
+        if (budget.exhausted) return canceledOutcome("budget");
         const errText = `反向图搜：本地图片不可用（${loaded.error.kind}）——${loaded.error.message}`;
         logger.debug(errText);
         return { ok: false, code: ErrorCodes.SEARCH_INVALID, text: withCode(ErrorCodes.SEARCH_INVALID, errText) };
       }
       localImage = loaded.image;
       logger.debug(`反向图搜：本地图片 ${localImage.filename} ${localImage.mime} ${localImage.size}B`);
+    }
+
+    const query = localImage ? `file@${metricsCtx.requestId}` : effParams.query;
+    if (localImage || fileRef) {
+      providerCtx.files = requestFiles(query, localImage, searchDeps.files, budget.signal);
     }
 
     for (const warning of catalog.warnings) {
@@ -897,37 +698,40 @@ export function createSearchService(
     const category = categories[0]!;
     metricsCtx.extra.category = category;
     metricsCtx.extra.categories = categories;
-    metricsCtx.extra.cacheStatus = search.cache_ttl_ms <= 0 ? "disabled" : "miss";
 
     // 显式 engines 解析：已注册网关源直连，其余作为 SearXNG 引擎名校验/透传。
     const rawEngineRefs = splitList(effParams.engines);
     const explicitSourceIds: string[] = [];
-    const explicitSearxngEngines: string[] = [];
-    const ambiguousExplicit: string[] = [];
-    for (const ref of rawEngineRefs) {
-      const found = lookupSource(catalog, ref);
-      if (found.ok && found.source.isSearxng) {
-        explicitSourceIds.push(found.source.id);
-      } else if (found.ok && !found.source.isSearxng) {
-        const bareReverseCollision =
-          found.source.group === "gateway.reverse_image" &&
-          found.source.id !== ref &&
-          !sourceSupportsCategories(found.source, categories);
-        if (bareReverseCollision) {
-          // 裸名与 SearXNG 免费引擎同名（如 baidu），且请求类别不属于反图时按 SearXNG 引擎转发。
-          explicitSearxngEngines.push(ref.replace(/^searxng:/i, ""));
-        } else if (found.source.id === ref || found.source.enabled || isRetiredCommercialSearxngEngine(ref)) {
-          explicitSourceIds.push(found.source.id);
-        } else {
-          explicitSearxngEngines.push(ref);
-        }
-      } else if (!found.ok && found.reason === "ambiguous") {
-        ambiguousExplicit.push(`显式指定的源 ${ref} 有歧义：${found.matches.join(", ")}`);
-      } else {
-        explicitSearxngEngines.push(ref.replace(/^searxng:/i, ""));
+    const explicitSearxngEngines = new Set<string>();
+    const invalidRefs: string[] = [];
+    for (const token of parsed.tokens) {
+      if (token.sourceId && !token.category) {
+        invalidRefs.push(`限定类别缺少类别 ${token.raw}`);
+      } else if (
+        (!token.sourceId && /^gateway\.[^:]+:/i.test(token.raw)) ||
+        // 已注册源前缀后仍含冒号：形如 searxng:unknown:news，是未注册源限定而非长尾类别。
+        (token.sourceId && token.category.includes(":"))
+      ) {
+        invalidRefs.push(`限定类别指向未知源 ${token.raw}`);
       }
     }
-    if (ambiguousExplicit.length > 0) {
+    for (const ref of rawEngineRefs) {
+      const found = lookupSource(catalog, ref);
+      if (found.ok) {
+        // 已注册网关源（含别名/短名）一律按网关源解析，类别不符由路由直接报错，不改投同名 SearXNG。
+        explicitSourceIds.push(found.source.id);
+      } else if (found.reason === "ambiguous") {
+        invalidRefs.push(`显式指定的源 ${ref} 有歧义：${found.matches.join(", ")}`);
+      } else if (/^gateway\.|^searxng:\s*$/i.test(ref)) {
+        invalidRefs.push(`显式指定了未知源 ${ref}`);
+      } else {
+        const engine = ref.replace(/^searxng:/i, "");
+        const named = catalog.byId.get(`searxng:${engine}`);
+        if (named?.searxngEngine) explicitSourceIds.push(named.id);
+        else explicitSearxngEngines.add(engine);
+      }
+    }
+    if (invalidRefs.length > 0) {
       metricsCtx.extra.outcome = "invalid";
       metricsCtx.extra.errorCode = ErrorCodes.SEARCH_INVALID;
       return {
@@ -935,7 +739,7 @@ export function createSearchService(
         code: ErrorCodes.SEARCH_INVALID,
         text: withCode(
           ErrorCodes.SEARCH_INVALID,
-          `搜索参数或路由无效：${ambiguousExplicit.join("; ")}`,
+          `搜索参数或路由无效：${invalidRefs.join("; ")}`,
         ),
       };
     }
@@ -943,13 +747,13 @@ export function createSearchService(
       rawEngineRefs.length > 0
         ? {
             sourceIds: explicitSourceIds,
-            ...(explicitSearxngEngines.length > 0 ? { searxngEngines: explicitSearxngEngines } : {}),
+            ...(explicitSearxngEngines.size ? { searxngEngines: [...explicitSearxngEngines] } : {}),
           }
         : undefined;
 
     // 反向图搜附加源取自生效目录（配置的 sources 顺序），与 SearXNG 同级进入调度计划。
     const reverseImageSources: string[] = [];
-    if (reverseImage && (localImage || imageUrl)) {
+    if (reverseImage && (localImage || fileRef || imageUrl)) {
       for (const name of search.reverse_image.sources ?? []) {
         const source = catalog.byId.get(`gateway.reverse_image:${name}`);
         if (source && !reverseImageSources.includes(source.id)) reverseImageSources.push(source.id);
@@ -957,9 +761,9 @@ export function createSearchService(
     }
 
     const tRoute = performance.now();
-    let plan = buildRoutePlan({
+    const plan = buildRoutePlan({
       categories,
-      query: effParams.query,
+      query,
       catalog,
       routing: search.routing as SearchRoutingConfig,
       ...(explicit ? { explicit } : {}),
@@ -974,26 +778,17 @@ export function createSearchService(
     metricsCtx.extra.routePlan = toRoutePlanMetric(plan);
 
     if (plan.issues.length > 0) {
-      const previous = lastGoodPlanByCategory.get(category);
-      const routingOnly = plan.issues.every((issue) => issue.path.startsWith("search.routing"));
-      if (previous && routingOnly) {
-        logger.warn(`路由策略更新失败，沿用上次有效计划（${category}）：${formatRoutingIssues(plan.issues)}`);
-        plan = previous;
-        metricsCtx.extra.routePlan = toRoutePlanMetric(plan);
-      } else {
-        const text = withCode(
-          ErrorCodes.SEARCH_INVALID,
-          `搜索参数或路由无效：${formatRoutingIssues(plan.issues)}`,
-        );
-        metricsCtx.extra.outcome = "invalid";
-        metricsCtx.extra.errorCode = ErrorCodes.SEARCH_INVALID;
-        return { ok: false, code: ErrorCodes.SEARCH_INVALID, text };
-      }
+      const text = withCode(
+        ErrorCodes.SEARCH_INVALID,
+        `搜索参数或路由无效：${formatRoutingIssues(plan.issues)}`,
+      );
+      metricsCtx.extra.outcome = "invalid";
+      metricsCtx.extra.errorCode = ErrorCodes.SEARCH_INVALID;
+      return { ok: false, code: ErrorCodes.SEARCH_INVALID, text };
     }
-    lastGoodPlanByCategory.set(category, plan);
 
     // 自有类别可声明无需关键词（如热榜）；其它类别保持关键词必填校验（C-02）。
-    if (effParams.query.trim().length === 0) {
+    if (query.trim().length === 0) {
       const allowsEmpty = categories.some(
         (requestedCategory) =>
           catalog.categoryByName.get(requestedCategory)?.requiresQuery === false ||
@@ -1016,69 +811,6 @@ export function createSearchService(
       }
     }
 
-    // 显式 SearXNG 引擎沿用既有 /config 校验（仅在请求确实依赖 SearXNG 时探测，P-04）。
-    let searxngConfigSnapshot: SearxngConfigSnapshot | undefined;
-    if (explicit?.searxngEngines && explicit.searxngEngines.length > 0) {
-      searxngConfigSnapshot = await getSearxngConfig();
-      const invalidSearxng = validateExplicitFilters(
-        { ...effParams, engines: explicit.searxngEngines.join(",") },
-        searxngConfigSnapshot,
-      );
-      if (invalidSearxng) {
-        const code = invalidSearxng.code;
-        metricsCtx.extra.outcome = outcomeForCode(code);
-        metricsCtx.extra.errorCode = code;
-        return invalidSearxng;
-      }
-    }
-
-    const cacheable = !effParams.imagePath;
-    const cacheDisabled = search.cache_ttl_ms <= 0;
-    metricsCtx.extra.cacheStatus = cacheDisabled ? "disabled" : "miss";
-    const key = cacheKey(effParams, plan.signature, corpus?.namespace ?? "", search.recall_limit);
-    const cached = cacheable ? cache.getEntry<SearchCacheMeta>(key) : undefined;
-    if (cached !== undefined) {
-      metricsCtx.extra.cacheStatus = "hit";
-      metricsCtx.extra.outcome = "cache_hit";
-      metricsCtx.extra.queueMs = 0;
-      metricsCtx.extra.routeMs = 0;
-      metricsCtx.extra.filterMs = 0;
-      metricsCtx.extra.fusionMs = 0;
-      metricsCtx.extra.semanticMs = 0;
-      metricsCtx.extra.semanticStatus = "disabled";
-      metricsCtx.extra.incomplete = false;
-      metricsCtx.extra.finalCount = cached.meta?.finalCount ?? 0;
-      metricsCtx.extra.resultSources = cached.meta ? [...cached.meta.resultSources] : [];
-      metricsCtx.extra.localOnly = cached.meta?.localOnly ?? false;
-      metricsCtx.extra.sourceMetrics = plan.candidates.map((candidate) => ({
-        sourceId: candidate.sourceId,
-        role: candidate.role === "explicit" ? "explicit" : candidate.role,
-        batch: candidate.batch,
-        planned: true,
-        called: false,
-        status: "not_triggered",
-        skipReason: "cache_hit",
-        selectedReason: candidate.reason,
-      }));
-      logger.debug(`search cache hit: "${params.query}"`);
-      return { ok: true, text: cached.value, cacheHit: true };
-    }
-
-    const totalBudgetMs = params.timeoutMs ?? search.request_timeout_ms;
-    const budget = new RequestBudget(totalBudgetMs, params.signal, Date.now());
-    const canceledOutcome = (reason: "cancelled" | "budget"): SearchOutcome => {
-      const code = ErrorCodes.SEARCH_TIMEOUT;
-      metricsCtx.extra.outcome = reason === "cancelled" ? "cancelled" : "timeout";
-      metricsCtx.extra.errorCode = code;
-      metricsCtx.extra.incomplete = true;
-      const message = reason === "cancelled" ? "请求已取消" : `请求预算耗尽（>${totalBudgetMs}ms）`;
-      return {
-        ok: false,
-        code,
-        text: withCode(code, `搜索失败（timeout）：${message}\n\n请稍后重试，或更换关键词。`),
-      };
-    };
-
     let release: (() => void) | undefined;
     const tQueue = performance.now();
     try {
@@ -1097,75 +829,53 @@ export function createSearchService(
       if (budget.canceled) return canceledOutcome("cancelled");
       if (budget.exhausted) return canceledOutcome("budget");
 
-      // 旧 SearXNG 配额台账的已耗尽状态映射到共享账户（P-06 / A-08，不重置/不重复累计）。
-      const quotaLedger = await getQuota();
-      if (quotaLedger) {
-        const accounts = new Set<string>();
-        const exhaustedAccounts = new Set<string>();
-        for (const source of catalog.sources) {
-          if (source.isSearxng) continue;
-          accounts.add(source.account);
-          const keys = [source.id, source.name, source.account, ...source.aliases];
-          if (keys.some((key) => isExhausted(quotaLedger[key]))) {
-            exhaustedAccounts.add(source.account);
-          }
-        }
-        for (const account of accounts) {
-          sourceState.syncLedgerQuotaExhausted(
-            account,
-            exhaustedAccounts.has(account),
-            `配额台账显示 ${account} 额度已耗尽`,
-          );
-        }
-      }
-
-      // 图片类别 / 反向图搜 / 自有类别直连不走文本语料与向量；其余请求可与上游并发预取 query 向量。
-      const ownedCategoryDirect = categories.some(
-        (name) => catalog.categoryByName.get(name)?.kind === "owned",
-      );
-      const skipSemantic = imageQuery || ownedCategoryDirect;
-      let queryEmbed: Promise<EmbedResult> | undefined;
-      if (provider && corpus && !skipSemantic) {
-        queryEmbed = provider.embed([params.query], "query");
-        queryEmbed.catch(() => undefined);
-      }
-
-      // 本地图片公网发布（仅 image_path + publish.enabled）：只用于给 SearXNG tineye 一个公网 URL。
-      // 发布与调度并发：直传反图源不等待图床，SearXNG 在发起请求前等待发布完成。
+      // 仅在调度实际选中 SearXNG 时启动发布；本次请求内多个具名源共用同一次发布。
+      const publishConfig = search.reverse_image.publish;
       let publish: PublishResult | undefined;
       let publishPromise: Promise<PublishResult> | undefined;
-      let publishStartedAt = 0;
-      let publishMs = 0;
-      if (localImage && search.reverse_image.publish.enabled && plan.candidates.some((c) => c.isSearxng && !c.skipReason)) {
-        if (budget.canceled) return canceledOutcome("cancelled");
-        if (budget.exhausted) return canceledOutcome("budget");
-        publishStartedAt = performance.now();
-        const publishTimeout = Math.max(
-          1,
-          Math.min(search.reverse_image.publish.timeout_ms, Math.max(1, Math.floor(budget.remainingMs()))),
-        );
-        publishPromise = publishImage(
-          search.reverse_image.publish.endpoint,
-          publishTimeout,
+      const queryForSearxng = localImage && publishConfig.enabled ? async () => {
+        if (budget.exhausted) return undefined;
+        publishPromise ??= publishImage(
+          publishConfig.endpoint,
+          Math.min(publishConfig.timeout_ms, budget.remainingMs()),
           localImage,
           budget.signal,
         );
-        publishPromise.catch(() => undefined);
+        publish = await publishPromise;
+        return publish.ok ? publish.url : undefined;
+      } : undefined;
+      const disableSearxng = Boolean((localImage || fileRef) && !queryForSearxng);
+      // 同一请求内显式校验与各 SearXNG 源共用一次懒启动探测；探测本身挂在请求级信号上，
+      // 由等待方各自按源超时竞速，避免某个源子超时取消其它等待者。
+      let searxngConfigSnapshot: SearxngConfigSnapshot | undefined;
+      let searxngConfigProbe: Promise<SearxngConfigSnapshot | undefined> | undefined;
+      const probeSearxngConfig = (): Promise<SearxngConfigSnapshot | undefined> => {
+        searxngConfigProbe ??= getSearxngConfig(budget.signal).then((config) => {
+          if (config) searxngConfigSnapshot = config;
+          return config;
+        });
+        return searxngConfigProbe;
+      };
+      if (plan.searxngEngines?.length && !disableSearxng) {
+        let explicitConfig: SearxngConfigSnapshot | undefined;
+        try {
+          explicitConfig = await raceWithAbort(probeSearxngConfig(), budget.signal);
+        } catch {
+          return canceledOutcome(budget.canceled ? "cancelled" : "budget");
+        }
+        const invalid = validateExplicitFilters(
+          { ...effParams, engines: plan.searxngEngines.join(",") }, explicitConfig,
+        );
+        if (invalid) return invalid;
       }
-      const searxngQueryPromise = publishPromise
-        ? publishPromise.then((result) => (result.ok ? result.url : undefined))
-        : undefined;
-      const disableSearxng = reverseImage && localImage && !searxngQueryPromise;
-      if (disableSearxng) {
-        logger.debug("反向图搜：本地图未获得公网 URL，跳过 searxng（tineye 不参与）");
-      }
-      const imageInput: ImageInput | undefined =
-        reverseImage && localImage
-          ? { kind: "bytes", bytes: localImage.bytes, filename: localImage.filename, mime: localImage.mime }
-          : reverseImage && imageUrl
-            ? { kind: "url", url: imageUrl }
-            : undefined;
 
+      // 仅为本次文本候选预取查询向量，重排与历史索引独立。
+      const skipSemantic = imageQuery || !query.trim() || !provider;
+      let queryEmbed: Promise<EmbedResult> | undefined;
+      if (!skipSemantic) {
+        queryEmbed = provider.embed([query], "query", budget.signal);
+        queryEmbed.catch(() => undefined);
+      }
       let cleanDuration = 0;
       const clean = (sourceId: string, results: SearxngResult[]): CleanResult => {
         const source = catalog.byId.get(sourceId);
@@ -1180,7 +890,7 @@ export function createSearchService(
           }
           return cleanResults(candidates, {
             maxResultChars: search.max_result_chars,
-            minScore: source?.runtimeKind === "upstream" ? undefined : params.minScore,
+            minScore: params.minScore,
             shouldBlock: filter.enabled
               ? (host) => isBlocked(host, filter.blocked, filter.allowlist)
               : undefined,
@@ -1201,18 +911,14 @@ export function createSearchService(
               )
               .join(",") || undefined;
       const schedulerReq: SchedulerRequest = {
-        query: effParams.query,
-        category,
+        query,
         categories,
         language: effParams.language,
         safeSearch: effParams.safeSearch,
         recallLimit: params.recallLimit,
-        minScore: params.minScore,
         searxngCategories: searxngRawCategories,
-        ...(reverseImage && !localImage ? { queryForSearxng: effParams.query } : {}),
-        ...(searxngQueryPromise ? { queryForSearxng: searxngQueryPromise } : {}),
-        ...(disableSearxng ? { disableSearxng: true } : {}),
-        ...(imageInput ? { imageInput } : {}),
+        queryForSearxng,
+        disableSearxng,
       };
       const scheduled = await executeRoutePlan(plan, schedulerReq, {
         catalog,
@@ -1224,18 +930,8 @@ export function createSearchService(
         state: sourceState,
         sourceSemaphores,
         clean,
-        prepareSearxng: async () => {
-          searxngConfigSnapshot = await getSearxngConfig();
-          return searxngConfigSnapshot;
-        },
+        prepareSearxng: () => probeSearxngConfig(),
       });
-      if (publishPromise) {
-        publish = await publishPromise;
-        publishMs = performance.now() - publishStartedAt;
-        logger.debug(
-          `反向图搜：图床发布 ${publish.ok ? "成功" : `失败(${publish.error.kind})`} (${Math.round(publishMs)}ms)`,
-        );
-      }
 
       const sourceMetrics = scheduled.sourceMetrics;
       metricsCtx.extra.sourceMetrics = sourceMetrics;
@@ -1253,13 +949,6 @@ export function createSearchService(
           )
         : 0;
       metricsCtx.extra.upstreamWaitMs = metricsCtx.extra.upstreamMs;
-      metricsCtx.extra.generalWaitMs = 0;
-      metricsCtx.extra.batchTimings = scheduled.outcomes.map((outcome) => ({
-        engines: outcome.sourceId,
-        ms: outcome.metric.callMs ?? 0,
-        results: outcome.cleaned.results.length,
-        ...(outcome.error ? { error: outcome.error.kind } : {}),
-      }));
       metricsCtx.extra.filterMs = cleanDuration;
 
       const successful = scheduled.outcomes.filter((outcome) => outcome.ok);
@@ -1276,19 +965,11 @@ export function createSearchService(
       const timedOutUncalled = sourceMetrics.filter(
         (metric) => !metric.called && metric.status === "timeout" && metric.skipReason !== "not_triggered",
       );
-      const usable = successful.some((outcome) => outcome.cleaned.results.length > 0);
+      const usable = scheduled.usable;
       const searxngOutcome = scheduled.outcomes.find(
         (outcome) => catalog.byId.get(outcome.sourceId)?.isSearxng || outcome.sourceId === "searxng",
       );
       const reverseOutcomes = scheduled.outcomes.filter((outcome) => isReverseOutcome(catalog, outcome));
-      const upstreamOutcomes = scheduled.outcomes.filter((outcome) => isUpstreamOutcome(catalog, outcome));
-      const reverseSpanMs = reverseOutcomes.length > 0
-        ? Math.max(
-            0,
-            Math.max(...reverseOutcomes.map((outcome) => outcome.metric.endedAtMs ?? 0)) -
-              Math.min(...reverseOutcomes.map((outcome) => outcome.metric.startedAtMs ?? 0)),
-          )
-        : 0;
 
       const reverseNotes: string[] = [];
       if (reverseImage && localImage) {
@@ -1305,31 +986,19 @@ export function createSearchService(
             `反向图搜：本地图已发布到公网图床（${publish.url}，公网可见、到期由对方删除）。`,
           );
         }
-      } else if (reverseImage && !imageUrl) {
+      } else if (reverseImage && !imageUrl && !fileRef) {
         reverseNotes.push(
           "反向图搜：query 里没有图片 URL（http/https），且未提供 image_path，已跳过图源；searxng 也只在 query 含图片 URL 时触发 tineye。",
         );
       }
       for (const outcome of reverseOutcomes) {
         const name = sourceNameOf(catalog, outcome.sourceId);
-        const call = outcome.sourceCall;
         if (!outcome.ok) {
-          const kind = call && !call.ok ? call.error.kind : outcome.error?.kind ?? "unknown";
-          const message = call && !call.ok ? call.error.message : outcome.error?.message ?? "";
-          reverseNotes.push(`反向图搜：网关侧图源 ${name} 不可用（${kind}）——${message}`);
+          reverseNotes.push(`反向图搜：网关侧图源 ${name} 不可用（${outcome.error!.kind}）——${outcome.error!.message}`);
           continue;
         }
         if (outcome.cleaned.results.length === 0) {
-          const quotaUsed = call && call.ok ? call.quotaUsed : undefined;
-          const quota = call && call.ok ? call.quota : undefined;
-          const quotaText =
-            quotaUsed !== undefined && quota !== undefined ? `（配额 ${quotaUsed}/${quota}）` : "";
-          const rem = call && call.ok ? call.remaining : undefined;
-          const remaining =
-            rem && (rem.short !== undefined || rem.long !== undefined)
-              ? `（剩余 ${rem.short ?? "?"}/30s、${rem.long ?? "?"}/天）`
-              : "";
-          reverseNotes.push(`反向图搜：网关侧图源 ${name} 无匹配${quotaText}${remaining}。`);
+          reverseNotes.push(`反向图搜：网关侧图源 ${name} 无匹配。`);
         }
       }
       const unavailableUpstreamNotes: string[] = [];
@@ -1409,13 +1078,7 @@ export function createSearchService(
         metricsCtx.extra.incomplete = true;
         metricsCtx.extra.finalCount = 0;
         metricsCtx.extra.resultSources = [];
-        const errorNotes = [
-          ...reverseNotes,
-          ...unavailableUpstreamNotes,
-          ...(searxngFailure && usable
-            ? []
-            : []),
-        ];
+        const errorNotes = [...reverseNotes, ...unavailableUpstreamNotes];
         const errText = `搜索失败：${reasons.join("；")}\n\n请稍后重试，或更换关键词。`;
         const noteText = errorNotes.length > 0 ? `\n\n${errorNotes.map((note) => `> ${note}`).join("\n>\n")}` : "";
         const skippedNoteText =
@@ -1424,72 +1087,11 @@ export function createSearchService(
                 .map((metric) => `> ${catalog.byId.get(metric.sourceId)?.displayName ?? metric.sourceId} 未参与本次搜索（${metric.skipReason}）。`)
                 .join("\n>\n")}`
             : "";
-        let recalled: CleanedResult[] = [];
-        if (!skipSemantic) {
-          try {
-            const merged = await mergeAndRank(params.query, [], limit, {
-              provider,
-              corpus,
-              recallK,
-              diversity,
-              authority,
-              queryEmbed,
-            });
-            recalled = merged.results;
-          } catch (err) {
-            logger.warn(`语料召回失败: ${String(err)}`);
-          }
-        }
-        if (recalled.length > 0) {
-          metricsCtx.extra.localOnly = true;
-          metricsCtx.extra.outcome = "local_only";
-          metricsCtx.extra.sourceMetrics = sourceMetrics;
-          metricsCtx.extra.resultSources = ["corpus"];
-          metricsCtx.extra.finalCount = recalled.length;
-          return {
-            ok: false,
-            code,
-            text: withCode(
-              code,
-              `${errText}${noteText}${skippedNoteText}\n\n## 结果（本地语料）\n\n${renderResults(recalled)}`,
-            ),
-          };
-        }
         return { ok: false, code, text: withCode(code, `${errText}${noteText}${skippedNoteText}`) };
       }
 
       // ---- 结果融合：统一按“清洗后非空源”决定单/多源处理 ----
       const tLocal = performance.now();
-      for (const outcome of scheduled.outcomes) {
-        if (!outcome.metric.called) continue;
-        outcome.metric.independentContribution = 0;
-        outcome.metric.sharedCandidates = 0;
-      }
-      const byKey = new Map<string, Set<string>>();
-      for (const outcome of successful) {
-        for (const result of outcome.cleaned.results) {
-          const keyUrl = normalizeUrlKey(result.url);
-          let set = byKey.get(keyUrl);
-          if (!set) {
-            set = new Set<string>();
-            byKey.set(keyUrl, set);
-          }
-          const ids = result.sources && result.sources.length > 0 ? result.sources : [outcome.sourceId];
-          for (const id of ids) set.add(id);
-        }
-      }
-      for (const outcome of successful) {
-        let independent = 0;
-        let shared = 0;
-        for (const set of byKey.values()) {
-          if (!set.has(outcome.sourceId)) continue;
-          if (set.size === 1) independent += 1;
-          else shared += 1;
-        }
-        outcome.metric.independentContribution = independent;
-        outcome.metric.sharedCandidates = shared;
-      }
-
       const nonEmptySuccessful = successful.filter((outcome) => outcome.cleaned.results.length > 0);
       let cleaned: CleanedResult[];
       if (nonEmptySuccessful.length === 0) {
@@ -1506,7 +1108,19 @@ export function createSearchService(
       const blockedCount = successful.reduce((sum, outcome) => sum + outcome.cleaned.blockedCount, 0);
       const rawCount = successful.reduce((sum, outcome) => sum + outcome.rawCount, 0);
       const engineCounts: Record<string, number> = {};
+      const contribution = new Map(calledMetrics.map((metric) => {
+        metric.independentContribution = 0;
+        metric.sharedCandidates = 0;
+        return [metric.sourceId, metric] as const;
+      }));
       for (const result of cleaned) {
+        const sources = result.sources ?? [];
+        for (const sourceId of sources) {
+          const metric = contribution.get(sourceId);
+          if (!metric) continue;
+          if (sources.length === 1) metric.independentContribution!++;
+          else metric.sharedCandidates!++;
+        }
         for (const engine of resultEngines(result)) {
           engineCounts[engine] = (engineCounts[engine] ?? 0) + 1;
         }
@@ -1533,26 +1147,26 @@ export function createSearchService(
       let semanticStatus: NonNullable<SearchMetrics["semanticStatus"]>;
       let candidateCount = cleaned.length;
       const tMerge = performance.now();
-      if (skipSemantic) {
+      if (skipSemantic || cleaned.length === 0 || budget.exhausted) {
         ranked = imageQuery ? selectImageResults(cleaned, limit, diversity) : cleaned.slice(0, limit);
         semanticStatus = "disabled";
       } else {
         try {
-          const merged = await mergeAndRank(params.query, cleaned, limit, {
+          const merged = await raceWithAbort(mergeAndRank(query, cleaned, limit, {
             provider,
-            corpus,
-            recallK,
             diversity,
             authority,
             queryEmbed,
-          });
+            signal: budget.signal,
+          }), budget.signal);
           ranked = merged.results;
-          semanticStatus = !provider || !corpus ? "disabled" : merged.degraded ? "degraded" : "ok";
-          semanticTimings = semanticStatus === "disabled" ? null : merged.timings ?? null;
+          semanticStatus = merged.degraded ? "degraded" : "ok";
+          semanticTimings = merged.timings ?? null;
           degraded = merged.degraded;
           candidateCount = merged.total;
         } catch (err) {
-          logger.warn(`语义重排失败，回退引擎分顺序: ${String(err)}`);
+          if (budget.canceled) return canceledOutcome("cancelled");
+          logger.warn(`语义重排失败，保留本次融合顺序: ${String(err)}`);
           ranked = cleaned.slice(0, limit);
           degraded = true;
           semanticStatus = "failed";
@@ -1566,7 +1180,7 @@ export function createSearchService(
       metricsCtx.extra.degraded = degraded;
 
       const notes: string[] = [];
-      // 通用上游（ADR-0023）：失败静默降级；保持既有提示文案与不写缓存语义。
+      // 部分源失败仍交付当次其余结果，附上失败原因。
       for (const outcome of failed) {
         if (isReverseOutcome(catalog, outcome)) continue;
         const source = catalog.byId.get(outcome.sourceId);
@@ -1620,7 +1234,8 @@ export function createSearchService(
           notes.push("searxng 未返回结果，以下仅来自网关侧图源。");
         }
       }
-      if (scheduled.timedOut) notes.push("请求预算已耗尽，结果可能不完整。");
+      if (budget.canceled) return canceledOutcome("cancelled");
+      if (budget.timedOut) notes.push("请求预算已耗尽，结果可能不完整。");
       notes.push(...unavailableUpstreamNotes);
       notes.push(...reverseNotes);
 
@@ -1640,48 +1255,19 @@ export function createSearchService(
       // 未声明类别提示：仅在本次确实调用 SearXNG 且 /config 可确认时追加；纯原生请求不触发探测。
       let confirmedCategoryNote: string | undefined;
       const searxngCalled = Boolean(searxngOutcome && searxngOutcome.metric.called);
-      const hasUnknownRawCategory =
-        splitList(effParams.categories).length > 0 &&
-        parsed.tokens.some((token) => {
-          const name = normalizeCategory(token.category);
-          const knownByGateway =
-            collectGatewayCategories(search, providerCtx, logger).has(name) ||
-            catalog.categories.some(
-              (entry) =>
-                entry.name === name &&
-                entry.sources.some((sourceId) => {
-                  const group = catalog.byId.get(sourceId)?.group;
-                  return group === "gateway.search" || group === "gateway.upstream";
-                }),
-            );
-          if (knownByGateway) return false;
-          return true;
-        });
-      if (searxngCalled && hasUnknownRawCategory) {
-        if (searxngConfigSnapshot === undefined) {
-          searxngConfigSnapshot = await getSearxngConfig();
-        }
-        if (searxngConfigSnapshot) {
-          const gatewayCategories = collectGatewayCategories(search, providerCtx, logger);
-          for (const entry of catalog.categories) {
-            if (
-              entry.sources.some((sourceId) => {
-                const group = catalog.byId.get(sourceId)?.group;
-                return group === "gateway.search" || group === "gateway.upstream";
-              })
-            ) {
-              gatewayCategories.add(entry.name);
-            }
+      if (searxngCalled && searxngConfigSnapshot && parsed.tokens.length > 0) {
+        const gatewayCategories = new Set([normalizeCategory(reverseCategory)]);
+        for (const entry of catalog.categories) {
+          if (entry.sources.some((sourceId) => !catalog.byId.get(sourceId)?.isSearxng)) {
+            gatewayCategories.add(entry.name);
           }
-          const noteCategories = parsed.tokens
-            .map((token) => (token.sourceId ? token.raw.slice(token.sourceId.length + 1) : token.raw))
-            .join(",");
-          confirmedCategoryNote = unknownCategoryNote(
-            { ...effParams, categories: noteCategories || effParams.categories },
-            searxngConfigSnapshot,
-            gatewayCategories,
-          );
         }
+        const noteCategories = parsed.tokens
+          .map((token) => (token.sourceId ? token.raw.slice(token.sourceId.length + 1) : token.raw))
+          .join(",");
+        confirmedCategoryNote = unknownCategoryNote(
+          { ...effParams, categories: noteCategories }, searxngConfigSnapshot, gatewayCategories,
+        );
       }
       const tRender = performance.now();
       const rendered = renderSearchMarkdown({
@@ -1702,100 +1288,44 @@ export function createSearchService(
       metricsCtx.extra.renderMs = renderMs;
 
       const incomplete =
-        failed.length > 0 || skippedRelevant.length > 0 || timedOutUncalled.length > 0 || scheduled.timedOut;
-      const upstreamHadResults = cleaned.length > 0;
-      const rankedSourceSet = new Set<string>();
-      for (const result of ranked) {
-        if (result.origin === "corpus") rankedSourceSet.add("corpus");
-        else for (const sourceId of result.sources ?? []) rankedSourceSet.add(sourceId);
-      }
-      const resultSources = [...rankedSourceSet].sort();
-      const localOnly = !upstreamHadResults && ranked.some((result) => result.origin === "corpus");
+        failed.length > 0 || skippedRelevant.length > 0 || timedOutUncalled.length > 0 || budget.timedOut;
+      const resultSources = [...new Set(ranked.flatMap((result) => result.sources ?? []))].sort();
       const allFiltered =
         ranked.length === 0 &&
         successful.length > 0 &&
         successful.every((outcome) => outcome.cleaned.results.length === 0) &&
         successful.some((outcome) => outcome.rawCount > 0);
       metricsCtx.extra.finalCount = ranked.length;
-      metricsCtx.extra.localOnly = localOnly;
-      metricsCtx.extra.resultSources = ranked.length > 0 ? resultSources : [];
+      metricsCtx.extra.resultSources = resultSources;
       metricsCtx.extra.incomplete = incomplete;
-      metricsCtx.extra.outcome = localOnly
-        ? "local_only"
-        : ranked.length > 0
-          ? "success"
-          : allFiltered
-            ? "filtered_empty"
-            : incomplete
-              ? "partial_empty"
-              : "empty";
+      metricsCtx.extra.outcome = ranked.length > 0
+        ? "success"
+        : allFiltered
+          ? "filtered_empty"
+          : incomplete
+            ? "partial_empty"
+            : "empty";
       metricsCtx.extra.errorCode = undefined;
-      metricsCtx.extra.generalUpstreams =
-        upstreamOutcomes.length > 0
-          ? upstreamOutcomes.map((outcome) => ({
-              id: outcome.sourceId,
-              ok: outcome.ok,
-              results: outcome.cleaned.results.length,
-              ms: outcome.latencyMs,
-              ...(outcome.error ? { error: outcome.error.kind } : {}),
-            }))
-          : undefined;
-      metricsCtx.extra.reverseImage =
-        reverseOutcomes.length > 0
-          ? {
-              sources: reverseOutcomes.map((outcome) => {
-                const call = outcome.sourceCall;
-                const errorKind = !outcome.ok
-                  ? call && !call.ok
-                    ? call.error.kind
-                    : outcome.error?.kind
-                  : undefined;
-                const rawResults = call && call.ok ? call.results.length : outcome.metric.rawCount ?? 0;
-                return {
-                  name: sourceNameOf(catalog, outcome.sourceId),
-                  ok: outcome.ok,
-                  results: outcome.ok ? rawResults : 0,
-                  ms: outcome.ok ? outcome.latencyMs : 0,
-                  ...(errorKind ? { error: errorKind } : {}),
-                };
-              }),
-              ms: reverseSpanMs,
-              ...(publish ? { published: publish.ok } : {}),
-              ...(localImage && search.reverse_image.publish.enabled ? { publishMs } : {}),
-            }
-          : undefined;
-      if (cacheable && !incomplete) {
-        cache.setEntry<SearchCacheMeta>(key, text, {
-          finalCount: ranked.length,
-          resultSources: ranked.length > 0 ? [...resultSources] : [],
-          localOnly,
-        });
-      }
       logger.debug(
         `search done (unified): "${displayQuery}" (${ranked.length}/${rawCount} results, ${blockedCount} blocked)`,
       );
-      return { ok: true, text, cacheHit: false };
+      return { ok: true, text };
     } finally {
       release?.();
-      budget.dispose();
     }
   }
 
-  async function runSearch(rawParams: SearchParams): Promise<SearchOutcome> {
-    const params: SearchParams = {
-      ...rawParams,
-      query: (rawParams.query ?? "").trim(),
-    };
+  async function runSearch(params: SearchParams): Promise<SearchOutcome> {
+    const budget = new RequestBudget(params.timeoutMs ?? search.request_timeout_ms, params.signal);
     const metricsCtx: RequestMetricContext = {
       requestId: randomUUID(),
       tStart: performance.now(),
       params,
       extra: {},
-      emitted: false,
     };
     let outcome: SearchOutcome;
     try {
-      outcome = await runUnifiedSearch(params, metricsCtx);
+      outcome = await runUnifiedSearch(params, metricsCtx, budget);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       logger.warn(`搜索执行异常: ${message}`);
@@ -1808,30 +1338,10 @@ export function createSearchService(
         ),
       };
       metricsCtx.extra.outcome = "exception";
+    } finally {
+      budget.dispose();
     }
-    if (!metricsCtx.emitted) {
-      if (!metricsCtx.extra.outcome) {
-        metricsCtx.extra.outcome = outcome.ok
-          ? outcome.cacheHit
-            ? "cache_hit"
-            : "success"
-          : outcomeForCode(outcome.code);
-      }
-      if (outcome.code && !metricsCtx.extra.errorCode) metricsCtx.extra.errorCode = outcome.code;
-      if (!outcome.ok) {
-        if (metricsCtx.extra.finalCount === undefined) metricsCtx.extra.finalCount = 0;
-        if (metricsCtx.extra.resultSources === undefined) metricsCtx.extra.resultSources = [];
-      }
-      const totalMs = performance.now() - metricsCtx.tStart;
-      const partial: Partial<SearchMetrics> = {
-        ...metricsCtx.extra,
-        query: params.query,
-        cacheHit: outcome.cacheHit ?? false,
-        totalMs,
-        preMs: metricsCtx.extra.preMs ?? totalMs,
-      };
-      emitMetricsSafe(metricsCtx, partial);
-    }
+    emitMetricsSafe(metricsCtx, outcome);
     return outcome;
   }
 

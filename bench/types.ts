@@ -52,10 +52,7 @@ export interface DependencyStatus {
     maxResults?: number;
     maxResultsCap?: number;
     maxConcurrent?: number;
-    cacheTtlMs?: number;
     fanoutDefault?: number;
-    /** 历史报告兼容字段（旧 `search.engines`）；新运行不再写入，仅保留读取。 */
-    engines?: { resident: string[]; rotating: string[] };
   };
   embedding?: {
     enabledRequested: boolean;
@@ -65,13 +62,6 @@ export interface DependencyStatus {
     probed?: boolean;
     probeOk?: boolean;
     detail?: string;
-  };
-  corpus?: {
-    enabledRequested: boolean;
-    enabledActual: boolean;
-    path?: string;
-    namespace?: string;
-    entries?: number;
   };
   extensions?: { loadedFetch: number; loadedEngines: number; errors: Array<{ id: string; error: string }> };
   /** 只记录哪些密钥路径已配置，绝不写入值。 */
@@ -92,7 +82,6 @@ export interface SingleSourceRequest {
   categories?: string;
   numResults?: number;
   recallLimit?: number;
-  minScore?: number;
   safeSearch?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -100,6 +89,10 @@ export interface SingleSourceRequest {
 
 export interface SingleSourceResult {
   sourceId: string;
+  /** 规范化后的来源目录分组；用于区分 SearXNG 与网关源角色，不靠标识前缀猜测。 */
+  sourceGroup?: string;
+  /** 是否真正进入源调用；验证拦截、源不可用与预取消均为 false。 */
+  called: boolean;
   ok: boolean;
   resultsCount: number;
   recallLimit?: number;
@@ -108,6 +101,11 @@ export interface SingleSourceResult {
   code?: string;
   errorKind?: string;
   errorStatus?: number;
+  retryAfterMs?: number;
+  upstreamCode?: string;
+  retryable?: boolean;
+  quotaExhausted?: boolean;
+  skipReason?: string;
   errorMessage?: string;
   cancelled?: boolean;
 }
@@ -136,9 +134,7 @@ export interface SearchRuntimeFactory {
 }
 
 export interface BenchOverrides {
-  cache?: "inherit" | "disable";
   embedding?: "inherit" | "enable" | "disable";
-  corpus?: "inherit" | "temp" | "disable" | { path: string };
   concurrency?: number;
 }
 
@@ -180,13 +176,10 @@ export interface RequestRecord {
   errorCode?: string;
   errorName?: string;
   errorMessage?: string;
-  cacheHit: boolean;
   requestedLimit: number;
   effectiveLimit: number;
   finalCount?: number;
   fullQuota?: boolean;
-  localOnly: boolean;
-  localRecallCount?: number;
   resultSources?: string[];
   upstreamInvoked: boolean;
   upstreamInvokedReason: string;
@@ -204,9 +197,9 @@ export interface RequestRecord {
   metrics?: Record<string, unknown>;
   metricsMissing: string[];
   sourceMetrics: SourceExecutionMetric[];
-  sourceMetricsOrigin: "metrics" | "legacy" | "single-source" | "none";
-  criticalPath: CriticalPathMetric;
-  criticalPathOrigin: "metrics" | "legacy" | "single-source";
+  sourceMetricsOrigin: "metrics" | "single-source" | "none";
+  criticalPath?: CriticalPathMetric;
+  criticalPathOrigin: "metrics" | "single-source" | "none";
   criticalPathMissing: string[];
   derivation: string[];
 }

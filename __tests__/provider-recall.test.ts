@@ -10,13 +10,9 @@ import {
 import type {
   EngineProvider,
   EngineProviderContext,
-  GatewaySearchOptions,
-  GatewayUpstreamOptions,
+  SourceSearchOptions,
 } from "../src/engines/provider.js";
 import { makeFetchStub, type FetchCall } from "./helpers/network.js";
-
-type SearchRuntime = Extract<NonNullable<EngineProvider["runtime"]>, { kind: "search" }>;
-type UpstreamRuntime = Extract<NonNullable<EngineProvider["runtime"]>, { kind: "upstream" }>;
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -59,19 +55,28 @@ function nativeCtx(
   };
 }
 
+function searchProvider(
+  provider: EngineProvider,
+  query: string,
+  options: SourceSearchOptions,
+  ctx: EngineProviderContext,
+) {
+  if (!provider.runtime) throw new Error(`${provider.id} 缺少 runtime`);
+  return provider.runtime.search(query, options, ctx);
+}
+
 function searchNative(
   provider: EngineProvider,
   ctx: EngineProviderContext,
   recall: number,
   category = "general",
 ) {
-  const options: GatewaySearchOptions = {
-    hot: false,
-    category,
-    limit: recall,
+  const options: SourceSearchOptions = {
+    categories: [category],
     recallLimit: recall,
+    signal: new AbortController().signal,
   };
-  return (provider.runtime as SearchRuntime).search("recall query", options, ctx);
+  return searchProvider(provider, "recall query", options, ctx);
 }
 
 interface NativeCase {
@@ -174,12 +179,12 @@ function deepseekCtx(
 }
 
 function searchDeepseek(ctx: EngineProviderContext, recall: number) {
-  const options: GatewayUpstreamOptions = {
-    category: "general",
-    limit: recall,
+  const options: SourceSearchOptions = {
+    categories: ["general"],
     recallLimit: recall,
+    signal: new AbortController().signal,
   };
-  return (deepseekProvider.runtime as UpstreamRuntime).search("recall query", options, ctx);
+  return searchProvider(deepseekProvider, "recall query", options, ctx);
 }
 
 function rawResponse(count: number): unknown {
@@ -216,9 +221,10 @@ afterEach(() => {
 describe("内置普通源与 DeepSeek 的 recall 声明", () => {
   it("普通源每个类别都声明 count，并以配置 limit 为默认量和保护上限", () => {
     for (const testCase of NATIVE_CASES) {
-      const caps = testCase.provider.capabilities!(nativeCtx(testCase.source, 7));
+      const caps = testCase.provider.capabilities(nativeCtx(testCase.source, 7));
       expect(caps.length, testCase.name).toBeGreaterThan(0);
       for (const cap of caps) {
+        expect(cap, `${testCase.name}/${cap.category}`).not.toHaveProperty("options");
         expect(cap.recall, `${testCase.name}/${cap.category}`).toEqual({
           mode: "count",
           defaultLimit: 7,
@@ -229,8 +235,9 @@ describe("内置普通源与 DeepSeek 的 recall 声明", () => {
   });
 
   it("DeepSeek 按类别声明 count，并复用配置 limit", () => {
-    const caps = deepseekProvider.capabilities!(deepseekCtx("raw", 9));
+    const caps = deepseekProvider.capabilities(deepseekCtx("raw", 9));
     expect(caps).toHaveLength(1);
+    expect(caps[0]).not.toHaveProperty("options");
     expect(caps[0]).toMatchObject({
       category: "general",
       recall: { mode: "count", defaultLimit: 9, maxLimit: 9 },

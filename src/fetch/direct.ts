@@ -5,18 +5,23 @@ import { fetchProviderRegistry } from "./plugins/index.js";
 import type { FetchProviderRegistry } from "./plugins/registry.js";
 import type { FetchProvider, FetchProviderContext, FetchProviderResult } from "./plugins/types.js";
 import { isPrivateHost } from "./ssrf.js";
-import type { FetchPluginSecrets, FetchPluginSettings, FetchSettings } from "../settings/index.js";
+import type { FetchSettings } from "../settings/index.js";
 
-/** directFetch 所需设置切片（通用抓取 + 取件插件上下文）。 */
+/** directFetch 所需设置切片（通用抓取 + 取件插件注册表）。 */
 export interface DirectFetchDeps {
   fetch: FetchSettings;
   plugins: {
-    settings: FetchPluginSettings;
-    secrets: FetchPluginSecrets;
-    getSecret: (path: string) => string | undefined;
     /** 进程级合并后的注册表（含外部扩展）；缺省用内置注册表。 */
     registry?: FetchProviderRegistry;
   };
+}
+
+/** service 已选定路由时用于避免再次进入插件选择；缺省走正常注册表选择。 */
+export interface DirectFetchOptions {
+  /** 已由调用方选中的 provider（跳过注册表查询）。 */
+  provider?: FetchProvider;
+  /** 已确认无插件接管时直接走通用抓取（不再查询注册表）。 */
+  skipProviderSelection?: boolean;
 }
 
 const DEFAULT_UA =
@@ -255,6 +260,24 @@ async function fetchViaProvider(
 }
 
 /**
+ * 按 URL 选择接管该请求的 provider（不发起网络请求，也不检查 SSRF/协议）。
+ * 非法 URL 或带凭据的 URL 一律视为未命中；服务层据此在缓存之前判定插件归属。
+ */
+export function findFetchProvider(
+  urlStr: string,
+  registry: FetchProviderRegistry = fetchProviderRegistry,
+): FetchProvider | undefined {
+  let url: URL;
+  try {
+    url = new URL(urlStr);
+  } catch {
+    return undefined;
+  }
+  if (credentialRejectMessage(url)) return undefined;
+  return registry.find(url, {});
+}
+
+/**
  * 直接 HTTP 抓取目标 URL。
  * - 先查取件 provider 注册表，命中即交给 provider（跳过 SSRF 与通用重定向链）
  * - 通用路径按 Content-Type 分派：html / text（轻转换在 service 层）/ 其余二进制
@@ -265,6 +288,7 @@ export async function directFetch(
   deps: DirectFetchDeps,
   urlStr: string,
   logger?: Logger,
+  options?: DirectFetchOptions,
 ): Promise<DirectFetchResult> {
   const fetchSettings = deps.fetch;
   let url: URL;
@@ -281,14 +305,14 @@ export async function directFetch(
   }
 
   // 取件 provider 优先（ADR-0007 D5）：匹配表由 provider 提供，网关无条件信任。
-  // enabled 由注册表统一过滤，禁用后自动回退通用抓取。
-  const providerCtx: FetchProviderContext = {
-    settings: deps.plugins.settings,
-    secrets: deps.plugins.secrets,
-    getSecret: deps.plugins.getSecret,
-    logger,
-  };
-  const provider = (deps.plugins.registry ?? fetchProviderRegistry).find(url, providerCtx);
+  // enabled 由注册表统一过滤，禁用后自动回退通用抓取。上下文只含插件自身信息，由加载器包装层注入。
+  const providerCtx: FetchProviderContext = {};
+  let provider: FetchProvider | undefined;
+  if (options?.provider) {
+    provider = options.provider;
+  } else if (!options?.skipProviderSelection) {
+    provider = (deps.plugins.registry ?? fetchProviderRegistry).find(url, providerCtx);
+  }
   if (provider) {
     logger?.debug(`fetch provider matched: ${provider.name} ${url.toString()}`);
     return await fetchViaProvider(provider, url, providerCtx);

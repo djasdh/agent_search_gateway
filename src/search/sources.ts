@@ -2,11 +2,8 @@ import type { SearxngResult } from "./searxng.js";
 import { isAbortLikeError } from "../utils/timeout.js";
 
 /**
- * 反向图搜「附加源」的统一契约（ADR-0012）。
- *
- * 每个源（trace.moe / SauceNAO / 百度识图…）无论底层是 URL 还是文件上传、
- * 是官方 API 还是抓网页，都收敛成同一形状：要么给出 `SearxngResult[]` 候选，
- * 要么给出一个结构化错误。service 侧据此并发扇出、逐源降级、合并去重。
+ * 内置反图客户端共用的私有请求和响应类型。
+ * 由反图源转换为标准搜索返回，网关不解析客户端结构。
  */
 
 /** 源错误分类（与 searxng 调用同风格；`api` = HTTP 200 但业务报错）。 */

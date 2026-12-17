@@ -1,10 +1,8 @@
 # Extension V2 接口契约
 
-- 状态：0.4.0 起为运行期唯一契约；0.4.1 完成过渡清理
+- 状态：运行期唯一契约
 - 当前版本：0.5.1 只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）
-- 过渡清理：`asg plugins`、`scripts/backends/`、`scripts/migrations/`、setup 的
-  `legacyBackendDir` 与 `data/backends` 默认读取均已在 **0.4.1 删除**
-- 本文描述最终接口；0.3.x 的 V1 兼容仅保留在历史文档中
+- 本文描述现行 V2 接口
 
 ---
 
@@ -18,14 +16,11 @@
 - setup 钩子接口
 - 存储与配置接口
 - CLI 对外语义
-- V1/V2 过渡接口
-- 迁移清单接口
 
 本文不定义：
 
 - 官方平台插件实现
 - setup 内部实现细节
-- 迁移脚本逐阶段实现
 - GUI
 
 ---
@@ -83,10 +78,7 @@ domain / store / setup
 文件名：
 
 ```text
-V2: asg-extension.json
-V1: asg-plugin.json
-0.3.x 安装器: 优先 asg-extension.json，回退 asg-plugin.json
-0.4.0: 只接受 asg-extension.json
+asg-extension.json
 ```
 
 ### 2.1 共享描述接口
@@ -120,7 +112,7 @@ interface ExtensionManifestV2 extends Described {
   /** 契约版本；V2 固定为 2。 */
   api_version: 2;
 
-  /** 扩展能力：search 需要 search_engines，fetch 需要 entry 导出 fetch。 */
+  /** 扩展能力：search 需要 entry 导出 engine，fetch 需要 entry 导出 fetch。 */
   provides: ("search" | "fetch")[];
 
   /** 单文件 ESM 入口；相对扩展目录，不能带路径分隔符。 */
@@ -132,7 +124,7 @@ interface ExtensionManifestV2 extends Described {
   /** 抓取通道声明；省略或空数组表示不声明 fetch 通道。 */
   fetch_channels?: ExtensionFetchChannel[];
 
-  /** 搜索源声明；provides 含 search 时必填。 */
+  /** 搜索源声明；可选，仅用于展示（补展示名）。 */
   search_engines?: ExtensionSearchEngine[];
 
   /** 扩展私有配置的 JSON Schema 子集；值写入 extensions.<id>.config。 */
@@ -150,7 +142,7 @@ interface ExtensionBackend extends Described {
   /** 展示名；不参与身份解析。 */
   name: string;
 
-  /** 旧安装名/输入别名；只用于迁移和 legacy 解析，不参与安装路径。 */
+  /** 旧输入别名；用于兼容历史配置/密钥键，不参与安装路径。 */
   aliases?: string[];
 }
 ```
@@ -197,10 +189,9 @@ interface ExtensionSearchEngine extends Described {
 - 非空时：元素唯一、必须存在于 `backends[]`、不能跨 channel 共用。
 - 一个 backend 可以不被任何 channel 引用。
 - channel alias 不能映射到不同 channel。
-- `provides` 含 `search` 时，`search_engines` 必须非空。
-- `search_engines[].id` 必须为 `gateway.search:*` 或 `gateway.reverse_image:*`。
+- `search_engines` 可省略；声明时仅用于展示，`id` 必须为 `gateway.search:*` 或 `gateway.reverse_image:*`。
 - search engine id 在同一扩展内唯一。
-- 未知字段严格拒绝。
+- 未知字段会被忽略，但不要依赖这一点。
 - `backends` 非空时，entry 必须导出 `setup`。
 
 ### 2.7 示例：完整自描述
@@ -336,7 +327,7 @@ interface FetchChannel {
 
 ```ts
 interface EngineProvider {
-  /** `${group}:${name}`；必须与 manifest.search_engines[].id 一致。 */
+  /** `${group}:${name}`；必须与 `group` / `name` 保持一致。 */
   id: string;
 
   /** 搜索源分组；只允许 gateway.search / gateway.reverse_image。 */
@@ -351,11 +342,8 @@ interface EngineProvider {
   /** 运行期能力；不写入 manifest。 */
   runtime: EngineRuntime;
 
-  /** 可选路由。 */
-  routing?(ctx): string[];
-
-  /** 可按类别声明召回行为，从 ctx.pluginConfig 读取源默认值。 */
-  capabilities?(ctx): readonly SourceCapability[];
+  /** 必填；按类别声明能力与召回行为，从 ctx.pluginConfig 读取源默认值。 */
+  capabilities(ctx): readonly SourceCapability[];
 
   /** 可选可用性检查。 */
   available?(ctx): boolean;
@@ -363,12 +351,46 @@ interface EngineProvider {
   /** 可选启用状态。 */
   enabled?(ctx): boolean;
 
-  /** 可选启用路径。 */
+  /** loader 归一化后的内部启用路径；扩展入口声明的是 enabledPathV2。 */
   enabledPath?: readonly string[];
+
+  /** loader 归一化后的内部依赖声明；扩展入口声明的是 requiresV2。 */
+  requires?: readonly string[];
+}
+
+interface EngineRuntime {
+  kind: "search" | "reverse_image";
+  search(
+    query: string,
+    options: SourceSearchOptions,
+    ctx: EngineProviderContext,
+  ): Promise<GatewaySearchResult>;
+}
+
+interface SourceSearchOptions {
+  categories: readonly string[];
+  recallLimit?: number;
+  signal: AbortSignal;
 }
 ```
 
-0.5.1 起，`options.limit` 不再跟随最终返回条数。文本、搜图和反图可使用可选的 `options.recallLimit` 和 `options.signal`，反图的 `options` 为第三参。参见[召回与最终返回](engine-provider.md#21-召回与最终返回051)。
+外部 engine 必填 `capabilities` 与 `runtime.search`，`id` 必须为 `${group}:${name}`；
+`runtime.kind` 只允许 `"search"` / `"reverse_image"`。`options` 只包含上列三个字段，没有
+`limit` / `hot` / `timeoutMs`；内部字段统一 camelCase，`SourceCapability` 没有 `options` 字段。
+成功返回的 `results` 仍沿用现行网页数据项（`SearxngResult`）。
+
+所有 `runtime.kind`（包括反图）统一使用 `search(query, options, ctx)`，没有 `routing()` 或
+`runtime.plan()`。反图源的 `query` 是图片 URL 或 `file@...` 引用，插件从 `ctx.files.get(ref)`
+同步取得 `{ ref, name, contentType, size }`，需要字节时用 `ctx.files.openReadStream(ref)` 读流；
+`ctx.files` 仅对本次请求有效。
+
+外部入口只声明 `requiresV2`（限 `secret:<name>` 或
+`config:extensions.<manifest id>.config.<path>`）与 `enabledPathV2`（指向
+`extensions.<manifest id>.config.<path>`）；loader 加载时归一化为内部 `requires` / `enabledPath`。
+第三方搜索插件的配置、密钥与后端只使用 `pluginConfig` / `pluginSecrets` / `pluginBackends`；
+`ctx.config` / `ctx.secrets` 为空对象，`ctx.logger` 可选。fetch 上下文只含 `pluginConfig` /
+`pluginSecrets` / `pluginBackends`，不提供 `logger`。
+参见[召回与最终返回](engine-provider.md#21-召回与最终返回051)。
 
 ### 3.4 一致性规则
 
@@ -377,7 +399,8 @@ interface EngineProvider {
 - manifest 不复制 `kind` / `capabilities`。
 - entry 导出 `channels` 时，id 集合必须与 manifest `fetch_channels` 一致。
 - entry 不导出 `channels` 时，manifest 仅作目录元数据。
-- search engine 的 `id` / `group` / `name` 必须与 manifest `search_engines` 一致。
+- `manifest.search_engines` 可选且仅用于展示：按 `id` 匹配入口 `engine` 补展示名；运行时以入口导出的 `engine` 为准。
+- 入口 `engine` 必填 `id` / `group` / `name` / `runtime.search` / `capabilities`，`id` 必须为 `${group}:${name}`。
 - platform 优先级：
   1. entry `FetchProvider.platform`
   2. manifest `fetch_channels[0].id` 前缀
@@ -648,7 +671,6 @@ interface SetupContext {
 - 不是安全沙箱。
 - 写操作限制在 `dataDir` / `tempDir`。
 - `extensionDir` 只读。
-- V2 不提供 `legacyBackendDir`。
 - `status` 不得写文件、不得下载、不得执行安装动作。
 
 ---
@@ -667,14 +689,6 @@ data/
 │   ├── backends.json
 │   ├── backends/<backend-id>/
 │   └── tmp/
-```
-
-V2 没有：
-
-```text
-data/extension-data/
-data/backends/
-asg-plugin.json
 ```
 
 ### 6.2 配置
@@ -726,14 +740,6 @@ asg extensions remove <id> [--keep-data] [--force]
 asg extensions config <id> ...
 asg extensions secret <id> ...
 ```
-
-0.4.0 过渡期保留、0.4.1 已删除：
-
-- `asg plugins`
-- `scripts/backends` 回退
-- `data/backends` 默认迁移读取
-- `scripts/migrations/`
-- setup 的 `paths.legacyBackendDir()`
 
 ### 7.2 重启矩阵
 
@@ -787,212 +793,3 @@ asg extensions secret <id> ...
   ]
 }
 ```
-
----
-
-## 8. V1 / V2 过渡接口
-
-### 8.1 V1 manifest
-
-```ts
-interface ExtensionManifestV1 extends Described {
-  /** 扩展唯一 ID；安装目录名。 */
-  id: string;
-
-  /** 展示名。 */
-  name: string;
-
-  /** 语义化版本。 */
-  version: string;
-
-  /** 旧契约版本；V1 固定为 1。 */
-  api_version: 1;
-
-  /** 扩展能力；V1 只支持 search / fetch。 */
-  provides: ("search" | "fetch")[];
-
-  /** 单文件 ESM 入口。 */
-  entry: string;
-
-  /** 平台回退值；V1 专属。 */
-  platform?: string;
-
-  /** 插件私有配置的 JSON Schema 子集。 */
-  config_schema?: Record<string, unknown>;
-}
-```
-
-禁止：`backends`、`fetch_channels`、`search_engines`、`aliases`。
-
-### 8.2 Descriptor
-
-```ts
-interface ExtensionDescriptor {
-  /** 规范化身份；id/name/version/description/provides/entry/configSchema 的唯一来源。 */
-  identity: ExtensionIdentity;
-
-  /** 来源契约版本；只用于诊断，不用于分支逻辑。 */
-  apiVersion: 1 | 2;
-
-  /** 平台回退值；V1 来自 manifest.platform，V2 从 channel id 派生。 */
-  platform?: string;
-
-  /** 后端列表；V1 为空，V2 来自 manifest。 */
-  backends: ExtensionBackend[];
-
-  /** 抓取通道列表；V1 为空，V2 来自 manifest。 */
-  fetchChannels: ExtensionFetchChannel[];
-
-  /** 搜索源列表；V1 为空，V2 来自 manifest。 */
-  searchEngines: ExtensionSearchEngine[];
-}
-```
-
-Adapter 规则：
-
-- V1：backends / channels / engines 全为空；platform = `manifest.platform ?? identity.id`。
-- V2：直接映射；platform 从 channel id 派生。
-- catalog、CLI、迁移只消费 `ExtensionDescriptor`。
-- 业务代码不散落 `api_version` 判断。
-
-### 8.3 版本边界
-
-| 版本 | 接受 | 边界 |
-| --- | --- | --- |
-| 0.3.x | V1 + V2 | 不删兼容 |
-| **0.4.0** | **仅 V2** | 删除 V1 加载、`asg-plugin.json`、旧平台配置键；`asg plugins` / `scripts/backends/` / `scripts/migrations/` 保留为 deprecated |
-| **0.4.1** | **仅 V2** | 删除 `asg plugins`、`scripts/backends/`、`scripts/migrations/`、setup `legacyBackendDir` 与 `data/backends` 默认迁移读取 |
-
-### 8.4 文件兼容
-
-| 版本 | 文件 |
-| --- | --- |
-| V1 / 0.3.7 | `asg-plugin.json` |
-| V2 | `asg-extension.json` |
-| 0.3.x 安装器 | 优先 `asg-extension.json`，回退 `asg-plugin.json` |
-| 0.4.0 | 只接受 `asg-extension.json` |
-
-### 8.5 目录兼容
-
-```text
-data/extensions/<id>/              V1 + V2 共用
-data/extension-data/<id>/          V2 数据
-data/backends/<name>/              V1 旧后端；0.4.1 起不再读取
-```
-
-- `data/extension-data` 是最终命名；旧的 `data/plugin-data` 不再使用。
-- 0.4.1 起 setup 不再提供 `paths.legacyBackendDir()`，也不读取 `data/backends`。
-- 旧目录不移动、不删除；需要时由用户自行迁移或清理。
-
----
-
-## 9. 迁移清单接口
-
-```ts
-interface MigrationChecklist {
-  /** 清单结构版本；1 = 只有升级目标，2 = 增加 config/secrets 映射。 */
-  schema: 1 | 2;
-
-  /** 迁移目标；只处理已安装且命中的扩展。 */
-  plugins: Array<{
-    /** 扩展 ID；必须与已安装 manifest.id 一致。 */
-    id: string;
-
-    /** GitHub 仓库 owner/name。 */
-    repo: string;
-
-    /** 目标版本；官方 v0.2.0 发布后填写。 */
-    version: string;
-
-    /** 旧 gateway.yaml 路径 -> extensions.<id>.config 路径。 */
-    config?: Array<{
-      /** 旧配置点号路径，如 example.cli.command。 */
-      from: string;
-
-      /** 目标配置点号路径，相对 extensions.<id>.config。 */
-      to: string;
-
-      /** 目标已存在且值不同时是否覆盖；默认 false。 */
-      overwrite?: boolean;
-    }>;
-
-    /** 旧 secrets.yaml 路径 -> extensions.<id>.<name> 密钥。 */
-    secrets?: Array<{
-      /** 旧密钥点号路径，如 example.http.token。 */
-      from: string;
-
-      /** 目标密钥名，写入 extensions.<id>.<name>。 */
-      to: string;
-
-      /** 目标已存在且值不同时是否覆盖；默认 false。 */
-      overwrite?: boolean;
-    }>;
-  }>;
-}
-```
-
-规则：
-
-- schema 1：无 config/secrets，config 阶段跳过。
-- schema 2：执行 config/secrets 迁移。
-- 新代码同时读 1 / 2。
-- 只处理已安装且命中的扩展。
-- 不擅自安装未安装扩展。
-
----
-
-## 10. 兼容与弃用
-
-### 10.1 V2 保留
-
-- `api_version: 2`
-- `asg-extension.json`
-- `backends` / `fetch_channels` / `search_engines`
-- `aliases`
-- `extensions` CLI
-
-### 10.2 V2 不包含
-
-- `platform`
-- `aliases`
-- `kind`
-- `capabilities`
-- `CatalogChannel`
-- `PluginStatus`
-- `asg plugins`（0.4.1 已删除）
-- `data/plugin-data`
-- `data/backends`（0.4.1 起不再读取）
-- `asg-plugin.json`（0.4.0 起不再加载）
-
-### 10.3 0.4.0 / 0.4.1 清理
-
-**0.4.0 已完成：**
-
-- 只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）。
-- 删除 V1 adapter 与 `asg-plugin.json` 回退。
-- 删除旧平台配置键（`gateway.yaml` 顶层 `bilibili` / `weibo` / `search.weibo`，
-  `secrets.yaml` 的 `bilibili`）。
-- 删除硬编码平台/通道注册表。
-- 将内置平台相关搜索源迁出核心。
-- 统一 `FetchPlugin` 为 `FetchProvider`。
-
-**0.4.1 已完成：**
-
-- 删除 `asg plugins` 与 `PluginStatus`。
-- 删除 `scripts/backends/`。
-- 删除 `scripts/migrations/` 与 `0.3.x` 迁移步骤（脚本仅保留在 0.3.11–0.4.0 的发布包）。
-- 删除 setup 的 `paths.legacyBackendDir()` / `legacyBackendNames`。
-- 删除 `data/backends` 默认迁移读取。
-
-> 升级顺序：0.3.11 → 跑迁移脚本 → 官方插件升到 0.2.x → 安装 0.4.x。
-
----
-
-## 11. 开放项
-
-1. ~~官方插件 v0.2.0 尚未发布，真实清单和 config 映射无法填。~~
-   **已解决**：官方插件已发布（bilibili / cnki `0.2.0`，weibo `0.2.2`），迁移清单已填。
-2. 迁移顺序已确定：0.3.11 → 迁移脚本 → 官方插件 0.2.x → 0.4.0。
-3. 官方插件 manifest 必须遵守“backend 不跨 channel 共用”。
-4. 平台无关清理已完成：0.4.0 完成 V1/旧配置清理，0.4.1 删除剩余过渡目录与旧后端读取。
-5. 0.4.0 要求升级前离线迁移，旧配置解析不再放宽。

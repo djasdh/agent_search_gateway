@@ -22,11 +22,26 @@ const LEGACY_SEARCH_CONFIG_PATHS = [
   ['search', 'quota_tight_threshold'],
 ];
 
-const LEGACY_PLATFORM_MIGRATION_HINT =
-  '迁移脚本只存在于 0.3.11：请先用 0.3.11 运行 node scripts/migrations/0.3.x.mjs --phase config；0.4.1 不再接受这些顶层段。';
+const RETIRED_STORAGE_PATHS = [
+  ['search', 'quota_enabled'],
+  ['search', 'quota_ledger_path'],
+  ['search', 'cache_ttl_ms'],
+  ['search', 'cache_max_entries'],
+  ['corpus'],
+];
 
-const LEGACY_SEARCH_MIGRATION_HINT =
-  '运行时已不再接受旧版搜索路由配置；请先离线迁移：使用新版 CLI 运行 `asg migrate search-sources` 预览，确认后运行 `asg migrate search-sources --apply`，再重试安装/升级；回滚恢复旧格式后需使用兼容旧配置的版本启动。';
+/** 运行期已拒绝的 gateway.yaml 旧密钥字段（与 src/settings/load.ts 保持一致）；只报路径，不回显值。 */
+const LEGACY_SECRET_PATHS = [
+  { path: ['gateway', 'token'], hint: 'secrets.yaml 的 gateway.token' },
+  { path: ['embedding', 'api_key'], hint: 'secrets.yaml 的 embedding.api_key' },
+  {
+    path: ['search', 'reverse_image', 'saucenao', 'api_key'],
+    hint: 'secrets.yaml 的 search.reverse_image.saucenao.api_key',
+  },
+  { path: ['search', 'deepseek', 'api_key'], hint: 'secrets.yaml 的 search.deepseek.api_key' },
+  { path: ['bilibili', 'http', 'token'], hint: 'secrets.yaml 的 extensions.bilibili.token' },
+  { path: ['browser', 'proxy_password'], hint: 'secrets.yaml 的 browser.proxy_password' },
+];
 
 function hasPathOwn(value, path) {
   let current = value;
@@ -79,11 +94,12 @@ export async function assertNoLegacyConfig(installRoot) {
   for (const { file, path: segments, target } of LEGACY_PLATFORM_SECTIONS) {
     const value = await load(file);
     if (value !== undefined && hasPathOwn(value, segments)) {
-      platformHits.push(`${file} 的 ${segments.join('.')}（应迁到 ${target}）`);
+      platformHits.push(`${file} 的 ${segments.join('.')}（请改用 ${target}）`);
     }
   }
 
   const searchHits = [];
+  const secretHits = [];
   const gatewayConfig = await load('gateway.yaml');
   if (gatewayConfig !== undefined) {
     for (const segments of LEGACY_SEARCH_CONFIG_PATHS) {
@@ -91,25 +107,34 @@ export async function assertNoLegacyConfig(installRoot) {
         searchHits.push(`gateway.yaml 的 ${segments.join('.')}`);
       }
     }
+    for (const { path: segments, hint } of LEGACY_SECRET_PATHS) {
+      if (hasPathOwn(gatewayConfig, segments)) {
+        secretHits.push(`gateway.yaml 的 ${segments.join('.')}（请改用 ${hint}）`);
+      }
+    }
   }
 
   const errors = [];
+  const storageHits = RETIRED_STORAGE_PATHS.filter((segments) => hasPathOwn(gatewayConfig, segments));
+  if (storageHits.length > 0) {
+    errors.push(`请移除 gateway.yaml 中已停用的配置：${storageHits.map((segments) => segments.join('.')).join('、')}。`);
+  }
   if (platformHits.length > 0) {
     errors.push(
-      `检测到旧版平台配置段：${platformHits.join('；')}。${LEGACY_PLATFORM_MIGRATION_HINT}`,
+      `检测到旧版平台配置段：${platformHits.join('；')}。当前版本已移除这些顶层段，请改用 extensions.* 配置。`,
     );
   }
   if (searchHits.length > 0) {
     errors.push(
-      `检测到旧版搜索路由配置：${searchHits.join('；')}（空列表/空对象/空值等旧形态同样会被拒绝）。${LEGACY_SEARCH_MIGRATION_HINT}`,
+      `检测到旧版搜索路由配置：${searchHits.join('；')}（空列表/空对象/空值等旧形态同样会被拒绝）。当前版本已不再接受该配置，请改用 search.routing.categories。`,
+    );
+  }
+  if (secretHits.length > 0) {
+    errors.push(
+      `检测到旧版密钥字段（含空值）：${secretHits.join('；')}。gateway.yaml 不再接受密钥，请改用 secrets.yaml。`,
     );
   }
   if (errors.length > 0) throw new Error(errors.join('\n'));
-}
-
-/** 兼容旧调用名；现在同时覆盖旧平台段与旧搜索路由配置。 */
-export async function assertNoLegacyPlatformConfig(installRoot) {
-  return assertNoLegacyConfig(installRoot);
 }
 
 async function exists(file) {

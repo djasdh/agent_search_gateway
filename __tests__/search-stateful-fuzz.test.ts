@@ -27,7 +27,6 @@ const SEARXNG_URL = "http://searx.test";
 const DEEPSEEK_URL = "http://deepseek.test/v1/tools";
 const SEARXNG_TIMEOUT_MS = 20;
 const DEEPSEEK_TIMEOUT_MS = 15;
-const CACHE_TTL_MS = 30;
 const CONFIG_TTL_MS = 60_000;
 const BASE_TIME_MS = 1_000_000;
 const MAX_SETTLE_MS = 120;
@@ -118,15 +117,42 @@ function evalDeepseek(mode: DeepseekMode): DeepseekEval {
   }
 }
 
+function searxngMetricStatus(mode: SearxngMode): "success" | "empty" | "timeout" | "failed" {
+  switch (mode) {
+    case "ok":
+      return "success";
+    case "empty":
+      return "empty";
+    case "timeout":
+    case "body_hang":
+      return "timeout";
+    default:
+      return "failed";
+  }
+}
+
+function deepseekMetricStatus(mode: DeepseekMode): "success" | "empty" | "timeout" | "failed" {
+  switch (mode) {
+    case "ok":
+      return "success";
+    case "empty":
+      return "empty";
+    case "timeout":
+    case "body_hang":
+      return "timeout";
+    default:
+      return "failed";
+  }
+}
+
 interface ExpectedOutcome {
   ok: boolean;
   code?: string;
-  cacheHit: boolean;
   searxngResult: boolean;
   deepseekResult: boolean;
   deepseekFailureKind?: string;
   searxngFallbackNote: boolean;
-  cacheWrite: boolean;
+  incomplete: boolean;
 }
 
 function expectedErrorCode(searxngKind: SearxngEval["kind"], deepseekKind: DeepseekEval["kind"]): string {
@@ -151,37 +177,28 @@ function evaluateFresh(searxngMode: SearxngMode, deepseekMode: DeepseekMode): Ex
     return {
       ok: false,
       code: expectedErrorCode(searxng.kind, deepseek.ok ? undefined : deepseek.kind),
-      cacheHit: false,
       searxngResult: false,
       deepseekResult: false,
       searxngFallbackNote: false,
-      cacheWrite: false,
+      incomplete: true,
     };
   }
 
   const degraded = !searxng.ok || !deepseek.ok;
   return {
     ok: true,
-    cacheHit: false,
     searxngResult: Boolean(searxng.ok && searxng.hasResults),
     deepseekResult: Boolean(deepseek.ok && deepseek.hasResults),
     deepseekFailureKind: deepseek.ok ? undefined : deepseek.kind,
     searxngFallbackNote: !searxng.ok && upstreamProvided,
-    cacheWrite: !degraded,
+    incomplete: degraded,
   };
-}
-
-interface CachedEntry {
-  searxngResult: boolean;
-  deepseekResult: boolean;
-  expiresAt: number;
 }
 
 interface SearchModel {
   now: number;
   searxngMode: SearxngMode;
   deepseekMode: DeepseekMode;
-  cache: Map<Query, CachedEntry>;
   searches: number;
   configAt?: number;
   expectedCalls: { config: number; searxng: number; deepseek: number };
@@ -260,9 +277,6 @@ function createWorld(): SearchWorld {
   const settings = makeSettings({
     searxng: { url: SEARXNG_URL, timeout_ms: SEARXNG_TIMEOUT_MS },
     search: {
-      quota_enabled: false,
-      cache_ttl_ms: CACHE_TTL_MS,
-      cache_max_entries: 32,
       max_concurrent: 2,
       max_results: 10,
       max_results_cap: 50,
@@ -321,11 +335,9 @@ function assertOutcome(result: SearchOutcome, expected: ExpectedOutcome, query: 
   expect(result.code, `code query=${query}`).toBe(expected.code);
   if (!expected.ok) {
     expect(result.text).toContain("搜索失败");
-    expect(result.cacheHit).toBeUndefined();
     return;
   }
   expect(result.text).toContain(`# Search: ${query}`);
-  expect(result.cacheHit).toBe(expected.cacheHit);
   expect(result.text.includes(`SearxngHit:${query}`)).toBe(expected.searxngResult);
   expect(result.text.includes(`DeepHit:${query}`)).toBe(expected.deepseekResult);
   if (expected.deepseekFailureKind) {
@@ -393,23 +405,9 @@ class SearchCommand implements AsyncCommand<SearchModel, SearchWorld> {
     expect(Date.now(), "搜索开始前虚拟时钟同步").toBe(model.now);
     noteConfigFetch(model);
 
-    const cached = model.cache.get(this.query);
-    const hit = cached !== undefined && model.now <= cached.expiresAt;
-    const expected: ExpectedOutcome = hit
-      ? {
-          ok: true,
-          cacheHit: true,
-          searxngResult: cached.searxngResult,
-          deepseekResult: cached.deepseekResult,
-          searxngFallbackNote: false,
-          cacheWrite: false,
-        }
-      : evaluateFresh(model.searxngMode, model.deepseekMode);
-
-    if (!hit) {
-      model.expectedCalls.searxng += 1;
-      model.expectedCalls.deepseek += 1;
-    }
+    const expected = evaluateFresh(model.searxngMode, model.deepseekMode);
+    model.expectedCalls.searxng += 1;
+    model.expectedCalls.deepseek += 1;
 
     const metricsBefore = world.metrics.length;
     const result = await settleVirtual(world.svc.search({ query: this.query }), `search(${this.query})`);
@@ -420,38 +418,35 @@ class SearchCommand implements AsyncCommand<SearchModel, SearchWorld> {
     expect(world.inflight, `搜索结束后仍有挂起请求 query=${this.query}`).toBe(0);
     expect(world.calls).toEqual(model.expectedCalls);
 
+    // 每次请求都产生一条可关联的终态观测与当次 sourceMetrics（无缓存命中）。
+    expect(world.metrics.length).toBe(metricsBefore + 1);
+    const metrics = world.metrics.at(-1)!;
+    expect(metrics.upstreamBatches).toBe(1);
+    const sourceMetrics = metrics.sourceMetrics ?? [];
+    expect(sourceMetrics.find((s) => s.sourceId === "searxng")).toMatchObject({
+      called: true,
+      status: searxngMetricStatus(model.searxngMode),
+    });
+    const deepseek = sourceMetrics.find((s) => s.sourceId === "gateway.upstream:deepseek");
+    expect(deepseek).toMatchObject({
+      called: true,
+      status: deepseekMetricStatus(model.deepseekMode),
+    });
+    expect(deepseek?.billing?.calls).toBe(1);
+
     if (expected.ok) {
-      expect(world.metrics.length).toBe(metricsBefore + 1);
-      const metrics = world.metrics.at(-1)!;
-      expect(metrics.cacheHit, "metrics.cacheHit").toBe(hit);
-      if (hit) {
-        expect(metrics.upstreamBatches).toBe(0);
-        expect(metrics.generalUpstreams).toBeUndefined();
-      } else {
-        expect(metrics.upstreamBatches).toBe(1);
-        const general = metrics.generalUpstreams;
-        expect(general).toHaveLength(1);
-        expect(general?.[0]?.id).toBe("gateway.upstream:deepseek");
-        expect(general?.[0]?.ok).toBe(evalDeepseek(model.deepseekMode).ok);
-      }
+      expect(metrics.errorCode).toBeUndefined();
+      expect(metrics.incomplete).toBe(expected.incomplete);
+      expect(metrics.finalCount).toBeDefined();
+      expect(metrics.resultSources).toBeDefined();
     } else {
       // T-01：失败/错误请求同样产生一条可关联的终态观测记录。
-      expect(world.metrics.length).toBe(metricsBefore + 1);
-      const metrics = world.metrics.at(-1)!;
-      expect(metrics.cacheHit).toBe(false);
       expect(metrics.errorCode).toBe(expected.code);
       expect(metrics.outcome).toBeDefined();
+      expect(metrics.incomplete).toBe(true);
     }
 
     assertOutcome(result, expected, this.query);
-
-    if (!hit && expected.cacheWrite) {
-      model.cache.set(this.query, {
-        searxngResult: expected.searxngResult,
-        deepseekResult: expected.deepseekResult,
-        expiresAt: endNow + CACHE_TTL_MS,
-      });
-    }
     model.searches += 1;
   }
   toString(): string {
@@ -492,7 +487,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("SearchService 有状态 fuzz：多上游故障/恢复、缓存 TTL 与降级污染", () => {
+describe("SearchService 有状态 fuzz：多上游故障/恢复、重复查询不缓存与降级不污染", () => {
   it.skipIf(!ACTIVE)(
     "search.stateful",
     { timeout: 30_000 },
@@ -508,7 +503,6 @@ describe("SearchService 有状态 fuzz：多上游故障/恢复、缓存 TTL 与
                   now: Date.now(),
                   searxngMode: "ok",
                   deepseekMode: "ok",
-                  cache: new Map(),
                   searches: 0,
                   expectedCalls: { config: 0, searxng: 0, deepseek: 0 },
                 };

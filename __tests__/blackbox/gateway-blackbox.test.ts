@@ -98,7 +98,7 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
     record("mcp.plugin.hot", { text: res.text, searxngDelta: env.searxngRequests.length - before }, env);
   });
 
-  it("未声明召回能力的 V2 插件也使用独立默认值，缓存区分召回要求", async () => {
+  it("未声明召回能力的 V2 插件也使用独立默认值，每次请求独立解析召回量", async () => {
     // 夹具的 max_results 是 5；未声明召回能力时按网关独立默认量 10。
     for (const [num_results, recall_limit, expected] of [
       [4, undefined, 10], [4, 17, 17], [2, 17, 17], [2, undefined, 10],
@@ -128,17 +128,20 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
   it("显式免费引擎仍能搜索图片并返回图片元数据", async () => {
     const before = env.searxngRequests.length;
     const res = await mcpCall(env.baseUrl, "search", {
-      query: "baseline images", categories: "images", engines: "mock", num_results: 2,
+      query: "baseline images", categories: "images", engines: "mock-images", num_results: 2,
     });
     expect(res.isError).toBe(false);
     const calls = env.searxngRequests.slice(before);
     const searchCalls = calls.filter((c) => c.path === "/search");
     expect(searchCalls).toHaveLength(1);
     expect(searchCalls[0]).toMatchObject({
+      method: "GET",
+      path: "/search",
       q: "baseline images",
-      categories: "images",
-      engines: "mock",
+      engines: "mock-images",
     });
+    expect(searchCalls[0]).not.toHaveProperty("categories");
+    expect(res.text).not.toContain("Baseline General Hit");
     expect(res.text).toContain("![Baseline Image](https://img.example/one.jpg)");
     expect(res.text).toContain("800 x 600 · jpg · example");
   });

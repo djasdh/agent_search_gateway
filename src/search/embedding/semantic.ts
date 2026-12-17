@@ -3,15 +3,13 @@ import type { CleanedResult } from "../clean.js";
 import { authorityScore, combineAuthority } from "./authority.js";
 import { mmrSelect, registeredDomainOfUrl } from "./diversity.js";
 import type { EmbeddingProvider } from "./provider.js";
-import type { CorpusStore } from "./store.js";
 import type { EmbedResult, Vector } from "./types.js";
 
-/** 语义层依赖：两者任一为 null 即降级为引擎分顺序。 */
+/** 语义层依赖：未提供 provider（或其为 null）即降级为入参顺序。 */
 export interface SemanticOptions {
-  provider: EmbeddingProvider | null;
-  corpus: CorpusStore | null;
-  /** KNN 召回上限。 */
-  recallK: number;
+  /** 当次候选的可选 embedding provider；与历史索引无关。 */
+  provider?: EmbeddingProvider | null;
+  signal?: AbortSignal;
   /** 多样性重排（MMR + 同域上限）；缺省/disabled 时行为严格等于纯 cosine 序。 */
   diversity?: {
     enabled: boolean;
@@ -26,7 +24,7 @@ export interface SemanticOptions {
   /**
    * 编排层**预先启动**的 query 嵌入，用于与上游 searxng 召回 overlap。
    * 提供时直接 await 复用（不再重复发起 query 嵌入）；缺省时本函数自行嵌入。
-   * 契约不变：失败（或未提供且自身嵌入失败）一律整体降级。
+   * 契约不变：失败（或未提供且自身嵌入失败）只退回本批入参顺序。
    */
   queryEmbed?: Promise<EmbedResult>;
 }
@@ -49,13 +47,13 @@ function minMaxNormalize(scores: number[]): number[] {
 }
 
 export interface SemanticResult {
-  /** 合并去重、排序、按 limit 截断后的结果。 */
+  /** 排序、按 limit 截断后的结果（仅来自当前传入候选）。 */
   results: CleanedResult[];
-  /** true = embedding 或语料不可用/失败，结果保持入参顺序（引擎分降级）。 */
+  /** true = embedding 未配置/不可用/失败，结果保持入参顺序（已有融合顺序）。 */
   degraded: boolean;
   /** 分阶段耗时（毫秒）；仅用于打点观测，不影响结果。 */
   timings?: SemanticTimings;
-  /** 截断前的候选总数（上游 + 召回，按 URL 去重后）；供上层判断是否发生截断。 */
+  /** 截断前的候选总数（仅当次传入候选）。 */
   total: number;
 }
 
@@ -68,31 +66,19 @@ export interface SemanticTimings {
   queryEmbedMs: number;
   /** query 向量维度。 */
   queryVecDim: number;
-  /** corpus.get（候选 URL 向量批量取回）。 */
-  corpusGetMs: number;
-  /** corpus.get 命中条数。 */
-  corpusGetHits: number;
-  /** passage 向量生成（未命中候选补算）。 */
+  /** 当次候选 passage 向量生成。 */
   passageEmbedMs: number;
-  /** 本批需补算的 passage 条数。 */
+  /** 本批需计算向量的 passage 条数。 */
   passageCount: number;
   /** passage 嵌入实际批次请求数。 */
   passageBatches: number;
-  /** corpus.put（补算向量写回）。 */
-  corpusPutMs: number;
-  /** corpus.knn（query 向量召回）。 */
-  corpusKnnMs: number;
-  /** KNN 命中条数。 */
-  corpusKnnHits: number;
-  /** 召回条目补取向量（供 MMR 用）。 */
-  recallGetMs: number;
   /** 综合排序（min-max 归一化 + 权威分 + 排序）。 */
   rankMs: number;
   /** 多样性选择（MMR + 同域上限）。 */
   mmrMs: number;
-  /** 上游候选数。 */
+  /** 入参候选数。 */
   upstreamCount: number;
-  /** 合并去重后的候选总数（上游 + 召回）。 */
+  /** 本批参与排序的候选总数（仅入参候选）。 */
   mergedCount: number;
   /** mergeAndRank 整体墙钟。 */
   totalMs: number;
@@ -102,15 +88,9 @@ function zeroTimings(): SemanticTimings {
   return {
     queryEmbedMs: 0,
     queryVecDim: 0,
-    corpusGetMs: 0,
-    corpusGetHits: 0,
     passageEmbedMs: 0,
     passageCount: 0,
     passageBatches: 0,
-    corpusPutMs: 0,
-    corpusKnnMs: 0,
-    corpusKnnHits: 0,
-    recallGetMs: 0,
     rankMs: 0,
     mmrMs: 0,
     upstreamCount: 0,
@@ -125,11 +105,11 @@ function passageText(r: Pick<CleanedResult, "title" | "content">): string {
 }
 
 /**
- * 合并上游结果与语料召回，做纯语义重排。
+ * 对当次传入候选做纯语义重排（与历史向量索引相互独立）。
  *
- * 恒开：命中语料向量的复用，未命中的补算并写回；随后用 query 向量 KNN 召回，
- * 与上游按 URL 合并去重（上游优先），最后按 cosine 降序。
- * 任一步 embedding 失败即整体降级（保持入参顺序、不写回半成品）。
+ * 只使用传入候选与可选 embedding provider：为当前 query 和候选文本生成向量，
+ * 按 cosine 降序（可选叠加 authority 与 MMR）。不读写任何历史语料/索引，也不混入历史命中。
+ * provider 缺失或任一步 embedding 失败时，只退回本批入参顺序（已有融合顺序）。
  */
 export async function mergeAndRank(
   query: string,
@@ -146,91 +126,53 @@ export async function mergeAndRank(
   });
   const fallback = (): SemanticResult =>
     finish({
-      results: upstream.slice(0, limit).map((r) => ({ ...r, origin: "upstream" as const })),
+      results: upstream.slice(0, limit).map((r) => ({ ...r })),
       degraded: true,
       total: upstream.length,
     });
-  const { provider, corpus } = opts;
-  if (!provider || !corpus) return fallback();
+  const provider = opts.provider;
+  if (!provider || opts.signal?.aborted) return fallback();
 
   // 1) query 向量（编排层可预先启动 Promise 与上游召回 overlap）
   let p = performance.now();
-  const q = opts.queryEmbed ? await opts.queryEmbed : await provider.embed([query], "query");
+  let q: EmbedResult;
+  try {
+    q = await (opts.queryEmbed ?? provider.embed([query], "query", opts.signal));
+  } catch {
+    t.queryEmbedMs = performance.now() - p;
+    return fallback();
+  }
   t.queryEmbedMs = performance.now() - p;
-  if (!q.ok) return fallback();
-  const queryVec: Vector = q.vectors[0];
+  if (!q.ok || opts.signal?.aborted) return fallback();
+  const queryVec: Vector | undefined = q.vectors[0];
   t.queryVecDim = queryVec?.length ?? 0;
+  if (!queryVec?.length || q.vectors.length !== 1) return fallback();
 
-  // 2) 上游向量：命中复用，未命中补算并写回
-  p = performance.now();
-  const existing = corpus.get(upstream.map((r) => r.url));
-  t.corpusGetMs = performance.now() - p;
-  t.corpusGetHits = existing.size;
-  const missing = upstream.filter((r) => !existing.has(r.url));
-  const fresh = new Map<string, Vector>();
-  if (missing.length > 0) {
-    t.passageCount = missing.length;
+  // 2) 当次候选 passage 向量（仅本批，不读取/写回历史索引）
+  let passageVecs: Vector[] = [];
+  if (upstream.length > 0) {
+    t.passageCount = upstream.length;
     p = performance.now();
-    const e = await provider.embed(missing.map(passageText), "passage");
+    let e: EmbedResult;
+    try {
+      e = await provider.embed(upstream.map(passageText), "passage", opts.signal);
+    } catch {
+      t.passageEmbedMs = performance.now() - p;
+      return fallback();
+    }
     t.passageEmbedMs = performance.now() - p;
     t.passageBatches = e.ok ? (e.batches ?? 0) : 0;
-    if (!e.ok) return fallback();
-    const now = Date.now();
-    const toStore = missing.map((r, i) => {
-      fresh.set(r.url, e.vectors[i]);
-      return { url: r.url, title: r.title, content: r.content, fetchedAt: now, vec: e.vectors[i] };
-    });
-    p = performance.now();
-    corpus.put(toStore);
-    t.corpusPutMs = performance.now() - p;
+    if (!e.ok || e.vectors.length !== upstream.length || e.vectors.some((v) => v.length !== queryVec.length)) {
+      return fallback();
+    }
+    passageVecs = e.vectors;
   }
 
-  const simOf = (url: string): number => {
-    const v = existing.get(url) ?? fresh.get(url);
-    return v ? dot(queryVec, v) : Number.NEGATIVE_INFINITY;
-  };
-
-  // 3) 合并：上游 + 语料召回，按 URL 去重（上游优先）
-  const seen = new Set(upstream.map((r) => r.url));
-  const scored: Array<{ item: CleanedResult; score: number; order: number; vec?: Vector }> = [];
-  let order = 0;
-  for (const r of upstream) {
-    scored.push({
-      item: { ...r, origin: "upstream" },
-      score: simOf(r.url),
-      order: order++,
-      vec: existing.get(r.url) ?? fresh.get(r.url),
-    });
-  }
-  p = performance.now();
-  const recallHits = corpus.knn(queryVec, opts.recallK);
-  t.corpusKnnMs = performance.now() - p;
-  t.corpusKnnHits = recallHits.length;
-  // 召回条目默认不在 existing/fresh 里，补取向量供 MMR 的 doc-doc 相似度使用
-  const recallUrls = recallHits.filter((h) => !seen.has(h.entry.url)).map((h) => h.entry.url);
-  let recallVecs = new Map<string, Vector>();
-  if (recallUrls.length > 0) {
-    p = performance.now();
-    recallVecs = corpus.get(recallUrls);
-    t.recallGetMs = performance.now() - p;
-  }
-  for (const h of recallHits) {
-    if (seen.has(h.entry.url)) continue;
-    seen.add(h.entry.url);
-    scored.push({
-      item: {
-        title: h.entry.title,
-        url: h.entry.url,
-        content: h.entry.content,
-        engines: [],
-        origin: "corpus",
-        fetchedAt: h.entry.fetchedAt,
-      },
-      score: h.similarity,
-      order: order++,
-      vec: recallVecs.get(h.entry.url),
-    });
-  }
+  // 3) 仅对传入候选打分（同分稳定保持原顺序）
+  const scored = upstream.map((item, order) => {
+    const vec = passageVecs[order]!;
+    return { item, score: dot(queryVec, vec), order, vec };
+  });
   t.mergedCount = scored.length;
 
   // 4) 综合排序：默认纯语义（同分保持原顺序）；启用权威信号时叠加 w·auth

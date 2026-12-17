@@ -9,7 +9,6 @@
  */
 
 import type {
-  EngineProvider,
   EngineProviderContext,
   GatewaySearchError,
   GatewaySearchResult,
@@ -27,27 +26,21 @@ import { restrictSearxngRequest, type SearxngScope } from "../engines/searxng-po
 import type { SearxngResponse } from "./searxng.js";
 import type { RoutePlan, PlanCandidate } from "./routing.js";
 import type { SourceExecutionMetric } from "./metrics.js";
-import type { ImageInput, SourceCall, SourceRemaining } from "./sources.js";
 import { Semaphore } from "../utils/semaphore.js";
 
 export interface SchedulerRequest {
   query: string;
-  category: string;
   categories: string[];
   language?: string;
   safeSearch?: string;
   /** 请求的显式单源召回数量；未提供时由源能力与网关默认值解析。 */
   recallLimit?: number;
-  minScore?: number;
-  hot?: boolean;
   /** 转发给 SearXNG 的原始类别串（保留大小写/顺序）。 */
   searxngCategories?: string;
-  /** 反向图搜：本地发布后的公网 URL 或普通请求 query 覆盖（仅 SearXNG 使用）；可为异步发布结果。 */
-  queryForSearxng?: string | Promise<string | undefined>;
+  /** 公网图床仅在 SearXNG 实际被调度时使用。 */
+  queryForSearxng?: () => Promise<string | undefined>;
   /** 本地图片未取得公网 URL 时跳过 SearXNG（tineye 不参与）。 */
   disableSearxng?: boolean;
-  /** 反向图搜附加源的统一图片输入。 */
-  imageInput?: ImageInput;
 }
 
 export interface ScheduledSourceOutcome {
@@ -62,8 +55,6 @@ export interface ScheduledSourceOutcome {
   error?: GatewaySearchError;
   metric: SourceExecutionMetric;
   searxngData?: SearxngResponse;
-  /** 反向图搜源的原始返回（保留配额/剩余额度与原始错误分类用于提示）。 */
-  sourceCall?: SourceCall;
 }
 
 export interface ScheduleResult {
@@ -89,7 +80,7 @@ export interface SchedulerDeps {
   sourceSemaphores: Map<string, Semaphore>;
   clean: (sourceId: string, results: NonNullable<Extract<GatewaySearchResult, { ok: true }>["results"]>) => CleanResult;
   /** 仅在 SearXNG 实际被调度前调用（用于配置探测/校验；纯原生请求不触发）。 */
-  prepareSearxng?: () => Promise<SearxngScope | undefined>;
+  prepareSearxng: () => Promise<SearxngScope | undefined>;
 }
 
 function abortError(timeout: boolean): Error {
@@ -200,11 +191,7 @@ export async function executeRoutePlan(
     const isExcluded = candidate.skipReason === "excluded" || candidate.skipReason === "not_allowed";
     const metric: SourceExecutionMetric = {
       sourceId: candidate.sourceId,
-      role: candidate.isSearxng
-        ? "searxng"
-        : candidate.role === "explicit"
-          ? "explicit"
-          : candidate.role,
+      role: candidate.isSearxng ? "searxng" : candidate.role,
       batch: candidate.batch,
       planned: !isExcluded,
       called: false,
@@ -216,7 +203,6 @@ export async function executeRoutePlan(
     metricOrder.push(metric);
   }
 
-  const calledIds = new Set<string>();
   const taskById = new Map<string, Promise<ScheduledSourceOutcome | undefined>>();
   const outcomes: ScheduledSourceOutcome[] = [];
 
@@ -236,7 +222,6 @@ export async function executeRoutePlan(
     const existing = taskById.get(sourceId);
     if (existing) return existing;
     const task = (async (): Promise<ScheduledSourceOutcome | undefined> => {
-      if (calledIds.has(sourceId)) return undefined;
       const candidate = candidateById.get(sourceId);
       const source = catalog.byId.get(sourceId);
       const metric = metricById.get(sourceId);
@@ -271,7 +256,9 @@ export async function executeRoutePlan(
         metric.skipReason = source.skipReason ?? (source.enabled ? "unavailable" : "disabled");
         return undefined;
       }
-      if (!source.isSearxng && !source.provider?.runtime) {
+      const provider = source.provider;
+      const runtime = provider?.runtime;
+      if (!source.isSearxng && !runtime) {
         metric.status = "skipped";
         metric.skipReason = "no_runtime";
         return undefined;
@@ -351,20 +338,13 @@ export async function executeRoutePlan(
           return undefined;
         }
 
-        const provider = source.provider;
-        const runtime = provider?.runtime;
-        if (!source.isSearxng && !runtime) {
-          metric.status = "skipped";
-          metric.skipReason = "no_runtime";
-          return undefined;
-        }
         const configuredTimeout =
           source.isSearxng || !provider
             ? searxngTimeoutForCategory(settings, searxng, req.categories)
             : provider.timeoutMs?.(providerCtx) ?? settings.request_timeout_ms;
         const callTimeout = Math.max(1, Math.min(configuredTimeout, budget.remainingMs()));
         const callChild = budget.child(callTimeout);
-        const categoryCapability = source.capabilities.find((cap) => cap.category === req.category);
+        const categoryCapability = source.capabilities.find((cap) => cap.category === req.categories[0]);
         // SearXNG 普通/具名/未知类别统一按 page 处理：没有匹配能力的未知类别也不补默认召回量。
         const recallCapability =
           categoryCapability?.recall ?? (source.isSearxng ? { mode: "page" as const } : undefined);
@@ -376,41 +356,16 @@ export async function executeRoutePlan(
         if (resolvedRecallLimit !== undefined) metric.recallLimit = resolvedRecallLimit;
         const sourceOptions: SourceSearchOptions = {
           ...(resolvedRecallLimit !== undefined ? { recallLimit: resolvedRecallLimit } : {}),
-          category: req.category,
           categories: req.categories,
-          language: req.language,
-          safeSearch: req.safeSearch,
-          minScore: req.minScore,
           signal: callChild.signal,
         };
-        const expectedHot =
-          req.hot ??
-          (req.query.trim().length === 0 || categoryCapability?.requiresQuery === false);
 
         let scope: ReturnType<typeof restrictSearxngRequest>;
         let searxngQuery = req.query;
         if (source.isSearxng) {
-          if (typeof req.queryForSearxng === "string") {
-            searxngQuery = req.queryForSearxng;
-          } else if (req.queryForSearxng) {
-            try {
-              const resolved = await raceWithAbort(req.queryForSearxng, callChild.signal, callChild.timedOut);
-              if (resolved === undefined) {
-                callChild.dispose();
-                metric.status = "skipped";
-                metric.skipReason = "image_not_published";
-                return undefined;
-              }
-              searxngQuery = resolved;
-            } catch {
-              callChild.dispose();
-              metric.status = budget.canceled ? "cancelled" : "timeout";
-              metric.skipReason = budget.canceled ? "cancelled" : "timeout";
-              return undefined;
-            }
-          }
+          // 先确认存在可用的免费引擎范围，再触发本地图公网发布。
           try {
-            const config = deps.prepareSearxng && await raceWithAbort(deps.prepareSearxng(), callChild.signal);
+            const config = await raceWithAbort(deps.prepareSearxng(), callChild.signal);
             scope = restrictSearxngRequest(config, source.searxngEngine ?? plan.searxngEngines?.join(","),
               source.searxngEngine ? undefined : req.searxngCategories);
           } catch {
@@ -425,9 +380,25 @@ export async function executeRoutePlan(
             metric.skipReason = "no_free_engine";
             return undefined;
           }
+          if (req.queryForSearxng) {
+            try {
+              const resolved = await raceWithAbort(req.queryForSearxng(), callChild.signal, callChild.timedOut);
+              if (resolved === undefined) {
+                callChild.dispose();
+                metric.status = "skipped";
+                metric.skipReason = "image_not_published";
+                return undefined;
+              }
+              searxngQuery = resolved;
+            } catch {
+              callChild.dispose();
+              metric.status = budget.canceled ? "cancelled" : "timeout";
+              metric.skipReason = budget.canceled ? "cancelled" : "timeout";
+              return undefined;
+            }
+          }
         }
         state.beginCall(source.account, source.id, Date.now());
-        calledIds.add(sourceId);
         metric.called = true;
         metric.status = "failed";
         const startedPerf = performance.now();
@@ -435,7 +406,6 @@ export async function executeRoutePlan(
 
         let result: GatewaySearchResult;
         let searxngData: SearxngResponse | undefined;
-        let sourceCallResult: SourceCall | undefined;
         try {
           let callPromise: Promise<GatewaySearchResult>;
           if (source.isSearxng) {
@@ -445,8 +415,8 @@ export async function executeRoutePlan(
                 callTimeout,
                 {
                   query: searxngQuery,
-                  language: sourceOptions.language,
-                  safeSearch: sourceOptions.safeSearch,
+                  language: req.language,
+                  safeSearch: req.safeSearch,
                   recallLimit: sourceOptions.recallLimit,
                   ...scope,
                 },
@@ -458,65 +428,10 @@ export async function executeRoutePlan(
               }
               return { ok: false, error: mapSearxngFailure(res.error), latencyMs: 0 };
             })();
-          } else if (runtime && runtime.kind === "reverse_image") {
-            const imageInput = req.imageInput;
-            if (!imageInput) {
-              callPromise = Promise.resolve({
-                ok: false as const,
-                error: {
-                  kind: "invalid" as const,
-                  message: `源 ${source.displayName} 缺少反向图搜输入`,
-                  source: source.id,
-                  retryable: false,
-                },
-                latencyMs: 0,
-              });
-            } else {
-              callPromise = Promise.resolve()
-                .then(() => runtime.search(imageInput, providerCtx, sourceOptions))
-                .then((value) => {
-                  const validated = validateSourceCall(value, source);
-                  sourceCallResult = validated.call;
-                  return validated.result;
-                });
-            }
-          } else if (runtime && runtime.kind === "search") {
-            callPromise = Promise.resolve().then(() =>
-              runtime.search(
-                req.query,
-                {
-                  ...sourceOptions,
-                  hot: expectedHot,
-                  limit: resolvedRecallLimit ?? settings.recall_limit,
-                  ...(source.pluginId ? {} : { timeoutMs: callTimeout }),
-                },
-                providerCtx,
-              ),
-            ).then((value) => validateResult(value, source));
-          } else if (runtime && runtime.kind === "upstream") {
-            callPromise = Promise.resolve().then(() =>
-              runtime.search(
-                req.query,
-                {
-                  ...sourceOptions,
-                  limit: resolvedRecallLimit ?? settings.recall_limit,
-                  ...(source.pluginId ? {} : { timeoutMs: callTimeout }),
-                },
-                providerCtx,
-              ),
-            ).then((value) => validateResult(value, source));
           } else {
-            callPromise = Promise.resolve({
-              ok: false as const,
-              error: {
-                kind: "invalid" as const,
-                message: `源 ${source.displayName} 不支持文本搜索`,
-                source: source.id,
-              },
-              latencyMs: 0,
-            });
+            callPromise = runtime!.search(req.query, sourceOptions, providerCtx);
           }
-          result = await raceWithAbort(callPromise, callChild.signal, callChild.timedOut);
+          result = validateResult(await raceWithAbort(callPromise, callChild.signal, callChild.timedOut), source);
         } catch (err) {
           const canceled = budget.canceled && !budget.timedOut;
           const abortedTimeout =
@@ -554,22 +469,20 @@ export async function executeRoutePlan(
 
         const endedPerf = performance.now();
         const callMs = endedPerf - startedPerf;
-        const startedAtMs = metric.startedAtMs ?? startedPerf - requestStart;
         const endedAtMs = endedPerf - requestStart;
         metric.endedAtMs = endedAtMs;
         metric.callMs = Math.round(callMs * 100) / 100;
 
         state.endCall(source.account, source.id, result, Date.now());
         const accountState = state.accountState(source.account);
-        metric.billing = billingMetric(undefined, result);
-        metric.billing.calls = 1;
+        metric.billing = billingMetric(result);
         if (accountState.quotaExhausted) metric.billing.quotaExhausted = true;
 
         let cleaned: CleanResult = { results: [], blockedCount: 0 };
         if (result.ok) {
           const raw = result.results.map((item) => ({
             ...item,
-            sources: [...(Array.isArray(item.sources) ? item.sources : []), source.id],
+            sources: [source.id],
           }));
           metric.rawCount = raw.length;
           try {
@@ -582,7 +495,6 @@ export async function executeRoutePlan(
           metric.status = cleaned.results.length > 0 ? "success" : "empty";
         } else {
           const err = result.error;
-          if (!err.source) err.source = source.id;
           metric.rawCount = 0;
           metric.cleanedCount = 0;
           metric.error = errorMetricOf(err);
@@ -607,7 +519,6 @@ export async function executeRoutePlan(
           ...(result.ok ? {} : { error: result.error }),
           metric,
           ...(searxngData ? { searxngData } : {}),
-          ...(sourceCallResult ? { sourceCall: sourceCallResult } : {}),
         };
         outcomes.push(outcome);
         logger.debug(
@@ -629,8 +540,7 @@ export async function executeRoutePlan(
         .filter((candidate) => !candidate.skipReason)
         .map((candidate) => executeSource(candidate.sourceId, "explicit", 1)),
     );
-    for (const sourceId of Object.keys(Object.fromEntries(metricById))) {
-      const metric = metricById.get(sourceId)!;
+    for (const metric of metricOrder) {
       if (!metric.called && metric.status === "not_triggered") {
         metric.skipReason = "not_called";
       }
@@ -651,11 +561,6 @@ export async function executeRoutePlan(
   const residentTasks = plan.resident
     .filter((id) => !candidateById.get(id)?.skipReason)
     .map((id) => executeSource(id, "resident", 0));
-  const residentOutcomes: ScheduledSourceOutcome[] = [];
-  const rotatingOutcomes: ScheduledSourceOutcome[] = [];
-  const fallbackOutcomes: ScheduledSourceOutcome[] = [];
-
-  let rotatingContributed = false;
   for (const batch of plan.rotatingBatches) {
     if (budget.canceled || budget.exhausted) {
       for (const id of batch.sources) markNotTriggered(id, budget.canceled ? "cancelled" : "budget_exhausted");
@@ -668,12 +573,7 @@ export async function executeRoutePlan(
     const contributed = batchResults.some(
       (outcome) => outcome?.ok && outcome.cleaned.results.length > 0,
     );
-    if (contributed) rotatingContributed = true;
-    // 即使本批未贡献也记录已执行结果（用于部分失败/空结果统计）。
-    for (const outcome of batchResults) {
-      if (outcome) rotatingOutcomes.push(outcome);
-    }
-    if (rotatingContributed) {
+    if (contributed) {
       // 后续轮换批次不再触发（标记原因）。
       const currentIndex = plan.rotatingBatches.findIndex((item) => item.index === batch.index);
       for (const later of plan.rotatingBatches.slice(currentIndex + 1)) {
@@ -684,17 +584,8 @@ export async function executeRoutePlan(
   }
 
   // 等 resident 完成（它们从开始就与首批轮换并发）。
-  const residentResults = await Promise.all(residentTasks);
-  for (const outcome of residentResults) {
-    if (outcome) residentOutcomes.push(outcome);
-  }
-  // 轮换结果数组可能因为任务未启动但已加入? 统一收集已调用但未在 batchResults 中的（无）。
-  for (const outcome of outcomes) {
-    if (outcome.role === "rotating" && !rotatingOutcomes.includes(outcome)) rotatingOutcomes.push(outcome);
-    if (outcome.role === "resident" && !residentOutcomes.includes(outcome)) residentOutcomes.push(outcome);
-  }
-
-  const hasUsableBeforeFallback = [...residentOutcomes, ...rotatingOutcomes].some(
+  await Promise.all(residentTasks);
+  const hasUsableBeforeFallback = outcomes.some(
     (outcome) => outcome.ok && outcome.cleaned.results.length > 0,
   );
 
@@ -716,10 +607,7 @@ export async function executeRoutePlan(
           continue;
         }
         const outcome = await executeSource(id, "fallback", 0);
-        if (outcome) {
-          fallbackOutcomes.push(outcome);
-          if (outcome.ok && outcome.cleaned.results.length > 0) fallbackContributed = true;
-        }
+        if (outcome?.ok && outcome.cleaned.results.length > 0) fallbackContributed = true;
       }
     }
   } else {
@@ -745,105 +633,21 @@ export async function executeRoutePlan(
   };
 }
 
-function sourceErrorKindToGateway(kind: string): GatewaySearchError["kind"] {
-  switch (kind) {
-    case "timeout":
-      return "timeout";
-    case "network":
-      return "network";
-    case "http":
-    case "api":
-      return "api";
-    case "invalid_json":
-      return "invalid";
-    default:
-      return "invalid";
-  }
-}
-
-function validateSourceCall(
-  value: unknown,
-  source: SourceDescriptor,
-): { result: GatewaySearchResult; call?: SourceCall } {
-  const invalid = (reason: string): { result: GatewaySearchResult } => ({
-    result: {
-      ok: false,
-      error: {
-        kind: "invalid",
-        message: `源 ${source.displayName} 返回了无效结果：${reason}`,
-        source: source.id,
-        retryable: false,
-      },
-      latencyMs: 0,
-    },
-  });
-  if (!value || typeof value !== "object" || typeof (value as { ok?: unknown }).ok !== "boolean") {
-    return invalid("缺少 ok 布尔值");
-  }
-  const raw = value as {
-    ok: boolean;
-    results?: unknown;
-    latencyMs?: unknown;
-    quota?: unknown;
-    quotaUsed?: unknown;
-    remaining?: unknown;
-    error?: unknown;
-  };
-  if (!raw.ok) {
-    const error = raw.error;
-    if (!error || typeof error !== "object") return invalid("失败结果缺少 error");
-    const err = error as { kind?: unknown; message?: unknown; status?: unknown };
-    if (typeof err.kind !== "string" || typeof err.message !== "string") {
-      return invalid("error 缺少 kind/message");
+function validateResultItem(item: unknown): string | undefined {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return "不是对象";
+  const result = item as Record<string, unknown>;
+  for (const field of ["url", "title", "content"]) {
+    if (result[field] !== undefined && typeof result[field] !== "string") {
+      return `字段 ${field} 类型无效`;
     }
-    const allowed = ["timeout", "http", "network", "invalid_json", "api"] as const;
-    if (!(allowed as readonly string[]).includes(err.kind)) return invalid(`未知错误类型 ${err.kind}`);
-    const sourceError: SourceCallFailError = {
-      kind: err.kind as SourceCallFailError["kind"],
-      message: err.message,
-      ...(typeof err.status === "number" && Number.isFinite(err.status) ? { status: err.status } : {}),
-    };
-    const call: SourceCall = { ok: false, error: sourceError };
-    return {
-      call,
-      result: {
-        ok: false,
-        error: {
-          kind: sourceErrorKindToGateway(sourceError.kind),
-          message: sourceError.message,
-          source: source.id,
-          ...(sourceError.status !== undefined ? { status: sourceError.status } : {}),
-          retryable: sourceError.kind === "timeout" || sourceError.kind === "network",
-        },
-        latencyMs: 0,
-      },
-    };
   }
-  if (!Array.isArray(raw.results)) return invalid("results 不是数组");
-  const latencyMs =
-    typeof raw.latencyMs === "number" && Number.isFinite(raw.latencyMs) && raw.latencyMs >= 0
-      ? raw.latencyMs
-      : 0;
-  const call: SourceCall = {
-    ok: true,
-    results: raw.results as NonNullable<Extract<SourceCall, { ok: true }>["results"]>,
-    latencyMs,
-    ...(typeof raw.quota === "number" ? { quota: raw.quota } : {}),
-    ...(typeof raw.quotaUsed === "number" ? { quotaUsed: raw.quotaUsed } : {}),
-    ...(raw.remaining && typeof raw.remaining === "object"
-      ? { remaining: raw.remaining as SourceRemaining }
-      : {}),
-  };
-  return {
-    call,
-    result: { ok: true, results: call.results, latencyMs: call.latencyMs },
-  };
-}
-
-interface SourceCallFailError {
-  kind: "timeout" | "http" | "network" | "invalid_json" | "api";
-  status?: number;
-  message: string;
+  if (result.score !== undefined && (typeof result.score !== "number" || !Number.isFinite(result.score))) {
+    return "字段 score 必须是有限数";
+  }
+  if (result.engines !== undefined && (!Array.isArray(result.engines) || result.engines.some((e) => typeof e !== "string"))) {
+    return "字段 engines 类型无效";
+  }
+  return undefined;
 }
 
 function validateResult(value: unknown, source: SourceDescriptor): GatewaySearchResult {
@@ -857,34 +661,41 @@ function validateResult(value: unknown, source: SourceDescriptor): GatewaySearch
     },
     latencyMs: 0,
   });
-  if (!value || typeof value !== "object" || typeof (value as { ok?: unknown }).ok !== "boolean") {
+  if (!value || typeof value !== "object" || Array.isArray(value) || typeof (value as { ok?: unknown }).ok !== "boolean") {
     return invalid("缺少 ok 布尔值");
   }
   const result = value as GatewaySearchResult;
+  if (!Number.isFinite(result.latencyMs) || result.latencyMs < 0) return invalid("latencyMs 无效");
   if (!result.ok) {
     const error = (result as { error?: unknown }).error;
-    if (!error || typeof error !== "object") return invalid("失败结果缺少 error");
-    const err = error as { kind?: unknown; message?: unknown };
+    if (!error || typeof error !== "object" || Array.isArray(error)) return invalid("失败结果缺少 error");
+    const err = error as Record<string, unknown>;
     if (typeof err.kind !== "string" || typeof err.message !== "string") {
       return invalid("error 缺少 kind/message");
     }
-    return {
-      ...result,
-      error: { ...(error as GatewaySearchError), source: (error as GatewaySearchError).source ?? source.id },
-      latencyMs:
-        typeof result.latencyMs === "number" && Number.isFinite(result.latencyMs) && result.latencyMs >= 0
-          ? result.latencyMs
-          : 0,
-    };
+    if (!["timeout", "network", "api", "auth", "invalid"].includes(err.kind)) return invalid("未知错误类型");
+    if (err.source !== undefined && typeof err.source !== "string") return invalid("error.source 类型无效");
+    if (err.status !== undefined && (typeof err.status !== "number" || !Number.isFinite(err.status))) {
+      return invalid("error.status 类型无效");
+    }
+    if (err.upstreamCode !== undefined && typeof err.upstreamCode !== "string") {
+      return invalid("error.upstreamCode 类型无效");
+    }
+    if (err.retryable !== undefined && typeof err.retryable !== "boolean") {
+      return invalid("error.retryable 类型无效");
+    }
+    if (err.retryAfterMs !== undefined && (typeof err.retryAfterMs !== "number" || !Number.isFinite(err.retryAfterMs))) {
+      return invalid("error.retryAfterMs 类型无效");
+    }
+    if (err.quotaExhausted !== undefined && typeof err.quotaExhausted !== "boolean") {
+      return invalid("error.quotaExhausted 类型无效");
+    }
+    return { ...result, error: { ...(error as GatewaySearchError), source: source.id } };
   }
   if (!Array.isArray(result.results)) return invalid("results 不是数组");
-  return {
-    ...result,
-    latencyMs:
-      typeof result.latencyMs === "number" && Number.isFinite(result.latencyMs) && result.latencyMs >= 0
-        ? result.latencyMs
-        : 0,
-  };
+  for (let index = 0; index < result.results.length; index++) {
+    const reason = validateResultItem(result.results[index]);
+    if (reason) return invalid(`第 ${index + 1} 条结果${reason}`);
+  }
+  return result;
 }
-
-export type { EngineProvider };

@@ -141,7 +141,7 @@ function itemToResult(item: SaucenaoItem, minsim: number): SearxngResult | undef
   };
 }
 
-/** SauceNAO 响应 → 候选：按相似度降序取前 N（去重交给 `unionResults`）。 */
+/** SauceNAO 响应 → 候选：按相似度降序取前 N，跨源去重交给统一融合。 */
 export function saucenaoToResults(resp: SaucenaoResponse, maxResults: number, minsim: number): SearxngResult[] {
   const items = Array.isArray(resp.results) ? resp.results : [];
   return items

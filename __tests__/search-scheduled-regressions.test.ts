@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
-import type { EngineProvider } from "../src/engines/provider.js";
+import type { EngineProvider, EngineRuntime } from "../src/engines/provider.js";
 import {
   resetExternalEngineProvidersForTests,
   setExternalEngineProviders,
@@ -29,7 +29,7 @@ function json(body: unknown, status = 200): Response {
 }
 
 describe("新调度器结果处理回归", () => {
-  it("单源成功时仍按 rerank.engine_boost 排序（与 legacy 一致）", async () => {
+  it("单源成功时仍按 rerank.engine_boost 排序", async () => {
     const stub = makeFetchStub((url) => {
       if (url.startsWith("http://searxng.test/search")) {
         return json({
@@ -46,8 +46,6 @@ describe("新调度器结果处理回归", () => {
       searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: true, engine_boost: { bing: 3 } },
       search: {
-        quota_enabled: false,
-        cache_ttl_ms: 60_000,
         routing: {
           categories: {
             general: { mode: "auto", fallback: ["searxng"] },
@@ -72,7 +70,7 @@ describe("新调度器结果处理回归", () => {
 
 function fakeProvider(
   name: string,
-  search: NonNullable<Extract<EngineProvider["runtime"], { kind: "search" }>>["search"],
+  search: EngineRuntime["search"],
   options: { account?: string } = {},
 ): EngineProvider {
   return {
@@ -82,13 +80,11 @@ function fakeProvider(
     kind: "gateway",
     displayName: `Fake ${name}`,
     ...(options.account ? { account: options.account } : {}),
-    routing: () => ["general"],
     capabilities: () => [{ category: "general", requiresQuery: true }],
     available: () => true,
     enabled: () => true,
     runtime: {
       kind: "search",
-      plan: (categories) => (String(categories ?? "").includes("general") ? { hot: false } : undefined),
       search,
     },
   };
@@ -129,8 +125,6 @@ describe("新调度器独立贡献统计（T-03/T-09）", () => {
       searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
       search: {
-        quota_enabled: false,
-        cache_ttl_ms: 60_000,
         routing: {
           categories: {
             general: {
@@ -192,8 +186,6 @@ describe("源级并发上限按账户覆盖共享（S-06/P-06）", () => {
       searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
       search: {
-        quota_enabled: false,
-        cache_ttl_ms: 60_000,
         max_concurrent: 4,
         source_concurrency: { "shared-acct": 1 },
         routing: {
@@ -228,8 +220,8 @@ describe("源组件边界结果校验（E-02）", () => {
     let mode: "malformed-error" | "malformed-ok" | "good" = "malformed-error";
     setExternalEngineProviders([
       fakeProvider("malformed", async () => {
-        if (mode === "malformed-error") return { ok: false } as never;
-        if (mode === "malformed-ok") return { ok: true } as never;
+        if (mode === "malformed-error") return { ok: false, latencyMs: 1 } as never;
+        if (mode === "malformed-ok") return { ok: true, latencyMs: 1 } as never;
         return {
           ok: true,
           latencyMs: 1,
@@ -242,7 +234,18 @@ describe("源组件边界结果校验（E-02）", () => {
     const settings = makeSettings({
       searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
-      search: { quota_enabled: false, cache_ttl_ms: 60_000 },
+      search: {
+        routing: {
+          categories: {
+            general: {
+              mode: "auto",
+              rotating: ["gateway.search:malformed"],
+              exclude: ["searxng"],
+              fanout: 1,
+            },
+          },
+        },
+      },
     });
     const metrics: SearchMetrics[] = [];
     const svc = createSearchService(
@@ -267,5 +270,67 @@ describe("源组件边界结果校验（E-02）", () => {
     const recovered = await svc.search({ query: "recovered", categories: "general" });
     expect(recovered.ok).toBe(true);
     expect(recovered.text).toContain("Recovered Hit");
+  });
+
+  it.each([
+    ["无效 upstreamCode", { ok: false, latencyMs: 1, error: { kind: "api", message: "bad", upstreamCode: 403 } }],
+    [
+      "无效 score",
+      {
+        ok: true,
+        latencyMs: 1,
+        results: [
+          { url: "https://bad.example/hit", title: "Bad Hit", content: "bad", engine: "bad", score: Number.NaN },
+        ],
+      },
+    ],
+  ] as Array<[string, unknown]>)("并发显式源中单个畸形失败（%s）→ 其它源结果仍交付且仅该源 invalid", async (_label, badResult) => {
+    const calls: string[] = [];
+    setExternalEngineProviders([
+      fakeProvider("good", async () => {
+        calls.push("good");
+        return {
+          ok: true,
+          latencyMs: 1,
+          results: [
+            { url: "https://good.example/hit", title: "Good Hit", content: "ok", engine: "good", score: 0.9 },
+          ],
+        };
+      }),
+      fakeProvider("bad", async () => {
+        calls.push("bad");
+        return badResult as never;
+      }),
+    ]);
+    const settings = makeSettings({
+      searxng: { url: "http://searxng.test", timeout_ms: 200 },
+      rerank: { enabled: false, engine_boost: {} },
+    });
+    const metrics: SearchMetrics[] = [];
+    const svc = createSearchService(
+      searchServiceDeps(settings, makeSecrets()),
+      domainFilter,
+      silentLogger,
+      { metricsSink: (m) => metrics.push(m) },
+    );
+    const res = await svc.search({
+      query: "mixed invalid",
+      categories: "general",
+      engines: "gateway.search:good,gateway.search:bad",
+    });
+    expect(res.ok, res.text).toBe(true);
+    expect(res.text).toContain("Good Hit");
+    expect([...calls].sort()).toEqual(["bad", "good"]);
+    expect(metrics.at(-1)?.incomplete).toBe(true);
+    const sourceMetrics = metrics.at(-1)?.sourceMetrics ?? [];
+    expect(sourceMetrics.find((item) => item.sourceId === "gateway.search:good")).toMatchObject({
+      called: true,
+      status: "success",
+    });
+    expect(sourceMetrics.find((item) => item.sourceId === "gateway.search:bad")).toMatchObject({
+      called: true,
+      status: "failed",
+      error: { kind: "invalid" },
+    });
   });
 });

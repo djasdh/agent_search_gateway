@@ -4,6 +4,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Reporter } from "../../src/cli/output.js";
 import type { SetupRunner } from "../../src/cli/commands/extensions.js";
+import type {
+  ExtensionManifest,
+  InstallExtensionOptions,
+  InstalledExtensionInfo,
+} from "../../src/extensions/index.js";
 import {
   run,
   setExtensionsApiForTests,
@@ -41,7 +46,7 @@ const BACKENDS = [
   { id: "demo-cli", name: "Demo CLI" },
 ];
 
-const MANIFEST = {
+const MANIFEST: ExtensionManifest = {
   id: "demo-plugin",
   name: "Demo Plugin",
   version: "1.0.0",
@@ -75,22 +80,27 @@ function writeBackendState(
   return file;
 }
 
-function installResult(): {
-  id: string;
-  version: string;
-  name: string;
-  provides: string[];
-  backends: typeof BACKENDS;
-  path: string;
-} {
+function installResult(): InstalledExtensionInfo {
   return {
     id: "demo-plugin",
     version: "1.0.0",
     name: "Demo Plugin",
     provides: ["fetch"],
     backends: BACKENDS,
+    fetch_channels: [],
+    search_engines: [],
     path: "/root/data/extensions/demo-plugin",
   };
+}
+
+async function rejectedError(promise: Promise<unknown>): Promise<Error> {
+  try {
+    await promise;
+  } catch (caught) {
+    if (caught instanceof Error) return caught;
+    throw caught;
+  }
+  throw new Error("预期命令失败，但命令成功返回");
 }
 
 afterEach(() => {
@@ -104,7 +114,9 @@ describe("asg extensions install 自动 setup", () => {
       ok: true,
       result: { installed: ["demo-api", "demo-cli"] },
     }));
-    const install = vi.fn(async () => installResult());
+    const install = vi.fn<(options: InstallExtensionOptions) => Promise<InstalledExtensionInfo>>(
+      async () => installResult(),
+    );
     const loadManifest = vi.fn(() => MANIFEST);
     setExtensionsApiForTests({ install, setup, loadManifest });
 
@@ -135,13 +147,18 @@ describe("asg extensions install 自动 setup", () => {
     expect(result.human).toContain("后端: demo-api, demo-cli");
     expect(result.human).toContain("路径: /root/data/extensions/demo-plugin");
     expect(result.human).toContain("重启网关后生效");
+    expect(result.data).not.toHaveProperty("backends");
     expect(result.data).toMatchObject({
       id: "demo-plugin",
       plugin_id: "demo-plugin",
-      backends: ["demo-api", "demo-cli"],
       backend_ids: ["demo-api", "demo-cli"],
       restarted: false,
-      setup: { attempted: true, ok: true, action: "install" },
+      setup: {
+        attempted: true,
+        ok: true,
+        action: "install",
+        backends: ["demo-api", "demo-cli"],
+      },
     });
   });
 
@@ -161,8 +178,8 @@ describe("asg extensions install 自动 setup", () => {
 
     expect(setup).not.toHaveBeenCalled();
     expect(result.human).toContain("已跳过");
+    expect(result.data).not.toHaveProperty("backends");
     expect(result.data).toMatchObject({
-      backends: ["demo-api", "demo-cli"],
       backend_ids: ["demo-api", "demo-cli"],
       restarted: false,
       setup: { attempted: false, backends: ["demo-api", "demo-cli"] },
@@ -183,10 +200,14 @@ describe("asg extensions install 自动 setup", () => {
       rest: ["install", "owner/repo@v1.0.0", "--backend", "demo-api"],
     });
     expect(setup.mock.calls[0]![0].backends).toEqual(["demo-api"]);
-    expect(single.data).toMatchObject({ backends: ["demo-api", "demo-cli"] });
+    expect(single.data).not.toHaveProperty("backends");
+    expect(single.data).toMatchObject({
+      backend_ids: ["demo-api", "demo-cli"],
+      setup: { backends: ["demo-api"] },
+    });
 
     setup.mockClear();
-    await run({
+    const multiple = await run({
       root: "/root",
       reporter: fakeReporter(),
       rest: [
@@ -198,6 +219,11 @@ describe("asg extensions install 自动 setup", () => {
       ],
     });
     expect(setup.mock.calls[0]![0].backends).toEqual(["demo-cli", "demo-api"]);
+    expect(multiple.data).not.toHaveProperty("backends");
+    expect(multiple.data).toMatchObject({
+      backend_ids: ["demo-api", "demo-cli"],
+      setup: { backends: ["demo-cli", "demo-api"] },
+    });
   });
 
   it("未知 --backend 报 CONFIG_INVALID / 退出码 4，说明插件已安装并列出可用后端", async () => {
@@ -208,11 +234,13 @@ describe("asg extensions install 自动 setup", () => {
       loadManifest: () => MANIFEST,
     });
 
-    const error = await run({
-      root: "/root",
-      reporter: fakeReporter(),
-      rest: ["install", "owner/repo", "--backend", "nope"],
-    }).catch((caught: unknown) => caught as Error);
+    const error = await rejectedError(
+      run({
+        root: "/root",
+        reporter: fakeReporter(),
+        rest: ["install", "owner/repo", "--backend", "nope"],
+      }),
+    );
 
     expect(error).toMatchObject({
       code: "CONFIG_INVALID",
@@ -240,11 +268,13 @@ describe("asg extensions install 自动 setup", () => {
       loadManifest: () => MANIFEST,
     });
 
-    const error = await run({
-      root: "/root",
-      reporter: fakeReporter(),
-      rest: ["install", "owner/repo", "--backend", "nope"],
-    }).catch((caught: unknown) => caught as Error);
+    const error = await rejectedError(
+      run({
+        root: "/root",
+        reporter: fakeReporter(),
+        rest: ["install", "owner/repo", "--backend", "nope"],
+      }),
+    );
 
     expect(error).toMatchObject({ code: "CONFIG_INVALID", exitCode: 4 });
     expect(error.message).toContain("插件已安装到 /root/data/extensions/demo-plugin");
@@ -298,14 +328,18 @@ describe("asg extensions setup", () => {
     );
     expect(result.human).toContain("action=install");
     expect(result.human).toContain("未自动重启网关");
+    expect(result.data).not.toHaveProperty("backends");
     expect(result.data).toMatchObject({
       id: "demo-plugin",
       plugin_id: "demo-plugin",
       action: "install",
-      backends: ["demo-api", "demo-cli"],
       backend_ids: ["demo-api", "demo-cli"],
       restarted: false,
-      setup: { attempted: true, ok: true },
+      setup: {
+        attempted: true,
+        ok: true,
+        backends: ["demo-api", "demo-cli"],
+      },
     });
   });
 
@@ -324,7 +358,12 @@ describe("asg extensions setup", () => {
       action: "status",
       backends: ["demo-cli"],
     });
-    expect(status.data).toMatchObject({ action: "status", backends: ["demo-cli"] });
+    expect(status.data).not.toHaveProperty("backends");
+    expect(status.data).toMatchObject({
+      action: "status",
+      backend_ids: ["demo-cli"],
+      setup: { backends: ["demo-cli"] },
+    });
 
     const uninstall = await run({
       root,
@@ -335,7 +374,12 @@ describe("asg extensions setup", () => {
       action: "uninstall",
       backends: ["demo-api", "demo-cli"],
     });
-    expect(uninstall.data).toMatchObject({ action: "uninstall" });
+    expect(uninstall.data).not.toHaveProperty("backends");
+    expect(uninstall.data).toMatchObject({
+      action: "uninstall",
+      backend_ids: ["demo-api", "demo-cli"],
+      setup: { backends: ["demo-api", "demo-cli"] },
+    });
   });
 
   it("--status 与 --uninstall 互斥；插件没有后端时明确报错", async () => {
@@ -426,12 +470,13 @@ describe("asg extensions remove", () => {
     expect(fs.existsSync(path.join(root, "data", "extension-data", "demo-plugin"))).toBe(false);
     expect(result.human).toContain("已卸载");
     expect(result.human).toContain("重启网关后生效");
+    expect(result.data).not.toHaveProperty("backends");
     expect(result.data).toMatchObject({
       id: "demo-plugin",
       plugin_id: "demo-plugin",
       removed: true,
-      backends: ["demo-api", "demo-cli"],
       backend_ids: ["demo-api", "demo-cli"],
+      setup: { backends: ["demo-api", "demo-cli"] },
       data_removed: true,
       restarted: false,
     });
@@ -472,11 +517,13 @@ describe("asg extensions remove", () => {
       fs.chmodSync(dataDir, 0o500);
       let error: Error | undefined;
       try {
-        error = await run({
-          root,
-          reporter: fakeReporter(),
-          rest: ["remove", "demo-plugin"],
-        }).catch((caught: unknown) => caught as Error);
+        error = await rejectedError(
+          run({
+            root,
+            reporter: fakeReporter(),
+            rest: ["remove", "demo-plugin"],
+          }),
+        );
       } finally {
         fs.chmodSync(dataDir, 0o700);
       }

@@ -5,7 +5,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 import { BrowserPool } from "./browser/pool.js";
 import { BrowserTools } from "./browser/tools.js";
-import { getSecretAtPath, ssrfOf, type GatewaySettings, type Secrets, type Settings } from "./settings/index.js";
+import { ssrfOf, type GatewaySettings, type Secrets, type Settings } from "./settings/index.js";
 import { fetchAdList, isAdListStale, startAdListScheduler } from "./filter/adlist.js";
 import { buildDomainFilter, type DomainFilter } from "./filter/domain-filter.js";
 import { createFlareSolverrClient, type FlareSolverrClient } from "./fetch/flaresolverr.js";
@@ -20,7 +20,6 @@ import { getHealth, type SemanticHealth } from "./health.js";
 import type { Logger } from "./logger.js";
 import { createRuntimeSearchService } from "./search/runtime-service.js";
 import { createEmbeddingProvider, type EmbeddingProvider } from "./search/embedding/provider.js";
-import { createCorpusStore, type CorpusStore } from "./search/embedding/store.js";
 import { mcpSessionContext } from "./utils/session-context.js";
 import { GATEWAY_VERSION } from "./version.js";
 
@@ -72,7 +71,7 @@ function getFlareSolverrClient(settings: Settings): FlareSolverrClient {
 let sharedFetchStore: FetchStore | null = null;
 let fetchStoreSweep: ReturnType<typeof setInterval> | null = null;
 
-/** 产物 TTL/配额清扫周期（与语料库清扫同节奏）。 */
+/** 产物 TTL/配额清扫周期。 */
 const FETCH_STORE_SWEEP_INTERVAL_MS = 3600000;
 
 export function getFetchStore(settings: Settings, logger: Logger): FetchStore {
@@ -210,17 +209,19 @@ export async function closeGatewayRuntime(): Promise<void> {
   sharedDomainFilter = null;
   sharedExtensions = null;
   setExternalEngineProviders([]);
-  closeSemantic();
+  sharedSemantic = null;
+  if (fetchStoreSweep) clearInterval(fetchStoreSweep);
+  fetchStoreSweep = null;
+  sharedFetchStore = null;
   sharedFlareSolverrClient = null;
   const pool = sharedBrowserPool;
   sharedBrowserPool = null;
   if (pool) await pool.closeAll().catch(() => {});
 }
 
-// 语义层（embedding + 语料库）全局单例：跨 MCP 会话共享，避免每会话各开一个 sqlite 连接
+// 向量计算客户端跨 MCP 会话共享；开启重排不需要打开历史语料库。
 interface SemanticRuntime {
   provider: EmbeddingProvider | null;
-  corpus: CorpusStore | null;
   dim: number;
 }
 
@@ -237,15 +238,10 @@ export function semanticHealthSnapshot(
     embeddingUp: semantic.provider !== null,
     model: settings.embedding.model || undefined,
     dim: semantic.dim || undefined,
-    corpus: semantic.corpus
-      ? { namespace: semantic.corpus.namespace, entries: semantic.corpus.stats().entries }
-      : undefined,
   };
 }
 
 let sharedSemantic: Promise<SemanticRuntime> | null = null;
-let semanticSweep: ReturnType<typeof setInterval> | null = null;
-let semanticClosed = false;
 
 async function initSemantic(settings: Settings, secrets: Secrets, logger: Logger): Promise<SemanticRuntime> {
   let provider: EmbeddingProvider | null = null;
@@ -277,65 +273,17 @@ async function initSemantic(settings: Settings, secrets: Secrets, logger: Logger
       dim = pr.dim;
       logger.info(`embedding 已启用: ${embedding.provider}:${embedding.model} (dim=${dim})`);
     } catch (err) {
-      logger.warn(`embedding 探针失败，已禁用语义召回: ${err instanceof Error ? err.message : String(err)}`);
+      logger.warn(`embedding 探针失败，已禁用语义重排: ${err instanceof Error ? err.message : String(err)}`);
       provider = null;
     }
   }
 
-  let corpus: CorpusStore | null = null;
-  const corpusSettings = settings.corpus;
-  if (provider && corpusSettings.enabled) {
-    try {
-      const namespace = `${provider.name}:${provider.model}@${dim}`;
-      corpus = createCorpusStore(
-        { path: corpusSettings.store_path, namespace, dim, ttlMs: corpusSettings.ttl_ms },
-        logger,
-      );
-      if (corpus) {
-        logger.info(`语料库已启用: ${namespace} @ ${corpusSettings.store_path} (${corpus.stats().entries} 条)`);
-      }
-    } catch (err) {
-      logger.warn(`语料库初始化失败，已禁用: ${err instanceof Error ? err.message : String(err)}`);
-      corpus = null;
-    }
-  }
-
-  if (corpus && !semanticSweep) {
-    semanticSweep = setInterval(() => {
-      try {
-        const removed = corpus!.gc(Date.now());
-        if (removed > 0) logger.debug(`语料库 TTL 清扫: 删除 ${removed} 条`);
-      } catch (err) {
-        logger.warn(`语料库清扫失败: ${String(err)}`);
-      }
-    }, corpusSettings.sweep_interval_ms);
-    semanticSweep.unref?.();
-  }
-
-  return { provider, corpus, dim };
+  return { provider, dim };
 }
 
 function getSemanticRuntime(settings: Settings, secrets: Secrets, logger: Logger): Promise<SemanticRuntime> {
   if (!sharedSemantic) sharedSemantic = initSemantic(settings, secrets, logger);
   return sharedSemantic;
-}
-
-function closeSemantic(): void {
-  if (semanticClosed) return;
-  semanticClosed = true;
-  if (semanticSweep) {
-    clearInterval(semanticSweep);
-    semanticSweep = null;
-  }
-  void sharedSemantic
-    ?.then((s) => {
-      try {
-        s.corpus?.close();
-      } catch {
-        /* ignore */
-      }
-    })
-    .catch(() => {});
 }
 
 function filesBaseUrl(gateway: GatewaySettings): string {
@@ -364,13 +312,23 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
   const flareSolverr = getFlareSolverrClient(settings);
   const extensions = await getExtensions(settings, secrets, logger);
 
-  // searchService / fetchService 仍按会话持有（缓存与搜索并发保持会话级）；
+  // searchService / fetchService 仍按会话持有；
   // 但广告过滤器通过进程级 getter 现取，fetch 共享进程级 FlareSolverr 闸门。
   const searchService = createRuntimeSearchService(settings, secrets, logger, {
     domainFilter: () => getDomainFilter(settings.ad_filter, logger),
     embeddingProvider: semantic.provider,
-    corpus: semantic.corpus,
-    recallK: settings.corpus.recall_k,
+    files: {
+      get(ref) {
+        const file = ref.startsWith("file@") && fetchStore.get(ref.slice(5));
+        if (!file || !file.contentType.startsWith("image/") || file.size > settings.search.reverse_image.local_max_bytes) {
+          return undefined;
+        }
+        return { ref, name: file.id + file.ext, contentType: file.contentType, size: file.size };
+      },
+      openReadStream(ref) {
+        return this.get(ref) ? fetchStore.openReadStream(ref.slice(5)) : undefined;
+      },
+    },
   });
   const fetchService = createFetchService(
     {
@@ -378,12 +336,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
       flaresolverr: settings.flaresolverr,
       browser: settings.browser,
       files_base_url: filesBaseUrl(settings.gateway),
-      plugins: {
-        settings: { fetch: settings.fetch },
-        secrets: {},
-        getSecret: (path) => getSecretAtPath(secrets, path),
-        registry: extensions.registry,
-      },
+      plugins: { registry: extensions.registry },
     },
     logger,
     browserPool,
@@ -416,21 +369,21 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "search",
     {
       description:
-        "搜索网页，返回 markdown 文本结果。查询会聚合多个搜索引擎（searxng），自动过滤广告/垃圾域名，并置顶直接回答/建议等元数据。指定 categories 非 general 类别（如 images、academic）时只走该类别的引擎；images 类别返回图片直链（markdown 图片），可再交给 fetch 落盘。以图搜图用 categories=search_by_image：query 给图片 URL，或改用 image_path 给本地图片路径；会并发走 searxng 的 tineye 与网关侧附加源（trace.moe 动画截图、SauceNAO 插画出处、百度识图中文图），候选按 URL 合并去重。本地图会发布到公网图床以喂 tineye，见 README。\n\n" +
+        "搜索网页，返回 markdown 文本结果。搜索源按类别路由策略调度（searxng 与网关注册源），自动过滤广告/垃圾域名，并置顶直接回答/建议等元数据。categories 指定类别（如 general、images、search_by_image）；images 返回图片直链（markdown 图片），可再交给 fetch 落盘。可用 engines 或“源标识:类别”（如 gateway.search:exa:news）限定显式源集合；fanout 只控制轮换批次宽度。以图搜图用 categories=search_by_image：query 给图片 URL 或 file@ 引用，或用 image_path 给本地图片路径；searxng 的 tineye 与网关附加源（trace.moe、SauceNAO、百度识图）按类别策略调度，候选按 URL 合并去重。本地图仅在 publish 启用且本次实际选中可用 SearXNG 时发布到公网图床供 tineye 拉取；与网关源同名时用 searxng:<引擎名>（如 searxng:baidu）指定。\n\n" +
         "平台能力由第三方扩展提供：安装对应扩展后，扩展注册的 categories 与抓取通道会自动生效；未安装时该类别会判为未知。",
       inputSchema: {
         query: z
           .string()
           .optional()
-          .describe("搜索关键词；以图搜图时可直接给图片 URL（http/https），与 image_path 二选一"),
+          .describe("搜索关键词；以图搜图时可直接给图片 URL（http/https）或 file@ 引用，与 image_path 二选一"),
         image_path: z
           .string()
           .optional()
-          .describe("以图搜图：本地图片路径（网关可读），与 query 里的图片 URL 二选一；需配合 categories=search_by_image"),
+          .describe("以图搜图：本地图片路径（网关可读），与 query 里的图片 URL / file@ 引用二选一；需配合 categories=search_by_image；仅 publish 启用且实际选中可用 SearXNG 时才发布到公网图床"),
         language: z.string().optional().describe("语言代码，如 en/zh-CN，默认按 searxng 实例"),
         safesearch: z.enum(["0", "1", "2"]).optional().describe("安全搜索：0 无/1 中/2 严"),
-        categories: z.string().optional().describe("搜索类别，逗号分隔，如 general,news；images（图片直链）、science（学术）、search_by_image（以图搜图）；扩展注册的类别也可以直接使用"),
-        engines: z.string().optional().describe("指定搜索引擎，逗号分隔"),
+        categories: z.string().optional().describe("搜索类别，逗号分隔，如 general,news；images（图片直链）、science（学术）、search_by_image（以图搜图）；支持 源标识:类别 限定显式源（如 gateway.search:exa:news）；扩展注册的类别也可以直接使用"),
+        engines: z.string().optional().describe("显式源集合，逗号分隔；可为网关源标识或 SearXNG 引擎名，同名时用 searxng:<引擎名> 区分（如 searxng:baidu）"),
         min_score: z.number().min(0).max(1).optional().describe("最低相关度分数 0-1"),
         num_results: z
           .number()
@@ -446,11 +399,12 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           .min(1)
           .max(4)
           .optional()
-          .describe("扇出引擎数量：同时查询的引擎家数（默认 1，仅一家；无结果/不可用时自动静默降级换下一家）"),
+          .describe("轮换批次宽度：每批同时查询的 rotating 源数量（默认 1；无结果/不可用时自动静默降级换下一批，不影响常驻/兜底）"),
       },
     },
-    async (args) => {
+    async (args, { signal }) => {
       const result = await searchService.search({
+        signal,
         query: args.query ?? "",
         imagePath: args.image_path,
         language: args.language,

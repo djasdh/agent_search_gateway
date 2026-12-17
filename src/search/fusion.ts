@@ -88,9 +88,6 @@ export function mergeCleanedResults(lists: readonly CleanedResult[][]): CleanedR
       }
       mergeImageFields(existing, result);
       existing.score = Math.max(existing.score ?? 0, result.score ?? 0);
-      if (existing.origin !== "upstream" && result.origin === "upstream") {
-        existing.origin = "upstream";
-      }
     }
   }
 

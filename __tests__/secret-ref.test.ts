@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { resolveSecretTree, resolveSecretValue } from "../src/settings/secret-ref.js";
 import { loadSettingsFrom } from "../src/settings/load.js";
-import { getSecretAtPath, defaultSecrets } from "../src/settings/secrets.js";
 
 describe("resolveSecretValue", () => {
   it("env:NAME 从传入 env 读取", () => {
@@ -60,15 +59,5 @@ describe("secrets 加载与读取", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it("getSecretAtPath 支持带/不带 secrets. 前缀", () => {
-    const secrets = defaultSecrets();
-    secrets.extensions.demo = { token: "tok" };
-    expect(getSecretAtPath(secrets, "secrets.extensions.demo.token")).toBe("tok");
-    expect(getSecretAtPath(secrets, "extensions.demo.token")).toBe("tok");
-    expect(getSecretAtPath(secrets, "extensions.missing.token")).toBeUndefined();
-    expect(getSecretAtPath(secrets, "extensions.demo")).toBeUndefined();
-    expect(getSecretAtPath(secrets, "secrets")).toBeUndefined();
   });
 });

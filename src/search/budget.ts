@@ -132,6 +132,8 @@ export class RequestBudget {
     this.disposed = true;
     if (this.timer !== undefined) clearTimeout(this.timer);
     this.externalSignal?.removeEventListener("abort", this.onExternalAbort);
+    // 空结果、提前失败等路径不再等待预取的查询向量或图床请求。
+    this.controller.abort();
   }
 }
 

@@ -14,10 +14,14 @@ import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { EngineProvider, EngineProviderContext, SourceCapability } from "../engines/provider.js";
+import type {
+  EngineProvider,
+  EngineProviderContext,
+  EngineRuntime,
+  SourceCapability,
+} from "../engines/provider.js";
 import type { FetchProvider, FetchProviderContext } from "../fetch/plugins/types.js";
 import type { Logger } from "../logger.js";
-import { hasCategory } from "../search/category.js";
 import { resolveSecretValue } from "../settings/secret-ref.js";
 import { deepFreeze, resolvePluginConfig, type PluginConfig } from "./config.js";
 import { extensionsDir } from "./install.js";
@@ -114,45 +118,116 @@ function toFetchProvider(
   };
 }
 
-/** 校验 search 插件的最小契约，并补齐调用方依赖的默认元数据。 */
+function stringList(value: unknown, field: string): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || !value.every(nonEmptyString)) {
+    throw new Error(`engine.${field} 必须是非空字符串组成的数组`);
+  }
+  return value;
+}
+
+/** 扩展私有密钥名与 CLI 写入约束保持一致。 */
+const EXTENSION_SECRET_NAME_RE = /^[a-z][a-z0-9_-]*$/;
+
+/**
+ * 外部 requiresV2 只能指向自己的资源：
+ * - `secret:<name>`：secrets.yaml → extensions.<manifest id>.<name>；
+ * - `config:extensions.<manifest id>.config.<path>`：自己的私有配置。
+ * 内置 secrets.* / searxng.engines.* 与宿主/其它插件 config 一律拒绝。
+ */
+function normalizeRequiresV2(manifestId: string, value: unknown): string[] | undefined {
+  const list = stringList(value, "requiresV2");
+  if (list === undefined) return undefined;
+  const ownConfigPrefix = `extensions.${manifestId}.config.`;
+  const configRequirementPrefix = `config:${ownConfigPrefix}`;
+  for (const requirement of list) {
+    if (requirement.startsWith("secret:")) {
+      const name = requirement.slice("secret:".length);
+      if (!EXTENSION_SECRET_NAME_RE.test(name)) {
+        throw new Error(`engine.requiresV2 的密钥依赖不合法：${requirement}（只允许私有 secret:<name>）`);
+      }
+      continue;
+    }
+    if (requirement.startsWith("config:")) {
+      if (!requirement.startsWith(configRequirementPrefix)) {
+        throw new Error(
+          `engine.requiresV2 只能指向自己的私有配置：${requirement}（需要 config:${ownConfigPrefix}<path>）`,
+        );
+      }
+      const segments = requirement.slice(configRequirementPrefix.length).split(".");
+      if (segments.some((segment) => segment.length === 0)) {
+        throw new Error(`engine.requiresV2 的配置路径不合法：${requirement}`);
+      }
+      continue;
+    }
+    throw new Error(
+      `engine.requiresV2 不支持该依赖：${requirement}（只允许 secret:<name> 或 config:${ownConfigPrefix}<path>）`,
+    );
+  }
+  return list;
+}
+
+/** 校验 search 插件的最小契约，并把 V2 元数据归一化为内部字段。 */
 function toEngineProvider(manifest: ExtensionManifest, raw: Record<string, unknown>): EngineProvider {
   for (const key of ["id", "group", "name"] as const) {
     if (!nonEmptyString(raw[key])) {
       throw new Error(`provides 含 search，但入口导出的 engine 缺少 ${key}`);
     }
   }
-  const groups = ["searxng", "gateway.reverse_image", "gateway.search"] as const;
-  if (!groups.includes(raw.group as (typeof groups)[number])) {
+  if (raw.group !== "gateway.reverse_image" && raw.group !== "gateway.search") {
     throw new Error(`provides 含 search，但 engine.group 不合法：${String(raw.group)}`);
   }
-  if (!isRecord(raw.runtime)) {
-    throw new Error("provides 含 search，但入口导出的 engine 缺少 runtime");
+  const expectedId = `${raw.group}:${String(raw.name)}`;
+  if (raw.id !== expectedId) {
+    throw new Error(
+      `provides 含 search，但 engine.id 必须等于 group:name（${expectedId}）：${String(raw.id)}`,
+    );
+  }
+  if (!isRecord(raw.runtime) || typeof raw.runtime.search !== "function") {
+    throw new Error("provides 含 search，但入口导出的 engine 缺少 runtime.search");
+  }
+  if (typeof raw.capabilities !== "function") {
+    throw new Error("provides 含 search，但入口导出的 engine 缺少 capabilities");
   }
 
   // manifest 的 search_engines 只补展示名；入口 engine 仍是运行时事实。
   const declaredEngine = manifest.search_engines?.find((item) => item.id === raw.id);
+  const requires = normalizeRequiresV2(manifest.id, raw.requiresV2);
+  const enabledPath = stringList(raw.enabledPathV2, "enabledPathV2");
+  if (enabledPath && (enabledPath.length < 4 || enabledPath[0] !== "extensions" ||
+      enabledPath[1] !== manifest.id || enabledPath[2] !== "config")) {
+    throw new Error(`engine.enabledPathV2 只能指向 extensions.${manifest.id}.config 下的开关`);
+  }
+  const runtime = raw.runtime;
+  if (runtime.kind !== "search" && runtime.kind !== "reverse_image") {
+    throw new Error("engine.runtime.kind 必须是 search 或 reverse_image");
+  }
 
   return {
-    ...(raw as unknown as EngineProvider),
-    // manifest id 是密钥/配置的规范键前缀；放在 spread 之后，防止入口导出伪造。
+    id: raw.id as string,
+    name: raw.name as string,
+    group: raw.group,
     pluginId: manifest.id,
-    kind: raw.kind === "searxng" ? "searxng" : "gateway",
+    kind: "gateway",
     displayName:
       (nonEmptyString(raw.displayName) ? raw.displayName : undefined) ??
       declaredEngine?.name ??
       manifest.name,
-    routing: typeof raw.routing === "function" ? (raw.routing as EngineProvider["routing"]) : () => [],
-    available:
-      typeof raw.available === "function"
-        ? (raw.available as EngineProvider["available"])
-        : () => true,
-    runtime: raw.runtime as unknown as EngineProvider["runtime"],
+    capabilities: raw.capabilities.bind(raw) as EngineProvider["capabilities"],
+    available: typeof raw.available === "function" ? raw.available.bind(raw) : () => true,
+    enabled: typeof raw.enabled === "function" ? raw.enabled.bind(raw) : undefined,
+    timeoutMs: typeof raw.timeoutMs === "function" ? raw.timeoutMs.bind(raw) : undefined,
+    account: trimmedString(raw.account),
+    aliases: stringList(raw.aliases, "aliases"),
+    authHint: trimmedString(raw.authHint),
+    requires,
+    enabledPath,
+    runtime: { kind: runtime.kind, search: (runtime.search as EngineRuntime["search"]).bind(runtime) },
   };
 }
 
 interface ExtensionRouting {
   category?: string;
-  /** 类别名的原样值；匹配时由 hasCategory 负责大小写与逗号分隔。 */
   hotCategory?: string;
 }
 
@@ -194,8 +269,8 @@ function pluginSecretsOf(
 /**
  * 用 gateway.yaml / secrets.yaml 的 `extensions` 段包装插件 provider。
  *
- * 只在确有配置（路由 / 密钥 / `secret:` 依赖 / 私有 config）时包装；未配置的插件保持原对象，
- * 运行期与 CLI 的行为完全不变。
+ * 外部插件始终收到清洗后的上下文：不暴露宿主 config / secrets 整树，
+ * 只注入自身 pluginConfig / pluginSecrets / pluginBackends，并透传 files / logger。
  */
 function withExtensionOptions(
   provider: EngineProvider,
@@ -206,102 +281,82 @@ function withExtensionOptions(
   pluginBackends: PluginBackends | undefined,
 ): EngineProvider {
   const hasRouting = routing.category !== undefined || routing.hotCategory !== undefined;
+  const hasSecrets = Object.keys(pluginSecrets).length > 0;
   const hasBackends = pluginBackends !== undefined;
   const requiredSecrets = (provider.requires ?? []).filter((item) =>
     item.startsWith("secret:"),
   );
 
-  const augment = (ctx: EngineProviderContext): EngineProviderContext => {
-    const hasSecrets = Object.keys(pluginSecrets).length > 0;
-    if (!hasConfig && !hasSecrets && !hasBackends) return ctx;
-    return {
-      ...ctx,
-      ...(hasConfig ? { pluginConfig } : {}),
-      ...(hasSecrets ? { pluginSecrets } : {}),
-      ...(hasBackends ? { pluginBackends } : {}),
-    };
-  };
-
-  const routingList = (): string[] => {
-    const list: string[] = [];
-    if (routing.category) list.push(`category:${routing.category}`);
-    if (routing.hotCategory) list.push(`category:${routing.hotCategory}`);
-    return list;
-  };
-
-  const plan = (categories: string | undefined): { hot: boolean } | undefined => {
-    if (routing.hotCategory && hasCategory(categories, routing.hotCategory)) return { hot: true };
-    if (routing.category && hasCategory(categories, routing.category)) return { hot: false };
-    return undefined;
-  };
-
-  const runtime = provider.runtime;
-  let wrappedRuntime = runtime;
-  if (runtime?.kind === "reverse_image") {
-    wrappedRuntime = {
-      kind: "reverse_image",
-      // 召回数量与取消信号都在 options 里，原样透传给插件（旧签名忽略第三参即可）。
-      search: (input, ctx, options) => runtime.search(input, augment(ctx), options),
-    };
-  } else if (runtime?.kind === "search") {
-    wrappedRuntime = {
-      kind: "search",
-      plan: (categories, ctx) =>
-        hasRouting ? plan(categories) : runtime.plan(categories, augment(ctx)),
-      search: (query, searchOptions, ctx) => runtime.search(query, searchOptions, augment(ctx)),
-    };
-  }
+  const augment = (ctx: EngineProviderContext): EngineProviderContext => ({
+    config: {},
+    secrets: {},
+    ...(ctx.logger ? { logger: ctx.logger } : {}),
+    ...(ctx.files ? { files: ctx.files } : {}),
+    ...(hasConfig ? { pluginConfig } : {}),
+    ...(hasSecrets ? { pluginSecrets } : {}),
+    ...(hasBackends ? { pluginBackends } : {}),
+  });
 
   const categoryKey = (name: string): string => name.trim().toLowerCase();
-  /** 推断插件原有类别在配置覆盖前的角色；原 plan 抛错时退回声明字段。 */
-  const originalRoleOf = (
-    capability: SourceCapability,
-    ctx: EngineProviderContext,
-  ): "normal" | "hot" => {
-    if (runtime?.kind === "search") {
-      try {
-        const matched = runtime.plan(capability.category, ctx);
-        if (matched) return matched.hot ? "hot" : "normal";
-      } catch {
-        // 能力枚举已由目录兜底记录错误，这里不因原 plan 抛错而中断。
-      }
-    }
-    return capability.requiresQuery === false ? "hot" : "normal";
-  };
-  /**
-   * 配置路由只重绑定类别名；无歧义时从同角色的原有能力继承召回/选项声明。
-   * 同角色有多个类别且新类别名未唯一命中时视为歧义，不猜测。
-   */
-  const originalCapabilityFor = (
+  /** 配置路由只重绑定已声明的能力；同角色多类别时仅在类别名唯一命中时绑定。 */
+  const capabilityFor = (
     declared: readonly SourceCapability[],
     category: string,
     role: "normal" | "hot",
-    ctx: EngineProviderContext,
   ): SourceCapability | undefined => {
-    const sameRole = declared.filter((cap) => originalRoleOf(cap, ctx) === role);
+    const sameRole = declared.filter((cap) => {
+      if (!cap || typeof cap.category !== "string") return false;
+      const capRole = cap.requiresQuery === false ? "hot" : "normal";
+      return capRole === role;
+    });
     if (sameRole.length === 1) return sameRole[0];
     const exact = sameRole.filter((cap) => categoryKey(cap.category) === categoryKey(category));
     return exact.length === 1 ? exact[0] : undefined;
   };
 
+  type RoutingBinding = { category: string; role: "normal" | "hot"; matched: SourceCapability };
+  const routingBindings = (declared: readonly SourceCapability[]): RoutingBinding[] => {
+    const bindings: RoutingBinding[] = [];
+    for (const [category, role] of [[routing.category, "normal"], [routing.hotCategory, "hot"]] as const) {
+      if (!category) continue;
+      const matched = capabilityFor(declared, category, role);
+      if (matched) bindings.push({ category, role, matched });
+    }
+    return bindings;
+  };
+  /** 网关侧覆盖类别必须唯一对应到绑定声明；否则返回 undefined 拒绝调用插件。 */
+  const categoriesForPlugin = (
+    bindings: readonly RoutingBinding[],
+    categories: readonly string[],
+  ): string[] | undefined => {
+    const mapped: string[] = [];
+    for (const category of categories) {
+      const key = categoryKey(category);
+      const matches = bindings.filter((binding) => categoryKey(binding.category) === key);
+      if (matches.length !== 1) return undefined;
+      mapped.push(matches[0]!.matched.category);
+    }
+    return mapped;
+  };
+  const invalid = (message: string) => ({
+    ok: false as const,
+    error: { kind: "invalid" as const, message },
+    latencyMs: 0,
+  });
+
+  const runtime = provider.runtime!;
   return {
     ...provider,
-    routing: (ctx) => (hasRouting ? routingList() : provider.routing(augment(ctx))),
-    ...(hasRouting || provider.capabilities
-      ? { capabilities: (ctx: EngineProviderContext) => {
-          const augmented = augment(ctx);
-          const declared = provider.capabilities?.(augmented) ?? [];
-          if (!hasRouting) return declared;
-          // 覆盖改变的是类别绑定，不是所有权声明。由目录识别原生类别和自有类别。
-          const bindings: Array<{ category: string; role: "normal" | "hot" }> = [];
-          if (routing.category) bindings.push({ category: routing.category, role: "normal" });
-          if (routing.hotCategory) bindings.push({ category: routing.hotCategory, role: "hot" });
-          return bindings.map(({ category, role }) => {
-            const matching = originalCapabilityFor(declared, category, role, augmented);
-            return { ...matching, category, own: undefined, requiresQuery: !plan(category)?.hot };
-          });
-        } }
-      : {}),
+    capabilities(ctx) {
+      const declared = provider.capabilities(augment(ctx));
+      if (!hasRouting || !Array.isArray(declared)) return declared;
+      return routingBindings(declared).map(({ category, role, matched }) => ({
+        ...matched,
+        category,
+        own: undefined,
+        requiresQuery: role === "normal",
+      }));
+    },
     available: (ctx) => {
       if (!provider.available(augment(ctx))) return false;
       return requiredSecrets.every((item) => {
@@ -309,8 +364,27 @@ function withExtensionOptions(
         return (pluginSecrets[name] ?? "").trim().length > 0;
       });
     },
-    enabled: provider.enabled ? (ctx) => provider.enabled!(augment(ctx)) : undefined,
-    runtime: wrappedRuntime,
+    ...(provider.enabled
+      ? { enabled: (ctx: EngineProviderContext) => provider.enabled!(augment(ctx)) }
+      : {}),
+    timeoutMs: provider.timeoutMs ? (ctx) => provider.timeoutMs!(augment(ctx)) : undefined,
+    runtime: {
+      kind: runtime.kind,
+      search: async (query, options, ctx) => {
+        const pluginCtx = augment(ctx);
+        if (!hasRouting) return runtime.search(query, options, pluginCtx);
+        const declared = provider.capabilities(pluginCtx);
+        if (!Array.isArray(declared)) return invalid("类别覆盖无法映射：capabilities 未返回有效声明");
+        const bindings = routingBindings(declared);
+        if (bindings.length === 0) return invalid("类别覆盖无法映射：未找到对应的声明类别");
+        const categories = categoriesForPlugin(bindings, options.categories);
+        if (!categories) return invalid(`类别覆盖无法唯一映射：${options.categories.join(", ")}`);
+        const unchanged =
+          categories.length === options.categories.length &&
+          categories.every((category, index) => category === options.categories[index]);
+        return runtime.search(query, unchanged ? options : { ...options, categories }, pluginCtx);
+      },
+    },
   };
 }
 
@@ -325,23 +399,7 @@ function applyExtensionOptions(
 ): EngineProvider {
   // routing 仍只认 `extensions.<engineId>.routing`；config 的键是 manifest id（由调用方解析）。
   const configEntry = extensionEntry(options.extensionConfig, provider.id);
-  // 路由覆盖只对类别分流的文本源有意义；图搜源的 routing 固定为 source。
   const routing = provider.group === "gateway.search" ? routingOf(configEntry) : {};
-  const hasRouting = routing.category !== undefined || routing.hotCategory !== undefined;
-  const hasSecretRequirement = (provider.requires ?? []).some((item) =>
-    item.startsWith("secret:"),
-  );
-
-  if (
-    !hasRouting &&
-    !hasSecretRequirement &&
-    !hasConfig &&
-    pluginBackends === undefined &&
-    Object.keys(pluginSecrets).length === 0
-  ) {
-    return provider;
-  }
-
   return withExtensionOptions(
     provider,
     pluginSecrets,
@@ -367,10 +425,7 @@ function withFetchOptions(
 ): FetchProvider {
   const hasSecrets = Object.keys(pluginSecrets).length > 0;
   const hasBackends = pluginBackends !== undefined;
-  if (!hasConfig && !hasSecrets && !hasBackends) return provider;
-
-  const augment = (ctx: FetchProviderContext): FetchProviderContext => ({
-    ...ctx,
+  const augment = (): FetchProviderContext => ({
     ...(hasConfig ? { pluginConfig } : {}),
     ...(hasSecrets ? { pluginSecrets } : {}),
     ...(hasBackends ? { pluginBackends } : {}),
@@ -381,9 +436,9 @@ function withFetchOptions(
 
   return {
     ...provider,
-    ...(enabled ? { enabled: (ctx: FetchProviderContext) => enabled(augment(ctx)) } : {}),
-    ...(available ? { available: (ctx: FetchProviderContext) => available(augment(ctx)) } : {}),
-    fetch: (url: URL, ctx: FetchProviderContext) => provider.fetch(url, augment(ctx)),
+    ...(enabled ? { enabled: () => enabled(augment()) } : {}),
+    ...(available ? { available: () => available(augment()) } : {}),
+    fetch: (url: URL) => provider.fetch(url, augment()),
   };
 }
 

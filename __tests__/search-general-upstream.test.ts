@@ -1,19 +1,14 @@
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
-import type { Logger } from "../src/logger.js";
+import { Logger } from "../src/logger.js";
 import { createSearchService, type SearchMetrics, type SearchParams, type SearchSettingsDeps } from "../src/search/service.js";
 import type { Settings } from "../src/settings/index.js";
 import { deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = new Logger("error");
+silentLogger.error = () => {};
 
 const domainFilter: DomainFilter = { enabled: false, blocked: new Set(), allowlist: new Set(), count: 0 };
 
@@ -187,11 +182,13 @@ beforeEach(() => {
   resetMock();
 });
 
-function makeDeps(overrides: DeepPartial<Settings> = {}): SearchSettingsDeps {
+function makeDeps(
+  overrides: DeepPartial<Settings> = {},
+  secrets = makeSecrets({ search: { deepseek: { api_key: "test-key" } } }),
+): SearchSettingsDeps {
   const base: DeepPartial<Settings> = {
     searxng: { url: baseUrl, timeout_ms: 3000 },
     search: {
-      quota_enabled: false,
       routing: { categories: { general: { resident: ["searxng", "gateway.upstream:deepseek"], order: ["searxng", "gateway.upstream:deepseek"] } } },
       deepseek: {
         enabled: true,
@@ -203,10 +200,7 @@ function makeDeps(overrides: DeepPartial<Settings> = {}): SearchSettingsDeps {
     },
     rerank: { enabled: false, engine_boost: {} },
   };
-  return searchServiceDeps(
-    makeSettings(deepMerge(base, overrides)),
-    makeSecrets({ search: { deepseek: { api_key: "test-key" } } }),
-  );
+  return searchServiceDeps(makeSettings(deepMerge(base, overrides)), secrets);
 }
 
 function harnessBlock(results: Array<Record<string, unknown>>): Record<string, unknown> {
@@ -384,16 +378,25 @@ describe("searxng + DeepSeek 通用上游融合", () => {
     expect(r.text.indexOf("DeepSeek First")).toBeLessThan(r.text.indexOf("Searxng First"));
   });
 
-  it("DeepSeek HTTP 500 → searxng 结果正常 + 降级提示", async () => {
+  it("DeepSeek HTTP 500 → searxng 结果正常 + 降级提示 + 标记结果不完整", async () => {
     mock.rawStatus = 500;
     mock.searxngResults = [searchResult("https://searxng.example/ok", "Searxng Survives", { score: 0.9 })];
 
-    const svc = createSearchService(makeDeps(), domainFilter, silentLogger);
+    const metrics: SearchMetrics[] = [];
+    const svc = createSearchService(makeDeps(), domainFilter, silentLogger, {
+      metricsSink: (m) => metrics.push(m),
+    });
     const r = await svc.search({ query: "deepseek 500" });
     expect(r.ok).toBe(true);
     expect(r.text).toContain("Searxng Survives");
     expect(r.text).toContain("DeepSeek 上游不可用");
     expect(r.text).toContain("以下结果不含 DeepSeek");
+    const m = metrics.at(-1)!;
+    expect(m.incomplete).toBe(true);
+    expect(m.sourceMetrics?.find((item) => item.sourceId === DEEPSEEK_ID)).toMatchObject({
+      called: true,
+      status: "failed",
+    });
   });
 
   it("DeepSeek 超时 → searxng 结果正常 + timeout 提示", async () => {
@@ -467,27 +470,30 @@ describe("DeepSeek 通用上游参与条件", () => {
   });
 
   it("启用但不可用的 DeepSeek 只在参与当前类别计划时给出跳过提示", async () => {
-    const deps = makeDeps();
-    deps.deepseek_api_key = "";
-    deps.secrets = makeSecrets() as unknown as Record<string, unknown>;
-    mock.searxngResults = [searchResult("https://searxng.example/only", "Searxng Only", { score: 0.9 })];
-    const svc = createSearchService(deps, domainFilter, silentLogger);
+    vi.stubEnv("DEEPSEEK_API_KEY", "");
+    try {
+      const deps = makeDeps({}, makeSecrets());
+      mock.searxngResults = [searchResult("https://searxng.example/only", "Searxng Only", { score: 0.9 })];
+      const svc = createSearchService(deps, domainFilter, silentLogger);
 
-    const general = await svc.search({ query: "general unavailable upstream" });
-    expect(general.ok).toBe(true);
-    expect(general.text).toContain("DeepSeek 上游已启用但不可用");
+      const general = await svc.search({ query: "general unavailable upstream" });
+      expect(general.ok).toBe(true);
+      expect(general.text).toContain("DeepSeek 上游已启用但不可用");
 
-    resetMock();
-    mock.searxngResults = [searchResult("https://searxng.example/image", "Searxng Image", { score: 0.9 })];
-    const images = await svc.search({ query: "images unavailable upstream", categories: "images" });
-    expect(images.ok).toBe(true);
-    expect(images.text).not.toContain("DeepSeek 上游已启用但不可用");
+      resetMock();
+      mock.searxngResults = [searchResult("https://searxng.example/image", "Searxng Image", { score: 0.9 })];
+      const images = await svc.search({ query: "images unavailable upstream", categories: "images" });
+      expect(images.ok).toBe(true);
+      expect(images.text).not.toContain("DeepSeek 上游已启用但不可用");
 
-    resetMock();
-    mock.searxngResults = [searchResult("https://searxng.example/mock", "Searxng Explicit", { score: 0.9 })];
-    const explicit = await svc.search({ query: "explicit unavailable upstream", engines: "mock" });
-    expect(explicit.ok).toBe(true);
-    expect(explicit.text).not.toContain("DeepSeek 上游已启用但不可用");
+      resetMock();
+      mock.searxngResults = [searchResult("https://searxng.example/mock", "Searxng Explicit", { score: 0.9 })];
+      const explicit = await svc.search({ query: "explicit unavailable upstream", engines: "mock" });
+      expect(explicit.ok).toBe(true);
+      expect(explicit.text).not.toContain("DeepSeek 上游已启用但不可用");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("search.deepseek.enabled=false 不调用 DeepSeek", async () => {
@@ -495,32 +501,49 @@ describe("DeepSeek 通用上游参与条件", () => {
   });
 });
 
-describe("DeepSeek 通用上游缓存与指标", () => {
-  it("同一查询第二次命中缓存：DeepSeek 只请求一次", async () => {
+describe("DeepSeek 通用上游重复请求、指标与部分失败", () => {
+  it("同一查询每次都重新出站，且不混入历史结果", async () => {
     mock.searxngResults = [searchResult("https://searxng.example/a", "Searxng Hit", { score: 0.9 })];
-    mock.rawResults = [{ url: "https://deepseek.example/a", title: "DeepSeek Hit", summary: "d", rerank_score: 2.4 }];
+    mock.rawResults = [{ url: "https://deepseek.example/a", title: "DeepSeek Old", summary: "old", rerank_score: 2.4 }];
 
     const svc = createSearchService(makeDeps(), domainFilter, silentLogger);
-    const r1 = await svc.search({ query: "cache me" });
-    const r2 = await svc.search({ query: "cache me" });
-    expect(r1.ok && r1.cacheHit).toBe(false);
-    expect(r2.ok && r2.cacheHit).toBe(true);
-    expect(mock.rawRequests).toBe(1);
+    const r1 = await svc.search({ query: "repeat me" });
+    expect(r1.ok).toBe(true);
+    expect(r1.text).toContain("DeepSeek Old");
+
+    mock.searxngResults = [searchResult("https://searxng.example/b", "Searxng New", { score: 0.9 })];
+    mock.rawResults = [{ url: "https://deepseek.example/b", title: "DeepSeek New", summary: "new", rerank_score: 2.4 }];
+    const r2 = await svc.search({ query: "repeat me" });
+    expect(r2.ok).toBe(true);
+    expect(r2.text).toContain("DeepSeek New");
+    expect(r2.text).not.toContain("DeepSeek Old");
+    expect(r2.text).not.toContain("Searxng Hit");
+    expect(mock.searxngRequests).toBe(2);
+    expect(mock.rawRequests).toBe(2);
   });
 
-  it("DeepSeek 失败时不写缓存：同一查询两次 → 请求两次", async () => {
+  it("DeepSeek 失败后再次查询重新出站并恢复，不保留降级历史", async () => {
     mock.searxngResults = [searchResult("https://searxng.example/a", "Searxng Hit", { score: 0.9 })];
     mock.rawStatus = 500;
 
     const svc = createSearchService(makeDeps(), domainFilter, silentLogger);
-    const r1 = await svc.search({ query: "degraded cache" });
-    const r2 = await svc.search({ query: "degraded cache" });
-    expect(r1.ok && r1.cacheHit).toBe(false);
-    expect(r2.ok && r2.cacheHit).toBe(false);
+    const r1 = await svc.search({ query: "degraded retry" });
+    expect(r1.ok).toBe(true);
+    expect(r1.text).toContain("DeepSeek 上游不可用");
+
+    mock.rawStatus = 200;
+    mock.rawResults = [
+      { url: "https://deepseek.example/recovered", title: "DeepSeek Recovered", summary: "ok", rerank_score: 2.4 },
+    ];
+    const r2 = await svc.search({ query: "degraded retry" });
+    expect(r2.ok).toBe(true);
+    expect(r2.text).toContain("DeepSeek Recovered");
+    expect(r2.text).not.toContain("DeepSeek 上游不可用");
+    expect(mock.searxngRequests).toBe(2);
     expect(mock.rawRequests).toBe(2);
   });
 
-  it("metrics 捕获 generalUpstreams（id / ok / results）", async () => {
+  it("metrics 捕获通用上游 sourceMetrics（called / status / 原始与清洗条数）", async () => {
     mock.searxngResults = [searchResult("https://searxng.example/a", "Searxng Hit", { score: 0.9 })];
     mock.rawResults = [
       { url: "https://deepseek.example/a", title: "DeepSeek A", summary: "a", rerank_score: 2.4 },
@@ -534,15 +557,15 @@ describe("DeepSeek 通用上游缓存与指标", () => {
     await svc.search({ query: "metrics q" });
 
     expect(captured).toHaveLength(1);
-    const upstreams = captured[0].generalUpstreams;
-    expect(upstreams).toHaveLength(1);
-    expect(upstreams?.[0]).toMatchObject({
-      id: DEEPSEEK_ID,
-      ok: true,
-      results: 2,
+    const upstream = captured[0].sourceMetrics?.find((item) => item.sourceId === DEEPSEEK_ID);
+    expect(upstream).toMatchObject({
+      called: true,
+      status: "success",
+      rawCount: 2,
+      cleanedCount: 2,
     });
-    expect(typeof upstreams?.[0].ms).toBe("number");
-    expect(upstreams?.[0].error).toBeUndefined();
+    expect(upstream?.billing?.calls).toBe(1);
+    expect(captured[0].incomplete).toBe(false);
   });
 
   it("DeepSeek 关闭时输出不含 deepseek，行为与单上游一致", async () => {

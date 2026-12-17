@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { buffer } from "node:stream/consumers";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { setEngines } from "../src/cli/config/engines.js";
+import { setEngines } from "../src/cli/engines/catalog.js";
 import { loadExtensions } from "../src/extensions/loader.js";
 import type { EngineProvider, EngineProviderContext, GatewaySearchResult, SourceSearchOptions } from "../src/engines/provider.js";
 import {
@@ -11,7 +12,6 @@ import {
 } from "../src/engines/registry.js";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { Logger } from "../src/logger.js";
-import type { ImageInput, SourceCall } from "../src/search/sources.js";
 import type { SearxngResult } from "../src/search/searxng.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
 import { settingsSchema } from "../src/settings/schema.js";
@@ -87,7 +87,7 @@ function makeSvc(options: {
   const base: DeepPartial<Settings> = {
     searxng: { url: "http://searxng.test", timeout_ms: 300 },
     rerank: { enabled: false, engine_boost: {} },
-    search: { quota_enabled: false, cache_ttl_ms: 0, max_concurrent: 4, request_timeout_ms: 1000 },
+    search: { max_concurrent: 4, request_timeout_ms: 1000 },
   };
   const settings = makeSettings(
     deepMerge(base, {
@@ -130,24 +130,24 @@ function expectImageRendered(text: string, candidate: SearxngResult): void {
 function fixedReverseProvider(
   name: string,
   search: (
-    input: ImageInput,
+    query: string,
+    options: SourceSearchOptions,
     ctx: EngineProviderContext,
-    options?: SourceSearchOptions,
-  ) => SourceCall | Promise<SourceCall>,
+  ) => GatewaySearchResult | Promise<GatewaySearchResult>,
   options: Partial<EngineProvider> = {},
 ): EngineProvider {
   return {
-    ...options,
     id: `gateway.reverse_image:${name}`,
     group: "gateway.reverse_image",
     name,
     kind: "gateway",
     displayName: `Reverse ${name}`,
-    routing: () => ["source"],
+    capabilities: options.capabilities ?? (() => [{ category: "search_by_image", requiresQuery: false }]),
     available: options.available ?? (() => true),
+    ...(options.enabled ? { enabled: options.enabled } : {}),
     runtime: {
       kind: "reverse_image",
-      search: async (input, ctx, sourceOptions) => await search(input, ctx, sourceOptions),
+      search: async (query, sourceOptions, ctx) => await search(query, sourceOptions, ctx),
     },
   };
 }
@@ -606,8 +606,8 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
 
   it("反图插件按声明召回，SearXNG 按页召回，最终数量不进入任一源", async () => {
     const stub = stubSearxng([tinEye, imageCandidate({ title: "Second", category: "search_by_image" })]);
-    const seen: Array<SourceSearchOptions | undefined> = [];
-    setExternalEngineProviders([fixedReverseProvider("probe", (_input, _ctx, options) => {
+    const seen: SourceSearchOptions[] = [];
+    setExternalEngineProviders([fixedReverseProvider("probe", (_query, options) => {
       seen.push(options);
       return { ok: true, latencyMs: 1, results: [] };
     }, {
@@ -620,7 +620,10 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
       expect(result.ok, result.text).toBe(true);
       expect(parseRenderedResults(result.text)).toHaveLength(1);
     }
-    expect(seen.map((o) => o?.recallLimit)).toEqual([7, 1]);
+    expect(seen.map((o) => o.recallLimit)).toEqual([7, 1]);
+    expect(seen[0]?.categories).toEqual(["search_by_image"]);
+    expect(seen[0]).not.toHaveProperty("limit");
+    expect(seen[0]).not.toHaveProperty("hot");
     expect(seen[0]?.signal).toBeInstanceOf(AbortSignal);
     const pages = metrics.map((m) => m.sourceMetrics?.find((s) => s.sourceId === "searxng"));
     expect(pages.map((s) => s?.rawCount)).toEqual([2, 1]);
@@ -678,8 +681,8 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     ]);
   });
 
-  it("换为同 id 插件覆盖内置 tracemoe：无需改配置即可替换并收到统一 ImageInput", async () => {
-    const seen: ImageInput[] = [];
+  it("换为同 id 插件覆盖内置 tracemoe：无需改配置即可替换并收到统一 query 字符串", async () => {
+    const seen: string[] = [];
     const pluginHit = imageCandidate({
       url: "https://plugin-rev.example/page",
       title: "Plugin Trace",
@@ -693,8 +696,8 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
       source: "PluginRevSite",
     });
     setExternalEngineProviders([
-      fixedReverseProvider("tracemoe", (input) => {
-        seen.push(input);
+      fixedReverseProvider("tracemoe", (query) => {
+        seen.push(query);
         return { ok: true, latencyMs: 1, results: [pluginHit] };
       }),
     ]);
@@ -712,7 +715,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     expect(res.text).toContain("Plugin Trace");
     expect(res.text).not.toContain("点兔");
     expectImageRendered(res.text, pluginHit);
-    expect(seen).toEqual([{ kind: "url", url: IMG }]);
+    expect(seen).toEqual([IMG]);
     expect(stub.calls.some((call) => call.url.startsWith("http://tracemoe.test"))).toBe(false);
   });
 
@@ -739,10 +742,10 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
       img_format: "png",
       source: "RevHighSite",
     });
-    const seen: ImageInput[] = [];
+    const seen: string[] = [];
     setExternalEngineProviders([
-      fixedReverseProvider("pixivrev", (input) => {
-        seen.push(input);
+      fixedReverseProvider("pixivrev", (query) => {
+        seen.push(query);
         return { ok: true, latencyMs: 1, results: [low, high] };
       }),
     ]);
@@ -759,7 +762,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     ]);
     expectImageRendered(off.text, low);
     expectImageRendered(off.text, high);
-    expect(seen).toEqual([{ kind: "url", url: IMG }]);
+    expect(seen).toEqual([IMG]);
 
     const on = await makeSvc({
       search: reverseImageSearchConfig(["pixivrev"]),
@@ -889,11 +892,12 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     expect(res.text).toContain("pixiv-engine");
   });
 
-  it("反向图搜本地图片字节输入：ImageInput.kind=bytes 保留文件名/MIME/原始字节", async () => {
+  it("反向图搜本地图片字节输入：以 file@ 引用传给插件并保留文件名/MIME/原始字节", async () => {
     const dir = tempRoot();
     const imagePath = path.join(dir, "shot.jpg");
     fs.writeFileSync(imagePath, LOCAL_JPEG);
-    const seen: ImageInput[] = [];
+    const seen: Array<{ query: string; meta: unknown; bytes: Uint8Array | undefined }> = [];
+    let retainedFiles: EngineProviderContext["files"];
     const hit = imageCandidate({
       url: "https://bytes-rev.example/page",
       title: "Bytes Hit",
@@ -906,8 +910,12 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
       source: "BytesSite",
     });
     setExternalEngineProviders([
-      fixedReverseProvider("bytesrev", (input) => {
-        seen.push(input);
+      fixedReverseProvider("bytesrev", async (query, _options, ctx) => {
+        retainedFiles = ctx.files;
+        const meta = ctx.files?.get(query);
+        const stream = ctx.files?.openReadStream(query);
+        const bytes = stream ? await buffer(stream) : undefined;
+        seen.push({ query, meta, bytes });
         return { ok: true, latencyMs: 1, results: [hit] };
       }),
     ]);
@@ -921,19 +929,58 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     expect(res.text).toContain("# Search: 本地图片 shot.jpg");
     expectImageRendered(res.text, hit);
     expect(seen).toHaveLength(1);
-    const input = seen[0]!;
-    expect(input.kind).toBe("bytes");
-    if (input.kind === "bytes") {
-      expect(input.filename).toBe("shot.jpg");
-      expect(input.mime).toBe("image/jpeg");
-      expect(Buffer.from(input.bytes)).toEqual(LOCAL_JPEG);
-    }
+    const call = seen[0]!;
+    expect(call.query).toMatch(/^file@/);
+    expect(call.meta).toMatchObject({
+      name: "shot.jpg",
+      contentType: "image/jpeg",
+      size: LOCAL_JPEG.length,
+    });
+    expect(call.meta).toHaveProperty("ref", expect.stringMatching(/^file@/));
+    expect(call.bytes).toBeDefined();
+    expect(Buffer.from(call.bytes!)).toEqual(LOCAL_JPEG);
+    expect(retainedFiles).toBeDefined();
+    expect(retainedFiles!.get(call.query)).toBeUndefined();
+    expect(retainedFiles!.openReadStream(call.query)).toBeUndefined();
     expect(stub.calls.some((call) => call.url.startsWith("http://searxng.test/search"))).toBe(false);
   });
 
-  it("裸名显式引擎与 SearXNG 免费引擎同名且非反图类别时仍转发到 SearXNG", async () => {
+  it("本地图片读取期间取消返回请求取消，不误报为图片不存在", async () => {
+    const dir = tempRoot();
+    const imagePath = path.join(dir, "shot.jpg");
+    fs.writeFileSync(imagePath, LOCAL_JPEG);
+    const stub = stubSearxng([]);
+    let sourceCalls = 0;
+    setExternalEngineProviders([
+      fixedReverseProvider("bytesrev", () => {
+        sourceCalls += 1;
+        return { ok: true, latencyMs: 1, results: [] };
+      }),
+    ]);
+    const controller = new AbortController();
+    const pending = makeSvc({
+      search: reverseImageSearchConfig(["bytesrev"]),
+    }).search({
+      query: "",
+      imagePath,
+      categories: "search_by_image",
+      signal: controller.signal,
+    });
+    controller.abort();
+    const res = await pending;
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe("SEARCH_TIMEOUT");
+    expect(res.text).toContain("请求已取消");
+    expect(res.text).not.toContain("not_found");
+    expect(res.text).not.toContain("SEARCH_INVALID");
+    expect(sourceCalls).toBe(0);
+    expect(stub.calls).toHaveLength(0);
+  });
+
+  it("反图源同名裸名/完整 id 不转投 SearXNG 且不探测 /config，显式 searxng: 前缀仍可调用", async () => {
     const stub = makeFetchStub(async (rawUrl) => {
       const url = new URL(rawUrl);
+      if (url.origin !== "http://searxng.test") throw new Error(`unexpected fetch: ${rawUrl}`);
       if (url.pathname === "/config") {
         return jsonResponse({
           engines: [{ name: "baidu", enabled: true }],
@@ -956,33 +1003,41 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
       throw new Error(`unexpected fetch: ${rawUrl}`);
     });
     vi.stubGlobal("fetch", stub.fetch);
-    const res = await makeSvc({
-      search: reverseImageSearchConfig(["baidu"]),
-    }).search({ query: "baidu web", categories: "general", engines: "baidu" });
+    const svc = () => makeSvc({ search: reverseImageSearchConfig(["baidu"]) });
+    const outgoingCount = (pathname: string) =>
+      stub.calls.filter((call) => new URL(call.url).pathname === pathname).length;
+
+    for (const engines of ["baidu", "gateway.reverse_image:baidu"]) {
+      const invalid = await svc().search({
+        query: "explicit reverse on general",
+        categories: "general",
+        engines,
+      });
+      expect(invalid.ok, `${engines}: ${invalid.text}`).toBe(false);
+      expect(invalid.code).toBe("SEARCH_INVALID");
+    }
+    expect(stub.calls).toHaveLength(0);
+
+    const res = await svc().search({
+      query: "baidu web",
+      categories: "general",
+      engines: "searxng:baidu",
+    });
     expect(res.ok, res.text).toBe(true);
     expect(res.text).toContain("Baidu Web Hit");
-    const searchCall = stub.calls.find((call) => call.url.includes("http://searxng.test/search"));
+    expect(outgoingCount("/config")).toBe(1);
+    expect(outgoingCount("/search")).toBe(1);
+    const searchCall = stub.calls.find((call) => new URL(call.url).pathname === "/search");
     expect(searchCall).toBeDefined();
     expect(new URL(searchCall!.url).searchParams.get("engines")).toBe("baidu");
     expect(stub.calls.some((call) => call.url.startsWith("http://tracemoe.test"))).toBe(false);
-
-    // 明确用完整 id 指定反图源但类别不匹配时仍返回参数错误。
-    const invalid = await makeSvc({
-      search: reverseImageSearchConfig(["baidu"]),
-    }).search({
-      query: "explicit reverse on general",
-      categories: "general",
-      engines: "gateway.reverse_image:baidu",
-    });
-    expect(invalid.ok).toBe(false);
-    expect(invalid.code).toBe("SEARCH_INVALID");
   });
 
   it("本地图片图床发布缓慢/超时不阻断直传反图源结果", async () => {
     const dir = tempRoot();
     const imagePath = path.join(dir, "shot.jpg");
     fs.writeFileSync(imagePath, LOCAL_JPEG);
-    const seen: ImageInput[] = [];
+    const seen: string[] = [];
     const hit = imageCandidate({
       url: "https://bytes-rev.example/concurrent",
       title: "Bytes Concurrent Hit",
@@ -995,8 +1050,8 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
       source: "BytesSite",
     });
     setExternalEngineProviders([
-      fixedReverseProvider("bytesrev", (input) => {
-        seen.push(input);
+      fixedReverseProvider("bytesrev", (query) => {
+        seen.push(query);
         return { ok: true, latencyMs: 1, results: [hit] };
       }),
     ]);
@@ -1027,6 +1082,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     expect(res.text).toContain("Bytes Concurrent Hit");
     expectImageRendered(res.text, hit);
     expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatch(/^file@/);
     expect(stub.calls.some((call) => call.url.startsWith("http://publish.test/upload"))).toBe(true);
   });
 
@@ -1051,11 +1107,11 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
       '  name: "pixivrev",',
       '  kind: "gateway",',
       '  displayName: "Pixiv Reverse",',
-      '  routing: () => ["source"],',
+      '  capabilities: () => [{ category: "search_by_image", requiresQuery: false }],',
       "  available: () => true,",
       "  runtime: {",
       '    kind: "reverse_image",',
-      "    search: async () => ({ ok: true, latencyMs: 0, results: [] }),",
+      "    search: async (_query, _options, _ctx) => ({ ok: true, latencyMs: 0, results: [] }),",
       "  },",
       "};",
       "",
@@ -1075,9 +1131,9 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     const id = "gateway.reverse_image:pixivrev";
     const stub = stubSearxng([]);
     const names = ["otherrev", "pixivrev"];
-    setExternalEngineProviders(names.map((name) => fixedReverseProvider(name, (input) => {
+    setExternalEngineProviders(names.map((name) => fixedReverseProvider(name, (query) => {
       calls.push(name);
-      expect(input).toEqual({ kind: "url", url: IMG });
+      expect(query).toBe(IMG);
       return { ok: true, latencyMs: 1, results: [imageCandidate({ title: name })] };
     })));
     const svc = makeSvc({ search: reverseImageSearchConfig(names, mode === "类别策略" ? {

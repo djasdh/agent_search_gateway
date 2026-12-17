@@ -4,11 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 // @ts-expect-error 纯 JS 安装脚本没有类型声明
-import {
-  assertNoLegacyConfig,
-  assertNoLegacyPlatformConfig,
-  prepareConfig,
-} from "../scripts/install/config.mjs";
+import { assertNoLegacyConfig, prepareConfig } from "../scripts/install/config.mjs";
 // @ts-expect-error 纯 JS 运维脚本没有类型声明，测试通过 vitest 直接加载
 import * as selfUpdate from "../scripts/self-update/cli.mjs";
 
@@ -36,16 +32,73 @@ const LEGACY_SEARCH_CASES: Array<[string, string, RegExp]> = [
   ["quota 紧张阈值", "search:\n  quota_tight_threshold: 0.1\n", /search\.quota_tight_threshold/],
 ];
 
+const LEGACY_SECRET_CASES: Array<{
+  name: string;
+  yaml: (value: string) => string;
+  field: string;
+  hint: string;
+}> = [
+  {
+    name: "gateway.token",
+    yaml: (value) => `gateway:\n  token: ${value}\n`,
+    field: "gateway.token",
+    hint: "secrets.yaml 的 gateway.token",
+  },
+  {
+    name: "embedding.api_key",
+    yaml: (value) => `embedding:\n  api_key: ${value}\n`,
+    field: "embedding.api_key",
+    hint: "secrets.yaml 的 embedding.api_key",
+  },
+  {
+    name: "search.reverse_image.saucenao.api_key",
+    yaml: (value) => `search:\n  reverse_image:\n    saucenao:\n      api_key: ${value}\n`,
+    field: "search.reverse_image.saucenao.api_key",
+    hint: "secrets.yaml 的 search.reverse_image.saucenao.api_key",
+  },
+  {
+    name: "search.deepseek.api_key",
+    yaml: (value) => `search:\n  deepseek:\n    api_key: ${value}\n`,
+    field: "search.deepseek.api_key",
+    hint: "secrets.yaml 的 search.deepseek.api_key",
+  },
+  {
+    name: "bilibili.http.token",
+    yaml: (value) => `bilibili:\n  http:\n    token: ${value}\n`,
+    field: "bilibili.http.token",
+    hint: "secrets.yaml 的 extensions.bilibili.token",
+  },
+  {
+    name: "browser.proxy_password",
+    yaml: (value) => `browser:\n  proxy_password: ${value}\n`,
+    field: "browser.proxy_password",
+    hint: "secrets.yaml 的 browser.proxy_password",
+  },
+];
+
 describe("安装/升级配置守卫", () => {
+  it("拒绝已停用的搜索缓存、台账和全局语料配置，允许通用抓取缓存", async () => {
+    const root = tmp();
+    const path = join(root, "gateway.yaml");
+    writeFileSync(path, "search: { cache_ttl_ms: 1, quota_enabled: false }\ncorpus: {}\n");
+    await expect(assertNoLegacyConfig(root)).rejects.toThrow(/search\.quota_enabled.*search\.cache_ttl_ms.*corpus/);
+    writeFileSync(path, "fetch: { cache_ttl_ms: 1, cache_max_entries: 10 }\n");
+    await expect(assertNoLegacyConfig(root)).resolves.toBeUndefined();
+  });
+
   it.each(LEGACY_SEARCH_CASES)("拒绝旧搜索配置：%s", async (_name, yaml, field) => {
     const root = tmp();
     writeFileSync(join(root, "gateway.yaml"), yaml);
 
-    for (const guard of [assertNoLegacyConfig, assertNoLegacyPlatformConfig]) {
-      await expect(guard(root)).rejects.toThrow(field);
-      await expect(guard(root)).rejects.toThrow(/离线迁移/);
-      await expect(guard(root)).rejects.toThrow(/asg migrate search-sources/);
+    await expect(assertNoLegacyConfig(root)).rejects.toThrow(field);
+    let message = "";
+    try {
+      await assertNoLegacyConfig(root);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
     }
+    expect(message).toMatch(/search\.routing\.categories/);
+    expect(message).not.toMatch(/离线迁移|asg migrate search-sources/);
   });
 
   it("同时拒绝旧平台配置段与旧搜索配置", async () => {
@@ -53,18 +106,16 @@ describe("安装/升级配置守卫", () => {
     writeFileSync(join(root, "gateway.yaml"), "weibo:\n  enabled: true\nsearch:\n  engines: []\n");
 
     await expect(assertNoLegacyConfig(root)).rejects.toThrow(/extensions\.weibo\.config/);
-    await expect(assertNoLegacyConfig(root)).rejects.toThrow(/asg migrate search-sources/);
+    await expect(assertNoLegacyConfig(root)).rejects.toThrow(/search\.routing\.categories/);
   });
 
-  it("接受含类别路由、fanout/quota 与插件反向图搜源的新配置", async () => {
+  it("接受含类别路由、fanout 与插件反向图搜源的新配置", async () => {
     const root = tmp();
     writeFileSync(
       join(root, "gateway.yaml"),
       [
         "search:",
         "  fanout_default: 2",
-        "  quota_enabled: true",
-        "  quota_ledger_path: ~/.config/agent-search/quota.json",
         "  routing:",
         "    categories:",
         "      general:",
@@ -79,7 +130,91 @@ describe("安装/升级配置守卫", () => {
     );
 
     await expect(assertNoLegacyConfig(root)).resolves.toBeUndefined();
-    await expect(assertNoLegacyPlatformConfig(root)).resolves.toBeUndefined();
+  });
+
+  it.each(LEGACY_SECRET_CASES)(
+    "安装与自更新守卫拒绝 gateway.yaml 旧密钥字段且不回显值：$name",
+    async ({ yaml, field, hint }) => {
+      const root = tmp();
+      const secretValue = "LEAK_SECRET_VALUE_123";
+      writeFileSync(join(root, "gateway.yaml"), yaml(secretValue));
+
+      for (const guard of [assertNoLegacyConfig, selfUpdate.assertConfigCompatibleForUpdate]) {
+        let message = "";
+        try {
+          await guard(root);
+        } catch (error) {
+          message = error instanceof Error ? error.message : String(error);
+        }
+        expect(message).toContain(`gateway.yaml 的 ${field}`);
+        expect(message).toContain(hint);
+        expect(message).not.toContain(secretValue);
+      }
+    },
+  );
+
+  it.each(LEGACY_SECRET_CASES)(
+    "旧密钥字段含空值也在 prepareConfig 写入前拒绝：$name",
+    async ({ yaml, field, hint }) => {
+      const currentDir = tmp();
+      copyFileSync(join(ROOT, "gateway.yaml.example"), join(currentDir, "gateway.yaml.example"));
+      copyFileSync(join(ROOT, "secrets.yaml.example"), join(currentDir, "secrets.yaml.example"));
+
+      const installRoot = tmp();
+      const configPath = join(installRoot, "gateway.yaml");
+      const secretsPath = join(installRoot, "secrets.yaml");
+
+      for (const value of ["LEAK_SECRET_VALUE_123", '""']) {
+        const original = yaml(value);
+        writeFileSync(configPath, original);
+
+        let message = "";
+        try {
+          await prepareConfig({
+            installRoot,
+            currentDir,
+            port: 3100,
+            searxngUrl: "http://127.0.0.1:18888",
+            flaresolverrUrl: "http://127.0.0.1:18192",
+            flaresolverrEnabled: false,
+          });
+        } catch (error) {
+          message = error instanceof Error ? error.message : String(error);
+        }
+
+        expect(message).toContain(`gateway.yaml 的 ${field}`);
+        expect(message).toContain(hint);
+        expect(message).not.toContain("LEAK_SECRET_VALUE_123");
+        expect(readFileSync(configPath, "utf8")).toBe(original);
+        expect(existsSync(secretsPath)).toBe(false);
+      }
+    },
+  );
+
+  it("extensions.<id>.config 下的同名键不误判为旧密钥", async () => {
+    const root = tmp();
+    writeFileSync(
+      join(root, "gateway.yaml"),
+      JSON.stringify({
+        extensions: {
+          demo: {
+            config: {
+              gateway: { token: "ext-token" },
+              embedding: { api_key: "ext-emb" },
+              search: {
+                reverse_image: { saucenao: { api_key: "ext-sauce" } },
+                deepseek: { api_key: "ext-deepseek" },
+              },
+              bilibili: { http: { token: "ext-bilibili" } },
+              browser: { proxy_password: "ext-proxy" },
+            },
+          },
+        },
+      }),
+    );
+
+    await expect(assertNoLegacyConfig(root)).resolves.toBeUndefined();
+    await expect(selfUpdate.assertConfigCompatibleForUpdate(root)).resolves.toBeUndefined();
   });
 
   it("prepareConfig 遇到旧配置时拒绝且不改写文件", async () => {
@@ -101,7 +236,7 @@ describe("安装/升级配置守卫", () => {
         flaresolverrUrl: "http://127.0.0.1:18192",
         flaresolverrEnabled: false,
       }),
-    ).rejects.toThrow(/asg migrate search-sources/);
+    ).rejects.toThrow(/search\.engines/);
 
     expect(readFileSync(configPath, "utf8")).toBe(original);
     expect(existsSync(join(installRoot, "secrets.yaml"))).toBe(false);
@@ -130,8 +265,8 @@ describe("安装/升级配置守卫", () => {
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("search.quota_tight_threshold");
-    expect(result.stderr).toContain("离线迁移");
-    expect(result.stderr).toContain("asg migrate search-sources");
+    expect(result.stderr).toContain("旧版搜索路由配置");
+    expect(result.stderr).not.toContain("asg migrate search-sources");
     expect(readFileSync(configPath, "utf8")).toBe(original);
     expect(existsSync(join(root, "data", "current.json"))).toBe(false);
     expect(existsSync(join(root, "data", "current"))).toBe(false);
@@ -159,11 +294,14 @@ describe("自更新配置守卫", () => {
     writeFileSync(join(root, "gateway.yaml"), yaml);
 
     await expect(selfUpdate.assertConfigCompatibleForUpdate(root)).rejects.toThrow(field);
-    await expect(selfUpdate.assertConfigCompatibleForUpdate(root)).rejects.toThrow(/离线迁移/);
-    await expect(selfUpdate.assertConfigCompatibleForUpdate(root)).rejects.toThrow(
-      /asg migrate search-sources/,
-    );
     await expect(selfUpdate.assertNoLegacyConfig(root)).rejects.toThrow(field);
+    let message = "";
+    try {
+      await selfUpdate.assertConfigCompatibleForUpdate(root);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).not.toMatch(/离线迁移|asg migrate search-sources/);
   });
 
   it("拒绝旧平台配置段与无法解析的 YAML", async () => {
@@ -190,8 +328,6 @@ describe("自更新配置守卫", () => {
       [
         "search:",
         "  fanout_default: 1",
-        "  quota_enabled: true",
-        "  quota_ledger_path: ~/.config/agent-search/quota.json",
         "  routing:",
         "    categories:",
         "      general:",

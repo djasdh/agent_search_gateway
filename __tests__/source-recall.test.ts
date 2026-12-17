@@ -1,7 +1,7 @@
 /**
  * 源召回能力黑盒测试：
  * 候选经可替换的内置 EngineProvider / 真实 V2 搜索插件进入正式搜索服务，
- * 通过夹具观察源实际收到的 options（limit 与 recallLimit 都是召回量，不是最终输出量），
+ * 通过夹具观察源实际收到的 options（recallLimit 是召回量，不是最终输出量），
  * 并从最终渲染文本与正式指标验证召回与输出独立。
  */
 
@@ -13,6 +13,7 @@ import {
   createSourceRerankFixture,
   parseRenderedResults,
   renderedResultHeader,
+  type ObservedSourceCall,
   type RerankSourceSpec,
   type SourceRerankFixture,
   type SourceRerankFixtureOptions,
@@ -93,6 +94,23 @@ function rawCountOf(fixture: SourceRerankFixture, sourceName: string): number | 
   return fixture.lastMetrics()?.sourceMetrics?.find((item) => item.sourceId === sourceId)?.rawCount;
 }
 
+/**
+ * 新运行期契约：options 只有 categories / recallLimit? / signal；
+ * 观察日志去掉 signal 后应精确等于这两个字段，不允许残留旧 limit/hot/timeoutMs。
+ */
+function expectRuntimeOptions(
+  call: ObservedSourceCall | undefined,
+  category: string,
+  recallLimit?: number,
+): void {
+  expect(call, "源未收到搜索调用").toBeDefined();
+  expect(call!.hasRecallLimit).toBe(recallLimit !== undefined);
+  expect(call!.options).toEqual({
+    categories: [category],
+    ...(recallLimit !== undefined ? { recallLimit } : {}),
+  });
+}
+
 afterEach(() => {
   for (const fixture of fixtures.splice(0).reverse()) fixture.dispose();
   resetExternalEngineProvidersForTests();
@@ -101,7 +119,7 @@ afterEach(() => {
 
 describe("源召回：numResults 与召回量独立", () => {
   for (const via of SOURCE_VIAS) {
-    it(`${via}：options.limit 与 recallLimit 同为召回量，numResults 只决定输出`, async () => {
+    it(`${via}：recallLimit 是召回量，numResults 只决定输出`, async () => {
       await withFixture(
         {
           sources: [
@@ -117,19 +135,13 @@ describe("源召回：numResults 与召回量独立", () => {
           expect(first.ok, first.text).toBe(true);
           expect(parseRenderedResults(first.text)).toHaveLength(5);
           expect(renderedResultHeader(first.text)).toMatchObject({ count: 5 });
-          expect(fixture.lastCall("alpha")).toMatchObject({
-            hasRecallLimit: true,
-            options: { limit: 12, recallLimit: 12 },
-          });
+          expectRuntimeOptions(fixture.lastCall("alpha"), "general", 12);
           expect(rawCountOf(fixture, "alpha")).toBe(12);
 
           const second = await fixture.search({ numResults: 3, recallLimit: 12 });
           expect(second.ok, second.text).toBe(true);
           expect(parseRenderedResults(second.text)).toHaveLength(3);
-          expect(fixture.lastCall("alpha")).toMatchObject({
-            hasRecallLimit: true,
-            options: { limit: 12, recallLimit: 12 },
-          });
+          expectRuntimeOptions(fixture.lastCall("alpha"), "general", 12);
           expect(rawCountOf(fixture, "alpha")).toBe(12);
           expect(fixture.sourceCalls.alpha).toHaveLength(2);
         },
@@ -156,10 +168,7 @@ describe("源召回：numResults 与召回量独立", () => {
           const rendered = parseRenderedResults(outcome.text);
           expect(rendered).toHaveLength(5);
           expect(rendered[0]?.title).toBe("Recall 15");
-          expect(fixture.lastCall("rank")).toMatchObject({
-            hasRecallLimit: true,
-            options: { limit: 15, recallLimit: 15 },
-          });
+          expectRuntimeOptions(fixture.lastCall("rank"), "general", 15);
           expect(rawCountOf(fixture, "rank")).toBe(15);
         },
       );
@@ -230,10 +239,7 @@ describe("源召回：count 默认、优先级、覆盖与上限", () => {
             });
             expect(outcome.ok, outcome.text).toBe(true);
             expect(parseRenderedResults(outcome.text)).toHaveLength(3);
-            expect(fixture.lastCall("alpha")).toMatchObject({
-              hasRecallLimit: true,
-              options: { limit: item.expected, recallLimit: item.expected },
-            });
+            expectRuntimeOptions(fixture.lastCall("alpha"), "general", item.expected);
             expect(rawCountOf(fixture, "alpha")).toBe(item.expected);
           },
         );
@@ -259,20 +265,14 @@ describe("源召回：page / source 自主模式", () => {
           const autonomous = await fixture.search({ numResults: 3 });
           expect(autonomous.ok, autonomous.text).toBe(true);
           expect(parseRenderedResults(autonomous.text)).toHaveLength(3);
-          expect(fixture.lastCall("alpha")).toMatchObject({
-            hasRecallLimit: false,
-            options: { limit: 10 },
-          });
+          expectRuntimeOptions(fixture.lastCall("alpha"), "general");
           expect(fixture.lastCall("alpha")?.options.recallLimit).toBeUndefined();
           expect(rawCountOf(fixture, "alpha")).toBe(20);
 
           const explicit = await fixture.search({ numResults: 3, recallLimit: 7 });
           expect(explicit.ok, explicit.text).toBe(true);
           expect(parseRenderedResults(explicit.text)).toHaveLength(3);
-          expect(fixture.lastCall("alpha")).toMatchObject({
-            hasRecallLimit: true,
-            options: { limit: 7, recallLimit: 7 },
-          });
+          expectRuntimeOptions(fixture.lastCall("alpha"), "general", 7);
           expect(rawCountOf(fixture, "alpha")).toBe(7);
         },
       );
@@ -294,11 +294,10 @@ describe("源召回：page / source 自主模式", () => {
           expect(outcome.ok, outcome.text).toBe(true);
           expect(parseRenderedResults(outcome.text)).toHaveLength(4);
           const call = fixture.lastCall("alpha");
-          expect(call, "源 alpha 未收到搜索调用").toBeDefined();
+          expectRuntimeOptions(call, "general");
           expect(call?.hasRecallLimit).toBe(false);
           expect(call && "recallLimit" in call.options).toBe(false);
           expect(call?.options.recallLimit).toBeUndefined();
-          expect(call?.options.limit).toBe(10);
           expect(rawCountOf(fixture, "alpha")).toBe(20);
         },
       );
@@ -339,14 +338,8 @@ describe("源召回：多源不同量、内置/插件组合与 images", () => {
           expect(fixture.pluginIds).toHaveLength(
             Number(variant.viaA === "plugin") + Number(variant.viaB === "plugin"),
           );
-          expect(fixture.lastCall("alpha")).toMatchObject({
-            hasRecallLimit: true,
-            options: { limit: 3, recallLimit: 3 },
-          });
-          expect(fixture.lastCall("bravo")).toMatchObject({
-            hasRecallLimit: true,
-            options: { limit: 7, recallLimit: 7 },
-          });
+          expectRuntimeOptions(fixture.lastCall("alpha"), "general", 3);
+          expectRuntimeOptions(fixture.lastCall("bravo"), "general", 7);
           expect(rawCountOf(fixture, "alpha")).toBe(3);
           expect(rawCountOf(fixture, "bravo")).toBe(7);
           expect(fixture.lastMetrics()?.finalCount).toBe(5);
@@ -392,10 +385,7 @@ describe("源召回：多源不同量、内置/插件组合与 images", () => {
           expect(rendered[0]?.imageSrc).toBe("https://img-img.recall.example/item-10.jpg");
           expect(rendered.every((item) => typeof item.imageSrc === "string")).toBe(true);
           expect(outcome.text).toContain("640 x 480");
-          expect(fixture.lastCall("images")).toMatchObject({
-            hasRecallLimit: true,
-            options: { limit: 10, recallLimit: 10 },
-          });
+          expectRuntimeOptions(fixture.lastCall("images"), "images", 10);
           expect(rawCountOf(fixture, "images")).toBe(10);
         },
       );

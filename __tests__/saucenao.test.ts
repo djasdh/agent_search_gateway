@@ -227,12 +227,11 @@ describe("saucenaoProvider 召回声明与 signal", () => {
 
   it("按当前自定义反图类别声明 count，max_results 为默认与保护上限", () => {
     const ctx = providerCtx(6, "custom_rev");
-    expect(saucenaoProvider.capabilities!(ctx)).toEqual([
+    expect(saucenaoProvider.capabilities(ctx)).toEqual([
       {
         category: "custom_rev",
         own: false,
         requiresQuery: false,
-        options: [],
         multiCategory: false,
         recall: { mode: "count", defaultLimit: 6, maxLimit: 6 },
       },
@@ -252,18 +251,18 @@ describe("saucenaoProvider 召回声明与 signal", () => {
     if (!runtime || runtime.kind !== "reverse_image") return;
 
     const lowered = await runtime.search(
-      { kind: "url", url: "https://img.example/x.jpg" },
+      "https://img.example/x.jpg",
+      { categories: ["search_by_image"], recallLimit: 2, signal: new AbortController().signal },
       providerCtx(5),
-      { recallLimit: 2 },
     );
     expect(lowered.ok).toBe(true);
     if (lowered.ok) expect(lowered.results).toHaveLength(2);
     expect(new URL(lastUrl, `http://127.0.0.1:${port}`).searchParams.get("numres")).toBe("2");
 
     const capped = await runtime.search(
-      { kind: "url", url: "https://img.example/x.jpg" },
+      "https://img.example/x.jpg",
+      { categories: ["search_by_image"], recallLimit: 20, signal: new AbortController().signal },
       providerCtx(4),
-      { recallLimit: 20 },
     );
     expect(capped.ok).toBe(true);
     if (capped.ok) expect(capped.results).toHaveLength(4);

@@ -15,12 +15,13 @@ import type {
 } from "./sdk/engine.js";
 import type { SearxngResult } from "./sdk/searxng.js";
 import { asObject, nonEmptyString, numberOr } from "./sdk/values.js";
-import { hasCategory } from "./sdk/category.js";
 
 const DEFAULT_BASE_URL = "https://api.example.com";
 const DEFAULT_CATEGORY = "example";
 const DEFAULT_HOT_CATEGORY = "example_hot";
 const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_RECALL_LIMIT = 10;
+const MAX_RECALL_LIMIT = 50;
 
 /**
  * 插件私有配置。
@@ -83,6 +84,7 @@ async function callUpstream(
   query: string,
   hot: boolean,
   limit: number,
+  signal: AbortSignal,
   ctx: EngineProviderContext,
 ): Promise<GatewaySearchResult> {
   const started = Date.now();
@@ -92,9 +94,16 @@ async function callUpstream(
   url.searchParams.set("limit", String(limit));
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const onAbort = () => controller.abort();
+  if (signal.aborted) controller.abort();
+  else signal.addEventListener("abort", onAbort, { once: true });
   try {
-    // 定时器在 finally 清理，同时约束响应头与响应体读取。
+    // 定时器在 finally 清理，同时约束响应头与响应体读取；signal 用于协作取消。
     const res = await globalThis.fetch(url, { signal: controller.signal });
     if (!res.ok) {
       await res.body?.cancel().catch(() => undefined);
@@ -113,7 +122,8 @@ async function callUpstream(
     };
   } catch (err) {
     const timeoutName = (err as Error)?.name;
-    const timeout = timeoutName === "TimeoutError" || timeoutName === "AbortError";
+    const timeout =
+      timedOut || timeoutName === "TimeoutError" || timeoutName === "AbortError";
     return {
       ok: false,
       latencyMs: Date.now() - started,
@@ -124,6 +134,7 @@ async function callUpstream(
     };
   } finally {
     clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -135,11 +146,17 @@ export const exampleProvider: EngineProvider = {
   displayName: "Example",
   authHint: "检查 extensions.example.config.base_url 与网络连通性。",
 
-  // 声明本引擎负责的类别；宿主按类别分发。
-  routing: (ctx) => [`category:${categoryOf(ctx)}`, `category:${hotCategoryOf(ctx)}`],
+  // 必填：显式声明本引擎负责的类别与召回能力（字段为 camelCase，没有 options）。
+  capabilities(ctx) {
+    const recall = { mode: "count" as const, defaultLimit: DEFAULT_RECALL_LIMIT, maxLimit: MAX_RECALL_LIMIT };
+    return [
+      { category: categoryOf(ctx), own: true, requiresQuery: true, recall },
+      { category: hotCategoryOf(ctx), own: true, requiresQuery: false, recall },
+    ];
+  },
 
   // 私有配置由 manifest 的 config_schema 声明，不需要核心 settings/schema.ts。
-  // 0.4.0 用 enabledPathV2；旧 enabledPath 只用于 0.3.x 兼容。
+  // 外部元数据只写 enabledPathV2 / requiresV2；loader 加载时归一化为内部 enabledPath / requires。
   enabledPathV2: ["extensions", "example", "config", "enabled"],
 
   // 前置条件：没有额外密钥/上游开关；用户关闭后由 enabled 处理。
@@ -151,16 +168,13 @@ export const exampleProvider: EngineProvider = {
   runtime: {
     kind: "search",
 
-    /** plan 只做类别判断，不发请求。 */
-    plan(categories, ctx) {
-      const hot = hasCategory(categories, hotCategoryOf(ctx));
-      const only = !hot && hasCategory(categories, categoryOf(ctx));
-      return hot || only ? { hot } : undefined;
-    },
-
-    /** hot=true 时不使用 query。 */
+    // 统一签名；options 只有 categories / recallLimit? / signal，没有 limit / hot / timeoutMs。
     search(query, options, ctx) {
-      return callUpstream(query, options.hot, options.limit, ctx);
+      const hot = options.categories.some(
+        (item) => item.trim().toLowerCase() === hotCategoryOf(ctx).toLowerCase(),
+      );
+      const limit = options.recallLimit ?? DEFAULT_RECALL_LIMIT;
+      return callUpstream(query, hot, limit, options.signal, ctx);
     },
   },
 };

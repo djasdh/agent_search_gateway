@@ -7,7 +7,7 @@
 
 import { resolve } from "node:path";
 import type { CommandFn } from "../context.js";
-import { callGatewayTool, looksLikeToolFailure } from "../dataplane.js";
+import { callGatewayTool } from "../dataplane.js";
 import {
   optionInteger,
   optionNumber,
@@ -73,7 +73,5 @@ export const run: CommandFn = async ({ root, rest }) => {
   if (imagePath !== undefined) args.image_path = imagePath;
 
   const result = await callGatewayTool(root, "search", args, timeoutSeconds * 1000);
-  return result.isError || looksLikeToolFailure(result.text)
-    ? toolFailure(result, "SEARCH_FAILED")
-    : toolSuccess(result);
+  return result.isError ? toolFailure(result, "SEARCH_FAILED") : toolSuccess(result);
 };

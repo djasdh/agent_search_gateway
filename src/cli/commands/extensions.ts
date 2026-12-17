@@ -438,7 +438,8 @@ async function runInstall(
     logger: makeLogger(reporter),
   });
 
-  const declared = result.backends ?? [];
+  const { backends: installedBackends, ...installData } = result;
+  const declared = installedBackends ?? [];
   const backendIds = declared.map((backend) => backend.id);
 
   // 安装 API 不返回 manifest，无法在下载前校验 --backend；这里包装错误，
@@ -497,10 +498,8 @@ async function runInstall(
 
   return {
     data: {
-      ...result,
+      ...installData,
       plugin_id: result.id,
-      // backends 保留为兼容别名；backend_ids 是脚本应使用的稳定字段。
-      backends: backendIds,
       backend_ids: backendIds,
       setup: setupReport,
       restarted: false,
@@ -569,8 +568,6 @@ async function runSetup(
       id,
       plugin_id: id,
       action,
-      // backends 保留为兼容别名；backend_ids 是脚本应使用的稳定字段。
-      backends: selected,
       backend_ids: selected,
       ok: report.ok,
       result: report.result,
@@ -680,8 +677,6 @@ async function runRemove(
     data: {
       ...result,
       plugin_id: result.id,
-      // backends 保留为兼容别名；backend_ids 是脚本应使用的稳定字段。
-      backends: backendIds,
       backend_ids: backendIds,
       setup: setupReport,
       data_removed: !keepData && hadData,

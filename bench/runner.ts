@@ -209,7 +209,7 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<RunBen
 
   mkdirSync(runDir, { recursive: true });
   const loaded = loadBenchSettings(options.load ?? {});
-  const overrideResult = applyOverrides(loaded.settings, options.overrides ?? {}, { runDir });
+  const overrideResult = applyOverrides(loaded.settings, options.overrides ?? {});
   const settings = overrideResult.settings;
   const applied = overrideResult.applied;
   const logger = options.logger ?? defaultLogger();
@@ -469,7 +469,6 @@ export interface SingleSourceOptions extends CommonRunOptions {
   categories?: string;
   numResults?: number;
   recallLimit?: number;
-  minScore?: number;
   safeSearch?: string;
 }
 
@@ -488,7 +487,7 @@ export async function runSingleSource(options: SingleSourceOptions): Promise<Run
   }
   mkdirSync(runDir, { recursive: true });
   const loaded = loadBenchSettings(options.load ?? {});
-  const overrideResult = applyOverrides(loaded.settings, options.overrides ?? {}, { runDir });
+  const overrideResult = applyOverrides(loaded.settings, options.overrides ?? {});
   const settings = overrideResult.settings;
   const applied = overrideResult.applied;
   const logger = options.logger ?? defaultLogger();
@@ -573,7 +572,6 @@ export async function runSingleSource(options: SingleSourceOptions): Promise<Run
         ...(options.categories !== undefined ? { categories: options.categories } : {}),
         numResults: requestedLimit,
         recallLimit: options.recallLimit,
-        ...(options.minScore !== undefined ? { minScore: options.minScore } : {}),
         ...(options.safeSearch !== undefined ? { safeSearch: options.safeSearch } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       });
@@ -798,7 +796,7 @@ export async function runConcurrencyMatrix(options: ConcurrencyMatrixOptions): P
     runs: entries,
     notes: [
       "矩阵对照需分别记录提交并发量（每轮请求数）与网关实际并发上限。",
-      "比较不同并发槽时须核对各子目录清单的配置覆盖项、缓存与源可用性差异（可用 bench/cli.ts compare）。",
+      "比较不同并发槽时须核对各子目录清单的配置覆盖项与源可用性差异（可用 bench/cli.ts compare）。",
       ...(interrupted ? ["运行被取消：部分并发槽未执行，缺失子运行见 limits - runs。"] : []),
     ],
   };

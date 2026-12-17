@@ -1,22 +1,14 @@
 # V2 插件开发指南
 
-本文只讲 `api_version: 2`。0.4.0 起运行期只接受 V2 manifest，V1 流程仅保留在
-[`legacy/v1skills.md`](legacy/v1skills.md) 与 [`legacy/references/`](legacy/references/)，
-供维护 0.3.x 旧插件使用。
+本文只讲现行 V2 插件契约（`api_version: 2`）。
 
-## 0. 先看版本边界
+## 0. 契约边界
 
-| 网关版本 | V1 manifest（`asg-plugin.json`） | V2 manifest（`asg-extension.json`） | 平台配置 |
-| --- | --- | --- | --- |
-| 0.3.9 | 加载 | 加载 | 旧 `bilibili` / `weibo` / `search.weibo` 仍兼容 |
-| **0.4.0** | **报错，不再加载** | **唯一路径** | 旧平台配置删除，只能用 `extensions.<id>.*` |
-| **0.4.1** | **报错，不再加载** | **唯一路径** | 同上；`asg plugins` 与迁移脚本已删除 |
-
-- V2 插件从 0.3.9 起就能运行；0.4.0 起是唯一受支持的路径。
-- 已有 V1 插件必须在升级到 0.4.0 之前按第 9 节迁移。
-- 迁移脚本 `scripts/migrations/0.3.x.mjs` 与 `asg plugins` 只存在于 **0.3.11–0.4.0**；
-  **0.4.1 已删除**。升级到 0.4.1 前必须先在 0.3.11 完成迁移。
-- 官方插件版本：bilibili `0.2.0`、cnki `0.2.0`、weibo `0.2.2`。
+- 只接受 V2 manifest：`asg-extension.json`，`api_version: 2`；目录名必须等于 `manifest.id`。
+- 插件私有配置写入 `gateway.yaml → extensions.<manifest id>.config`，密钥写入
+  `secrets.yaml → extensions.<manifest id>.<name>`；配置键、密钥键都按 manifest id，不是 engineId。
+- `search_engines` 可选，仅用于展示；运行时以入口导出的 `engine` 为准。
+- 安装、setup、卸载不会自动重启网关；`asg extensions config` / `secret` 会整栈重启一次。
 
 ---
 
@@ -107,11 +99,10 @@ export async function setup(ctx) { ... }
 
 规则：
 
-- 文件名是 `asg-extension.json`；`api_version` 必须是 `2`。0.4.0 起不再加载
-  `asg-plugin.json`（该文件只用于 0.3.x 兼容）。
+- 文件名是 `asg-extension.json`；`api_version` 必须是 `2`。
 - `version` 必须等于 Release tag 去掉 `v`。
 - `fetch_channels[].id` 必须是 `platform:channel`；同一个扩展用同一个 platform 前缀。
-- `search_engines[].id` 只能是 `gateway.search:<name>` 或
+- `search_engines` 可省略；声明时仅用于展示，`id` 只能是 `gateway.search:<name>` 或
   `gateway.reverse_image:<name>`。
 - `backends[].id` / `aliases` 只描述身份，不写下载地址或版本。
 - 本版本不做严格字段校验，未知字段会被忽略；但不要依赖这一点。
@@ -120,7 +111,7 @@ export async function setup(ctx) { ... }
 
 ## 3. 运行期上下文
 
-fetch 和 search 插件都会收到：
+fetch 和 search 插件只获得自身信息：
 
 ```ts
 ctx.pluginConfig?: Readonly<Record<string, unknown>>;
@@ -128,7 +119,12 @@ ctx.pluginSecrets?: Record<string, string>;
 ctx.pluginBackends?: PluginBackends;
 ```
 
-`pluginBackends` 只在 manifest 声明了非空 `backends` 时存在：
+- `pluginConfig` / `pluginSecrets` 分别来自 `extensions.<manifest id>.config` 与
+  `extensions.<manifest id>.<name>`（按 manifest id，不是 engineId）。
+- 不注入宿主 `settings` / `secrets` / `getSecret`。第三方搜索插件的 `ctx.config` /
+  `ctx.secrets` 为空对象，`ctx.logger` 可选；fetch 不提供 `logger`，上下文只含上述三个字段。
+- 反图搜索需要读取 `file@...` 时使用 `ctx.files`，该能力仅对本次请求有效。
+- `pluginBackends` 只在 manifest 声明了非空 `backends` 时存在：
 
 ```ts
 interface PluginBackends {
@@ -148,14 +144,13 @@ interface PluginBackendState {
 - `dir(id)` 始终返回 `data/extension-data/<扩展 id>/backends/<backend-id>`。
 - `state(id)` 读取 `backends.json`，并结合目录是否存在判断 `installed`。
 - 不要自己拼 `data/extension-data` 路径。
-- 不要读 `ctx.settings` / `ctx.config`；它们是核心内置实现的历史切片，V2 插件不要依赖。
+- 不要读 `ctx.settings`；第三方搜索的 `ctx.config` / `ctx.secrets` 为空对象，配置、密钥、后端只用 `pluginConfig` / `pluginSecrets` / `pluginBackends`。
 
 ---
 
 ## 4. 实现 fetch
 
-入口导出的 `fetch` 对象形状是 **`FetchProvider`**（0.3.x 文档里的 `FetchPlugin`
-已更名，字段语义不变）。
+入口导出的 `fetch` 对象形状是 **`FetchProvider`**。
 
 ```js
 export const fetch = {
@@ -209,6 +204,9 @@ platform 派生优先级：
 
 V2 manifest 不写 `platform` 字段。
 
+插件已接管该 URL 后，失败结果（包括 HTTP 403 / 429）直接返回，不再回退通用抓取或升级浏览器渲染；
+插件结果也不写入通用抓取缓存。只有未匹配或 `enabled(ctx)` 返回 false 时才走通用抓取链路。
+
 ---
 
 ## 5. 实现 search
@@ -220,25 +218,50 @@ export const engine = {
   name: "example",
   displayName: "Example Search",
 
+  // 必填：类别与召回能力直接声明，字段用 camelCase，没有 options 字段。
+  capabilities(ctx) {
+    return [
+      {
+        category: "example",
+        own: true,
+        requiresQuery: true,
+        recall: { mode: "count", defaultLimit: 10, maxLimit: 50 },
+      },
+      {
+        category: "example_hot",
+        own: true,
+        requiresQuery: false,
+        recall: { mode: "source" },
+      },
+    ];
+  },
+
+  // 外部元数据只用 V2 字段；loader 加载时归一化为内部 enabledPath / requires。
+  // enabledPathV2 只能指向 extensions.<manifest id>.config 下的开关。
+  enabledPathV2: ["extensions", "example-plugin", "config", "enabled"],
+  // 需要依赖时另写 requiresV2，例如 ["secret:token"] 或
+  // ["config:extensions.example-plugin.config.timeout_ms"]。
+
   available(ctx) {
     return ctx.pluginConfig?.enabled !== false;
   },
 
-  routing() {
-    return ["category:example"];
+  enabled(ctx) {
+    return ctx.pluginConfig?.enabled !== false;
   },
 
   runtime: {
     kind: "search",
 
-    plan(categories) {
-      return categories?.split(",").map((item) => item.trim()).includes("example")
-        ? { hot: false }
-        : undefined;
-    },
-
+    // 统一签名；options 只有 categories / recallLimit? / signal，没有 limit / hot / timeoutMs。
     async search(query, options, ctx) {
+      // 搜索端可使用可选的 ctx.logger；fetch 上下文没有 logger。
+      ctx.logger?.info("example search");
       const timeout = Number(ctx.pluginConfig?.timeout_ms ?? 15000);
+      const hot = options.categories.some(
+        (item) => item.trim().toLowerCase() === "example_hot",
+      );
+      const limit = options.recallLimit ?? 10;
 
       // 返回 { ok: true, results, latencyMs } 或
       // { ok: false, error: { kind, message }, latencyMs }
@@ -249,7 +272,7 @@ export const engine = {
           {
             url: `https://example.com/search?q=${encodeURIComponent(query)}`,
             title: `Example: ${query}`,
-            content: `timeout=${timeout}`,
+            content: `timeout=${timeout} hot=${hot} limit=${limit}`,
             engine: "example",
             score: 1,
           },
@@ -260,7 +283,18 @@ export const engine = {
 };
 ```
 
-`manifest.search_engines[].name` 只用于补展示名；运行时仍以入口 `engine.id` 为准。
+入口 `engine` 必填 `id` / `group` / `name` / `runtime.search` / `capabilities`，`id` 必须为
+`${group}:${name}`，`runtime.kind` 只允许 `"search"` / `"reverse_image"`。
+
+没有 `routing()`，也没有 `runtime.plan()`。反图源同样使用 `runtime.kind: "reverse_image"` 与
+`search(query, options, ctx)`：`query` 是图片 URL 或 `file@...` 引用；需要本地图片时用
+`ctx.files.get(ref)` 同步取得 `{ ref, name, contentType, size }`，用 `ctx.files.openReadStream(ref)` 读流；
+`ctx.files` 仅对本次请求有效。
+当前成功返回的 `results` 仍是现行网页数据项（`url` / `title` / `content` / `engine` / `score` 等）。
+
+`manifest.search_engines` 可选，仅用于展示：按 `id` 匹配入口 `engine` 补展示名；运行时仍以入口
+`engine.id` 为准。
+CLI 类别覆盖只能绑定 `capabilities(ctx)` 实际声明的类别，不会补造未声明类别。
 
 ---
 
@@ -322,7 +356,6 @@ if (!state?.installed) {
 - 多后端插件按 `ctx.backends` 循环，只处理本次选中的 backend id；单后端示例可以直接硬编码。
 - `install` / `update` 都可能传 `install`，实现要幂等。
 - setup 只写 `ctx.paths.backendDir(id)` / `ctx.paths.tempDir`。
-- 旧 `data/backends` 只读；需要迁移时复制，不要移动或删除。
 - 下载只允许 https；强烈建议同时给 `sha256`。
 - `backendState.write` 不是必须，但建议写，否则 `state(id).enabled` 可能是 false。
 
@@ -359,22 +392,9 @@ extensions:
     token: env:EXAMPLE_TOKEN
 ```
 
-运行期读 `ctx.pluginConfig` / `ctx.pluginSecrets`。不要再把平台配置写进
+配置键与密钥键都按 manifest id（不是 engineId）读写。运行期只读 `ctx.pluginConfig` /
+`ctx.pluginSecrets`；搜索端可选使用 `ctx.logger`，fetch 不提供 `logger`。配置与密钥不写进
 `gateway.yaml` 顶层。
-
-### 从旧平台配置迁移
-
-0.3.9 的迁移脚本会把：
-
-| 旧位置 | 新位置 |
-| --- | --- |
-| `gateway.yaml → bilibili` | `extensions.bilibili.config` |
-| `gateway.yaml → weibo` | `extensions.weibo.config` |
-| `gateway.yaml → search.weibo` | `extensions.weibo.config.search` |
-| `secrets.yaml → bilibili.http.token` | `extensions.bilibili.token` |
-
-插件只读 `pluginConfig` / `pluginSecrets`，不要读旧顶层段。
-迁移脚本只存在于 0.3.11–0.4.0（0.4.1 已删除）；升级到 0.4.0 前必须完成 `config` 阶段。
 
 ---
 
@@ -408,68 +428,39 @@ sha256sum index.mjs asg-extension.json > SHA256SUMS
 gh release create v0.2.0 index.mjs asg-extension.json SHA256SUMS
 ```
 
-过渡期如果还要支持 0.3.8 及更早版本，Release 可以同时带 V1 manifest：
-
-```text
-asg-extension.json   V2
-asg-plugin.json      V1（仅 0.3.x）
-index.mjs
-SHA256SUMS           覆盖两个 manifest 与 entry
-```
-
-0.3.9 安装器优先 V2；0.3.8 只认 V1。**0.4.0 起 Release 只带 V2 manifest**，
-`asg-plugin.json` 不再被加载。
+Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
 
 ---
 
-## 9. 从 V1 迁到 V2
-
-0.4.0 不再加载 V1 manifest，迁移必须在升级到 0.4.0 之前完成：
-
-1. 先把网关升到 **0.3.11**，运行 `node scripts/migrations/0.3.x.mjs --phase config`
-   （或 `all`）把旧平台配置迁到 `extensions.<id>.*`。
-2. 新增 `asg-extension.json` 作为唯一 manifest。0.3.x 兼容期可以暂时同时保留
-   `asg-plugin.json`，但 **0.4.0 起 Release 只带 V2 manifest**。
-3. `api_version` 改为 `2`。
-4. 加 `fetch_channels`：id 用 `platform:channel`。
-5. 有搜索源时加 `search_engines`：id 用 `gateway.search:<name>` /
-   `gateway.reverse_image:<name>`。
-6. 有后端时加 `backends`，并导出 `setup(ctx)`。
-7. 运行期配置从 `ctx.settings` / `ctx.config` 改成 `ctx.pluginConfig`。
-8. 密钥从旧顶层段改成 `ctx.pluginSecrets`。
-9. 需要后端时用 `ctx.pluginBackends.dir/state`。
-10. 升级官方插件到 bilibili / cnki `0.2.0`、weibo `0.2.2`。
-11. 真实安装一次：`asg extensions install <owner>/<repo>@<version>`，再安装 0.4.0。
-
-V1 文档仅用于 0.3.x：见 [`legacy/v1skills.md`](legacy/v1skills.md)，不要因为迁移删除它。
-
----
-
-## 10. 检查清单
+## 9. 检查清单
 
 - [ ] `asg-extension.json` 的 `api_version` 是 `2`
 - [ ] `version` 与 Release tag 一致
 - [ ] `entry` 是单个 `.mjs` / `.js` 文件，不含路径
 - [ ] `provides` 与入口导出一致
 - [ ] `fetch_channels[].id` 是 `platform:channel`，platform 前缀一致
-- [ ] `search_engines[].id` 是 `gateway.search:*` / `gateway.reverse_image:*`
+- [ ] `search_engines` 可选、仅展示；声明时 `id` 是 `gateway.search:*` / `gateway.reverse_image:*`
 - [ ] 声明 `backends` 时导出了 `setup(ctx)`
 - [ ] setup 幂等，`install` / `status` / `uninstall` 都能重复跑
 - [ ] setup 只写 `ctx.paths.backendDir(id)` / `tempDir`
-- [ ] 运行期读 `pluginConfig` / `pluginSecrets`，不读 `ctx.settings` / `ctx.config`
+- [ ] `engine` 必填 `capabilities(ctx)` 与 `runtime.search`，`id` 为 `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`
+- [ ] 没有 `routing()` / `runtime.plan()`；`options` 只用 `categories` / `recallLimit` / `signal`
+- [ ] 外部元数据只写 `requiresV2`（限 `secret:<name>` 或 `config:extensions.<manifest id>.config.<path>`）/ `enabledPathV2`（指向 `extensions.<manifest id>.config.<path>`）
+- [ ] 运行期只用 `pluginConfig` / `pluginSecrets` / `pluginBackends`，配置、密钥按 manifest id 注入
+- [ ] 第三方搜索 `ctx.config` / `ctx.secrets` 为空对象，搜索端 `ctx.logger` 可选；fetch 无 `logger`
+- [ ] 反图需要本地图片时用 `ctx.files`，且只用于当次请求
 - [ ] 使用后端时读 `pluginBackends.dir(id)` / `state(id)`
 - [ ] `match` 只读 URL，不读配置
 - [ ] `npm run typecheck` / `npm test` 通过
 - [ ] Release 带 `asg-extension.json`、entry、`SHA256SUMS`
 
-## 11. 常见错误
+## 10. 常见错误
 
 | 现象 | 原因 |
 | --- | --- |
-| V2 字段没生效 | `api_version` 还是 `1` |
+| V2 字段没生效 | `api_version` 不是 `2` |
 | platform 不对 | `fetch_channels[0].id` 不是 `platform:channel` |
 | 搜索源展示名不对 | 入口 `engine.displayName` 优先于 `search_engines[].name` |
 | 后端目录拿不到 | manifest 没声明 `backends`，`pluginBackends` 为 `undefined` |
 | 后端显示已安装但不可用 | 只复制了文件，没写 `backendState`，`enabled` 为 false |
-| 安装成功但运行时报缺配置 | 代码还在读 `ctx.settings` / `ctx.config` |
-| 0.4.0 启动失败 | 旧 `bilibili` / `weibo` 配置没跑迁移脚本 |
+| 安装成功但运行时报缺配置 | 代码还在读 `ctx.settings`，没使用 `ctx.pluginConfig` / `ctx.pluginSecrets` |

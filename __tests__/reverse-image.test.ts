@@ -7,14 +7,15 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { tracemoeProvider } from "../src/engines/providers/tracemoe.js";
 import { buildSourceCatalog } from "../src/engines/source-catalog.js";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
-import type { Logger } from "../src/logger.js";
+import { Logger } from "../src/logger.js";
 import { makeFetchStub, responseWithStream } from "./helpers/network.js";
+import { cleanResults } from "../src/search/clean.js";
+import { mergeCleanedResults } from "../src/search/fusion.js";
 import {
   extractImageUrl,
   searchTraceMoe,
   searchTraceMoeUpload,
   traceMoeToResults,
-  unionResults,
   type TraceMoeResponse,
 } from "../src/search/reverse-image.js";
 import {
@@ -27,13 +28,8 @@ import {
 import type { Secrets, Settings } from "../src/settings/index.js";
 import { deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = new Logger("error");
+silentLogger.error = () => {};
 
 const domainFilter: DomainFilter = { enabled: false, blocked: new Set(), allowlist: new Set(), count: 0 };
 
@@ -136,15 +132,15 @@ describe("traceMoeToResults", () => {
   });
 });
 
-describe("unionResults（跨源合并）", () => {
+describe("反图使用统一的跨源合并", () => {
   it("按规范化 URL 去重，同 URL 的引擎归属取并集", () => {
-    const merged = unionResults(
-      [{ url: "https://a.example/x?utm_source=t", engine: "tineye", title: "A" }],
-      [
+    const merged = mergeCleanedResults([
+      cleanResults([{ url: "https://a.example/x?utm_source=t", engine: "tineye", title: "A" }], {}).results,
+      cleanResults([
         { url: "https://a.example/x", engine: "tracemoe", title: "A2" },
         { url: "https://b.example/y", engine: "tracemoe", title: "B" },
-      ],
-    );
+      ], {}).results,
+    ]);
     expect(merged).toHaveLength(2);
     expect(merged[0].title).toBe("A"); // 主源条目保留
     expect(merged[0].engines).toEqual(["tineye", "tracemoe"]);
@@ -152,9 +148,9 @@ describe("unionResults（跨源合并）", () => {
   });
 
   it("不修改入参数组", () => {
-    const base = [{ url: "https://a.example/x", engine: "tineye" }];
-    unionResults(base, [{ url: "https://a.example/x", engine: "tracemoe" }]);
-    expect(base[0].engines).toBeUndefined();
+    const base = [{ url: "https://a.example/x", title: "A", content: "", engines: ["tineye"] }];
+    mergeCleanedResults([base, [{ ...base[0], engines: ["tracemoe"] }]]);
+    expect(base[0].engines).toEqual(["tineye"]);
   });
 });
 
@@ -283,6 +279,8 @@ let searxEngines: Array<string | null> = [];
 let searxQueries: string[] = [];
 let searxFail = false;
 let searxResults: Array<Record<string, unknown>> = [];
+let searxConfigMode: "ok" | "no-free" = "ok";
+let searxConfigCalls = 0;
 
 // mock 图床（uguu/pomf 协议）；记录收到的 multipart 原文以便断言
 let publishServer: ReturnType<typeof createHttpServer>;
@@ -310,12 +308,8 @@ function makeConfig(
   const base: DeepPartial<Settings> = {
     searxng: { url: `http://127.0.0.1:${searxPort}`, timeout_ms: 5000 },
     search: {
-      cache_ttl_ms: 0,
-      cache_max_entries: 0,
       max_concurrent: 2,
       fanout_default: 1,
-      quota_enabled: false,
-      quota_ledger_path: "",
       category_timeout_ms: {},
       reverse_image: {
         enabled: true,
@@ -362,6 +356,11 @@ beforeAll(async () => {
     const url = new URL(req.url ?? "/", "http://localhost");
     res.setHeader("Content-Type", "application/json");
     if (url.pathname === "/config") {
+      searxConfigCalls++;
+      if (searxConfigMode === "no-free") {
+        res.end(JSON.stringify({ engines: [{ name: "exaapi", enabled: true }], categories: ["search_by_image"] }));
+        return;
+      }
       res.end(JSON.stringify({ engines: [{ name: "tineye", enabled: true }], categories: ["search_by_image"] }));
       return;
     }
@@ -609,6 +608,8 @@ describe("createSearchService 本地图片（image_path）", () => {
     searxEngines = [];
     searxQueries = [];
     searxResults = [];
+    searxConfigMode = "ok";
+    searxConfigCalls = 0;
     publishBody = "";
     publishCalls = 0;
     lastTraceMethod = "";
@@ -717,14 +718,60 @@ describe("createSearchService 本地图片（image_path）", () => {
     expect(r.text).toContain("image_path");
   });
 
-  it("本地图请求不进搜索缓存（同一路径改了文件也不会命中旧结果）", async () => {
+  it("重复提交本地图片时每次独立执行", async () => {
     reset("ok");
-    const svc = createSearchService(makeConfig({ search: { cache_ttl_ms: 60000 } }), domainFilter, silentLogger);
+    const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
     const a = await svc.search({ query: "", imagePath: imgPath, categories: "search_by_image" });
     const b = await svc.search({ query: "", imagePath: imgPath, categories: "search_by_image" });
-    expect(a.cacheHit).toBe(false);
-    expect(b.cacheHit).toBe(false);
+    expect(a.ok).toBe(true);
+    expect(b.ok).toBe(true);
     expect(publishCalls).toBe(2); // 每次都真跑
+  });
+
+  it("直传源已有结果且 SearXNG 只是兜底时，不提前探测配置也不上传图片", async () => {
+    reset();
+    const deps = makeConfig({ search: { routing: { categories: {
+      search_by_image: { mode: "explicit", rotating: ["tracemoe"], fallback: ["searxng"] },
+    } } } });
+    const svc = createSearchService(deps, domainFilter, silentLogger);
+    const result = await svc.search({ query: "", imagePath: imgPath, categories: "search_by_image" });
+    expect(result.ok).toBe(true);
+    expect(lastTraceMethod).toBe("POST");
+    expect(searxConfigCalls).toBe(0);
+    expect(publishCalls).toBe(0);
+    expect(searxQueries).toEqual([]);
+  });
+
+  it("无可用免费引擎 → 不先上传本地图片", async () => {
+    reset("ok");
+    searxConfigMode = "no-free";
+    const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
+    const result = await svc.search({ query: "", imagePath: imgPath, categories: "search_by_image" });
+    expect(result.ok).toBe(true);
+    expect(result.text).toContain("某番 · 第 2 集");
+    expect(searxConfigCalls).toBe(1);
+    expect(publishCalls).toBe(0);
+    expect(searxQueries).toEqual([]);
+  });
+
+  it("显式引擎且本地图片禁发公网 → 不探测 /config", async () => {
+    reset("ok");
+    const svc = createSearchService(
+      makeConfig({ search: { reverse_image: { publish: { enabled: false } } } }),
+      domainFilter,
+      silentLogger,
+    );
+    const result = await svc.search({
+      query: "",
+      imagePath: imgPath,
+      categories: "search_by_image",
+      engines: "tracemoe,bing",
+    });
+    expect(result.ok).toBe(true);
+    expect(result.text).toContain("某番 · 第 2 集");
+    expect(searxConfigCalls).toBe(0);
+    expect(publishCalls).toBe(0);
+    expect(searxQueries).toEqual([]);
   });
 });
 
@@ -916,12 +963,11 @@ describe("tracemoeProvider 召回声明与 signal", () => {
 
   it("按当前自定义反图类别声明 count，max_results 为默认与保护上限", () => {
     const ctx = providerCtx(4, "custom_rev");
-    expect(tracemoeProvider.capabilities!(ctx)).toEqual([
+    expect(tracemoeProvider.capabilities(ctx)).toEqual([
       {
         category: "custom_rev",
         own: false,
         requiresQuery: false,
-        options: [],
         multiCategory: false,
         recall: { mode: "count", defaultLimit: 4, maxLimit: 4 },
       },
@@ -958,17 +1004,17 @@ describe("tracemoeProvider 召回声明与 signal", () => {
     if (!runtime || runtime.kind !== "reverse_image") return;
 
     const lowered = await runtime.search(
-      { kind: "url", url: IMG },
+      IMG,
+      { categories: ["search_by_image"], recallLimit: 2, signal: new AbortController().signal },
       providerCtx(4),
-      { recallLimit: 2 },
     );
     expect(lowered.ok).toBe(true);
     if (lowered.ok) expect(lowered.results).toHaveLength(2);
 
     const capped = await runtime.search(
-      { kind: "url", url: IMG },
+      IMG,
+      { categories: ["search_by_image"], recallLimit: 5, signal: new AbortController().signal },
       providerCtx(1),
-      { recallLimit: 5 },
     );
     expect(capped.ok).toBe(true);
     if (capped.ok) expect(capped.results).toHaveLength(1);

@@ -102,6 +102,7 @@ export async function startBlackboxGateway(options: BlackboxGatewayOptions = {})
       sendJson(res, {
         engines: [
           { name: "mock", enabled: true, categories: ["general", "images"] },
+          { name: "mock-images", enabled: true, categories: ["images"] },
         ],
         categories: ["general", "news", "images", "science", "videos", "files"],
       });
@@ -111,29 +112,33 @@ export async function startBlackboxGateway(options: BlackboxGatewayOptions = {})
       const q = url.searchParams.get("q") ?? "";
       const engines = url.searchParams.get("engines") ?? "";
       const categories = url.searchParams.get("categories") ?? "";
-      const results = [
-        {
-          url: `https://searx.example/${encodeURIComponent(q)}`,
-          title: `Baseline General Hit: ${q}`,
-          content: `searx category=${categories} engines=${engines} q=${q}`,
-          engine: "mock",
-          score: 0.9,
-        },
-      ];
-      if (categories === "images") {
-        results.push({
-          url: `https://searx.example/image/${encodeURIComponent(q)}`,
-          title: "Baseline Image",
-          content: "",
-          engine: "mock",
-          score: 0.8,
-          img_src: "https://img.example/one.jpg",
-          thumbnail_src: "https://img.example/one-thumb.jpg",
-          resolution: "800 x 600",
-          img_format: "jpg",
-          source: "example",
-        });
-      }
+      const imageRequested =
+        engines.split(",").map((name) => name.trim()).includes("mock-images") ||
+        (engines === "" && categories === "images");
+      const results = imageRequested
+        ? [
+            {
+              url: `https://searx.example/image/${encodeURIComponent(q)}`,
+              title: "Baseline Image",
+              content: "",
+              engine: "mock-images",
+              score: 0.8,
+              img_src: "https://img.example/one.jpg",
+              thumbnail_src: "https://img.example/one-thumb.jpg",
+              resolution: "800 x 600",
+              img_format: "jpg",
+              source: "example",
+            },
+          ]
+        : [
+            {
+              url: `https://searx.example/${encodeURIComponent(q)}`,
+              title: `Baseline General Hit: ${q}`,
+              content: `searx category=${categories} engines=${engines} q=${q}`,
+              engine: "mock",
+              score: 0.9,
+            },
+          ];
       sendJson(res, { query: q, results });
       return;
     }
@@ -166,7 +171,6 @@ export async function startBlackboxGateway(options: BlackboxGatewayOptions = {})
         "  enabled: false",
         "search:",
         "  max_results: 5",
-        "  cache_ttl_ms: 60000",
         ...(options.extraSearchYaml ?? []),
         "  reverse_image:",
         "    enabled: false",
@@ -179,8 +183,6 @@ export async function startBlackboxGateway(options: BlackboxGatewayOptions = {})
         "browser:",
         "  enabled: false",
         "embedding:",
-        "  enabled: false",
-        "corpus:",
         "  enabled: false",
         "extensions:",
         "  bb-search:",

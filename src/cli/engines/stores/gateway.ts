@@ -8,7 +8,8 @@
 
 import { documentToText, setYamlPath } from "../../config/gateway.js";
 import { GATEWAY_SOURCES } from "../../../settings/gateway-sources.js";
-import { engineProvider, providersForGroup } from "../../../engines/registry.js";
+import { engineProvider } from "../../../engines/registry.js";
+import { buildSourceCatalog } from "../../../engines/source-catalog.js";
 import type { EngineProviderContext } from "../../../engines/provider.js";
 import { asObject, stringArray } from "../shared.js";
 import type { EngineChange, EngineContext, EngineGroup, EnginePlan, EngineRecord, EngineStore } from "../types.js";
@@ -24,71 +25,6 @@ function missingProvider(id: string): never {
   throw new Error(`缺少内置引擎 provider：${id}`);
 }
 
-function reverseImageRecords(ctx: EngineContext, providerCtx: EngineProviderContext): EngineRecord[] {
-  const sources = currentSources(ctx);
-  return providersForGroup("gateway.reverse_image").map((provider) => {
-    const record: EngineRecord = {
-      id: provider.id,
-      group: provider.group,
-      name: provider.name,
-      kind: provider.kind,
-      enabled: sources.includes(provider.name),
-      available: provider.available(providerCtx),
-      routing: provider.routing(providerCtx),
-    };
-    const requires = provider.requiresV2 ?? provider.requires;
-    if (requires && requires.length > 0) record.requires = [...requires];
-    if (provider.pluginId) record.pluginId = provider.pluginId;
-    return record;
-  });
-}
-
-function appendProviderMetadata(
-  record: EngineRecord,
-  provider: ReturnType<typeof providersForGroup>[number],
-  providerCtx: EngineProviderContext,
-): void {
-  if (provider.account) record.account = provider.account;
-  if (provider.aliases && provider.aliases.length > 0) record.aliases = [...provider.aliases];
-  if (provider.capabilities) {
-    try {
-      const caps = provider.capabilities(providerCtx);
-      if (Array.isArray(caps) && caps.length > 0) {
-        record.capabilities = caps.map((cap) => ({
-          category: cap.category,
-          ...(cap.own !== undefined ? { own: cap.own } : {}),
-          ...(cap.requiresQuery !== undefined ? { requiresQuery: cap.requiresQuery } : {}),
-        }));
-      }
-    } catch {
-      /* 能力声明失败不影响列表 */
-    }
-  }
-}
-
-/** gateway.search 与 gateway.upstream 的启用状态来自 provider.enabled（缺省 true）。 */
-function gatewayProviderRecords(
-  group: "gateway.search" | "gateway.upstream",
-  providerCtx: EngineProviderContext,
-): EngineRecord[] {
-  return providersForGroup(group).map((provider) => {
-    const record: EngineRecord = {
-      id: provider.id,
-      group: provider.group,
-      name: provider.name,
-      kind: provider.kind,
-      enabled: provider.enabled?.(providerCtx) ?? true,
-      available: provider.available(providerCtx),
-      routing: provider.routing(providerCtx),
-    };
-    const requires = provider.requiresV2 ?? provider.requires;
-    if (requires && requires.length > 0) record.requires = [...requires];
-    if (provider.pluginId) record.pluginId = provider.pluginId;
-    appendProviderMetadata(record, provider, providerCtx);
-    return record;
-  });
-}
-
 export class GatewayStore implements EngineStore {
   readonly id = "gateway.yaml";
   readonly groups: readonly EngineGroup[] = [
@@ -98,12 +34,27 @@ export class GatewayStore implements EngineStore {
   ];
 
   list(ctx: EngineContext): EngineRecord[] {
-    const providerCtx: EngineProviderContext = { config: ctx.configPlain, secrets: ctx.secrets };
-    return [
-      ...reverseImageRecords(ctx, providerCtx),
-      ...gatewayProviderRecords("gateway.search", providerCtx),
-      ...gatewayProviderRecords("gateway.upstream", providerCtx),
-    ];
+    const catalog = buildSourceCatalog({ config: ctx.configPlain, secrets: ctx.secrets });
+    const records: EngineRecord[] = [];
+    for (const source of catalog.sources) {
+      const { provider, capabilities, pluginId, requires } = source;
+      if (!provider) continue;
+      records.push({
+        id: source.id,
+        group: provider.group,
+        name: source.name,
+        kind: source.kind,
+        enabled: source.enabled,
+        available: source.available,
+        routing: capabilities.map(({ category }) => pluginId ? `category:${category}` : category),
+        capabilities: capabilities.map(({ category, own, requiresQuery }) => ({ category, own, requiresQuery })),
+        ...(pluginId ? { pluginId } : {}),
+        ...(requires?.length ? { requires: [...requires] } : {}),
+        ...(provider.account ? { account: provider.account } : {}),
+        ...(source.aliases.length ? { aliases: [...source.aliases] } : {}),
+      });
+    }
+    return records;
   }
 
   plan(changes: readonly EngineChange[], ctx: EngineContext): EnginePlan {
@@ -138,8 +89,8 @@ export class GatewayStore implements EngineStore {
       const provider =
         engineProvider(change.group, change.name) ??
         missingProvider(`${change.group}:${change.name}`);
-      // 0.4.0+ 优先写 V2 路径；0.3.x 扩展只有旧字段时继续按旧路径写。
-      const enabledPath = provider.enabledPathV2 ?? provider.enabledPath;
+      // 扩展插件加载边界已把 enabledPathV2 归一化为内部 enabledPath；内置 provider 直接声明它。
+      const enabledPath = provider.enabledPath;
       if (!enabledPath) {
         throw new Error(`引擎 provider 缺少 enabledPath：${provider.id}`);
       }
