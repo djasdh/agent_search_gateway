@@ -70,6 +70,8 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
       query: "baseline plugin",
       categories: "bbdemo",
       num_results: 4,
+      // 按历史源入参重放；现在需要单独指定召回量。
+      recall_limit: 4,
     });
     expect(res.isError).toBe(false);
     expect(res.text).toContain("cfg 结果");
@@ -87,12 +89,28 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
     const res = await mcpCall(env.baseUrl, "search", {
       query: "",
       categories: "bbdemo_hot",
+      recall_limit: 5,
     });
     expect(res.isError).toBe(false);
     expect(res.text).toContain("cfg 热榜");
     expect(res.text).toContain("hot=true");
     expect(env.searxngRequests.length).toBe(before);
     record("mcp.plugin.hot", { text: res.text, searxngDelta: env.searxngRequests.length - before }, env);
+  });
+
+  it("未声明召回能力的 V2 插件也使用独立默认值，缓存区分召回要求", async () => {
+    // 夹具的 max_results 是 5；未声明召回能力时按网关独立默认量 10。
+    for (const [num_results, recall_limit, expected] of [
+      [4, undefined, 10], [4, 17, 17], [2, 17, 17], [2, undefined, 10],
+    ] as const) {
+      const res = await mcpCall(env.baseUrl, "search", {
+        query: "baseline plugin", categories: "bbdemo", num_results, recall_limit,
+      });
+      expect(res.isError).toBe(false);
+      expect(res.text).toContain(`limit=${expected} prefix=cfg`);
+    }
+    const hot = await mcpCall(env.baseUrl, "search", { query: "", categories: "bbdemo_hot" });
+    expect(hot.text).toContain("hot=true limit=10 prefix=cfg");
   });
 
   it("历史快照中的商业引擎不再经 SearXNG 调用", async () => {
