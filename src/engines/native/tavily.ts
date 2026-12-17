@@ -20,7 +20,7 @@ import {
 
 const LABEL = "Tavily";
 const ENDPOINT = "https://api.tavily.com/search";
-const MAX_RESULTS = 20;
+export const TAVILY_MAX_RESULTS = 20;
 
 function tavilyDetail(text: string): string | undefined {
   const parsed = parseJsonObject(text);
@@ -108,7 +108,7 @@ export async function searchTavily(
   started: number,
 ): Promise<NativeSearchResult> {
   const category = options.category.trim().toLowerCase();
-  const maxResults = clampLimit(options.limit, 1, MAX_RESULTS);
+  const maxResults = clampLimit(options.limit, 1, TAVILY_MAX_RESULTS);
   const body: Record<string, unknown> = {
     query,
     topic: category,

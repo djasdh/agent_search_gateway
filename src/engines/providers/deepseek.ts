@@ -14,8 +14,8 @@ import type {
   RecallCapability,
 } from "../provider.js";
 import { asObject, dig, nonEmptyString, numberOr } from "../values.js";
-import { searchDeepSeekHarness, searchDeepSeekRaw } from "../../search/deepseek.js";
-import { resolveSourceRecall } from "../../search/recall.js";
+import { DEEPSEEK_MAX_LIMIT, searchDeepSeekHarness, searchDeepSeekRaw } from "../../search/deepseek.js";
+import { clampLimit } from "../native/shared.js";
 import { resolveSecretValue } from "../../settings/secret-ref.js";
 import { secretEnvNameForPath } from "../../settings/secrets.js";
 
@@ -25,8 +25,7 @@ const DEFAULT_LIMIT = 10;
 
 function configuredLimit(ctx: EngineProviderContext): number {
   const raw = numberOr(deepseekConfig(ctx).limit, DEFAULT_LIMIT);
-  if (!Number.isFinite(raw)) return DEFAULT_LIMIT;
-  return Math.max(1, Math.floor(raw));
+  return clampLimit(raw, 1, DEEPSEEK_MAX_LIMIT);
 }
 
 function countRecall(ctx: EngineProviderContext): RecallCapability {
@@ -91,13 +90,7 @@ export const deepseekProvider: EngineProvider = {
       }
 
       // 配置里的 limit 是单源默认量与保护上限；调度器传入的召回目标可显式调低。
-      const recall = countRecall(ctx);
-      const limit =
-        resolveSourceRecall(
-          recall,
-          options.recallLimit ?? options.limit,
-          configuredLimit(ctx),
-        ) ?? configuredLimit(ctx);
+      const limit = clampLimit(options.recallLimit ?? options.limit, 1, configuredLimit(ctx));
 
       if (config.mode === "harness") {
         const harness = asObject(config.harness);

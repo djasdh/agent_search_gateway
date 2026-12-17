@@ -128,7 +128,7 @@ export interface GatewayUpstreamOptions extends SourceSearchOptions {
 }
 
 /**
- * 通用上游：与 searxng 并发的「通用搜索」源。
+ * 通用上游：按类别角色参与调度的直连搜索源。
  *
  * `minScore` 由 provider 在源内处理：raw 按官方分过滤，harness 无原始分时忽略；
  * 服务层不对上游结果做全局 minScore 过滤。
