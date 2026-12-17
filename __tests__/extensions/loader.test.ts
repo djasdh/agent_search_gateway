@@ -1092,3 +1092,379 @@ describe("V2 runtime", () => {
     expect(result.finalUrl).toBe("true");
   });
 });
+
+describe("配置路由重绑定与召回声明", () => {
+  const ctx = { config: {}, secrets: {} } as const;
+
+  function writeCapsPlugin(root: string, entry: string, schema?: Record<string, unknown>): void {
+    writeExtension(
+      root,
+      "demo-search",
+      manifest({
+        id: "demo-search",
+        provides: ["search"],
+        ...(schema === undefined ? {} : { config_schema: schema }),
+      }),
+      entry,
+    );
+  }
+
+  it("config_schema 默认值与调整值经 capabilities(ctx) 生效", async () => {
+    const root = tempRoot();
+    writeCapsPlugin(
+      root,
+      [
+        "export const engine = {",
+        '  id: "gateway.search:demo",',
+        '  group: "gateway.search",',
+        '  name: "demo",',
+        '  kind: "gateway",',
+        "  routing: (ctx) => [`category:${ctx.pluginConfig?.category ?? 'fallback'}`],",
+        "  capabilities: (ctx) => [{",
+        "    category: ctx.pluginConfig?.category ?? 'fallback',",
+        "    own: true,",
+        "    requiresQuery: true,",
+        "    recall: { mode: 'count', defaultLimit: ctx.pluginConfig?.recall_limit ?? 1 },",
+        "  }],",
+        "  available: () => true,",
+        "  runtime: {",
+        '    kind: "search",',
+        "    plan: () => undefined,",
+        "    search: async () => ({ ok: false, error: { kind: 'api', message: 'x' }, latencyMs: 0 }),",
+        "  },",
+        "};",
+      ].join("\n"),
+      {
+        type: "object",
+        properties: {
+          category: { type: "string", default: "demo" },
+          recall_limit: { type: "integer", default: 12 },
+        },
+      },
+    );
+
+    const defaults = await loadExtensions(root);
+    expect(defaults.errors).toEqual([]);
+    expect(defaults.engines[0]!.capabilities!(ctx)).toEqual([
+      {
+        category: "demo",
+        own: true,
+        requiresQuery: true,
+        recall: { mode: "count", defaultLimit: 12 },
+      },
+    ]);
+
+    const adjusted = await loadExtensions(root, {
+      extensionConfig: {
+        "demo-search": { config: { category: "news", recall_limit: 7 } },
+      },
+    });
+    expect(adjusted.errors).toEqual([]);
+    expect(adjusted.engines[0]!.capabilities!(ctx)).toEqual([
+      {
+        category: "news",
+        own: true,
+        requiresQuery: true,
+        recall: { mode: "count", defaultLimit: 7 },
+      },
+    ]);
+  });
+
+  it("重绑定普通与热榜类别时分别保留原类别召回声明，不跨类别借用", async () => {
+    const root = tempRoot();
+    writeCapsPlugin(
+      root,
+      [
+        "export const engine = {",
+        '  id: "gateway.search:demo",',
+        '  group: "gateway.search",',
+        '  name: "demo",',
+        '  kind: "gateway",',
+        "  routing: () => ['category:demo', 'category:demo_hot'],",
+        "  capabilities: () => [",
+        "    { category: 'demo', own: true, requiresQuery: true, options: ['limit'], recall: { mode: 'count', defaultLimit: 20, maxLimit: 50 } },",
+        "    { category: 'demo_hot', own: true, requiresQuery: false, recall: { mode: 'page' } },",
+        "  ],",
+        "  available: () => true,",
+        "  runtime: {",
+        '    kind: "search",',
+        "    plan: (categories) => categories === 'demo_hot' ? { hot: true } : categories === 'demo' ? { hot: false } : undefined,",
+        "    search: async () => ({ ok: false, error: { kind: 'api', message: 'x' }, latencyMs: 0 }),",
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+
+    const loaded = await loadExtensions(root, {
+      extensionConfig: {
+        "gateway.search:demo": { routing: { category: "news", hot_category: "news_hot" } },
+      },
+    });
+    const capabilities = loaded.engines[0]!.capabilities!(ctx);
+    expect(capabilities).toHaveLength(2);
+    expect(capabilities[0]).toMatchObject({
+      category: "news",
+      requiresQuery: true,
+      options: ["limit"],
+      recall: { mode: "count", defaultLimit: 20, maxLimit: 50 },
+    });
+    expect(capabilities[1]).toMatchObject({
+      category: "news_hot",
+      requiresQuery: false,
+      recall: { mode: "page" },
+    });
+    expect(capabilities[1]!.options).toBeUndefined();
+  });
+
+  it("同角色有多个类别时重绑定不猜测，热榜声明不串给普通类别", async () => {
+    const root = tempRoot();
+    writeCapsPlugin(
+      root,
+      [
+        "export const engine = {",
+        '  id: "gateway.search:demo",',
+        '  group: "gateway.search",',
+        '  name: "demo",',
+        '  kind: "gateway",',
+        "  routing: () => ['category:demo_a', 'category:demo_b', 'category:demo_hot'],",
+        "  capabilities: () => [",
+        "    { category: 'demo_a', own: true, requiresQuery: true, recall: { mode: 'count', defaultLimit: 20 } },",
+        "    { category: 'demo_b', own: true, requiresQuery: true, recall: { mode: 'count', defaultLimit: 30 } },",
+        "    { category: 'demo_hot', own: true, requiresQuery: false, recall: { mode: 'page' } },",
+        "  ],",
+        "  available: () => true,",
+        "  runtime: {",
+        '    kind: "search",',
+        "    plan: () => undefined,",
+        "    search: async () => ({ ok: false, error: { kind: 'api', message: 'x' }, latencyMs: 0 }),",
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+
+    const loaded = await loadExtensions(root, {
+      extensionConfig: {
+        "gateway.search:demo": { routing: { category: "news", hot_category: "news_hot" } },
+      },
+    });
+    const capabilities = loaded.engines[0]!.capabilities!(ctx);
+    expect(capabilities).toHaveLength(2);
+    expect(capabilities[0]).toMatchObject({ category: "news", requiresQuery: true });
+    expect(capabilities[0]!.recall).toBeUndefined();
+    expect(capabilities[1]).toMatchObject({
+      category: "news_hot",
+      requiresQuery: false,
+      recall: { mode: "page" },
+    });
+  });
+
+  it("重绑定到同角色已声明类别名时按名称保留对应声明", async () => {
+    const root = tempRoot();
+    writeCapsPlugin(
+      root,
+      [
+        "export const engine = {",
+        '  id: "gateway.search:demo",',
+        '  group: "gateway.search",',
+        '  name: "demo",',
+        '  kind: "gateway",',
+        "  routing: () => ['category:demo_a', 'category:demo_b'],",
+        "  capabilities: () => [",
+        "    { category: 'demo_a', own: true, recall: { mode: 'count', defaultLimit: 20 } },",
+        "    { category: 'demo_b', own: true, recall: { mode: 'count', defaultLimit: 30 } },",
+        "  ],",
+        "  available: () => true,",
+        "  runtime: {",
+        '    kind: "search",',
+        "    plan: () => undefined,",
+        "    search: async () => ({ ok: false, error: { kind: 'api', message: 'x' }, latencyMs: 0 }),",
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+
+    const loaded = await loadExtensions(root, {
+      extensionConfig: {
+        "gateway.search:demo": { routing: { category: "demo_b" } },
+      },
+    });
+    const capabilities = loaded.engines[0]!.capabilities!(ctx);
+    expect(capabilities).toEqual([
+      {
+        category: "demo_b",
+        own: undefined,
+        requiresQuery: true,
+        recall: { mode: "count", defaultLimit: 30 },
+      },
+    ]);
+  });
+
+  it("只声明普通类别时不把其召回声明继承给热榜类别", async () => {
+    const root = tempRoot();
+    writeCapsPlugin(
+      root,
+      [
+        "export const engine = {",
+        '  id: "gateway.search:demo",',
+        '  group: "gateway.search",',
+        '  name: "demo",',
+        '  kind: "gateway",',
+        "  routing: () => ['category:demo'],",
+        "  capabilities: () => [",
+        "    { category: 'demo', own: true, requiresQuery: true, recall: { mode: 'count', defaultLimit: 20 } },",
+        "  ],",
+        "  available: () => true,",
+        "  runtime: {",
+        '    kind: "search",',
+        "    plan: () => undefined,",
+        "    search: async () => ({ ok: false, error: { kind: 'api', message: 'x' }, latencyMs: 0 }),",
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+
+    const loaded = await loadExtensions(root, {
+      extensionConfig: {
+        "gateway.search:demo": { routing: { category: "images", hot_category: "demo_hot" } },
+      },
+    });
+    const capabilities = loaded.engines[0]!.capabilities!(ctx);
+    expect(capabilities).toHaveLength(2);
+    expect(capabilities[0]).toMatchObject({
+      category: "images",
+      requiresQuery: true,
+      recall: { mode: "count", defaultLimit: 20 },
+    });
+    expect(capabilities[1]).toMatchObject({ category: "demo_hot", requiresQuery: false });
+    expect(capabilities[1]!.recall).toBeUndefined();
+  });
+
+  it("未声明 capabilities 的插件仍按路由覆盖生成类别，不补召回声明", async () => {
+    const root = tempRoot();
+    writeCapsPlugin(root, ENGINE_ENTRY);
+
+    const loaded = await loadExtensions(root, {
+      extensionConfig: {
+        "gateway.search:demo": { routing: { category: "news", hot_category: "news_hot" } },
+      },
+    });
+    expect(loaded.engines[0]!.capabilities!(ctx)).toEqual([
+      { category: "news", own: undefined, requiresQuery: true },
+      { category: "news_hot", own: undefined, requiresQuery: false },
+    ]);
+  });
+});
+
+describe("反图扩展配置包装", () => {
+  const ctx = { config: {}, secrets: {} } as const;
+
+  it("透传第三参 options（召回/取消）并注入 pluginConfig", async () => {
+    const root = tempRoot();
+    const seenKey = "__asgReverseImageSeen";
+    writeExtension(
+      root,
+      "demo-image",
+      manifest({
+        id: "demo-image",
+        provides: ["search"],
+        config_schema: {
+          type: "object",
+          properties: { marker: { type: "string", default: "default-marker" } },
+        },
+      }),
+      [
+        "export const engine = {",
+        '  id: "gateway.reverse_image:demo",',
+        '  group: "gateway.reverse_image",',
+        '  name: "demo",',
+        '  kind: "gateway",',
+        "  routing: () => ['source'],",
+        "  available: () => true,",
+        "  runtime: {",
+        '    kind: "reverse_image",',
+        "    search: async (input, ctx, options) => {",
+        `      globalThis[${JSON.stringify(seenKey)}] = { input, options, config: ctx.pluginConfig ?? null };`,
+        "      return { ok: true, results: [], latencyMs: 0 };",
+        "    },",
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+
+    const signal = new AbortController().signal;
+    const options = { recallLimit: 9, signal };
+    const input = { kind: "url" as const, url: "https://example.com/a.jpg" };
+    try {
+      const busy = await loadExtensions(root, {
+        extensionConfig: { "demo-image": { config: { marker: "custom-marker" } } },
+      });
+      expect(busy.errors).toEqual([]);
+      const runtime = busy.engines[0]!.runtime!;
+      if (runtime.kind !== "reverse_image") throw new Error("expected reverse image runtime");
+      await expect(runtime.search(input, ctx, options)).resolves.toMatchObject({ ok: true });
+      const seen = (globalThis as Record<string, unknown>)[seenKey] as {
+        input: unknown;
+        options: unknown;
+        config: unknown;
+      };
+      expect(seen.input).toBe(input);
+      expect(seen.options).toBe(options);
+      expect(seen.options).toEqual({ recallLimit: 9, signal });
+      expect(seen.config).toEqual({ marker: "custom-marker" });
+
+      const defaults = await loadExtensions(root);
+      expect(defaults.errors).toEqual([]);
+      const defaultRuntime = defaults.engines[0]!.runtime!;
+      if (defaultRuntime.kind !== "reverse_image") throw new Error("expected reverse image runtime");
+      await expect(defaultRuntime.search(input, ctx)).resolves.toMatchObject({ ok: true });
+      const seenDefault = (globalThis as Record<string, unknown>)[seenKey] as {
+        options: unknown;
+        config: unknown;
+      };
+      expect(seenDefault.options).toBeUndefined();
+      expect(seenDefault.config).toEqual({ marker: "default-marker" });
+    } finally {
+      delete (globalThis as Record<string, unknown>)[seenKey];
+    }
+  });
+
+  it("旧签名 search(input, ctx) 经配置包装仍可调用", async () => {
+    const root = tempRoot();
+    writeExtension(
+      root,
+      "demo-image",
+      manifest({
+        id: "demo-image",
+        provides: ["search"],
+        config_schema: {
+          type: "object",
+          properties: { marker: { type: "string", default: "legacy" } },
+        },
+      }),
+      [
+        "export const engine = {",
+        '  id: "gateway.reverse_image:legacy",',
+        '  group: "gateway.reverse_image",',
+        '  name: "legacy",',
+        '  kind: "gateway",',
+        "  routing: () => ['source'],",
+        "  available: () => true,",
+        "  runtime: {",
+        '    kind: "reverse_image",',
+        "    search: async () => ({ ok: true, results: [], latencyMs: 0 }),",
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+
+    const loaded = await loadExtensions(root, {
+      extensionConfig: { "demo-image": { config: { marker: "override" } } },
+    });
+    expect(loaded.errors).toEqual([]);
+    const runtime = loaded.engines[0]!.runtime!;
+    if (runtime.kind !== "reverse_image") throw new Error("expected reverse image runtime");
+    await expect(
+      runtime.search({ kind: "url", url: "https://example.com/b.jpg" }, ctx, { recallLimit: 3 }),
+    ).resolves.toMatchObject({ ok: true });
+  });
+});

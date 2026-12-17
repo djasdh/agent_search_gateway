@@ -14,7 +14,7 @@ import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { EngineProvider, EngineProviderContext } from "../engines/provider.js";
+import type { EngineProvider, EngineProviderContext, SourceCapability } from "../engines/provider.js";
 import type { FetchProvider, FetchProviderContext } from "../fetch/plugins/types.js";
 import type { Logger } from "../logger.js";
 import { hasCategory } from "../search/category.js";
@@ -240,7 +240,8 @@ function withExtensionOptions(
   if (runtime?.kind === "reverse_image") {
     wrappedRuntime = {
       kind: "reverse_image",
-      search: (input, ctx) => runtime.search(input, augment(ctx)),
+      // 召回数量与取消信号都在 options 里，原样透传给插件（旧签名忽略第三参即可）。
+      search: (input, ctx, options) => runtime.search(input, augment(ctx), options),
     };
   } else if (runtime?.kind === "search") {
     wrappedRuntime = {
@@ -251,16 +252,52 @@ function withExtensionOptions(
     };
   }
 
+  const categoryKey = (name: string): string => name.trim().toLowerCase();
+  /** 推断插件原有类别在配置覆盖前的角色；原 plan 抛错时退回声明字段。 */
+  const originalRoleOf = (
+    capability: SourceCapability,
+    ctx: EngineProviderContext,
+  ): "normal" | "hot" => {
+    if (runtime?.kind === "search") {
+      try {
+        const matched = runtime.plan(capability.category, ctx);
+        if (matched) return matched.hot ? "hot" : "normal";
+      } catch {
+        // 能力枚举已由目录兜底记录错误，这里不因原 plan 抛错而中断。
+      }
+    }
+    return capability.requiresQuery === false ? "hot" : "normal";
+  };
+  /**
+   * 配置路由只重绑定类别名；无歧义时从同角色的原有能力继承召回/选项声明。
+   * 同角色有多个类别且新类别名未唯一命中时视为歧义，不猜测。
+   */
+  const originalCapabilityFor = (
+    declared: readonly SourceCapability[],
+    category: string,
+    role: "normal" | "hot",
+    ctx: EngineProviderContext,
+  ): SourceCapability | undefined => {
+    const sameRole = declared.filter((cap) => originalRoleOf(cap, ctx) === role);
+    if (sameRole.length === 1) return sameRole[0];
+    const exact = sameRole.filter((cap) => categoryKey(cap.category) === categoryKey(category));
+    return exact.length === 1 ? exact[0] : undefined;
+  };
+
   return {
     ...provider,
     routing: (ctx) => (hasRouting ? routingList() : provider.routing(augment(ctx))),
     ...(hasRouting || provider.capabilities
       ? { capabilities: (ctx: EngineProviderContext) => {
-          const declared = provider.capabilities?.(augment(ctx)) ?? [];
+          const augmented = augment(ctx);
+          const declared = provider.capabilities?.(augmented) ?? [];
           if (!hasRouting) return declared;
           // 覆盖改变的是类别绑定，不是所有权声明。由目录识别原生类别和自有类别。
-          return [routing.category, routing.hotCategory].filter((name): name is string => !!name).map((category) => {
-            const matching = declared.find((cap) => cap.category.trim().toLowerCase() === category.toLowerCase());
+          const bindings: Array<{ category: string; role: "normal" | "hot" }> = [];
+          if (routing.category) bindings.push({ category: routing.category, role: "normal" });
+          if (routing.hotCategory) bindings.push({ category: routing.hotCategory, role: "hot" });
+          return bindings.map(({ category, role }) => {
+            const matching = originalCapabilityFor(declared, category, role, augmented);
             return { ...matching, category, own: undefined, requiresQuery: !plan(category)?.hot };
           });
         } }
