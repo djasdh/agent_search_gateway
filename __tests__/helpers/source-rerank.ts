@@ -8,14 +8,16 @@
  * 对外接口（图片代理可直接复用）：
  * - `createSourceRerankFixture(options)`：安装临时插件、替换全局 provider/fetch、构造正式搜索服务；
  *   返回对象包含 `service`、`search()`、`sourceIds`、`pluginIds`、`metrics`、`networkCalls`、`lastMetrics()`、`dispose()`。
- * - `RerankSourceSpec`：`via: "builtin" | "plugin" | "searxng"`，`results` 提供成功候选，
+ * - `RerankSourceSpec`：`via: "builtin" | "plugin" | "searxng"`，`results` 提供固定成功候选，
+ *   `pool` 提供按实际请求量返回的动态候选池；`recall` 声明源召回能力；
  *   `failure` 注入结构化失败；`searxng` 还可传 `searxngFault` 复用现有网络故障夹具。
+ * - `fixture.sourceCalls` / `fixture.lastCall(name)`：观察源 runtime 实际收到的 query 与 options。
  * - `parseRenderedResults(text)`：解析正式渲染 markdown 中的结果顺序、标题、URL、引擎和 score，
  *   同时支持普通文本结果与图片结果。
  * - `renderedResultHeader(text)`：解析顶部 `*N 个结果 ...*` 行，用于断言最终条数与过滤说明。
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { vi } from "vitest";
@@ -53,6 +55,31 @@ import {
 export type RerankSourceVia = "builtin" | "plugin" | "searxng";
 export type RerankCandidate = SearxngResult;
 
+export type RerankRecallDeclaration =
+  | {
+      mode: "count";
+      defaultLimit?: number;
+      maxLimit?: number;
+      adjustable?: boolean;
+    }
+  | { mode: "page" | "source" };
+
+export interface ObservedSourceCall {
+  query: string;
+  options: {
+    limit?: number;
+    recallLimit?: number;
+    hot?: boolean;
+    category?: string;
+    categories?: readonly string[];
+    language?: string;
+    safeSearch?: string;
+    [key: string]: unknown;
+  };
+  /** runtime 收到的 options 是否实际包含 `recallLimit` 键（不是只判断值非空）。 */
+  hasRecallLimit: boolean;
+}
+
 export interface RerankSourceSpec {
   /**
    * 源短名。`builtin`/`plugin` 源 id 默认为 `gateway.search:<name>`；
@@ -64,9 +91,17 @@ export interface RerankSourceSpec {
   /** 声明支持的类别，默认 `["general"]`。 */
   categories?: string[];
   displayName?: string;
-  /** 成功时返回的候选（原样走 GatewaySearchResult / 插件 JSON 契约）。 */
+  /** 成功时返回的固定候选（原样走 GatewaySearchResult / 插件 JSON 契约）。 */
   results?: RerankCandidate[];
-  /** 失败注入；设置后返回 ok:false，忽略 results（searxng 映射成 HTTP/网络失败）。 */
+  /**
+   * 成功时返回的动态候选池：runtime 按实际收到的
+   * `options.recallLimit ?? options.limit` 返回前 N 条，并受候选池长度限制。
+   * 未设置时 `results` 保持原有的固定候选行为。
+   */
+  pool?: RerankCandidate[];
+  /** 源召回能力声明；内置写入 capabilities[].recall，插件写入导出的 capabilities()。 */
+  recall?: RerankRecallDeclaration;
+  /** 失败注入；设置后返回 ok:false，忽略 results/pool（searxng 映射成 HTTP/网络失败）。 */
   failure?: GatewaySearchError;
   /** 成功/失败结果的 latencyMs，默认 1。 */
   latencyMs?: number;
@@ -110,8 +145,12 @@ export interface SourceRerankFixture {
   readonly pluginIds: readonly string[];
   readonly metrics: SearchMetrics[];
   readonly networkCalls: readonly FetchCall[];
+  /** 每个源短名累计观察到的 runtime 实际入参（含失败/重复调用）。 */
+  readonly sourceCalls: Readonly<Record<string, readonly ObservedSourceCall[]>>;
   search(overrides?: Partial<SearchParams>): Promise<SearchOutcome>;
   lastMetrics(): SearchMetrics | undefined;
+  /** 指定源（短名或完整源 id）最近一次实际收到的 query/options。 */
+  lastCall(sourceName: string): ObservedSourceCall | undefined;
   /** 恢复全局 provider/fetch 并清理临时扩展目录。 */
   dispose(): void;
 }
@@ -159,16 +198,76 @@ function sourceNameOf(spec: RerankSourceSpec): string {
   return sourceIdOf(spec).replace(/^gateway\.search:/, "");
 }
 
-function responseFor(spec: RerankSourceSpec): GatewaySearchResult {
+function requestedPoolCount(options: unknown, poolSize: number): number {
+  const source =
+    options && typeof options === "object"
+      ? (options as { recallLimit?: unknown; limit?: unknown })
+      : {};
+  const raw =
+    typeof source.recallLimit === "number" && Number.isFinite(source.recallLimit)
+      ? source.recallLimit
+      : typeof source.limit === "number" && Number.isFinite(source.limit)
+        ? source.limit
+        : poolSize;
+  return Math.max(0, Math.min(poolSize, Math.floor(raw)));
+}
+
+function responseFor(spec: RerankSourceSpec, options?: unknown): GatewaySearchResult {
   const latencyMs = spec.latencyMs ?? 1;
   if (spec.failure) {
     return { ok: false, error: { ...spec.failure }, latencyMs };
+  }
+  if (spec.pool) {
+    const count = requestedPoolCount(options, spec.pool.length);
+    return {
+      ok: true,
+      results: spec.pool.slice(0, count).map((item) => ({ ...item })),
+      latencyMs,
+    };
   }
   return {
     ok: true,
     results: (spec.results ?? []).map((item) => ({ ...item })),
     latencyMs,
   };
+}
+
+function serializeObservedOptions(options: unknown): {
+  options: ObservedSourceCall["options"];
+  hasRecallLimit: boolean;
+} {
+  const source = options && typeof options === "object" ? (options as Record<string, unknown>) : {};
+  const hasRecallLimit = Object.prototype.hasOwnProperty.call(source, "recallLimit");
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (key === "signal" || value === undefined || typeof value === "function") continue;
+    sanitized[key] = value;
+  }
+  return { options: sanitized as ObservedSourceCall["options"], hasRecallLimit };
+}
+
+function recordObservedCall(logPath: string, query: unknown, options: unknown): void {
+  const observed = serializeObservedOptions(options);
+  appendFileSync(
+    logPath,
+    JSON.stringify({
+      query: String(query ?? ""),
+      options: observed.options,
+      hasRecallLimit: observed.hasRecallLimit,
+    }) + "\n",
+    "utf8",
+  );
+}
+
+function readObservedCalls(logPath: string): ObservedSourceCall[] {
+  try {
+    return readFileSync(logPath, "utf8")
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as ObservedSourceCall);
+  } catch {
+    return [];
+  }
 }
 
 function pluginIdOf(index: number, name: string): string {
@@ -181,18 +280,57 @@ function pluginIdOf(index: number, name: string): string {
   return id.length >= 3 && id.endsWith("-") ? `${id}x` : id;
 }
 
-function pluginModuleSource(spec: RerankSourceSpec): string {
+function pluginModuleSource(spec: RerankSourceSpec, callLogPath: string): string {
   const id = sourceIdOf(spec);
   const name = sourceNameOf(spec);
   const categories = spec.categories ?? ["general"];
   const displayName = spec.displayName ?? `Rerank ${spec.via ?? "builtin"} ${spec.name}`;
-  const response = responseFor(spec);
+  const fixedResponse = responseFor({ ...spec, pool: undefined });
   return [
-    "const RESPONSE = " + JSON.stringify(response) + ";",
+    "import { appendFileSync } from 'node:fs';",
+    "const CALL_LOG = " + JSON.stringify(callLogPath) + ";",
+    "const POOL = " + JSON.stringify(spec.pool ?? null) + ";",
+    "const FIXED_RESPONSE = " + JSON.stringify(fixedResponse) + ";",
+    "const LATENCY_MS = " + JSON.stringify(spec.latencyMs ?? 1) + ";",
+    "const FAILURE = " + JSON.stringify(Boolean(spec.failure)) + ";",
+    "const RECALL = " + JSON.stringify(spec.recall ?? null) + ";",
     "const CATEGORIES = " + JSON.stringify(categories) + ";",
     "const matches = (raw) => {",
     "  const wanted = String(raw ?? '').split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);",
     "  return wanted.some((item) => CATEGORIES.map((c) => c.toLowerCase()).includes(item));",
+    "};",
+    "const recordCall = (query, options) => {",
+    "  let sanitized = {};",
+    "  let hasRecallLimit = false;",
+    "  if (options && typeof options === 'object') {",
+    "    hasRecallLimit = Object.prototype.hasOwnProperty.call(options, 'recallLimit');",
+    "    for (const [key, value] of Object.entries(options)) {",
+    "      if (key === 'signal' || value === undefined || typeof value === 'function') continue;",
+    "      sanitized[key] = value;",
+    "    }",
+    "  }",
+    "  const entry = { query: String(query ?? ''), options: sanitized, hasRecallLimit };",
+    "  appendFileSync(CALL_LOG, JSON.stringify(entry) + '\\n', 'utf8');",
+    "};",
+    "const requestedPoolCount = (options) => {",
+    "  const source = options && typeof options === 'object' ? options : {};",
+    "  const raw = typeof source.recallLimit === 'number' && Number.isFinite(source.recallLimit)",
+    "    ? source.recallLimit",
+    "    : typeof source.limit === 'number' && Number.isFinite(source.limit)",
+    "      ? source.limit",
+    "      : POOL.length;",
+    "  return Math.max(0, Math.min(POOL.length, Math.floor(raw)));",
+    "};",
+    "const buildResponse = (options) => {",
+    "  if (FAILURE) return JSON.parse(JSON.stringify(FIXED_RESPONSE));",
+    "  if (POOL) {",
+    "    return {",
+    "      ok: true,",
+    "      latencyMs: LATENCY_MS,",
+    "      results: POOL.slice(0, requestedPoolCount(options)).map((item) => ({ ...item })),",
+    "    };",
+    "  }",
+    "  return JSON.parse(JSON.stringify(FIXED_RESPONSE));",
     "};",
     "export const engine = {",
     "  id: " + JSON.stringify(id) + ",",
@@ -201,20 +339,27 @@ function pluginModuleSource(spec: RerankSourceSpec): string {
     "  kind: 'gateway',",
     "  displayName: " + JSON.stringify(displayName) + ",",
     "  routing: () => [...CATEGORIES],",
-    "  capabilities: () => CATEGORIES.map((category) => ({ category, requiresQuery: true })),",
+    "  capabilities: () => CATEGORIES.map((category) => ({",
+    "    category,",
+    "    requiresQuery: true,",
+    "    ...(RECALL ? { recall: RECALL } : {}),",
+    "  })),",
     "  available: () => true,",
     "  enabled: () => true,",
     "  runtime: {",
     "    kind: 'search',",
     "    plan: (categories) => (categories === undefined ? { hot: false } : matches(categories) ? { hot: false } : undefined),",
-    "    async search() { return JSON.parse(JSON.stringify(RESPONSE)); },",
+    "    async search(query, options) {",
+    "      recordCall(query, options);",
+    "      return buildResponse(options);",
+    "    },",
     "  },",
     "};",
     "",
   ].join("\n");
 }
 
-function makeBuiltinProvider(spec: RerankSourceSpec): EngineProvider {
+function makeBuiltinProvider(spec: RerankSourceSpec, callLogPath: string): EngineProvider {
   const id = sourceIdOf(spec);
   const name = sourceNameOf(spec);
   const categories = spec.categories ?? ["general"];
@@ -230,14 +375,20 @@ function makeBuiltinProvider(spec: RerankSourceSpec): EngineProvider {
     kind: "gateway",
     displayName,
     routing: () => [...categories],
-    capabilities: () => categories.map((category) => ({ category, requiresQuery: true })),
+    capabilities: () =>
+      categories.map((category) => ({
+        category,
+        requiresQuery: true,
+        ...(spec.recall ? { recall: spec.recall } : {}),
+      })),
     available: () => true,
     enabled: () => true,
     runtime: {
       kind: "search",
       plan: (raw) => (raw === undefined ? { hot: false } : matches(raw) ? { hot: false } : undefined),
-      async search() {
-        return responseFor(spec);
+      async search(query, options) {
+        recordObservedCall(callLogPath, query, options);
+        return responseFor(spec, options);
       },
     },
   };
@@ -406,6 +557,9 @@ export async function createSourceRerankFixture(
 ): Promise<SourceRerankFixture> {
   if (options.sources.length === 0) throw new Error("source-rerank fixture 至少需要一个源");
   const root = mkdtempSync(path.join(tmpdir(), "asg-source-rerank-"));
+  const callLogPaths = options.sources.map((_, index) =>
+    path.join(root, `source-calls-${index}.jsonl`),
+  );
   const originalFetch = globalThis.fetch;
   const logger = silentLogger();
   const searxngSpec = options.sources.find((source) => (source.via ?? "builtin") === "searxng");
@@ -443,7 +597,11 @@ export async function createSourceRerankFixture(
         }),
         "utf8",
       );
-      writeFileSync(path.join(dir, "index.mjs"), pluginModuleSource(source), "utf8");
+      writeFileSync(
+        path.join(dir, "index.mjs"),
+        pluginModuleSource(source, callLogPaths[index]!),
+        "utf8",
+      );
     }
 
     const loaded =
@@ -458,8 +616,9 @@ export async function createSourceRerankFixture(
       );
     }
     const builtinProviders = options.sources
-      .filter((source) => (source.via ?? "builtin") === "builtin")
-      .map(makeBuiltinProvider);
+      .map((source, index) => ({ source, index }))
+      .filter(({ source }) => (source.via ?? "builtin") === "builtin")
+      .map(({ source, index }) => makeBuiltinProvider(source, callLogPaths[index]!));
     setExternalEngineProviders([...builtinProviders, ...loaded.engines]);
 
     // 复用现有网络夹具：SearXNG 走 makeFetchStub，其余请求一律显式失败，避免真实外网。
@@ -552,6 +711,14 @@ export async function createSourceRerankFixture(
       pluginIds,
       metrics,
       networkCalls,
+      get sourceCalls(): Readonly<Record<string, readonly ObservedSourceCall[]>> {
+        const result: Record<string, ObservedSourceCall[]> = {};
+        for (let index = 0; index < options.sources.length; index += 1) {
+          const source = options.sources[index]!;
+          result[source.name] = readObservedCalls(callLogPaths[index]!);
+        }
+        return result;
+      },
       async search(overrides: Partial<SearchParams> = {}): Promise<SearchOutcome> {
         const params: SearchParams = {
           query: defaultQuery,
@@ -563,6 +730,13 @@ export async function createSourceRerankFixture(
       },
       lastMetrics(): SearchMetrics | undefined {
         return metrics.at(-1);
+      },
+      lastCall(sourceName: string): ObservedSourceCall | undefined {
+        const index = options.sources.findIndex(
+          (source) => source.name === sourceName || sourceIdOf(source) === sourceName,
+        );
+        if (index < 0) return undefined;
+        return readObservedCalls(callLogPaths[index]!).at(-1);
       },
       dispose(): void {
         if (disposed) return;
