@@ -1206,7 +1206,7 @@ export function createSearchService(
         categories,
         language: effParams.language,
         safeSearch: effParams.safeSearch,
-        limit,
+        recallLimit: params.recallLimit,
         minScore: params.minScore,
         searxngCategories: searxngRawCategories,
         ...(reverseImage && !localImage ? { queryForSearxng: effParams.query } : {}),

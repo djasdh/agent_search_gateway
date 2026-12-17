@@ -8,7 +8,13 @@
  * - 源级观测与错误集中在组件边界完成。
  */
 
-import type { EngineProvider, EngineProviderContext, GatewaySearchError, GatewaySearchResult } from "../engines/provider.js";
+import type {
+  EngineProvider,
+  EngineProviderContext,
+  GatewaySearchError,
+  GatewaySearchResult,
+  SourceSearchOptions,
+} from "../engines/provider.js";
 import type { SourceCatalog, SourceDescriptor } from "../engines/source-catalog.js";
 import type { Logger } from "../logger.js";
 import type { SearchSettings, SearxngSettings } from "../settings/index.js";
@@ -16,6 +22,7 @@ import type { CleanResult } from "./clean.js";
 import { RequestBudget } from "./budget.js";
 import { billingMetric, SourceRuntimeState } from "./source-state.js";
 import { searchSearxng } from "./searxng.js";
+import { resolveSourceRecall } from "./recall.js";
 import { restrictSearxngRequest, type SearxngScope } from "../engines/searxng-policy.js";
 import type { SearxngResponse } from "./searxng.js";
 import type { RoutePlan, PlanCandidate } from "./routing.js";
@@ -29,7 +36,8 @@ export interface SchedulerRequest {
   categories: string[];
   language?: string;
   safeSearch?: string;
-  limit: number;
+  /** 请求的显式单源召回数量；未提供时由源能力与网关默认值解析。 */
+  recallLimit?: number;
   minScore?: number;
   hot?: boolean;
   /** 转发给 SearXNG 的原始类别串（保留大小写/顺序）。 */
@@ -356,9 +364,25 @@ export async function executeRoutePlan(
             : provider.timeoutMs?.(providerCtx) ?? settings.request_timeout_ms;
         const callTimeout = Math.max(1, Math.min(configuredTimeout, budget.remainingMs()));
         const callChild = budget.child(callTimeout);
-        const categoryCapability = catalog.byId
-          .get(sourceId)
-          ?.capabilities.find((cap) => cap.category === req.category);
+        const categoryCapability = source.capabilities.find((cap) => cap.category === req.category);
+        // SearXNG 普通/具名/未知类别统一按 page 处理：没有匹配能力的未知类别也不补默认召回量。
+        const recallCapability =
+          categoryCapability?.recall ?? (source.isSearxng ? { mode: "page" as const } : undefined);
+        const resolvedRecallLimit = resolveSourceRecall(
+          recallCapability,
+          req.recallLimit,
+          settings.recall_limit,
+        );
+        if (resolvedRecallLimit !== undefined) metric.recallLimit = resolvedRecallLimit;
+        const sourceOptions: SourceSearchOptions = {
+          ...(resolvedRecallLimit !== undefined ? { recallLimit: resolvedRecallLimit } : {}),
+          category: req.category,
+          categories: req.categories,
+          language: req.language,
+          safeSearch: req.safeSearch,
+          minScore: req.minScore,
+          signal: callChild.signal,
+        };
         const expectedHot =
           req.hot ??
           (req.query.trim().length === 0 || categoryCapability?.requiresQuery === false);
@@ -423,6 +447,7 @@ export async function executeRoutePlan(
                   query: searxngQuery,
                   language: req.language,
                   safeSearch: req.safeSearch,
+                  recallLimit: resolvedRecallLimit,
                   ...scope,
                 },
                 callChild.signal,
@@ -448,7 +473,7 @@ export async function executeRoutePlan(
               });
             } else {
               callPromise = Promise.resolve()
-                .then(() => runtime.search(imageInput, providerCtx))
+                .then(() => runtime.search(imageInput, providerCtx, sourceOptions))
                 .then((value) => {
                   const validated = validateSourceCall(value, source);
                   sourceCallResult = validated.call;
@@ -460,14 +485,10 @@ export async function executeRoutePlan(
               runtime.search(
                 req.query,
                 {
+                  ...sourceOptions,
                   hot: expectedHot,
-                  limit: req.limit,
-                  category: req.category,
-                  categories: req.categories,
-                  language: req.language,
-                  safeSearch: req.safeSearch,
-                  signal: callChild.signal,
-                  timeoutMs: callTimeout,
+                  limit: resolvedRecallLimit ?? settings.recall_limit,
+                  ...(source.pluginId ? {} : { timeoutMs: callTimeout }),
                 },
                 providerCtx,
               ),
@@ -477,13 +498,9 @@ export async function executeRoutePlan(
               runtime.search(
                 req.query,
                 {
-                  limit: req.limit,
-                  minScore: req.minScore,
-                  language: req.language,
-                  safeSearch: req.safeSearch,
-                  category: req.category,
-                  signal: callChild.signal,
-                  timeoutMs: callTimeout,
+                  ...sourceOptions,
+                  limit: resolvedRecallLimit ?? settings.recall_limit,
+                  ...(source.pluginId ? {} : { timeoutMs: callTimeout }),
                 },
                 providerCtx,
               ),
