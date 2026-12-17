@@ -175,6 +175,31 @@ function readArtifacts(runDir: string): string {
 }
 
 describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () => {
+  it("5×20 对照：单页候选和输出分别受控，不增加搜索请求", async () => {
+    vi.useFakeTimers();
+    const { root, configPath, secretsPath } = makeTempConfig();
+    for (const [numResults, recallLimit, expectedPool] of [[2, undefined, 8], [2, 4, 4], [5, 4, 4]] as const) {
+      let calls = 0;
+      const stub = searxngStub({ resultCount: 8, onSearch: () => { calls++; } });
+      vi.stubGlobal("fetch", stub.fetch);
+      const options = {
+        outDir: join(root, `compare-${numResults}-${recallLimit}`),
+        numResults, recallLimit, rounds: 20,
+        overrides: { cache: "disable" as const },
+        load: { configPath, secretsPath, env: {} }, logger: silentLogger,
+      };
+      const run = await settleVirtual(runBenchmark(options), "5×20 对照");
+      expect(calls).toBe(100);
+      expect(run.records).toHaveLength(100);
+      for (const record of run.records) {
+        expect(record.ok).toBe(true);
+        expect(record.sourceMetrics.find((s) => s.called)?.rawCount).toBe(expectedPool);
+        expect(record.finalCount).toBe(Math.min(numResults, expectedPool));
+      }
+      await expect(runBenchmark({ ...options, resume: true, recallLimit: 1 })).rejects.toThrow("召回目标");
+    }
+  });
+
   it("5×20 子集运行、显式覆盖写入清单、断点中断与续跑去重", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000_000);

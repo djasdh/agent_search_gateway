@@ -176,6 +176,9 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<RunBen
       throw new Error(`断点续跑需要既有运行清单：${join(runDir, "manifest.json")}`);
     }
     existingManifest = readManifest(runDir);
+    if (existingManifest.parameters.recallLimitRequested !== options.recallLimit) {
+      throw new Error("断点续跑失败：单源召回目标与既有清单不一致");
+    }
     if (existingManifest.dataset.digest !== dataset.digest) {
       throw new Error("断点续跑失败：数据集摘要与既有清单不一致");
     }
@@ -248,9 +251,6 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<RunBen
       const requestedLimitCheck = options.numResults ?? loaded.settings.search.max_results;
       if (existingManifest.parameters.numResultsRequested !== requestedLimitCheck) {
         throw new Error("断点续跑失败：请求结果上限与既有清单不一致");
-      }
-      if (existingManifest.parameters.recallLimitRequested !== options.recallLimit) {
-        throw new Error("断点续跑失败：单源召回目标与既有清单不一致");
       }
       if (existingManifest.measurementBoundary !== handle.status.boundary) {
         throw new Error("断点续跑失败：测量边界与既有清单不一致");
