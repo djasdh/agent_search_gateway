@@ -24,7 +24,9 @@ import { vi } from "vitest";
 import type {
   EngineProvider,
   GatewaySearchError,
+  GatewaySearchOptions,
   GatewaySearchResult,
+  RecallCapability,
 } from "../../src/engines/provider.js";
 import {
   resetExternalEngineProvidersForTests,
@@ -55,27 +57,9 @@ import {
 export type RerankSourceVia = "builtin" | "plugin" | "searxng";
 export type RerankCandidate = SearxngResult;
 
-export type RerankRecallDeclaration =
-  | {
-      mode: "count";
-      defaultLimit?: number;
-      maxLimit?: number;
-      adjustable?: boolean;
-    }
-  | { mode: "page" | "source" };
-
 export interface ObservedSourceCall {
   query: string;
-  options: {
-    limit?: number;
-    recallLimit?: number;
-    hot?: boolean;
-    category?: string;
-    categories?: readonly string[];
-    language?: string;
-    safeSearch?: string;
-    [key: string]: unknown;
-  };
+  options: Omit<Partial<GatewaySearchOptions>, "signal">;
   /** runtime 收到的 options 是否实际包含 `recallLimit` 键（不是只判断值非空）。 */
   hasRecallLimit: boolean;
 }
@@ -94,13 +78,13 @@ export interface RerankSourceSpec {
   /** 成功时返回的固定候选（原样走 GatewaySearchResult / 插件 JSON 契约）。 */
   results?: RerankCandidate[];
   /**
-   * 成功时返回的动态候选池：runtime 按实际收到的
-   * `options.recallLimit ?? options.limit` 返回前 N 条，并受候选池长度限制。
+   * 成功时返回的动态候选池：runtime 收到 `options.recallLimit` 时返回前 N 条
+   * （受候选池长度限制）；未传 `recallLimit`（自主召回）时返回完整候选池，不按 limit 控制。
    * 未设置时 `results` 保持原有的固定候选行为。
    */
   pool?: RerankCandidate[];
   /** 源召回能力声明；内置写入 capabilities[].recall，插件写入导出的 capabilities()。 */
-  recall?: RerankRecallDeclaration;
+  recall?: RecallCapability;
   /** 失败注入；设置后返回 ok:false，忽略 results/pool（searxng 映射成 HTTP/网络失败）。 */
   failure?: GatewaySearchError;
   /** 成功/失败结果的 latencyMs，默认 1。 */
@@ -198,21 +182,19 @@ function sourceNameOf(spec: RerankSourceSpec): string {
   return sourceIdOf(spec).replace(/^gateway\.search:/, "");
 }
 
-function requestedPoolCount(options: unknown, poolSize: number): number {
-  const source =
-    options && typeof options === "object"
-      ? (options as { recallLimit?: unknown; limit?: unknown })
-      : {};
-  const raw =
-    typeof source.recallLimit === "number" && Number.isFinite(source.recallLimit)
-      ? source.recallLimit
-      : typeof source.limit === "number" && Number.isFinite(source.limit)
-        ? source.limit
-        : poolSize;
-  return Math.max(0, Math.min(poolSize, Math.floor(raw)));
+function requestedPoolCount(
+  options: Partial<GatewaySearchOptions> | undefined,
+  poolSize: number,
+): number {
+  const recallLimit = options?.recallLimit;
+  if (typeof recallLimit !== "number" || !Number.isFinite(recallLimit)) return poolSize;
+  return Math.max(0, Math.min(poolSize, Math.floor(recallLimit)));
 }
 
-function responseFor(spec: RerankSourceSpec, options?: unknown): GatewaySearchResult {
+function responseFor(
+  spec: RerankSourceSpec,
+  options?: Partial<GatewaySearchOptions>,
+): GatewaySearchResult {
   const latencyMs = spec.latencyMs ?? 1;
   if (spec.failure) {
     return { ok: false, error: { ...spec.failure }, latencyMs };
@@ -232,26 +214,27 @@ function responseFor(spec: RerankSourceSpec, options?: unknown): GatewaySearchRe
   };
 }
 
-function serializeObservedOptions(options: unknown): {
-  options: ObservedSourceCall["options"];
+function serializeObservedOptions(options: Partial<GatewaySearchOptions> | undefined): {
+  options: Omit<Partial<GatewaySearchOptions>, "signal">;
   hasRecallLimit: boolean;
 } {
-  const source = options && typeof options === "object" ? (options as Record<string, unknown>) : {};
-  const hasRecallLimit = Object.prototype.hasOwnProperty.call(source, "recallLimit");
-  const sanitized: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(source)) {
-    if (key === "signal" || value === undefined || typeof value === "function") continue;
-    sanitized[key] = value;
-  }
-  return { options: sanitized as ObservedSourceCall["options"], hasRecallLimit };
+  const hasRecallLimit =
+    options !== undefined && Object.prototype.hasOwnProperty.call(options, "recallLimit");
+  if (!options) return { options: {}, hasRecallLimit };
+  const { signal: _signal, ...serializable } = options;
+  return { options: serializable, hasRecallLimit };
 }
 
-function recordObservedCall(logPath: string, query: unknown, options: unknown): void {
+function recordObservedCall(
+  logPath: string,
+  query: string,
+  options: Partial<GatewaySearchOptions> | undefined,
+): void {
   const observed = serializeObservedOptions(options);
   appendFileSync(
     logPath,
     JSON.stringify({
-      query: String(query ?? ""),
+      query,
       options: observed.options,
       hasRecallLimit: observed.hasRecallLimit,
     }) + "\n",
@@ -300,26 +283,17 @@ function pluginModuleSource(spec: RerankSourceSpec, callLogPath: string): string
     "  return wanted.some((item) => CATEGORIES.map((c) => c.toLowerCase()).includes(item));",
     "};",
     "const recordCall = (query, options) => {",
-    "  let sanitized = {};",
-    "  let hasRecallLimit = false;",
-    "  if (options && typeof options === 'object') {",
-    "    hasRecallLimit = Object.prototype.hasOwnProperty.call(options, 'recallLimit');",
-    "    for (const [key, value] of Object.entries(options)) {",
-    "      if (key === 'signal' || value === undefined || typeof value === 'function') continue;",
-    "      sanitized[key] = value;",
-    "    }",
-    "  }",
-    "  const entry = { query: String(query ?? ''), options: sanitized, hasRecallLimit };",
+    "  const hasRecallLimit = Boolean(",
+    "    options && typeof options === 'object' && Object.prototype.hasOwnProperty.call(options, 'recallLimit'),",
+    "  );",
+    "  const { signal: _signal, ...serializable } = options && typeof options === 'object' ? options : {};",
+    "  const entry = { query: String(query ?? ''), options: serializable, hasRecallLimit };",
     "  appendFileSync(CALL_LOG, JSON.stringify(entry) + '\\n', 'utf8');",
     "};",
     "const requestedPoolCount = (options) => {",
-    "  const source = options && typeof options === 'object' ? options : {};",
-    "  const raw = typeof source.recallLimit === 'number' && Number.isFinite(source.recallLimit)",
-    "    ? source.recallLimit",
-    "    : typeof source.limit === 'number' && Number.isFinite(source.limit)",
-    "      ? source.limit",
-    "      : POOL.length;",
-    "  return Math.max(0, Math.min(POOL.length, Math.floor(raw)));",
+    "  const recallLimit = options && typeof options === 'object' ? options.recallLimit : undefined;",
+    "  if (typeof recallLimit !== 'number' || !Number.isFinite(recallLimit)) return POOL.length;",
+    "  return Math.max(0, Math.min(POOL.length, Math.floor(recallLimit)));",
     "};",
     "const buildResponse = (options) => {",
     "  if (FAILURE) return JSON.parse(JSON.stringify(FIXED_RESPONSE));",
