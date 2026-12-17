@@ -520,7 +520,7 @@ describe("真实 loopback：插件调用边界（真实扩展模块 → 真实 H
     '        .includes("connprobe")',
     "        ? { hot: false }",
     "        : undefined,",
-    "    async search(query, _options, ctx) {",
+    "    async search(query, options, ctx) {",
     "      const endpoint = ctx.pluginConfig?.endpoint;",
     "      const timeoutMs = ctx.pluginConfig?.timeout_ms ?? 1000;",
     '      if (!endpoint) return { ok: false, error: { kind: "invalid", message: "missing endpoint" }, latencyMs: 0 };',
@@ -528,7 +528,7 @@ describe("真实 loopback：插件调用边界（真实扩展模块 → 真实 H
     '      if (query === "plugin-reject") return Promise.reject(new Error("plugin async boom"));',
     "      const started = Date.now();",
     "      try {",
-    "        const res = await fetch(`${endpoint}/search?q=${encodeURIComponent(query)}`, {",
+    "        const res = await fetch(`${endpoint}/search?q=${encodeURIComponent(query)}&limit=${options.limit}`, {",
     "          signal: AbortSignal.timeout(timeoutMs),",
     "        });",
     "        const text = await res.text();",
@@ -615,6 +615,26 @@ describe("真实 loopback：插件调用边界（真实扩展模块 → 真实 H
     const settings = searchSettings("http://127.0.0.1:1");
     return createSearchService(searchServiceDeps(settings), domainFilter, silentLogger);
   }
+
+  it("真实插件出站数量与返回数量独立，热重放不重复出站", async () => {
+    const limits: string[] = [];
+    loopback = await startLoopback((_req, res, url) => {
+      const limit = url.searchParams.get("limit") ?? "";
+      limits.push(limit);
+      const results = Array.from({ length: Math.min(Number(limit), 20) }, (_, i) => ({
+        url: `https://plugin.example/${i}`, title: `RecallHit:${i}`, engine: "connprobe", score: 1,
+      }));
+      res.writeHead(200, JSON_HEADERS);
+      res.end(JSON.stringify({ results }));
+    });
+    const svc = await createPluginService();
+    for (const [numResults, recallLimit, count] of [[2, 7, 2], [4, 7, 4], [4, 3, 3], [4, 3, 3]] as const) {
+      const out = await svc.search({ query: "probe", categories: "connprobe", numResults, recallLimit });
+      expect(out.ok, out.text).toBe(true);
+      expect(out.text.match(/RecallHit:/g)).toHaveLength(count);
+    }
+    expect(limits).toEqual(["7", "7", "3"]);
+  });
 
   it("真实插件成功、断流失败后恢复、超时释放并发槽且后续请求成功", async () => {
     const order: string[] = [];

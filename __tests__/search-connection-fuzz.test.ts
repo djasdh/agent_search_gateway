@@ -190,6 +190,7 @@ interface RealRequestRecord {
   query: string;
   searxngStarted: boolean;
   deepseekStarted: boolean;
+  deepseekCount?: number;
   searxngModeAtStart?: SearxngMode;
   deepseekModeAtStart?: DeepseekMode;
   searxngStartedAt?: number;
@@ -312,6 +313,7 @@ function assertWorldMatchesModel(model: ConnectionModel, world: ConnectionWorld)
       );
       expect(rec!.searxngStartedAt, `SearXNG 启动时刻 #${mreq.id}`).toBe(mreq.startTime);
       expect(rec!.deepseekStartedAt, `DeepSeek 启动时刻 #${mreq.id}`).toBe(mreq.startTime);
+      expect(rec!.deepseekCount, `排队后仍保留请求自己的召回量 #${mreq.id}`).toBe(mreq.id % 2 ? 7 : 10);
     }
 
     if (mreq.status === "done") {
@@ -416,11 +418,12 @@ function createWorld(): ConnectionWorld {
       }
       if (url.startsWith(`${DEEPSEEK_URL}/search`)) {
         world.calls.deepseek += 1;
-        const body = JSON.parse(String(init.body ?? "{}")) as { query?: string };
+        const body = JSON.parse(String(init.body ?? "{}")) as { query?: string; count?: number };
         const query = String(body.query ?? "");
         const rec = recordFor(world, query);
         if (rec.deepseekStarted) throw new Error(`DeepSeek 请求重复发起：${query}`);
         rec.deepseekStarted = true;
+        rec.deepseekCount = body.count;
         rec.deepseekStartedAt = Date.now();
         rec.deepseekModeAtStart = world.state.deepseek;
         rec.deepseekSignal = signal;
@@ -483,7 +486,7 @@ async function issueRequest(
     settled: false,
   };
   world.records.set(id, rec);
-  rec.promise = world.svc.search({ query }).then(
+  rec.promise = world.svc.search({ query, numResults: 3, recallLimit: id % 2 ? 7 : undefined }).then(
     (outcome) => {
       rec.settled = true;
       rec.outcome = outcome;
