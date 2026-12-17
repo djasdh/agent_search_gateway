@@ -436,7 +436,10 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
       requestedIds.add(found.source.id);
       refs.push({ ref, id: found.source.id });
       const source = found.source;
-      if (!supports(source, categories)) {
+      // 显式选择具名 SearXNG 引擎时由 SearXNG 自行判断类别，与类别策略中的放行规则一致。
+      const explicitCategoryAllowed =
+        supports(source, categories) || Boolean(source.isSearxng && source.searxngEngine);
+      if (!explicitCategoryAllowed) {
         issues.push({
           path: "engines",
           category: primaryCategory,

@@ -1011,6 +1011,17 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(res.text).toContain("Google News Hit");
     const searchCall = calls.find((call) => call.url.includes("/search?"));
     expect(new URL(searchCall!.url).searchParams.get("engines")).toBe("google");
+
+    const explicit = await svc.search({
+      query: "latest explicit",
+      categories: "news",
+      engines: "searxng:google",
+    });
+    expect(explicit.ok, explicit.text).toBe(true);
+    expect(explicit.text).toContain("Google News Hit");
+    const searchCalls = calls.filter((call) => call.url.includes("/search?"));
+    expect(searchCalls).toHaveLength(2);
+    expect(new URL(searchCalls[1]!.url).searchParams.get("engines")).toBe("google");
   });
 
   it("显式 engines 命中歧义短名时返回参数错误，不擅自转发给 SearXNG", async () => {
