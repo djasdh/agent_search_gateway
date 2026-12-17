@@ -16,6 +16,9 @@ on:
 permissions:
   contents: write
 
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
 jobs:
   build:
     if: github.repository == 'djasdh/agent_search_gateway'
@@ -27,15 +30,13 @@ jobs:
             os: ubuntu-latest
           - platform: linux-arm64
             os: ubuntu-24.04-arm
-          - platform: darwin-x64
-            os: macos-15-intel
-          - platform: darwin-arm64
-            os: macos-15
           - platform: win32-x64
             os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
 
       - uses: actions/setup-node@v4
         with:
@@ -54,12 +55,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
           VERSION="${TAG#v}"
+          export BUILD_COMMIT="$(git rev-parse HEAD)"
           NAME="agent-search-gateway-${VERSION}-${{ matrix.platform }}"
           STAGE="release/${NAME}"
           mkdir -p "$STAGE"
@@ -78,7 +75,7 @@ jobs:
               JSON.stringify({
                 version: process.argv[2],
                 platform: process.argv[3],
-                commit: process.env.GITHUB_SHA || '',
+                commit: process.env.BUILD_COMMIT,
                 built_at: new Date().toISOString(),
               }, null, 2) + '\n',
             );
@@ -111,6 +108,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -121,11 +120,6 @@ jobs:
         run: |
           set -euo pipefail
           (cd artifacts && sha256sum * > SHA256SUMS && cat SHA256SUMS)
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
           VERSION="${TAG#v}"
           node scripts/install/make-runtime.mjs artifacts runtime/pins.json "$VERSION" artifacts/runtime.json
           cat artifacts/runtime.json
@@ -135,10 +129,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
           gh release create "$TAG" artifacts/*.tar.gz artifacts/*.zip artifacts/SHA256SUMS artifacts/runtime.json \
-            --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes
