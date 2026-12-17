@@ -23,6 +23,7 @@ import { createCorpusStore, type CorpusStore } from "../src/search/embedding/sto
 import { resolveSearxngTimeout, type SearchMetrics } from "../src/search/service.js";
 import { createRuntimeSearchService } from "../src/search/runtime-service.js";
 import { searchSearxng } from "../src/search/searxng.js";
+import { resolveSourceRecall } from "../src/search/recall.js";
 import { raceWithAbort } from "../src/search/scheduler.js";
 import { parseCategories } from "../src/search/categories.js";
 import { RequestBudget } from "../src/search/budget.js";
@@ -374,8 +375,6 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
         cancelled: true,
       };
     }
-    const limitRequested = request.numResults ?? settings.search.max_results;
-    const limit = Math.min(limitRequested, settings.search.max_results_cap);
     const totalBudgetMs = request.timeoutMs ?? settings.search.request_timeout_ms;
     const budget = new RequestBudget(totalBudgetMs, request.signal);
 
@@ -392,6 +391,7 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
     try {
       // SearXNG 单源诊断：直接调用正式 searchSearxng（保留外部取消信号与类别超时）。
       if (request.sourceId === "searxng" || request.sourceId.startsWith("searxng:")) {
+        const recallLimit = resolveSourceRecall({ mode: "page" }, request.recallLimit, settings.search.recall_limit);
         const engine = request.sourceId.startsWith("searxng:")
           ? request.sourceId.slice("searxng:".length)
           : undefined;
@@ -412,6 +412,7 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
             timeoutMs,
             {
               query: request.query,
+              recallLimit,
               ...(request.language !== undefined ? { language: request.language } : {}),
               ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
               ...(request.categories !== undefined ? { categories: request.categories } : {}),
@@ -425,6 +426,7 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
               sourceId: request.sourceId,
               ok: true,
               resultsCount: result.data.results.length,
+              recallLimit,
               rawCount: result.data.results.length,
               latencyMs,
             };
@@ -519,43 +521,32 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
           errorMessage: `源 ${source.id} 不支持类别 ${requestedCategories.join(",")}`,
         };
       }
+      const recallLimit = resolveSourceRecall(
+        source.capabilities.find((cap) => cap.category === category)?.recall,
+        request.recallLimit,
+        settings.search.recall_limit,
+      );
       const configuredTimeout = provider.timeoutMs?.(ctx) ?? settings.search.request_timeout_ms;
       const timeoutMs = Math.max(1, Math.min(configuredTimeout, budget.remainingMs()));
       const child = budget.child(timeoutMs);
       let results: GatewaySearchResult;
       try {
         const callPromise = (async (): Promise<GatewaySearchResult | undefined> => {
-          if (runtime.kind === "upstream") {
-            return await runtime.search(
-              request.query,
-              {
-                limit,
-                ...(request.minScore !== undefined ? { minScore: request.minScore } : {}),
-                ...(request.language !== undefined ? { language: request.language } : {}),
-                ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
-                category,
-                signal: child.signal,
-                timeoutMs,
-              },
-              ctx,
-            );
-          }
+          const options = {
+            limit: recallLimit ?? settings.search.recall_limit,
+            ...(recallLimit !== undefined ? { recallLimit } : {}),
+            ...(request.minScore !== undefined ? { minScore: request.minScore } : {}),
+            ...(request.language !== undefined ? { language: request.language } : {}),
+            ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
+            category,
+            categories: effectiveCategories,
+            signal: child.signal,
+            ...(!provider.pluginId ? { timeoutMs } : {}),
+          };
+          if (runtime.kind === "upstream") return runtime.search(request.query, options, ctx);
           const plan = runtime.plan(effectiveCategories.join(","), ctx);
           if (!plan) return undefined;
-          return await runtime.search(
-            request.query,
-            {
-              hot: plan.hot,
-              limit,
-              category,
-              categories: effectiveCategories,
-              ...(request.language !== undefined ? { language: request.language } : {}),
-              ...(request.safeSearch !== undefined ? { safeSearch: request.safeSearch } : {}),
-              signal: child.signal,
-              timeoutMs,
-            },
-            ctx,
-          );
+          return runtime.search(request.query, { ...options, hot: plan.hot }, ctx);
         })();
         const value = await raceWithAbort(
           callPromise,
@@ -614,6 +605,7 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
           sourceId: source.id,
           ok: true,
           resultsCount: results.results.length,
+          recallLimit,
           rawCount: results.results.length,
           latencyMs,
         };

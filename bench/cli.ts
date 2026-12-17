@@ -18,11 +18,11 @@ import type { BenchOverrides } from "./types.js";
 
 const USAGE = `用法：
   bench/cli.ts run      --out <dir> [--rounds=20] [--cache=inherit|disable] [--embedding=inherit|enable|disable]
-                        [--corpus=inherit|temp|disable|path:<file>] [--concurrency=<n>] [--num-results=<n>]
+                        [--corpus=inherit|temp|disable|path:<file>] [--concurrency=<n>] [--num-results=<n>] [--recall-limit=<n>]
                         [--config=<gateway.yaml>] [--secrets=<secrets.yaml>] [--resume]
   bench/cli.ts matrix   --out <dir> [--concurrency=2,3,5] [--rounds=20] [其他 run 选项]
   bench/cli.ts single   --source <源标识> --query <关键词> [--out <dir>] [--language=<code>] [--categories=<a,b>]
-                        [--num-results=<n>] [--config=...] [--secrets=...]
+                        [--num-results=<n>] [--recall-limit=<n>] [--config=...] [--secrets=...]
   bench/cli.ts compare  --baseline <dir> --candidate <dir> [--out <dir>]
   bench/cli.ts report   --run <dir>
 
@@ -151,6 +151,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       console.log(USAGE);
       return 0;
     }
+    const recallLimit = parseIntArg(parsed.values, "recall-limit");
+    if (recallLimit !== undefined && (recallLimit < 1 || recallLimit > 1000)) {
+      throw new Error("--recall-limit 必须为 1..1000 的整数");
+    }
     if (command === "run") {
       const outDir = resolve(parsed.values.get("out") ?? defaultOutDir("run"));
       const rounds = parseIntArg(parsed.values, "rounds", 20);
@@ -161,6 +165,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           outDir,
           ...(rounds !== undefined ? { rounds } : {}),
           ...(numResults !== undefined ? { numResults } : {}),
+          recallLimit,
           overrides: parseOverrides(parsed.values),
           load: loadOptionsFrom(parsed.values),
           resume: parsed.flags.has("resume"),
@@ -197,6 +202,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           limits,
           ...(rounds !== undefined ? { rounds } : {}),
           ...(numResults !== undefined ? { numResults } : {}),
+          recallLimit,
           overrides,
           load: loadOptionsFrom(parsed.values),
           signal: signal.controller.signal,
@@ -228,6 +234,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           ...(parsed.values.get("language") ? { language: parsed.values.get("language")! } : {}),
           ...(parsed.values.get("categories") ? { categories: parsed.values.get("categories")! } : {}),
           ...(numResults !== undefined ? { numResults } : {}),
+          recallLimit,
           ...(minScore !== undefined ? { minScore } : {}),
           ...(parsed.values.get("safe-search") ? { safeSearch: parsed.values.get("safe-search")! } : {}),
           overrides: parseOverrides(parsed.values),

@@ -65,6 +65,7 @@ export interface RunBenchmarkOptions extends CommonRunOptions {
   rounds?: number;
   resume?: boolean;
   numResults?: number;
+  recallLimit?: number;
 }
 
 export interface RunBenchmarkResult {
@@ -248,6 +249,9 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<RunBen
       if (existingManifest.parameters.numResultsRequested !== requestedLimitCheck) {
         throw new Error("断点续跑失败：请求结果上限与既有清单不一致");
       }
+      if (existingManifest.parameters.recallLimitRequested !== options.recallLimit) {
+        throw new Error("断点续跑失败：单源召回目标与既有清单不一致");
+      }
       if (existingManifest.measurementBoundary !== handle.status.boundary) {
         throw new Error("断点续跑失败：测量边界与既有清单不一致");
       }
@@ -279,6 +283,7 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<RunBen
         gatewayConcurrencyLimit: settings.search.max_concurrent,
         gatewayConcurrencyConfigured: loaded.settings.search.max_concurrent,
         numResultsRequested: requestedLimit,
+        recallLimitRequested: options.recallLimit,
       },
       loaded,
       effectiveSettings: settings,
@@ -323,6 +328,7 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<RunBen
         ...(query.language !== undefined ? { language: query.language } : {}),
         ...(query.categories !== undefined ? { categories: query.categories } : {}),
         numResults: requestedLimit,
+        recallLimit: options.recallLimit,
       };
       const token = collector.expect(queryText);
       const submittedAt = new Date().toISOString();
@@ -462,6 +468,7 @@ export interface SingleSourceOptions extends CommonRunOptions {
   language?: string;
   categories?: string;
   numResults?: number;
+  recallLimit?: number;
   minScore?: number;
   safeSearch?: string;
 }
@@ -527,6 +534,7 @@ export async function runSingleSource(options: SingleSourceOptions): Promise<Run
         gatewayConcurrencyLimit: settings.search.max_concurrent,
         gatewayConcurrencyConfigured: loaded.settings.search.max_concurrent,
         numResultsRequested: requestedLimit,
+        recallLimitRequested: options.recallLimit,
         sourceId: options.sourceId,
       },
       loaded,
@@ -564,6 +572,7 @@ export async function runSingleSource(options: SingleSourceOptions): Promise<Run
         ...(options.language !== undefined ? { language: options.language } : {}),
         ...(options.categories !== undefined ? { categories: options.categories } : {}),
         numResults: requestedLimit,
+        recallLimit: options.recallLimit,
         ...(options.minScore !== undefined ? { minScore: options.minScore } : {}),
         ...(options.safeSearch !== undefined ? { safeSearch: options.safeSearch } : {}),
         ...(options.signal ? { signal: options.signal } : {}),

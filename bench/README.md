@@ -72,6 +72,7 @@ npx tsx bench/cli.ts run --out /tmp/opencode/asg-bench-vec \
 - 每轮同时提交 5 条请求（提交并发量 = 5），上一轮全部结束后才开始下一轮；轮换提交顺序与
   `scripts/bench-timing.ts` 一致。
 - 标准数据集 20 轮 × 5 条 = 100 条唯一查询：每轮 2 条中文通用、2 条英文通用、1 条英文新闻。
+- `run`、`matrix` 和 `single` 接受 `--num-results=5 --recall-limit=20`。前者限制最终条数，后者向每个可调源请求候选；缺省采用各源默认行为。清单中的 `recallLimitRequested` 是请求值，源记录中的 `recallLimit` 是解析后的目标，不等同于远端实际返回条数。
 - 缓存禁用、启用向量、替换/关闭语料库、调整并发都只能通过显式覆盖完成，并写入清单
   `config.overrides` 与 `parameters`。未传覆盖项时沿用本地生效配置。
 - `--cache=disable` 等价于原脚本的 `cache_ttl_ms = -1`（结果缓存每次未命中），不会修改配置文件。

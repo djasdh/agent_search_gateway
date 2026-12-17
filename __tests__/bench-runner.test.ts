@@ -325,7 +325,7 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     const outDir = join(root, "single-provider");
     let searxngCalls = 0;
     let deepseekCalls = 0;
-    const stub = makeFetchStub(async (url) => {
+    const stub = makeFetchStub(async (url, init) => {
       const parsed = new URL(url);
       if (parsed.pathname === "/search") {
         searxngCalls += 1;
@@ -333,6 +333,7 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
       }
       if (parsed.pathname === "/v1/tools/search") {
         deepseekCalls += 1;
+        expect(JSON.parse(String(init.body)).count).toBe(4);
         return new Response(
           JSON.stringify({
             results: [
@@ -350,6 +351,8 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
         outDir,
         sourceId: "gateway.upstream:deepseek",
         query: "单源 provider 隐私词",
+        numResults: 1,
+        recallLimit: 4,
         load: { configPath, secretsPath, env: {} },
         logger: silentLogger,
         overrides: { cache: "disable" },
@@ -360,6 +363,8 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
     expect(result.manifest.measurementBoundary).toBe("single-source");
     expect(result.record.ok).toBe(true);
     expect(result.record.sourceId).toBe("gateway.upstream:deepseek");
+    expect(result.manifest.parameters.recallLimitRequested).toBe(4);
+    expect(result.record.sourceMetrics[0]?.recallLimit).toBe(4);
     expect(result.record.finalCount).toBe(1);
     expect(result.record.sourceMetrics[0]).toMatchObject({ sourceId: "gateway.upstream:deepseek", role: "explicit", status: "success" });
     expect(searxngCalls).toBe(0);

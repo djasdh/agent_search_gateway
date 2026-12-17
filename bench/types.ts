@@ -91,6 +91,7 @@ export interface SingleSourceRequest {
   language?: string;
   categories?: string;
   numResults?: number;
+  recallLimit?: number;
   minScore?: number;
   safeSearch?: string;
   signal?: AbortSignal;
@@ -101,6 +102,7 @@ export interface SingleSourceResult {
   sourceId: string;
   ok: boolean;
   resultsCount: number;
+  recallLimit?: number;
   rawCount?: number;
   latencyMs: number;
   code?: string;
@@ -241,6 +243,7 @@ export interface RunManifest {
     gatewayConcurrencyConfigured: number;
     matrixConcurrency?: number[];
     numResultsRequested?: number;
+    recallLimitRequested?: number;
     sourceId?: string;
   };
   config: {

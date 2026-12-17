@@ -249,12 +249,14 @@ export function compareRuns(baselineDir: string, candidateDir: string): Comparis
     gatewayConcurrencyLimit: bm.parameters.gatewayConcurrencyLimit,
     gatewayConcurrencyConfigured: bm.parameters.gatewayConcurrencyConfigured,
     numResultsRequested: bm.parameters.numResultsRequested,
+    recallLimitRequested: bm.parameters.recallLimitRequested,
     sourceId: bm.parameters.sourceId,
   };
   const cParams = {
     gatewayConcurrencyLimit: cm.parameters.gatewayConcurrencyLimit,
     gatewayConcurrencyConfigured: cm.parameters.gatewayConcurrencyConfigured,
     numResultsRequested: cm.parameters.numResultsRequested,
+    recallLimitRequested: cm.parameters.recallLimitRequested,
     sourceId: cm.parameters.sourceId,
   };
   deepLeafDiff(bParams, cParams, "parameters", configuration);

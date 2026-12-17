@@ -491,6 +491,7 @@ export function collectSingleSourceRecord(input: CollectSingleInput): RequestRec
     called: true,
     status,
     callMs: roundMs(result?.latencyMs ?? input.wallMs),
+    recallLimit: result?.recallLimit,
     rawCount: result?.rawCount ?? result?.resultsCount ?? 0,
     cleanedCount: result?.resultsCount ?? 0,
     ...(result?.resultsCount !== undefined ? { independentContribution: result.resultsCount } : {}),
@@ -524,7 +525,7 @@ export function collectSingleSourceRecord(input: CollectSingleInput): RequestRec
   const rateLimited =
     result?.errorStatus === 429 || /(?:HTTP\s*429|\b429\b|rate.?limit|too many requests|限流)/i.test(tail);
   const timedOut = errorKind === "timeout" || errorCode === ErrorCodes.SEARCH_TIMEOUT;
-  const finalCount = result?.resultsCount;
+  const finalCount = result ? Math.min(result.resultsCount, input.effectiveLimit) : undefined;
   const query = input.query.trim();
   const record: RequestRecord = {
     schemaVersion: 1,
