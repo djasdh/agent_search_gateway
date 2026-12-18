@@ -79,6 +79,32 @@ function stubDownload(archive: string, seen: string[] = []) {
   };
 }
 
+function stubFlakyDownload(
+  archive: string,
+  failures: number,
+  seen: string[],
+  existedBefore: boolean[] = [],
+) {
+  return async (url: string, archivePath: string): Promise<void> => {
+    seen.push(url);
+    existedBefore.push(existsSync(archivePath));
+    mkdirSync(dirname(archivePath), { recursive: true });
+    if (seen.length <= failures) {
+      writeFileSync(archivePath, "partial");
+      throw new Error(`临时下载失败 #${seen.length}`);
+    }
+    copyFileSync(archive, archivePath);
+  };
+}
+
+function recordSleeps() {
+  const delays: number[] = [];
+  const sleep = async (ms: number): Promise<void> => {
+    delays.push(ms);
+  };
+  return { delays, sleep };
+}
+
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -97,12 +123,13 @@ describe("Python 运行时打包", () => {
     }
   });
 
-  it("摘要不匹配时报错且不解压", async () => {
+  it("摘要不匹配时报错、不解压且不重试", async () => {
     const { archive } = makeArchive();
     const base = tmp();
     const destination = join(base, "interpreter");
     const url = "https://example.invalid/cpython.tar.gz";
     const seen: string[] = [];
+    const { delays, sleep } = recordSleeps();
 
     await expect(
       bundlePython({
@@ -110,11 +137,76 @@ describe("Python 运行时打包", () => {
         destination,
         pins: pinsFor("linux-x64", url, "0".repeat(64)),
         download: stubDownload(archive, seen),
+        sleep,
       }),
     ).rejects.toThrow(/sha-?256|摘要|哈希|校验|digest/i);
 
     expect(seen).toEqual([url]);
+    expect(delays).toEqual([]);
     expect(existsSync(destination) ? readdirSync(destination) : []).toEqual([]);
+  });
+
+  it("下载临时异常后重试成功", async () => {
+    const { archive, sha256 } = makeArchive();
+    const base = tmp();
+    const destination = join(base, "interpreter");
+    const url = "https://example.invalid/cpython.tar.gz";
+    const seen: string[] = [];
+    const { delays, sleep } = recordSleeps();
+
+    await bundlePython({
+      platform: "linux-x64",
+      destination,
+      pins: pinsFor("linux-x64", url, sha256),
+      download: stubFlakyDownload(archive, 2, seen),
+      sleep,
+    });
+
+    expect(seen).toEqual([url, url, url]);
+    expect(delays).toEqual([1000, 2000]);
+    expect(readFileSync(join(destination, "bin", "python3"), "utf8")).toContain("#!/usr/bin/env python3");
+  });
+
+  it("下载持续失败时最多尝试 4 次并按退避延迟等待", async () => {
+    const { archive, sha256 } = makeArchive();
+    const base = tmp();
+    const destination = join(base, "interpreter");
+    const url = "https://example.invalid/cpython.tar.gz";
+    const seen: string[] = [];
+    const { delays, sleep } = recordSleeps();
+
+    await expect(
+      bundlePython({
+        platform: "linux-x64",
+        destination,
+        pins: pinsFor("linux-x64", url, sha256),
+        download: stubFlakyDownload(archive, 4, seen),
+        sleep,
+      }),
+    ).rejects.toThrow(/临时下载失败/);
+
+    expect(seen).toEqual([url, url, url, url]);
+    expect(delays).toEqual([1000, 2000, 4000]);
+  });
+
+  it("重试前删除上一次下载的残留文件", async () => {
+    const { archive, sha256 } = makeArchive();
+    const base = tmp();
+    const destination = join(base, "interpreter");
+    const url = "https://example.invalid/cpython.tar.gz";
+    const seen: string[] = [];
+    const existedBefore: boolean[] = [];
+
+    await bundlePython({
+      platform: "linux-x64",
+      destination,
+      pins: pinsFor("linux-x64", url, sha256),
+      download: stubFlakyDownload(archive, 1, seen, existedBefore),
+      sleep: async () => {},
+    });
+
+    expect(seen).toEqual([url, url]);
+    expect(existedBefore).toEqual([false, false]);
   });
 
   it("摘要正确时解压到 destination 并保留许可文件", async () => {

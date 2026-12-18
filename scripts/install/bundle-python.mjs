@@ -17,6 +17,44 @@ const PIN_FILE = path.resolve(
 );
 const LICENSE_FILE = 'python-licenses.rst';
 const USAGE = '用法: node scripts/install/bundle-python.mjs <platform> <destination>';
+const RETRY_DELAYS_MS = [1000, 2000, 4000];
+const MAX_ATTEMPTS = RETRY_DELAYS_MS.length + 1;
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function errorSummary(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/\s+/g, ' ').trim() || '未知错误';
+}
+
+async function removePartial(file) {
+  await fs.rm(file, { force: true }).catch(() => {});
+}
+
+async function downloadWithRetry({ url, file, download, label, sleep }) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await download(url, file);
+      return;
+    } catch (error) {
+      await removePartial(file);
+      const delay = RETRY_DELAYS_MS[attempt - 1];
+      const next = delay === undefined ? '不再重试' : `${delay}ms 后重试`;
+      console.error(
+        `[bundle-python] ${label} 第 ${attempt}/${MAX_ATTEMPTS} 次下载失败，${next}: ${errorSummary(error)}`,
+      );
+      if (delay === undefined) {
+        throw new Error(
+          `${label} 下载失败（共尝试 ${attempt} 次）: ${errorSummary(error)}`,
+          { cause: error },
+        );
+      }
+      await sleep(delay);
+    }
+  }
+}
 
 async function withTempDir(task) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'asg-python-'));
@@ -27,11 +65,11 @@ async function withTempDir(task) {
   }
 }
 
-async function fetchVerified(url, sha256, file, download, label) {
+async function fetchVerified(url, sha256, file, download, label, sleep) {
   if (!url || !/^[0-9a-f]{64}$/i.test(sha256 || '')) {
     throw new Error(`缺少有效的 ${label} 地址或 SHA256`);
   }
-  await download(url, file);
+  await downloadWithRetry({ url, file, download, label, sleep });
   await verifySha256(file, sha256, label);
 }
 
@@ -73,24 +111,35 @@ async function ensureEmptyDestination(destination) {
   }
 }
 
-export async function bundlePython({ platform, destination, pins, download = downloadFile }) {
+export async function bundlePython({
+  platform,
+  destination,
+  pins,
+  download = downloadFile,
+  sleep = defaultSleep,
+}) {
   const asset = pins?.assets?.[platform];
   if (!asset) throw new Error(`pins 中没有平台 ${platform} 的 Python 资产`);
   await withTempDir(async (tmp) => {
     const archive = path.join(tmp, 'python.tar.gz');
-    await fetchVerified(asset.url, asset.sha256, archive, download, 'Python 归档');
+    await fetchVerified(asset.url, asset.sha256, archive, download, 'Python 归档', sleep);
     await ensureEmptyDestination(destination);
     await fs.mkdir(destination, { recursive: true });
     await extractArchive(archive, destination);
   });
 }
 
-async function bundleLicenses(pins, destination, download = downloadFile) {
+export async function bundleLicenses(
+  pins,
+  destination,
+  download = downloadFile,
+  sleep = defaultSleep,
+) {
   const license = pins?.licenses;
   const target = path.join(path.dirname(path.resolve(destination)), LICENSE_FILE);
   await withTempDir(async (tmp) => {
     const file = path.join(tmp, LICENSE_FILE);
-    await fetchVerified(license?.url, license?.sha256, file, download, LICENSE_FILE);
+    await fetchVerified(license?.url, license?.sha256, file, download, LICENSE_FILE, sleep);
     await fs.copyFile(file, target, constants.COPYFILE_EXCL).catch((error) => {
       if (error.code === 'EEXIST') throw new Error(`拒绝覆盖已有文件: ${target}`);
       throw error;
