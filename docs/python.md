@@ -1,6 +1,6 @@
 # Python 本地脚本入口（开发中）
 
-> **开发中**：本文描述当前 `dev` 分支上的 `asg python` 本地可信脚本入口，尚未随发布版提供。该入口不自动下载或安装 Python、虚拟环境、第三方包或插件；请准备本机 Python 3，或用 `ASG_PYTHON` 显式指定解释器。
+> **开发中**：本文描述 `dev` 的本地可信脚本入口，v0.6.0 尚未包含此命令。Linux x64、Linux ARM64 和 Windows x64 发行构建各自内嵌 CPython 3.12.16，直接运行 `asg python -c 'import sys; print(sys.version)'` 即可。源码检出不含解释器二进制，请像下方开发示例一样设置 `ASG_PYTHON`。执行脚本不会自动安装第三方包或插件。
 
 ## 定位与边界
 
@@ -10,7 +10,7 @@
 - **无新 MCP 工具**：五个原子函数只是 Python 脚本内的本地调用接口，不是新的 MCP 工具、工具参数或 HTTP 接口；现有 MCP 契约不变。
 - 入口形式沿用 Python 官方命令行文档的三种脚本来源：`-c`、脚本文件、`-`（标准输入）。实际由 `asg` 本地引导脚本执行源码，当前范围以下文列出的参数和返回为准。
 
-前置条件：已有可用的 Python 3 和开发版 `asg` 命令。解释器优先由 `ASG_PYTHON` 显式指定（例如 `ASG_PYTHON=python3` 或解释器绝对路径）；未设置时只查找随包解释器，找不到会以 `PYTHON_MISSING` 报错。`ASG_PYTHON` 是 `asg` 自己的选择项，不是 CPython 标准环境变量。
+解释器优先由 `ASG_PYTHON` 显式指定（例如 `ASG_PYTHON=python3` 或解释器绝对路径）；未设置时只查找随包解释器，找不到会以 `PYTHON_MISSING` 报错。解释器随网关版本目录一起更新，独立于 SearXNG 的虚拟环境。不要直接向版本目录安装持久依赖；需要第三方包时可将 `ASG_PYTHON` 指向自行管理的环境。
 
 ## 入口形式
 
@@ -138,7 +138,7 @@ from asg import discover, search, fetch, resolve, publish
 }
 ```
 
-失败时抛出 `RuntimeError`，后端稳定错误码出现在错误消息中（例如 `OBJECT_NOT_FOUND`、`OBJECT_VERSION_MISMATCH`）。指定 `version` 但对象版本不匹配会失败，不会静默改读其他版本。
+失败时抛出 `RuntimeError`。服务返回稳定错误码时可用 `getattr(exc, "code", None)` 读取（例如 `OBJECT_NOT_FOUND`、`OBJECT_VERSION_MISMATCH`）。指定 `version` 但对象版本不匹配会失败，不会静默改读其他版本。
 
 ### `publish(path, **kwargs)`
 

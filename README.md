@@ -15,4 +15,4 @@
 
 ## 开发中的 Python 本地脚本
 
-当前 `dev` 分支正在开发 `asg python` 本地可信脚本入口，可通过 `discover`、`search`、`fetch`、`resolve`、`publish` 五个原子函数直接调用本地网关服务。解释器由 `ASG_PYTHON` 显式指定；该功能尚未发布，不包含 Python、依赖或插件的自动安装。它不是沙箱，也不新增 MCP 工具。使用方式、参数返回与示例见 [docs/python.md](docs/python.md)。
+`dev` 分支的 `asg python` 可在本地可信脚本中直接调用 `discover`、`search`、`fetch`、`resolve`、`publish`。发行构建内嵌 CPython 3.12.16；源码开发可用 `ASG_PYTHON` 指定解释器。此功能未包含在 v0.6.0 中。使用方式和示例见 [Python 本地脚本](docs/python.md)。
