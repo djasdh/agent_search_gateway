@@ -66,6 +66,18 @@ function sanitizeLogText(text: string, secretValues: readonly string[], root: st
   return root.length > 1 && out.includes(root) ? out.split(root).join(".") : out;
 }
 
+/** 对外/向上抛出的脱敏错误：消息与 stack 均擦除密钥值与宿主根路径。 */
+function sanitizedError(
+  error: unknown,
+  secretValues: readonly string[],
+  root: string,
+  prefix = "",
+): Error {
+  const safe = new Error(`${prefix}${sanitizeLogText(errorText(error), secretValues, root)}`);
+  if (safe.stack) safe.stack = sanitizeLogText(safe.stack, secretValues, root);
+  return safe;
+}
+
 /**
  * 去掉终端转义序列（playwright / locator 报错里常带 \u001b[2m 等着色码），
  * 避免把 ANSI 污染写进 agent 上下文。仅用于 browser_* 返回值包装。
@@ -221,16 +233,15 @@ function getExtensions(
           };
         })
         .catch((err) => {
-          // 加载器本身异常（非单个插件问题）时回退内置实现，不让网关启动失败。
+          // 扩展整体加载失败：清理本轮服务与外部 overlay，重置单例以便下一次重试。
+          const failure = sanitizedError(err, secretValues, root, "第三方扩展加载失败：");
           if (sharedExtensionsRuntime === runtime) {
             sharedExtensionsRuntime = null;
-            services.close();
             setExternalEngineProviders([]);
+            services.close();
           }
-          logger.warn(
-            `第三方扩展加载失败，继续使用内置实现：${sanitizeLogText(errorText(err), secretValues, root)}`,
-          );
-          return { registry: createFetchProviderRegistry([]), objects: new Map<string, ObjectPlugin>() };
+          logger.warn(failure.message);
+          throw failure;
         }),
     };
     sharedExtensionsRuntime = runtime;
@@ -307,8 +318,8 @@ function getDomainFilter(adFilter: Settings["ad_filter"], logger: Logger): Domai
 function closeExtensionsRuntime(): void {
   const runtime = sharedExtensionsRuntime;
   sharedExtensionsRuntime = null;
-  runtime?.close();
   setExternalEngineProviders([]);
+  runtime?.close();
 }
 
 function closeSharedFetchStore(): void {
@@ -1080,7 +1091,15 @@ async function handleMcpPost(req: IncomingMessage, res: ServerResponse, runtime:
   if (reusable) {
     transport = reusable.transport;
   } else if (isInitializeRequest(parsed.body)) {
-    transport = await createPostSession(runtime);
+    try {
+      transport = await createPostSession(runtime);
+    } catch (err) {
+      const failure = sanitizedError(err, collectSecretStrings(runtime.secrets), process.cwd());
+      runtime.logger.error(`创建 MCP 会话失败：${failure.message}`);
+      if (!res.headersSent) writeJson(res, 500, { error: "internal error" });
+      else if (!res.writableEnded) res.end();
+      return;
+    }
   } else {
     writeMissingPostSession(res, sessionId);
     return;

@@ -10,10 +10,7 @@ import { CliError, EXIT } from "../errors.js";
 import type { Reporter } from "../output.js";
 import { takeFlag, takeValue } from "../args.js";
 import { restartForConfig } from "../runtime/stack.js";
-import { loadExtensions } from "../../extensions/loader.js";
-import { setExternalEngineProviders } from "../../engines/registry.js";
 import type { EngineRecord } from "../../engines/types.js";
-import type { Logger } from "../../logger.js";
 import {
   listEngines,
   parseEngineRef,
@@ -21,7 +18,6 @@ import {
   resolveEngineRecord,
   setEngines,
 } from "../engines/catalog.js";
-import { loadEngineContext } from "../engines/context.js";
 import { parseSearxngSecretRequirement } from "../engines/requirements.js";
 import {
   asObject,
@@ -40,7 +36,7 @@ import {
 } from "../config/gateway.js";
 import { renderSearxngEngineApiKey } from "../config/searxng.js";
 import { validateConfigTexts } from "../config/validate.js";
-import { applyCategoryRoute } from "./categories.js";
+import { applyCategoryRoute, loadCliExtensions } from "./categories.js";
 
 const RESTART_NOTICE = "整栈重启会断开所有 MCP 连接。";
 
@@ -72,41 +68,6 @@ export function setStdinReaderForTests(fn: StdinReader | null): void {
 
 function usage(message: string): never {
   throw new CliError("UNEXPECTED", EXIT.USAGE, message);
-}
-
-/** 轻量 logger：扩展告警走 Reporter 事件，不污染 list 的 stdout。 */
-function extensionLogger(reporter: Reporter): Logger {
-  return {
-    debug: () => {},
-    info: () => {},
-    warn: (message: string) =>
-      reporter.event({ event: "log", service: "extensions", level: "warn", message }),
-    error: () => {},
-    close: () => {},
-  } as unknown as Logger;
-}
-
-/** 加载已安装扩展的 search 插件；单个坏包只告警，不让 `asg engines` 整体失败。 */
-async function applyExtensions(root: string, reporter: Reporter): Promise<void> {
-  // 引擎策略/密钥存在 gateway.yaml / secrets.yaml，CLI 也要按用户配置包装插件。
-  // 配置可能尚未经过 schema 校验（例如非法 YAML 字段），loader 内部会做防御性读取。
-  const ctx = loadEngineContext(root);
-  try {
-    const loaded = await loadExtensions(root, {
-      logger: extensionLogger(reporter),
-      extensionConfig: asObject(ctx.configPlain.extensions),
-      extensionSecrets: asObject(ctx.secrets.extensions),
-    });
-    setExternalEngineProviders(loaded.engines);
-  } catch (error) {
-    setExternalEngineProviders([]);
-    reporter.event({
-      event: "log",
-      service: "extensions",
-      level: "warn",
-      message: `扩展加载失败，继续使用内置引擎：${error instanceof Error ? error.message : String(error)}`,
-    });
-  }
 }
 
 function renderRoutingCell(routing: readonly string[]): string {
@@ -153,7 +114,7 @@ async function runList(root: string, reporter: Reporter, args: string[]): Promis
     throw new CliError("UNEXPECTED", EXIT.USAGE, "用法: asg engines list [--all]");
   }
 
-  await applyExtensions(root, reporter);
+  await loadCliExtensions(root, reporter);
   const engines = await listEngines(root, { all });
   return {
     data: { scope: all ? "all" : "local", engines },
@@ -255,7 +216,7 @@ async function runToggle(
   args: string[],
 ): Promise<CommandResult> {
   validateToggleArgs(action, args);
-  await applyExtensions(root, reporter);
+  await loadCliExtensions(root, reporter);
   const local = readLocalEngines(root);
   const localIds = new Set(local.map((engine) => engine.id));
   const needsRemote = collectRemoteToggleTargets(args, localIds);
@@ -283,8 +244,7 @@ async function resolveTarget(
   reporter: Reporter,
   raw: string,
 ): Promise<{ ctx: EngineContext; record: EngineRecord }> {
-  await applyExtensions(root, reporter);
-  const ctx = loadEngineContext(root);
+  const ctx = await loadCliExtensions(root, reporter);
   return { ctx, record: resolveEngineRecord(raw, ctx) };
 }
 

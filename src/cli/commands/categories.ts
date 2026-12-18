@@ -42,6 +42,7 @@ import {
 } from "../config/gateway.js";
 import { validateConfigTexts } from "../config/validate.js";
 import type { Logger } from "../../logger.js";
+import { collectSecretStrings, redactString } from "../../utils/redact.js";
 
 type RestartFn = (root: string, reporter: Reporter) => Promise<void>;
 const defaultRestart: RestartFn = (root, reporter) => restartForConfig(root, reporter);
@@ -51,15 +52,69 @@ export function setCategoriesRestartForTests(fn: RestartFn | null): void {
   restart = fn ?? defaultRestart;
 }
 
-function extensionLogger(reporter: Reporter): Logger {
+function sanitizeExtensionText(
+  text: string,
+  root: string,
+  secretValues: readonly string[],
+): string {
+  const out = redactString(text, secretValues);
+  return root.length > 1 && out.includes(root) ? out.split(root).join(".") : out;
+}
+
+function extensionLogger(
+  reporter: Reporter,
+  root: string,
+  secretValues: readonly string[],
+): Logger {
   return {
     debug: () => {},
     info: () => {},
     warn: (message: string) =>
-      reporter.event({ event: "log", service: "extensions", level: "warn", message }),
+      reporter.event({
+        event: "log",
+        service: "extensions",
+        level: "warn",
+        message: sanitizeExtensionText(message, root, secretValues),
+      }),
     error: () => {},
     close: () => {},
   } as unknown as Logger;
+}
+
+function extensionFailure(
+  error: unknown,
+  root: string,
+  secretValues: readonly string[],
+): CliError {
+  const detail = sanitizeExtensionText(
+    error instanceof Error ? error.message : String(error),
+    root,
+    secretValues,
+  );
+  const failure = new CliError("PLUGIN_FAILED", EXIT.FAIL, `扩展加载失败：${detail}`);
+  if (failure.stack) failure.stack = sanitizeExtensionText(failure.stack, root, secretValues);
+  return failure;
+}
+
+/** 命令共用：加载扩展并注册外部引擎 overlay；整体失败清理 overlay 后拒绝。 */
+export async function loadCliExtensions(
+  root: string,
+  reporter: Reporter,
+): Promise<ReturnType<typeof loadEngineContext>> {
+  const ctx = loadEngineContext(root);
+  const secretValues = collectSecretStrings(ctx.secrets);
+  try {
+    const loaded = await loadExtensions(root, {
+      logger: extensionLogger(reporter, root, secretValues),
+      extensionConfig: asObject(ctx.configPlain.extensions),
+      extensionSecrets: asObject(ctx.secrets.extensions),
+    });
+    setExternalEngineProviders(loaded.engines);
+    return ctx;
+  } catch (error) {
+    setExternalEngineProviders([]);
+    throw extensionFailure(error, root, secretValues);
+  }
 }
 
 function existingNamedRefs(configPlain: Record<string, unknown>): string[] {
@@ -132,23 +187,7 @@ async function loadCatalog(root: string, reporter: Reporter): Promise<{
   ctx: ReturnType<typeof loadEngineContext>;
   catalog: SourceCatalog;
 }> {
-  const ctx = loadEngineContext(root);
-  try {
-    const loaded = await loadExtensions(root, {
-      logger: extensionLogger(reporter),
-      extensionConfig: asObject(ctx.configPlain.extensions),
-      extensionSecrets: asObject(ctx.secrets.extensions),
-    });
-    setExternalEngineProviders(loaded.engines);
-  } catch (error) {
-    setExternalEngineProviders([]);
-    reporter.event({
-      event: "log",
-      service: "extensions",
-      level: "warn",
-      message: `扩展加载失败，继续使用内置源：${error instanceof Error ? error.message : String(error)}`,
-    });
-  }
+  const ctx = await loadCliExtensions(root, reporter);
   const search = asObject(ctx.configPlain.search);
   const reverse = asObject(search.reverse_image);
   const reverseCategory =
