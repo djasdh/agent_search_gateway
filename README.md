@@ -15,4 +15,4 @@
 
 ## 开发中的 Python 本地脚本
 
-`dev` 分支的 `asg python` 可在本地可信脚本中直接调用 `discover`、`search`、`fetch`、`resolve`、`publish`。发行构建内嵌 CPython 3.12.16；源码开发可用 `ASG_PYTHON` 指定解释器。此功能未包含在 v0.6.0 中。使用方式和示例见 [Python 本地脚本](docs/python.md)。
+`dev` 分支的 `asg python` 可在本地可信脚本中直接调用 `discover`、`search`、`fetch`、`resolve`、`publish`。发行构建内嵌 CPython 3.12.16；源码开发可通过 `ASG_PYTHON` 指定解释器。用 `asg python --with xlsxwriter==3.3.6 report.py` 一次完成依赖准备和脚本执行。此功能未包含在 v0.6.0 中。详见 [Python 本地脚本](docs/python.md)。

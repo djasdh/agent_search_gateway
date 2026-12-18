@@ -1,6 +1,6 @@
 # Python 本地脚本入口（开发中）
 
-> **开发中**：本文描述 `dev` 的本地可信脚本入口，v0.6.0 尚未包含此命令。Linux x64、Linux ARM64 和 Windows x64 发行构建各自内嵌 CPython 3.12.16，直接运行 `asg python -c 'import sys; print(sys.version)'` 即可。源码检出不含解释器二进制，请像下方开发示例一样设置 `ASG_PYTHON`。执行脚本不会自动安装第三方包或插件。
+> **开发中**：本文描述 `dev` 的本地可信脚本入口，v0.6.0 尚未包含此命令。Linux x64、Linux ARM64 和 Windows x64 发行构建各自内嵌 CPython 3.12.16，直接运行 `asg python -c 'import sys; print(sys.version)'` 即可。源码检出不含解释器二进制，请像下方开发示例一样设置 `ASG_PYTHON`。使用 `--with` 时，指定的解释器需自带 pip。
 
 ## 定位与边界
 
@@ -10,7 +10,7 @@
 - **无新 MCP 工具**：五个原子函数只是 Python 脚本内的本地调用接口，不是新的 MCP 工具、工具参数或 HTTP 接口；现有 MCP 契约不变。
 - 入口形式沿用 Python 官方命令行文档的三种脚本来源：`-c`、脚本文件、`-`（标准输入）。实际由 `asg` 本地引导脚本执行源码，当前范围以下文列出的参数和返回为准。
 
-解释器优先由 `ASG_PYTHON` 显式指定（例如 `ASG_PYTHON=python3` 或解释器绝对路径）；未设置时只查找随包解释器，找不到会以 `PYTHON_MISSING` 报错。解释器随网关版本目录一起更新，独立于 SearXNG 的虚拟环境。不要直接向版本目录安装持久依赖；需要第三方包时可将 `ASG_PYTHON` 指向自行管理的环境。
+设置 `ASG_PYTHON` 时使用该值作为解释器命令（例如 `ASG_PYTHON=python3` 或解释器绝对路径）；未设置或值为空白时查找随包解释器，找不到会以 `PYTHON_MISSING` 报错。随包解释器随网关发行包更新，独立于 SearXNG 的虚拟环境；不要直接向该目录安装持久依赖。不带 `--with` 时不会自动安装或解析第三方包，需要时请自行准备环境并通过 `ASG_PYTHON` 指定；`--with` 的依赖隔离见下文。
 
 ## 入口形式
 
@@ -25,6 +25,23 @@
 - **配置根（config root）**：由全局选项 `--root <dir>` 指定（未指定时沿用 `asg` 现有的根解析）。首次调用任一原子函数时，才按需从该根读取 `gateway.yaml`、`secrets.yaml` 和本地扩展配置并装配本地宿主。
 - **工作目录（cwd）**：Python 子进程的工作目录是调用 `asg` 时所在的目录，不是 `--root`。脚本相对路径、脚本内的相对文件读写以及 `publish` 的路径边界都以这个 cwd 为准。
 - 两者相互独立：可以从任意工作目录通过 `--root` 指向另一套配置根。只做纯计算时，配置根可以是空目录，不需要存在 `gateway.yaml`，也不会启动网关。
+
+脚本执行期限为 5 分钟，标准输出和错误输出各保留前 1 MiB。大量数据请写文件并用 `publish` 交付。需要在脚本退出后继续运行的后台程序，应将其标准流显式重定向到文件或 `subprocess.DEVNULL`；继承脚本的管道会导致 CLI 等待管道关闭。
+
+## 依赖声明：`--with`
+
+在脚本入口前声明一个或多个依赖：
+
+```sh
+asg python [--with NAME[==VERSION]]... (-c CODE | SCRIPT | -)
+```
+
+- 每个 `--with` 接受 `name` 或 `name==version`，可重复多次；所有 `--with` 都必须位于 `-c`、脚本路径或 `-` 之前。
+- 仅面向本地可信脚本：依赖代码同样以当前用户权限执行，不构成沙箱或隔离。
+- pip 以 `--target` 安装到 `--root` 下的 `data/python`，仅接受 wheel，不构建源码包。按平台、解释器 ABI、来源和依赖组合缓存安装结果，禁用 pip 自身的下载缓存，不写入随包解释器目录或用户全局环境。
+- 默认从 PyPI 解析，不读取用户 pip 配置。设置 `ASG_PYTHON_WHEELHOUSE` 时，值必须是本地目录的绝对路径，此时仅从该目录离线解析 wheel，不访问网络索引（不接受相对路径或 URL）。
+- 未固定版本的 `name` 首次解析后复用该结果；建议写作 `name==version`。该参数不是完整的传递依赖锁，不锁定全部传递依赖。
+- 不传 `--with` 时维持原行为：不解析或安装第三方包。
 
 ## 可运行示例：无网关纯计算
 
@@ -62,7 +79,7 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 from asg import discover, search, fetch, resolve, publish
 ```
 
-每个函数同步执行一次主机调用；参数按 JSON 序列化后交给宿主的固定白名单桥接层。除下表和各自小节列出的字段外，**其他关键字参数会被严格校验拒绝**，不会透传给后端。返回值转换为 Python 原生 JSON 类型（`dict` / `list` / `str` / `bool` / `int` / `float` / `None`）；主机拒绝或调用失败时抛出 `RuntimeError`。
+每个函数同步执行一次主机调用；参数按 JSON 序列化后交给宿主的固定白名单桥接层。除下表和各自小节列出的字段外，**其他关键字参数会被严格校验拒绝**，不会透传给后端。返回值转换为 Python 原生 JSON 类型（`dict` / `list` / `str` / `bool` / `int` / `float` / `None`）；主机拒绝或调用失败时抛出 `RuntimeError`，带稳定错误码时抛出其子类 `AsgError`，可直接读取 `exc.code`（例如 `PYTHON_BRIDGE_INVALID_PARAMS`），仅捕获 `RuntimeError` 仍兼容。
 
 ### `discover(query="", **kwargs)`
 
@@ -138,7 +155,7 @@ from asg import discover, search, fetch, resolve, publish
 }
 ```
 
-失败时抛出 `RuntimeError`。服务返回稳定错误码时可用 `getattr(exc, "code", None)` 读取（例如 `OBJECT_NOT_FOUND`、`OBJECT_VERSION_MISMATCH`）。指定 `version` 但对象版本不匹配会失败，不会静默改读其他版本。
+失败时抛出 `RuntimeError`；带稳定错误码时为 `AsgError`，可直接读取 `exc.code`（例如 `OBJECT_NOT_FOUND`、`OBJECT_VERSION_MISMATCH`）。指定 `version` 但对象版本不匹配会失败，不会静默改读其他版本。
 
 ### `publish(path, **kwargs)`
 
@@ -165,9 +182,9 @@ PY
 
 结果应包含 `builtin:web`。抓取按 URL 自动分派；只有 `tool="search"` 的来源 ID 可用于 `search` 的 `engines` 参数。
 
-## 示例：search → 按版本 resolve → 写 CSV → publish
+## 示例：search → 按版本 resolve → 写 CSV → publish（仅标准库）
 
-下面的脚本在调用目录生成 `pdf-results.csv`，再通过 `publish` 发布并打印内容引用。需要配置根中存在可用的 PDF 相关搜索源，且命中的引用可被读取：
+下面的脚本只依赖 Python 标准库（`csv`）和 `asg` 模块，不需要 `--with`；它在调用目录生成 `pdf-results.csv`，再通过 `publish` 发布并打印内容引用。需要配置根中存在可用的 PDF 相关搜索源，且命中的引用可被读取：
 
 ```python
 import csv
@@ -216,7 +233,25 @@ ASG_PYTHON=python3 asg --root /path/to/configured-root python workflow.py
 
 脚本在调用目录读写 `pdf-results.csv`；`publish` 成功时输出形如 `file@<sha256>` 的引用。若脚本未捕获原子函数抛出的 `RuntimeError` 或其他 Python 异常，进程以非零退出码结束并在 stderr 报告错误。
 
+## 示例：`--with` 生成 XLSX
+
+下面的示例使用 [XlsxWriter](https://xlsxwriter.readthedocs.io/)（PyPI 包名 `xlsxwriter`，BSD-2-Clause；仅作示例，不随本仓库安装或分发），演示固定版本声明和位于 `-` 之前的 `--with`：
+
+```sh
+ASG_PYTHON=python3 asg --root /path/to/asg-root python --with 'xlsxwriter==3.3.6' - <<'PY'
+import xlsxwriter
+
+with xlsxwriter.Workbook("report.xlsx") as workbook:
+    sheet = workbook.add_worksheet()
+    sheet.write("A1", "value")
+print("report.xlsx")
+PY
+```
+
+`--root` 可以是空目录；生成的 `report.xlsx` 位于调用工作目录。多个依赖可重复传入 `--with`。
+
 ## 参考
 
 - Python 官方文档：[Command line and environment](https://docs.python.org/3/using/cmdline.html)
+- pip 官方文档：[pip install](https://pip.pypa.io/en/stable/cli/pip_install/)、[Caching](https://pip.pypa.io/en/stable/topics/caching/)、[Repeatable Installs](https://pip.pypa.io/en/stable/topics/repeatable-installs/)
 - 项目内契约：[网关协议](gateway-protocol.md)、[Extension V2 接口契约](extension-v2-contract.md)

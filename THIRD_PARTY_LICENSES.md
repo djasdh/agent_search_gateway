@@ -4,7 +4,7 @@
 
 ## 随包 Python
 
-发行包的 `runtime/python/interpreter/` 使用 [python-build-standalone 20261215](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215) 的 CPython 3.12.16 标准 GIL `install_only_stripped` 二进制，按平台原样解压。CPython 采用 PSF License Version 2 及随附历史许可；上游[构建工程](https://github.com/astral-sh/python-build-standalone/tree/20261215)采用 MPL-2.0。保留归档内的许可文件，附加组件许可见发行包 `runtime/python/python-licenses.rst`（[上游汇编](https://github.com/astral-sh/python-build-standalone/blob/20261215/python-licenses.rst)，各平台实际组件有所区别）。Linux 版本动态链接系统 glibc（LGPL）等系统库；Windows 版本含 Microsoft Visual C++ 运行库，适用微软的再分发条款。
+发行包的 `runtime/python/interpreter/` 使用 [python-build-standalone 20261215](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215) 的 CPython 3.12.16 标准 GIL `install_only_stripped` 二进制，按平台原样解压。CPython 采用 PSF License Version 2 及随附历史许可；上游[构建工程](https://github.com/astral-sh/python-build-standalone/tree/20261215)采用 MPL-2.0。保留归档内的许可文件，附加组件许可见发行包 `runtime/python/python-licenses.rst`（[上游汇编](https://github.com/astral-sh/python-build-standalone/blob/20261215/python-licenses.rst)，各平台实际组件有所区别）。归档同时包含 [pip](https://github.com/pypa/pip) 26.3.1，采用 MIT 许可证；pip 自身及其随附 vendored 组件的许可文件保留在归档的 `pip-26.3.1.dist-info/licenses/` 中。Linux 版本动态链接系统 glibc（LGPL）等系统库；Windows 版本含 Microsoft Visual C++ 运行库，适用微软的再分发条款。
 
 ## npm 运行时依赖
 
@@ -62,4 +62,4 @@
 
 ---
 
-*更新日期：2026-12-18。如有引用变动请更新此文件。*
+*更新日期：2026-12-19。如有引用变动请更新此文件。*
