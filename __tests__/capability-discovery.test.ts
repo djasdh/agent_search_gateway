@@ -749,11 +749,13 @@ function expectSearchToolContract(tool: { description?: string; inputSchema: unk
     "fanout",
     "image_path",
     "language",
+    "match",
     "min_score",
     "num_results",
     "query",
     "recall_limit",
     "safesearch",
+    "variants",
   ]);
   const description = tool.description ?? "";
   expect(description).toContain("search_capabilities");
@@ -763,7 +765,7 @@ function expectSearchToolContract(tool: { description?: string; inputSchema: unk
 }
 
 describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
-  it("listTools 暴露 search_capabilities 并约束可选 query/match/tool/limit，search 参数不变且文案指向发现工具、不硬编码平台", async () => {
+  it("listTools 暴露 search_capabilities 并约束可选 query/match/tool/limit，search 参数含 match/variants 且文案指向发现工具、不硬编码平台", async () => {
     const gateway = await setupEmptyGateway();
     const listed = await gateway.client.listTools();
     expect(listed.tools.map((tool) => tool.name).sort()).toEqual([

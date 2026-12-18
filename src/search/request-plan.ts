@@ -16,6 +16,8 @@ import {
 } from "./categories.js";
 import { loadLocalImage, type LocalImage } from "./image-publish.js";
 import { extractImageUrl } from "./reverse-image.js";
+import { resolveFuzzySelection } from "./fuzzy-selection.js";
+import { resolveQueryVariants, validateVariants } from "./query-variants.js";
 import {
   buildRoutePlan,
   formatRoutingIssues,
@@ -69,6 +71,8 @@ export interface PreparedSearch extends RequestBase {
   plan: RoutePlan;
   requested: number;
   limit: number;
+  /** 实际执行的上游查询序列：原文优先，已去重且最多 3 个额外变体。 */
+  queries: string[];
 }
 
 const INVALID_ADVICE = "请检查请求参数或搜索源配置。";
@@ -489,11 +493,23 @@ function planRoute(
   return { plan, routeMs: performance.now() - tRoute };
 }
 
+function queriesFor(base: RequestBase, explicit: readonly string[]): string[] {
+  const { shape } = base;
+  const allowAuto = !base.localImage && !shape.imageQuery && !shape.reverseImage;
+  return resolveQueryVariants({
+    query: base.query,
+    explicit,
+    fuzzy: shape.effParams.match === "fuzzy",
+    allowAuto,
+  });
+}
+
 function prepareRoute(
   scope: RequestScope,
   base: RequestBase,
   requested: number,
   limit: number,
+  explicitVariants: readonly string[],
 ): PreparedSearch | SearchFailure {
   const selection = resolveExplicitSelection(base.shape, base.catalog);
   const selectionError = selectionFailure(scope, selection);
@@ -511,7 +527,35 @@ function prepareRoute(
     plan,
     requested,
     limit,
+    queries: queriesFor(base, explicitVariants),
   };
+}
+
+type Precheck =
+  | { ok: true; variants: string[] }
+  | { ok: false; failure: SearchFailure };
+
+function precheckRequest(scope: RequestScope, params: SearchParams): Precheck {
+  const { budget, metrics } = scope;
+  if (budget.canceled) {
+    return { ok: false, failure: canceledOutcome("cancelled", budget.totalMs, metrics.extra) };
+  }
+  const validated = validateVariants(params.variants);
+  if (!validated.ok) {
+    setInvalidMetrics(scope);
+    const failure = invalidSearchOutcome(
+      invalidRequestMessage(`搜索参数或路由无效：${validated.message}`),
+    );
+    return { ok: false, failure };
+  }
+  return { ok: true, variants: validated.variants };
+}
+
+function fuzzySelectionFailure(scope: RequestScope, message: string): SearchFailure {
+  setInvalidMetrics(scope);
+  return invalidSearchOutcome(
+    invalidRequestMessage(`搜索参数或路由无效：${message}`),
+  );
 }
 
 export async function prepareSearchPlan(
@@ -523,15 +567,22 @@ export async function prepareSearchPlan(
   const limit = Math.min(requested, runtime.deps.search.max_results_cap);
   metrics.extra.resultLimit = limit;
   metrics.extra.totalBudgetMs = budget.totalMs;
-  if (budget.canceled) return canceledOutcome("cancelled", budget.totalMs, metrics.extra);
+  const precheck = precheckRequest(scope, params);
+  if (!precheck.ok) return precheck.failure;
   const providerCtx = createProviderContext(scope, params);
   const catalog = buildSourceCatalog(providerCtx, {
     reverseCategory: runtime.deps.search.reverse_image.category,
   });
   registerNamedEngineSources(catalog, params.engines);
-  const singleParams = resolveSinglePlan(scope, catalog, params);
+  let effectiveParams = params;
+  if (params.match === "fuzzy") {
+    const resolved = resolveFuzzySelection(catalog, params);
+    if (!resolved.ok) return fuzzySelectionFailure(scope, resolved.message);
+    effectiveParams = resolved.params;
+  }
+  const singleParams = resolveSinglePlan(scope, catalog, effectiveParams);
   if (isSearchFailure(singleParams)) return singleParams;
   const base = await prepareInput(scope, catalog, providerCtx, singleParams);
   if (isSearchFailure(base)) return base;
-  return prepareRoute(scope, base, requested, limit);
+  return prepareRoute(scope, base, requested, limit, precheck.variants);
 }

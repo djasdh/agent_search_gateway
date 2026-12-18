@@ -11,7 +11,12 @@ import {
   type PublishResult,
 } from "./image-publish.js";
 import type { PreparedSearch } from "./request-plan.js";
-import { executeRoutePlan, type SchedulerRequest, type ScheduleResult } from "./scheduler.js";
+import {
+  executeRoutePlan,
+  type SchedulerDeps,
+  type SchedulerRequest,
+  type ScheduleResult,
+} from "./scheduler.js";
 import type {
   RequestScope,
   SearchFailure,
@@ -118,6 +123,37 @@ function categoriesForSources(shape: PreparedSearch["shape"]): string[] {
   );
 }
 
+function mergeSchedules(
+  plan: PreparedSearch["plan"],
+  runs: readonly ScheduleResult[],
+): ScheduleResult {
+  if (runs.length === 1) return runs[0]!;
+  return {
+    plan,
+    outcomes: runs.flatMap((run) => run.outcomes),
+    sourceMetrics: runs.flatMap((run) => run.sourceMetrics),
+    canceled: runs.some((run) => run.canceled),
+    timedOut: runs.some((run) => run.timedOut),
+    usable: runs.some((run) => run.usable),
+  };
+}
+
+async function executeQueries(
+  prepared: PreparedSearch,
+  schedulerReq: SchedulerRequest,
+  deps: SchedulerDeps,
+): Promise<ScheduleResult> {
+  const runs: ScheduleResult[] = [];
+  for (const query of prepared.queries) {
+    runs.push(await executeRoutePlan(
+      prepared.plan,
+      { ...schedulerReq, query },
+      deps,
+    ));
+  }
+  return mergeSchedules(prepared.plan, runs);
+}
+
 export async function executeSearchPlan(
   scope: RequestScope,
   prepared: PreparedSearch,
@@ -147,7 +183,7 @@ export async function executeSearchPlan(
     ...(publish.publicImageUrl ? { publicImageUrl: publish.publicImageUrl } : {}),
     requestStartMs: metrics.tStart,
   };
-  const scheduled = await executeRoutePlan(plan, schedulerReq, {
+  const deps: SchedulerDeps = {
     catalog,
     settings: runtime.deps.search,
     providerCtx,
@@ -156,7 +192,8 @@ export async function executeSearchPlan(
     budget,
     sourceSemaphores: runtime.sourceSemaphores,
     clean: cleaner.clean,
-  });
+  };
+  const scheduled = await executeQueries(prepared, schedulerReq, deps);
   return {
     scheduled,
     cleanDurationMs: cleaner.durationMs(),

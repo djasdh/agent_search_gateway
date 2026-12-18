@@ -28,6 +28,10 @@ export interface SearchParams {
   signal?: AbortSignal;
   /** 可选请求级时间预算覆盖（毫秒）。 */
   timeoutMs?: number;
+  /** 可选匹配模式：省略/exact 保持精确；fuzzy 时按能力目录近似解析 engines/categories 并自动生成查询变体。 */
+  match?: "fuzzy";
+  /** 可选额外查询变体（最多 3 个非空字符串），与原 query 去重后真实多次检索。 */
+  variants?: string[];
 }
 
 export interface SearchOutcome {

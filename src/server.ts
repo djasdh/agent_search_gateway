@@ -557,6 +557,8 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         safesearch: z.enum(["0", "1", "2"]).optional().describe("安全搜索：0 无/1 中/2 严"),
         categories: z.string().optional().describe("搜索类别，逗号分隔；使用 search_capabilities 返回的 capability.category，或“源标识:类别”限定显式源；扩展注册的类别也可直接使用"),
         engines: z.string().optional().describe("显式源集合，逗号分隔，使用 search_capabilities 返回的 sourceId（支持具名子源）；未知或歧义源在出站前报错，不回退到同名引擎"),
+        match: z.enum(["fuzzy"]).optional().describe("可选匹配模式：fuzzy 按能力目录近似匹配 engines/categories 并自动生成安全的查询变体；省略时保持精确"),
+        variants: z.array(z.string().refine((v) => v.trim().length > 0, "不能为空")).max(3).optional().describe("可选额外查询变体（最多 3 个非空字符串），与原 query 去重后真实多次检索并统一融合/计费/limit"),
         min_score: z.number().min(0).max(1).optional().describe("最低相关度分数 0-1"),
         num_results: z
           .number()
@@ -584,6 +586,8 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         safeSearch: args.safesearch,
         categories: args.categories,
         engines: args.engines,
+        match: args.match,
+        variants: args.variants,
         fanout: args.fanout,
         minScore: args.min_score,
         numResults: args.num_results,

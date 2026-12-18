@@ -11,6 +11,7 @@ const PYTHON_DESCRIPTION =
   "执行本地 Python 源码（仅面向可信本地 MCP 客户端）。代码与依赖以启动本进程的用户权限运行，不是沙箱；不要运行不可信代码。" +
   "每次调用启动独立解释器，不保留变量或模块状态。脚本可 `from asg import discover, search, fetch, resolve, publish` 调用网关五个原子函数；" +
   "随包解释器预装 polars、rapidfuzz、xlsxwriter。用 `from asg import fuzzy_search, fuzzy_match, parse_text` 在本地筛选原对象、匹配单项或提取 json/date/number/table。" +
+  "`search(q, match='fuzzy', variants=[纠错词])` 支持近似选源及最多三个额外上游查询；`resolve(标题, match='fuzzy', candidates=hits)` 在给定候选中匹配。" +
   "交付文件用 `print(publish('路径'))`：仅允许当前工作目录 cwd 内的常规文件，返回 `file@sha256` 引用。" +
   "`packages` 可选，每项为 `name` 或 `name==version`（与 `--with` 相同，仅 wheel，省略时不安装依赖）；" +
   `\`timeout_ms\` 为 1-${TIMEOUT_MS} 毫秒（默认 ${TIMEOUT_MS}）。返回 stdout、stderr 与 exitCode，非零退出码标记失败。`;

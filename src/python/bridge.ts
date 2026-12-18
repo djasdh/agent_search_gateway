@@ -36,11 +36,14 @@ const csvList = z
   .min(1, "至少包含一项")
   .transform((items) => items.join(","));
 
+const searchVariant = nonBlank;
 const searchSchema = z.strictObject({
   query: nonBlank,
   engines: csvList.optional(),
   categories: csvList.optional(),
   limit: positiveInt.optional(),
+  match: z.enum(["fuzzy"]).optional(),
+  variants: z.array(searchVariant, "必须是字符串数组").max(3, "最多包含 3 项").optional(),
 });
 const fetchSchema = z.strictObject({ url: nonBlank });
 const resolveSchema = z.strictObject({ ref: nonBlank, version: nonBlank.optional() });
@@ -97,13 +100,15 @@ export function createPythonBridge(deps: {
 }): (method: string, params: unknown, signal: AbortSignal) => Promise<unknown> {
   const handlers = new Map<string, Handler>([
     ["search", async (raw, signal) => {
-      const { query, engines, categories, limit } = parseParams(searchSchema, raw);
+      const { query, engines, categories, limit, match, variants } = parseParams(searchSchema, raw);
       const outcome = checkOutcome(
         await deps.search({
           query,
           ...(engines !== undefined ? { engines } : {}),
           ...(categories !== undefined ? { categories } : {}),
           ...(limit !== undefined ? { numResults: limit } : {}),
+          ...(match !== undefined ? { match } : {}),
+          ...(variants !== undefined ? { variants } : {}),
           signal,
         }),
         ErrorCodes.SEARCH_UPSTREAM,

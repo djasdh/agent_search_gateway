@@ -30,6 +30,8 @@ export interface NormalizedBillingResult {
 
 export interface BillingObservation {
   sourceId: string;
+  /** 同一请求内同一源的多次真实调用使用不同 callId 分别计量；缺省保持每源首次终态语义。 */
+  callId?: string;
   called: boolean;
   terminal: boolean;
   outcome: string;
@@ -290,6 +292,10 @@ export function normalizeResultBilling<T extends { billing?: unknown }>(
   return { result: next as T, diagnostics };
 }
 
+function observationKey(observation: BillingObservation): string {
+  return `${observation.sourceId}\u0000${observation.callId ?? ""}`;
+}
+
 function uniqueCountedObservations(
   observations: readonly BillingObservation[],
 ): BillingObservation[] {
@@ -297,8 +303,9 @@ function uniqueCountedObservations(
   const seen = new Set<string>();
   for (const observation of observations) {
     if (!observation.called || !observation.terminal) continue;
-    if (seen.has(observation.sourceId)) continue;
-    seen.add(observation.sourceId);
+    const key = observationKey(observation);
+    if (seen.has(key)) continue;
+    seen.add(key);
     counted.push(observation);
   }
   return counted;

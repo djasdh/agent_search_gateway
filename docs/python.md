@@ -143,9 +143,11 @@ from asg import discover, search, fetch, resolve, publish
 | `query` | `str` | 是（位置参数） | 非空白字符串 |
 | `engines` | `list[str \| Mapping]` | 否 | 来源 ID 或搜索能力记录，记录中取 `sourceId` |
 | `categories` | `list[str \| Mapping]` | 否 | 类别名或搜索能力记录，记录中取 `capability.category` |
+| `match` | `str` | 否 | `"fuzzy"` 在正式目录近似选源、匹配类别，并为普通文本生成规范化变体；省略时按原规则精确选择 |
+| `variants` | `list[str]` | 否 | 最多三个非空查询，例如 `search('pyhton', variants=['python'])`；拼写纠错或同义词可由调用方提供 |
 | `limit` | `int` | 否 | 大于等于 1 |
 
-两个列表都必须非空，可混用字符串和 `discover(tool="search")` 返回的记录。只传 `engines` 不会推断 `categories`。元素提取后必须是非空白且不含逗号的字符串。返回列表中的每个候选只投影公开字段：
+`engines`、`categories` 若提供则必须非空，可混用字符串和 `discover(tool="search")` 返回的记录。只传 `engines` 不会推断 `categories`。元素提取后必须是非空白且不含逗号的字符串。模糊选源有歧义时调用失败。原查询先执行，显式变体优先于自动变体（全半角规范化、空白合并、连字符或下划线分词），去重后最多追加三个查询，可能产生额外上游费用。`limit` 限制合并后的交付数量。返回列表中的每个候选只投影公开字段：
 
 ```python
 {

@@ -289,6 +289,69 @@ describe("T5 用量的真实搜索端口集成", () => {
     expect(JSON.stringify(harness.metrics[0]!.billing)).toBe(firstBillingSnapshot);
   });
 
+  it("同一源变体多次调用分别计量：失败后成功仍累加 sourceCalls、upstreamCalls、usage 与 cost", async () => {
+    const sourceId = "gateway.search:billing-variant";
+    const seen: string[] = [];
+    const failureBilling = {
+      upstreamCalls: 1,
+      usage: [{ unit: "credits", amount: 2 }],
+      cost: { currency: "USD", amount: 0.5, estimated: false },
+    };
+    const successBilling = {
+      upstreamCalls: 2,
+      usage: [{ unit: "credits", amount: 3 }],
+      cost: { currency: "USD", amount: 0.25, estimated: false },
+    };
+    const variantProvider = providerOf("billing-variant", async (query) => {
+      seen.push(query);
+      return query === "variant-fail"
+        ? failResult(failureBilling)
+        : hitResult("Variant Success Hit", successBilling);
+    });
+    const harness = createHarness([variantProvider], [sourceId]);
+
+    const outcome = await harness.svc.search({
+      query: "variant-fail",
+      variants: ["variant-good"],
+      categories: "general",
+    });
+    expect(outcome.ok, outcome.text).toBe(true);
+    expect(outcome.text).toContain("Variant Success Hit");
+    expect(seen).toEqual(["variant-fail", "variant-good"]);
+    expect(harness.metrics).toHaveLength(1);
+
+    const metric = harness.metrics[0]!;
+    const variantStatuses = metric.sourceMetrics
+      ?.filter((item) => item.sourceId === sourceId)
+      .map((item) => item.status);
+    expect(variantStatuses).toEqual(["failed", "success"]);
+    expect(metric.billing).toEqual({
+      sourceCalls: 2,
+      upstreamCalls: { total: 3, coveredSources: 2, totalSources: 2, complete: true },
+      usage: [
+        { unit: "credits", amount: 5, coveredSources: 2, totalSources: 2, complete: true },
+      ],
+      costs: [
+        {
+          currency: "USD",
+          estimated: false,
+          amount: 0.75,
+          coveredSources: 2,
+          totalSources: 2,
+          complete: true,
+        },
+      ],
+      coverage: {
+        totalSources: 2,
+        knownSources: 2,
+        complete: true,
+        missingSources: [],
+        invalidSources: [],
+      },
+      diagnostics: [],
+    });
+  });
+
   it("非法计费只记录源级诊断且不入账，合法候选仍正常交付", async () => {
     const bad = providerOf("billing-bad", async () =>
       hitResult("Valid Candidate With Bad Billing", INVALID_BILLING));

@@ -110,10 +110,14 @@ function billingOutcomeOf(status: SourceMetricStatus): string {
   return "success";
 }
 
-function toBillingObservation(source: SourceExecutionMetric): BillingObservation {
+function toBillingObservation(
+  source: SourceExecutionMetric,
+  callId?: string,
+): BillingObservation {
   const hasBillingData = source.billing !== undefined || source.billingDiagnostics !== undefined;
   return {
     sourceId: source.sourceId,
+    ...(callId !== undefined ? { callId } : {}),
     called: source.called,
     terminal: TERMINAL_SOURCE_STATUSES.has(source.status),
     outcome: billingOutcomeOf(source.status),
@@ -123,7 +127,12 @@ function toBillingObservation(source: SourceExecutionMetric): BillingObservation
 }
 
 function attachBillingSummary(metrics: SearchMetrics): void {
-  const observations = (metrics.sourceMetrics ?? []).map(toBillingObservation);
+  const occurrences = new Map<string, number>();
+  const observations = (metrics.sourceMetrics ?? []).map((source) => {
+    const index = occurrences.get(source.sourceId) ?? 0;
+    occurrences.set(source.sourceId, index + 1);
+    return toBillingObservation(source, index === 0 ? undefined : String(index));
+  });
   metrics.billing = aggregateBilling(observations);
 }
 
