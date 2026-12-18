@@ -1,0 +1,222 @@
+# Python 本地脚本入口（开发中）
+
+> **开发中**：本文描述当前 `dev` 分支上的 `asg python` 本地可信脚本入口，尚未随发布版提供。该入口不自动下载或安装 Python、虚拟环境、第三方包或插件；请准备本机 Python 3，或用 `ASG_PYTHON` 显式指定解释器。
+
+## 定位与边界
+
+- `asg python` 在本地以当前用户权限运行可信 Python 脚本，并让脚本直接调用网关的五个原子函数：`discover`、`search`、`fetch`、`resolve`、`publish`。
+- **不是沙箱**：不要用它运行不可信代码；除 `publish` 的本地产物路径检查外，不要依赖它提供系统级隔离。
+- **本地不依赖 HTTP 监听**：执行脚本和调用原子函数不需要先启动网关的 HTTP/MCP 服务，也不需要通过 HTTP 回环访问网关；配置中的搜索源或插件仍可能按自身配置访问外部网络。
+- **无新 MCP 工具**：五个原子函数只是 Python 脚本内的本地调用接口，不是新的 MCP 工具、工具参数或 HTTP 接口；现有 MCP 契约不变。
+- 入口形式沿用 Python 官方命令行文档的三种脚本来源：`-c`、脚本文件、`-`（标准输入）。实际由 `asg` 本地引导脚本执行源码，当前范围以下文列出的参数和返回为准。
+
+前置条件：已有可用的 Python 3 和开发版 `asg` 命令。解释器优先由 `ASG_PYTHON` 显式指定（例如 `ASG_PYTHON=python3` 或解释器绝对路径）；未设置时只查找随包解释器，找不到会以 `PYTHON_MISSING` 报错。`ASG_PYTHON` 是 `asg` 自己的选择项，不是 CPython 标准环境变量。
+
+## 入口形式
+
+| 形式 | 含义 |
+| --- | --- |
+| `asg python -c '<code>'` | 执行命令行中的 Python 代码字符串 |
+| `asg python path/to/script.py` | 读取脚本文件并执行；相对路径从调用目录解析 |
+| `asg python -` | 从标准输入读取脚本源码并执行；不是给脚本程序传交互输入 |
+
+## 配置根与工作目录
+
+- **配置根（config root）**：由全局选项 `--root <dir>` 指定（未指定时沿用 `asg` 现有的根解析）。首次调用任一原子函数时，才按需从该根读取 `gateway.yaml`、`secrets.yaml` 和本地扩展配置并装配本地宿主。
+- **工作目录（cwd）**：Python 子进程的工作目录是调用 `asg` 时所在的目录，不是 `--root`。脚本相对路径、脚本内的相对文件读写以及 `publish` 的路径边界都以这个 cwd 为准。
+- 两者相互独立：可以从任意工作目录通过 `--root` 指向另一套配置根。只做纯计算时，配置根可以是空目录，不需要存在 `gateway.yaml`，也不会启动网关。
+
+## 可运行示例：无网关纯计算
+
+```sh
+DEMO="$HOME/.cache/asg-python-demo"
+mkdir -p "$DEMO/root" "$DEMO/work"
+cd "$DEMO/work"
+printf '本地文件\n' > marker.txt
+
+ASG_PYTHON=python3 asg --root "$DEMO/root" python -c "
+import pathlib
+print('calc=' + str(6 * 7))
+print('cwd=' + str(pathlib.Path.cwd().resolve()))
+print('file=' + pathlib.Path('marker.txt').read_text(encoding='utf-8').strip())
+"
+```
+
+这里 `--root` 指向空的 `$DEMO/root`，脚本仍可正常运行；`cwd` 与读取到的 `marker.txt` 都位于调用目录 `$DEMO/work`。
+
+另外两种入口同样可以在无配置根的目录中运行：
+
+```sh
+cat > demo.py <<'PY'
+print("脚本文件")
+PY
+
+ASG_PYTHON=python3 asg --root "$DEMO/root" python demo.py
+
+printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/root" python -
+```
+
+## 五个原子函数
+
+```python
+from asg import discover, search, fetch, resolve, publish
+```
+
+每个函数同步执行一次主机调用；参数按 JSON 序列化后交给宿主的固定白名单桥接层。除下表和各自小节列出的字段外，**其他关键字参数会被严格校验拒绝**，不会透传给后端。返回值转换为 Python 原生 JSON 类型（`dict` / `list` / `str` / `bool` / `int` / `float` / `None`）；主机拒绝或调用失败时抛出 `RuntimeError`。
+
+### `discover(query="", **kwargs)`
+
+发现可用的搜索或抓取能力。`discover` 只读本地能力目录，不调用上游。
+
+| 参数 | 类型 | 必填 | 约束 |
+| --- | --- | --- | --- |
+| `query` | `str` | 否 | 最长 256 字符；省略或空字符串可用于枚举 |
+| `tool` | `str` | 否 | `"search"` 或 `"fetch"` |
+| `match` | `str` | 否 | `"regex"`、`"exact"` 或 `"fuzzy"` |
+| `limit` | `int` | 否 | 1–50 |
+
+返回能力结果列表。每项包含 `tool`、`sourceId`、`displayName`、`available`、`capability`，以及可选的 `description`：
+
+- `tool == "search"` 时，`capability` 包含 `category`、`requiresQuery`，可选 `description`、`aliases`、`examples`。
+- `tool == "fetch"` 时，`capability` 包含 `name`，可选 `description`、`aliases`、`examples`。
+
+### `search(query, **kwargs)`
+
+执行一次搜索并返回公开候选列表。部分源失败时仍可能返回其余来源的候选；整次搜索失败时抛出 `RuntimeError`。
+
+| 参数 | 类型 | 必填 | 约束 |
+| --- | --- | --- | --- |
+| `query` | `str` | 是（位置参数） | 非空白字符串 |
+| `engines` | `list[str]` | 否 | 非空列表；每项非空白且不能包含逗号 |
+| `categories` | `list[str]` | 否 | 非空列表；每项非空白且不能包含逗号 |
+| `limit` | `int` | 否 | 大于等于 1 |
+
+`engines` / `categories` 在桥接层会按逗号连接为后端参数。返回列表中的每个候选只投影公开字段：
+
+```python
+{
+    "ref": "...",          # 必填，供 resolve 使用的对象引用
+    "text": "...",         # 必填
+    "key": "...",          # 可选
+    "version": "...",      # 可选
+    "score": 0.0,          # 可选
+    "range": [0, 0],       # 二元行范围
+}
+```
+
+候选中的内部字段（如来源追踪或重排细节）不会暴露给 Python。
+
+### `fetch(url, **kwargs)`
+
+按 URL 抓取内容。
+
+| 参数 | 类型 | 必填 | 约束 |
+| --- | --- | --- | --- |
+| `url` | `str` | 是（位置参数） | 非空白字符串 |
+
+成功时返回后端 `FetchOutcome` 对象（含 `ok: true` 与 `text`）；失败时抛出 `RuntimeError`。读取已存在的对象引用应使用 `resolve`，不要用 `fetch`。
+
+### `resolve(ref, **kwargs)`
+
+解析对象引用并读取对象，可按版本读取。
+
+| 参数 | 类型 | 必填 | 约束 |
+| --- | --- | --- | --- |
+| `ref` | `str` | 是（位置参数） | 非空白字符串 |
+| `version` | `str` | 否 | 非空字符串；指定后必须与对象版本精确匹配 |
+
+成功时返回 `FetchResolveOutcome` 对象：
+
+```python
+{
+    "ok": True,
+    "ref": "插件ID@地址",
+    "type": "对象类型",
+    "data": ...,           # 插件返回的对象数据
+    "version": "...",      # 可选，对象版本
+    "text": "...",         # 文本表示
+}
+```
+
+失败时抛出 `RuntimeError`，后端稳定错误码出现在错误消息中（例如 `OBJECT_NOT_FOUND`、`OBJECT_VERSION_MISMATCH`）。指定 `version` 但对象版本不匹配会失败，不会静默改读其他版本。
+
+### `publish(path, **kwargs)`
+
+发布调用工作目录内的本地产物。
+
+| 参数 | 类型 | 必填 | 约束 |
+| --- | --- | --- | --- |
+| `path` | `str` 或路径对象 | 是（位置参数） | 非空；`pathlib.Path` 等 `os.PathLike` 会转成字符串，`bytes` 按 UTF-8 解码 |
+
+返回 `{ "ref": "file@<文件内容 SHA-256>" }`，SHA-256 为 64 位小写十六进制。只允许发布调用工作目录 cwd 内的常规文件；相对路径 `../outside.csv`、cwd 之外的绝对路径、符号链接和特殊文件都会被拒绝并抛出异常。文件大小还受配置项 `fetch.max_bytes` 限制。该检查是产物路径约束，不代表沙箱隔离。
+
+## 示例：discover PDF
+
+将 `--root` 指向配置根。内置 PDF 抓取能力不依赖任何搜索源：
+
+```sh
+ASG_PYTHON=python3 asg --root /path/to/configured-root python - <<'PY'
+from asg import discover
+
+for item in discover("PDF", tool="fetch", match="exact", limit=10):
+    print(item["sourceId"], item["displayName"], item["available"])
+PY
+```
+
+结果应包含 `builtin:web`。抓取按 URL 自动分派；只有 `tool="search"` 的来源 ID 可用于 `search` 的 `engines` 参数。
+
+## 示例：search → 按版本 resolve → 写 CSV → publish
+
+下面的脚本在调用目录生成 `pdf-results.csv`，再通过 `publish` 发布并打印内容引用。需要配置根中存在可用的 PDF 相关搜索源，且命中的引用可被读取：
+
+```python
+import csv
+from asg import discover, search, resolve, publish
+
+query = "PDF"
+found = discover(query, tool="search")
+source_ids = [
+    item["sourceId"]
+    for item in found
+    if item.get("tool") == "search" and item.get("available")
+]
+if not source_ids:
+    raise SystemExit("当前配置没有可用的 PDF 搜索源")
+
+hits = search(query, engines=source_ids)
+if not hits:
+    raise SystemExit("未命中可读取的对象")
+
+with open("pdf-results.csv", "w", encoding="utf-8", newline="") as handle:
+    writer = csv.writer(handle)
+    writer.writerow(["query", "ref", "type", "version", "text"])
+    for hit in hits:
+        # 候选带版本时按该版本读取；否则读取当前版本。
+        if "version" in hit:
+            obj = resolve(hit["ref"], version=hit["version"])
+        else:
+            obj = resolve(hit["ref"])
+        writer.writerow([
+            query,
+            obj["ref"],
+            obj.get("type", ""),
+            obj.get("version", ""),
+            obj.get("text", ""),
+        ])
+
+published = publish("pdf-results.csv")
+print(published["ref"])
+```
+
+保存为 `workflow.py` 后运行：
+
+```sh
+ASG_PYTHON=python3 asg --root /path/to/configured-root python workflow.py
+```
+
+脚本在调用目录读写 `pdf-results.csv`；`publish` 成功时输出形如 `file@<sha256>` 的引用。若脚本未捕获原子函数抛出的 `RuntimeError` 或其他 Python 异常，进程以非零退出码结束并在 stderr 报告错误。
+
+## 参考
+
+- Python 官方文档：[Command line and environment](https://docs.python.org/3/using/cmdline.html)
+- 项目内契约：[网关协议](gateway-protocol.md)、[Extension V2 接口契约](extension-v2-contract.md)
