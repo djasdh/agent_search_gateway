@@ -1,0 +1,300 @@
+/** 本地能力目录：统一检索搜索源能力与抓取能力；只读，不访问网络或 runtime。 */
+
+import { runInNewContext } from "node:vm";
+import Fuse from "fuse.js";
+import type {
+  CategoryDefinitionEntry,
+  ResolvedSourceCapability,
+  SourceCatalog,
+  SourceDescriptor,
+} from "../engines/source-catalog.js";
+import type { FetchCapability, FetchProvider } from "../fetch/plugins/types.js";
+import { nativeCategoryDefinition } from "../search/categories.js";
+
+type BaseItem = { sourceId: string; displayName: string; description?: string; available: boolean };
+type SearchCapabilityResult = Pick<ResolvedSourceCapability, "category" | "requiresQuery" | "description" | "aliases" | "examples">;
+type FetchCapabilityResult = Pick<FetchCapability, "name" | "description" | "aliases" | "examples">;
+
+export interface CapabilitySearchResult {
+  total: number;
+  results: Array<
+    | (BaseItem & { tool: "search"; capability: SearchCapabilityResult })
+    | (BaseItem & { tool: "fetch"; capability: FetchCapabilityResult })
+  >;
+}
+
+type ResultItem = CapabilitySearchResult["results"][number];
+type CategoryInfo = Pick<CategoryDefinitionEntry, "name" | "description" | "requiresQuery" | "aliases">;
+interface DiscoverInput { search?: SourceCatalog; fetch?: readonly FetchProvider[]; builtinFetch?: readonly FetchCapability[] }
+interface Candidate {
+  item: ResultItem; capKey: string; normalizedSourceId: string; normalizedCombinedId: string;
+  fields: string[]; normalizedFields: string[]; exactId: boolean; score: number;
+}
+
+const DEFAULT_LIMIT = 10, MAX_LIMIT = 50, MAX_FIELD_CHARS = 2048, MAX_OUTPUT_TEXT_CHARS = 500;
+const MAX_OUTPUT_ITEMS = 10, MAX_REGEX_CHARS = 256, REGEX_TIMEOUT_MS = 50;
+const BUILTIN_FETCH_SOURCE_ID = "builtin:web", BUILTIN_FETCH_DISPLAY_NAME = "通用网页抓取";
+const REGEX_SCRIPT = `
+const regexp = new RegExp(pattern, "iu");
+fields.map((row) => row.some((value) => regexp.test(value)));
+`;
+
+function normalizeText(value: string): string { return value.normalize("NFKC").toLowerCase(); }
+function normalizeLimit(limit: number | undefined): number {
+  if (typeof limit !== "number" || !Number.isFinite(limit)) return DEFAULT_LIMIT;
+  return Math.min(MAX_LIMIT, Math.max(1, Math.trunc(limit)));
+}
+function clipText(value: string): string {
+  return value.length <= MAX_OUTPUT_TEXT_CHARS ? value : `${value.slice(0, MAX_OUTPUT_TEXT_CHARS - 1)}…`;
+}
+function boundedText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? clipText(value) : undefined;
+}
+function boundedList(value: readonly string[] | undefined, maxItems = MAX_OUTPUT_ITEMS): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const list = value
+    .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    .slice(0, maxItems)
+    .map(clipText);
+  return list.length > 0 ? list : undefined;
+}
+function optionalField<K extends string, V>(key: K, value: V | undefined): Partial<Record<K, V>> {
+  return (value === undefined ? {} : { [key]: value }) as Partial<Record<K, V>>;
+}
+function addField(fields: string[], value: unknown): void {
+  if (typeof value !== "string") return;
+  const text = value.slice(0, MAX_FIELD_CHARS).trim();
+  if (text) fields.push(text);
+}
+function addListFields(fields: string[], values: readonly string[] | undefined): void {
+  for (const value of values ?? []) addField(fields, value);
+}
+function categoryDefinition(catalog: SourceCatalog, name: string): CategoryInfo | undefined {
+  return catalog.categoryByName.get(name) ??
+    catalog.categories.find((entry) => entry.name === name) ??
+    nativeCategoryDefinition(name);
+}
+function firstText(...values: unknown[]): string | undefined {
+  return values.map(boundedText).find((text) => text !== undefined);
+}
+function mergeAliases(capability: { aliases?: readonly string[] }, definition: CategoryInfo | undefined): string[] | undefined {
+  return boundedList([...new Set([...(capability.aliases ?? []), ...(definition?.aliases ?? [])])]);
+}
+function searchCapabilityResult(capability: ResolvedSourceCapability, definition: CategoryInfo | undefined): SearchCapabilityResult {
+  return {
+    category: capability.category,
+    requiresQuery: capability.requiresQuery ?? definition?.requiresQuery ?? true,
+    ...optionalField("description", firstText(capability.description, definition?.description)),
+    ...optionalField("aliases", mergeAliases(capability, definition)),
+    ...optionalField("examples", boundedList(capability.examples)),
+  };
+}
+function fetchCapabilityResult(capability: FetchCapability): FetchCapabilityResult {
+  return {
+    name: clipText(capability.name),
+    ...optionalField("description", boundedText(capability.description)),
+    ...optionalField("aliases", boundedList(capability.aliases)),
+    ...optionalField("examples", boundedList(capability.examples)),
+  };
+}
+function searchFields(source: SourceDescriptor, capability: ResolvedSourceCapability, definition: CategoryInfo | undefined): string[] {
+  const fields: string[] = [];
+  for (const value of [
+    source.id, source.name, source.displayName, source.description,
+    capability.category, definition?.name, definition?.description, capability.description,
+  ]) addField(fields, value);
+  addListFields(fields, source.aliases);
+  addListFields(fields, definition?.aliases);
+  addListFields(fields, capability.aliases);
+  addListFields(fields, capability.examples);
+  return fields;
+}
+function makeCandidate(item: ResultItem, capKey: string, fields: string[]): Candidate {
+  const combinedId = `${item.sourceId}:${capKey}`;
+  const allFields = [...fields, combinedId];
+  return {
+    item, capKey,
+    normalizedSourceId: normalizeText(item.sourceId),
+    normalizedCombinedId: normalizeText(combinedId),
+    fields: allFields,
+    normalizedFields: allFields.map(normalizeText),
+    exactId: false,
+    score: 0,
+  };
+}
+function addCandidate(seen: Map<string, Candidate>, candidate: Candidate): void {
+  const { item, capKey } = candidate;
+  const key = `${item.tool}\u0000${item.sourceId}\u0000${capKey}`;
+  if (!seen.has(key)) seen.set(key, candidate);
+}
+function addSearchSource(source: SourceDescriptor, catalog: SourceCatalog, seen: Map<string, Candidate>): void {
+  const description = boundedText(source.description);
+  const displayName = clipText(source.displayName || source.id);
+  const available = source.enabled !== false && source.available === true && !source.skipReason;
+  for (const capability of source.capabilities) {
+    const definition = categoryDefinition(catalog, capability.category);
+    const item = {
+      tool: "search", sourceId: source.id, displayName,
+      ...optionalField("description", description), available,
+      capability: searchCapabilityResult(capability, definition),
+    } as ResultItem;
+    addCandidate(seen, makeCandidate(item, capability.category, searchFields(source, capability, definition)));
+  }
+}
+function checkHook(hook: FetchProvider["enabled"], provider: FetchProvider): boolean {
+  if (!hook) return true;
+  try {
+    return hook.call(provider, {}) !== false;
+  } catch {
+    return false;
+  }
+}
+
+function addFetchCapabilities(
+  sourceId: string, displayName: string, description: string | undefined,
+  available: boolean, sourceFields: unknown[], capabilities: readonly FetchCapability[],
+  seen: Map<string, Candidate>,
+): void {
+  for (const capability of capabilities ?? []) {
+    const item = {
+      tool: "fetch", sourceId, displayName,
+      ...optionalField("description", description), available,
+      capability: fetchCapabilityResult(capability),
+    } as ResultItem;
+    const fields: string[] = [];
+    for (const value of sourceFields) addField(fields, value);
+    addField(fields, capability.name);
+    addField(fields, capability.description);
+    addListFields(fields, capability.aliases);
+    addListFields(fields, capability.examples);
+    addCandidate(seen, makeCandidate(item, capability.name, fields));
+  }
+}
+
+function addFetchProvider(provider: FetchProvider, seen: Map<string, Candidate>): void {
+  const enabled = checkHook(provider.enabled, provider);
+  const available = checkHook(provider.available, provider);
+  addFetchCapabilities(
+    provider.id, clipText(provider.displayName || provider.id), boundedText(provider.description),
+    enabled && available,
+    [provider.id, provider.displayName, provider.description, ...(provider.aliases ?? [])],
+    provider.capabilities ?? [], seen,
+  );
+}
+
+function addFetchSources(input: DiscoverInput, seen: Map<string, Candidate>): void {
+  for (const provider of input.fetch ?? []) addFetchProvider(provider, seen);
+  addFetchCapabilities(
+    BUILTIN_FETCH_SOURCE_ID, BUILTIN_FETCH_DISPLAY_NAME, undefined, true,
+    [BUILTIN_FETCH_SOURCE_ID, BUILTIN_FETCH_DISPLAY_NAME], input.builtinFetch ?? [], seen,
+  );
+}
+
+function collectCandidates(input: DiscoverInput, tool: "fetch" | "search" | undefined): Candidate[] {
+  const seen = new Map<string, Candidate>();
+  if (tool !== "fetch") {
+    for (const source of input.search?.sources ?? []) addSearchSource(source, input.search!, seen);
+  }
+  if (tool !== "search") addFetchSources(input, seen);
+  return [...seen.values()];
+}
+
+function isExactIdentifier(candidate: Candidate, normalizedQuery: string): boolean {
+  return normalizedQuery === candidate.normalizedSourceId ||
+    normalizedQuery === candidate.normalizedCombinedId;
+}
+
+function qualifiedCandidates(candidates: Candidate[], normalizedQuery: string): Candidate[] {
+  return candidates.filter((candidate) => {
+    if (candidate.normalizedCombinedId !== normalizedQuery) return false;
+    candidate.exactId = true;
+    return true;
+  });
+}
+
+function matchFuzzy(candidates: Candidate[], normalizedQuery: string): Candidate[] {
+  const qualified = qualifiedCandidates(candidates, normalizedQuery);
+  if (qualified.length > 0) return qualified;
+  if (candidates.length === 0) return [];
+  const terms = normalizedQuery.split(/\s+/u).filter((term) => term.length > 0);
+  const docs = candidates.map((candidate) => ({ candidate, fields: candidate.normalizedFields }));
+  const fuse = new Fuse(docs, {
+    keys: ["fields"], useTokenSearch: true, tokenMatch: "all", ignoreLocation: true,
+    threshold: 0.34, includeScore: true, isCaseSensitive: false,
+  });
+  return fuse.search([...new Set(terms)].join(" ")).map((hit) => {
+    const candidate = hit.item.candidate;
+    candidate.exactId = isExactIdentifier(candidate, normalizedQuery);
+    candidate.score = hit.score ?? 1;
+    return candidate;
+  });
+}
+
+function matchExact(candidates: Candidate[], normalizedQuery: string): Candidate[] {
+  const qualified = qualifiedCandidates(candidates, normalizedQuery);
+  if (qualified.length > 0) return qualified;
+  const matches: Candidate[] = [];
+  for (const candidate of candidates) {
+    if (!candidate.normalizedFields.includes(normalizedQuery)) continue;
+    candidate.exactId = isExactIdentifier(candidate, normalizedQuery);
+    matches.push(candidate);
+  }
+  return matches;
+}
+
+function matchRegex(candidates: Candidate[], pattern: string): Candidate[] {
+  if (pattern.length > MAX_REGEX_CHARS) {
+    throw new Error(`正则表达式长度不能超过 ${MAX_REGEX_CHARS} 个字符`);
+  }
+  const fields = candidates.map((candidate) => candidate.fields);
+  const flags = runInNewContext(REGEX_SCRIPT, { pattern, fields }, { timeout: REGEX_TIMEOUT_MS }) as boolean[];
+  const normalizedQuery = normalizeText(pattern);
+  const matches: Candidate[] = [];
+  for (let index = 0; index < candidates.length; index += 1) {
+    if (flags[index] !== true) continue;
+    const candidate = candidates[index]!;
+    candidate.exactId = isExactIdentifier(candidate, normalizedQuery);
+    matches.push(candidate);
+  }
+  return matches;
+}
+
+function applyMatch(candidates: Candidate[], query: string, mode: "regex" | "exact" | "fuzzy"): Candidate[] {
+  if (mode === "regex") return matchRegex(candidates, query);
+  const normalizedQuery = normalizeText(query);
+  return mode === "exact"
+    ? matchExact(candidates, normalizedQuery)
+    : matchFuzzy(candidates, normalizedQuery);
+}
+
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareCandidates(a: Candidate, b: Candidate): number {
+  const availability = Number(b.item.available) - Number(a.item.available);
+  if (availability !== 0) return availability;
+  const exact = Number(b.exactId) - Number(a.exactId);
+  if (exact !== 0) return exact;
+  if (a.score !== b.score) return a.score - b.score;
+  const bySource = compareText(a.item.sourceId, b.item.sourceId);
+  if (bySource !== 0) return bySource;
+  const byCapability = compareText(a.capKey, b.capKey);
+  if (byCapability !== 0) return byCapability;
+  return compareText(a.item.tool, b.item.tool);
+}
+
+/** 在本地搜索源与抓取能力目录中检索；结果只含白名单字段。 */
+export async function discoverCapabilities(
+  input: DiscoverInput = {},
+  options: { query?: string; limit?: number; tool?: "fetch" | "search"; match?: "regex" | "exact" | "fuzzy" } = {},
+): Promise<CapabilitySearchResult> {
+  const candidates = collectCandidates(input, options.tool);
+  const query = typeof options.query === "string" ? options.query.trim() : "";
+  const matched = query ? applyMatch(candidates, query, options.match ?? "fuzzy") : candidates;
+  matched.sort(compareCandidates);
+  return {
+    total: matched.length,
+    results: matched.slice(0, normalizeLimit(options.limit)).map((candidate) => candidate.item),
+  };
+}

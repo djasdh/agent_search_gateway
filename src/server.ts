@@ -31,7 +31,7 @@ import { setExternalEngineProviders } from "./engines/registry.js";
 import {
   capabilityErrorMessage,
   searchCapabilityCatalog,
-} from "./engines/capability-tool.js";
+} from "./capabilities/tool.js";
 import { getHealth, type SemanticHealth } from "./health.js";
 import type { Logger } from "./logger.js";
 import { createRuntimeSearchService } from "./search/runtime-service.js";
@@ -74,23 +74,52 @@ export function stripAnsi(text: string): string {
   return text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
 
+const searchCapabilitySchema = z
+  .object({
+    category: z.string(),
+    requiresQuery: z.boolean(),
+    description: z.string().optional(),
+    aliases: z.array(z.string()).optional(),
+    examples: z.array(z.string()).optional(),
+  })
+  .strict();
+
+const fetchCapabilitySchema = z
+  .object({
+    name: z.string(),
+    description: z.string().optional(),
+    aliases: z.array(z.string()).optional(),
+    examples: z.array(z.string()).optional(),
+  })
+  .strict();
+
+const capabilityResultSchema = z.union([
+  z
+    .object({
+      tool: z.literal("search"),
+      sourceId: z.string(),
+      displayName: z.string(),
+      description: z.string().optional(),
+      available: z.boolean(),
+      capability: searchCapabilitySchema,
+    })
+    .strict(),
+  z
+    .object({
+      tool: z.literal("fetch"),
+      sourceId: z.string(),
+      displayName: z.string(),
+      description: z.string().optional(),
+      available: z.boolean(),
+      capability: fetchCapabilitySchema,
+    })
+    .strict(),
+]);
+
 const capabilityOutputSchema = z
   .object({
     total: z.number().int().nonnegative(),
-    results: z.array(
-      z
-        .object({
-          sourceId: z.string(),
-          displayName: z.string(),
-          description: z.string().optional(),
-          category: z.string(),
-          descriptionOfCapability: z.string().optional(),
-          examples: z.array(z.string()).optional(),
-          requiresQuery: z.boolean(),
-          available: z.boolean(),
-        })
-        .strict(),
-    ),
+    results: z.array(capabilityResultSchema),
   })
   .strict();
 
@@ -430,14 +459,13 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "search_capabilities",
     {
       description:
-        "只读查询已配置与已注册的搜索源能力目录（不访问上游、不执行搜索或预检）。query 可选，支持模糊匹配与多关键词（空格等分隔，需全部命中）；省略或空白时按 limit 列出能力，不表示无上限返回。limit 为 1-50 的整数，默认 10。返回结构化结果与精简文本；请用结果的 sourceId 作为 search 的 engines、category 作为 search 的 categories。",
+        "只读查询本地搜索与抓取能力目录（不访问上游、不执行搜索或抓取、不预检）。query 可选且最多 256 字符；match 支持 fuzzy 模糊（默认，多关键词需全部命中）、exact 精确与 regex 正则；省略或空白时按 limit 列出能力。tool 可选 search 或 fetch 限定目录，省略时同时检索搜索与抓取能力。limit 为 1-50 的整数，默认 10。返回结构化结果与精简文本；search 结果的 sourceId 用于 search 的 engines、capability.category 用于 categories；fetch 结果展示已注册扩展与通用抓取能力。",
       inputSchema: {
         query: z
           .string()
+          .max(256)
           .optional()
-          .describe(
-            "可选过滤关键词；支持模糊匹配与多关键词（空格等分隔，需全部命中）；省略或空白时按 limit 列出能力",
-          ),
+          .describe("可选查询，最多 256 字符；省略或空白时按 limit 列出能力"),
         limit: z
           .number()
           .int()
@@ -445,10 +473,18 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           .max(50)
           .default(10)
           .describe("最多返回条数，1-50，默认 10"),
+        tool: z
+          .enum(["search", "fetch"])
+          .optional()
+          .describe("限定能力目录：search 搜索源，fetch 抓取源与通用抓取能力；省略时两者都查"),
+        match: z
+          .enum(["regex", "exact", "fuzzy"])
+          .optional()
+          .describe("匹配方式：fuzzy 模糊（默认）、exact 精确、regex 正则"),
       },
       outputSchema: capabilityOutputSchema,
       annotations: {
-        title: "搜索能力目录",
+        title: "查询能力目录",
         readOnlyHint: true,
         destructiveHint: false,
         idempotentHint: true,
@@ -461,8 +497,11 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           settings,
           secrets,
           logger,
+          fetchProviders: extensions.registry.list(),
           query: args.query,
           limit: args.limit,
+          tool: args.tool,
+          match: args.match,
         });
         return {
           content: [{ type: "text" as const, text }],
@@ -481,7 +520,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "search",
     {
       description:
-        "搜索网页，返回 markdown 文本结果。先调用 search_capabilities 查看可用源与类别，再把结果的 sourceId 填入 engines、category 填入 categories（多个用逗号分隔）；扩展注册的源与类别同样生效。支持以图搜图、自动过滤广告/垃圾域名，并置顶直接回答/建议等元数据。参数细节见各字段说明。",
+        "搜索网页，返回 markdown 文本结果。先调用 search_capabilities 并指定 tool=\"search\" 查看可用源与类别，再把结果的 sourceId 填入 engines、capability.category 填入 categories（多个用逗号分隔）；扩展注册的源与类别同样生效。支持以图搜图、自动过滤广告/垃圾域名，并置顶直接回答/建议等元数据。参数细节见各字段说明。",
       inputSchema: {
         query: z
           .string()
@@ -490,10 +529,10 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         image_path: z
           .string()
           .optional()
-          .describe("以图搜图：本地图片路径（网关可读），与 query 里的图片 URL / file@ 引用二选一；需配合 search_capabilities 中无需关键词的以图搜图类别；仅 publish 启用且实际选中需要公网图床的源时发布"),
+          .describe("以图搜图：本地图片路径（网关可读），与 query 里的图片 URL / file@ 引用二选一；需配合 search_capabilities（tool=\"search\"）中无需关键词的以图搜图类别；仅 publish 启用且实际选中需要公网图床的源时发布"),
         language: z.string().optional().describe("语言代码，如 en/zh-CN，省略时使用源默认值"),
         safesearch: z.enum(["0", "1", "2"]).optional().describe("安全搜索：0 无/1 中/2 严"),
-        categories: z.string().optional().describe("搜索类别，逗号分隔；使用 search_capabilities 返回的 category，或“源标识:类别”限定显式源；扩展注册的类别也可直接使用"),
+        categories: z.string().optional().describe("搜索类别，逗号分隔；使用 search_capabilities 返回的 capability.category，或“源标识:类别”限定显式源；扩展注册的类别也可直接使用"),
         engines: z.string().optional().describe("显式源集合，逗号分隔，使用 search_capabilities 返回的 sourceId（支持具名子源）；未知或歧义源在出站前报错，不回退到同名引擎"),
         min_score: z.number().min(0).max(1).optional().describe("最低相关度分数 0-1"),
         num_results: z
@@ -539,7 +578,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     {
       description:
         "抓取一个 URL。网页（HTML）转 markdown；纯文本/JSON/CSV/XML 直接返回；PDF 抽取正文；图片等二进制文件落盘并返回本地路径与 /files/<id> 下载链接（正文不注入上下文）。网页正文为空或疑似 JS 渲染时会自动升级浏览器渲染（render=auto，默认）；render=always 强制走浏览器，render=never 关闭。\n\n" +
-        "平台能力由第三方扩展提供：安装对应扩展后，扩展会按 URL 接管抓取，并可能支持额外的 URL 参数；具体说明见扩展文档。",
+        "平台能力由第三方扩展提供：安装对应扩展后，扩展会按 URL 接管抓取，并可能支持额外的 URL 参数；具体说明见扩展文档。可先调用 search_capabilities 并指定 tool=\"fetch\" 查看通用抓取能力与已安装扩展的抓取能力；fetch 按 URL 自动分发，无需手选能力名。",
       inputSchema: {
         url: z.string().url().describe("要抓取的网页 URL；扩展可能支持额外的 URL 参数（见扩展文档）"),
         max_chars: z
