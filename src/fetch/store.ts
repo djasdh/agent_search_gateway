@@ -264,6 +264,43 @@ function buildGrant(
   };
 }
 
+function numberOr(value: unknown, fallback: number): number {
+  return typeof value === "number" ? value : fallback;
+}
+
+function buildSidecarFields(
+  request: WriteRequest,
+  grant: SidecarGrant,
+  existing: Sidecar | undefined,
+): Pick<Sidecar, "contentType" | "sourceUrl" | "createdAt" | "size"> {
+  if (request.scope === undefined) {
+    return {
+      contentType: request.contentType,
+      sourceUrl: request.sourceUrl,
+      createdAt: grant.createdAt,
+      size: grant.size,
+    };
+  }
+  return {
+    contentType: nonEmptyString(existing?.contentType, grant.contentType),
+    sourceUrl: nonEmptyString(existing?.sourceUrl, ""),
+    createdAt: numberOr(existing?.createdAt, grant.createdAt),
+    size: numberOr(existing?.size, grant.size),
+  };
+}
+
+function composeSidecar(
+  request: WriteRequest,
+  grant: SidecarGrant,
+  existing: Sidecar | undefined,
+  ext: string,
+  files: SidecarGrant[],
+): Sidecar {
+  const sidecar: Sidecar = { ...buildSidecarFields(request, grant, existing), ext };
+  if (files.length > 0) sidecar.files = files;
+  return sidecar;
+}
+
 export class FetchStore {
   constructor(
     private readonly dir: string,
@@ -400,30 +437,11 @@ export class FetchStore {
   ): { sidecar: Sidecar; grant: SidecarGrant } {
     const grant = buildGrant(request, id, ext, now);
     const active = activeGrants(existing, now, this.ttlMs);
-    if (request.scope === undefined) {
-      const sidecar: Sidecar = {
-        contentType: request.contentType,
-        sourceUrl: request.sourceUrl,
-        createdAt: now,
-        size: request.bytes.length,
-        ext,
-      };
-      if (active.length > 0) sidecar.files = active;
-      return { sidecar, grant };
-    }
-    const files = active.filter((item) => item.scope !== grant.scope);
-    files.push(grant);
-    return {
-      sidecar: {
-        contentType: nonEmptyString(existing?.contentType, grant.contentType),
-        sourceUrl: nonEmptyString(existing?.sourceUrl, ""),
-        createdAt: typeof existing?.createdAt === "number" ? existing.createdAt : grant.createdAt,
-        size: typeof existing?.size === "number" ? existing.size : grant.size,
-        ext,
-        files,
-      },
-      grant,
-    };
+    const files =
+      request.scope === undefined
+        ? active
+        : [...active.filter((item) => item.scope !== grant.scope), grant];
+    return { sidecar: composeSidecar(request, grant, existing, ext, files), grant };
   }
 
   private resolveWriteTarget(id: string, requestedExt: string): WriteTarget {
