@@ -11,10 +11,11 @@
 | V2 扩展搜索源 | `data/extensions/<id>/asg-extension.json` 与入口 `engine` | 插件 `runtime.search` |
 | 仓库内置 provider | `src/engines/registry.ts`；当前仓库仍注册的内置源 | gateway（Node） |
 
-- 新增能用现有协议表达的供应商只需配置 `search.sources.<id>`（字段、MCP 字段映射与旧配置拒绝见 [网关协议](gateway-protocol.md) 1.1），不修改核心；配置层已落地，运行期 MCP/无状态适配验收见需求文档。复杂转换、非 MCP 本地 CLI/HTTP 通过 V2 私有后端/插件接入。
-- `search.sources` 默认 `{}`；未配置 SearXNG 时启动、健康检查、搜索和 bench 均不探测它，仅配置其他源即可运行。同一适配器支持多个并存实例，实例按 ID 显式选择，不按同名引擎隐式回退。
+- 正式支持：`search.sources.<id>` 的 `type: searxng` 与 `type: mcp`（Streamable HTTP / stdio）、V2 `gateway.search` / `gateway.reverse_image` 扩展源，以及当前仓库仍注册的内置 provider。新增能用现有协议表达的供应商只需配置 `search.sources.<id>`（字段、MCP 字段映射、凭据与限制见 [网关协议](gateway-protocol.md) 1.1），不修改核心；复杂转换、非 MCP 本地 CLI/HTTP、对象引用、分段或展示映射通过 V2 私有后端/插件接入。
+- 每个配置键生成独立源实例；MCP 每次搜索新建独立 Client + Transport 并在结束/失败/取消时关闭，只调用指定 `tool`；SearXNG 多实例按 ID 隔离，具名引擎写 `<实例ID>:<引擎名>`。`search.sources` 默认 `{}`；未配置 SearXNG 时启动、健康检查、搜索和 bench 均不探测它，仅配置其他源即可运行；不按同名引擎隐式回退。
+- 通用 MCP 映射的真实边界：只写 `input.query` / 可选 `input.limit`，只读 `structuredContent`（不解析自由文本 `content`），仅映射公开 http/https `ref`、文本、可选有限 `score` 与可选 `billing` 路径；不表达 `key` / `version` / `range` / `display` / 对象引用或任意额外工具参数。HTTP 3xx 不跟随、不自动重试，HTTP/stdio 响应上限 4 MiB，默认 `timeout_ms` 15000。
 - `search.routing` 只保存源 ID 路由策略（默认角色、类别角色、顺序、排除、扇出），不保存实例、凭据、健康、冷却或历史结果。旧顶层 `searxng` 与 `search.routing.searxng_role` 已移除，启动即报错并指出字段。
-- 当前仓库仍保留若干内置 provider 与旧商业源配置段；新增接入不应再以新增内置 provider 或供应商专属配置段为路径。
+- 当前仓库仍保留若干内置 provider 与旧商业源配置段；它们作为独立正式适配器保留，不因通用 MCP 接入而回退或替换，新增接入不应再以新增内置 provider 或供应商专属配置段为路径。
 
 CLI 与运行期共享 `src/engines/types.ts` 里的 `EngineKind` / `EngineGroup` / `EngineRecord`；`src/cli/engines/types.ts` 只是重新导出这些公共类型，并保留 CLI 专属的 `EngineStore` 契约。
 
@@ -312,7 +313,7 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
 `src/search/service.ts`：
 
 - 内置源与插件由同一注册表进入能力目录、类别计划和调度器。显式指定源时仅执行所选集合；类别配置的 `mode: explicit` 限定允许集合，集合内仍按常驻、轮换及兜底规则执行。
-- 显式 `engines` 选择已注册源；未知、重复、歧义或不支持的显式选择在出站前失败，不转投同名引擎。插件自有类别只能由所属源执行。
+- 显式 `engines` 选择已注册源；SearXNG 具名引擎写作 `<实例ID>:<引擎名>`，由该实例 `/config` 校验。未知、重复、歧义或不支持的显式选择在出站前失败，不转投同名引擎。插件自有类别只能由所属源执行。
 - 搜图插件通过 `gateway.search` 声明原生 `images` 能力；反图插件通过 `gateway.reverse_image` 接收图片 URL 或 `file@...` 字符串（仅 `file@...` / `image_path` 输入通过当次只读 `ctx.files.get(ref)` / `ctx.files.openReadStream(ref)` 读取，且仅授权本次查询引用；URL 输入不获额外文件授权；声明 `"files"` 时叠加完整文件服务），在 `search.reverse_image.sources` 中使用注册短名。未配置 SearXNG 实例时不调用 SearXNG；显式策略决定实际参与的源。
 - 所有类别共用上述融合规则，空结果源不改变排序。图片与反图跳过文本向量重排；文本聚合支持基于当次候选的语义重排与 MMR。可替换源的对照测试见 `__tests__/source-rerank-{text,image,semantic}.test.ts`。
 - 运行期与 bench 正式运行期都装配同一套扩展基础设施服务（`cache` / `index` / `http` / `fetch` / `browser` / `files` 按 manifest `services` 与配置可用性注入，规则见 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8）；插件须显式调用，网关不自动缓存/回放搜索结果或写索引，MCP 对外契约不变。
@@ -374,11 +375,11 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
 - **平台扩展**：`gateway.search` 扩展沿用 manifest/loader（私有配置/密钥/后端/类别覆盖）；无歧义短名，
   扩展源能力只来自 `capabilities(ctx)` 与 loader 归一化后的内部元数据，不保留 `routing()` / `runtime.plan()` 兼容路径。
 
-**逐源替代依据（官方资料核对）**：以下来源均保留各自独立正式适配器，不在调用失败时回退到旧客户端或另一协议。
+**逐源替代依据（官方资料核对）**：以下来源均保留各自独立正式适配器，不在调用失败时回退到旧客户端或另一协议。当前通用 MCP 适配器只读取 `structuredContent`、输入仅支持 `query`/`limit` 路径映射，因此不会解析纯文本工具输出或高级参数。
 
 | 来源 | 官方依据与已核对事实 | 处理结论 |
 | --- | --- | --- |
-| Exa | [Exa MCP 官方文档](https://exa.ai/docs/get-started/exa-mcp)：工具支持 advanced 类别与高级参数；响应为 JSON text 字段，没有 `structuredContent` | 未证实通用映射可覆盖其类别、高级参数与文本返回；保留独立正式适配器，非失败回退 |
+| Exa | [Exa MCP 官方文档](https://exa.ai/docs/get-started/exa-mcp)：工具支持 advanced 类别与高级参数；响应为 JSON text 字段，没有 `structuredContent` | 通用映射不解析纯文本响应且未覆盖其类别、高级参数；保留独立正式适配器，非失败回退 |
 | Tavily | [Tavily MCP 官方文档](https://docs.tavily.com/documentation/mcp)：托管 MCP 的 topic 不含 finance；成功响应结构未证实 | 未证实等价覆盖其能力与成功结构；保留独立正式适配器，非失败回退 |
 | Firecrawl | [Firecrawl MCP 工具文档](https://docs.firecrawl.dev/mcp-server/tools)：托管工具需要 objective 与来源参数 | 当前通用 `query` / `limit` 输入映射未覆盖该要求；保留独立正式适配器，非失败回退 |
 | 知乎 | [知乎统一 MCP 文档](https://developer.zhihu.com/docs?key=unified_mcp)：成功载荷结构未证实 | 未证实可由通用 MCP 映射替代；保留独立正式适配器，非失败回退 |

@@ -27,17 +27,40 @@ npm run build
 | Chromium 渲染隔离、逐跳访问控制、资源回收 | `browser-isolated.test.ts`、`extensions/pages.test.ts` |
 | 正式调度与单源诊断使用同一批服务 | `bench-plugin-services.test.ts` |
 
-## 无状态搜索与契约测试
+## 无状态搜索与真实端口测试
 
-当前工作区已包含以下目标验收文件；它们用于核验契约，端到端能力是否完成以实际执行结果为准，不因文件存在而视为已实现：
+无状态搜索的正式链路为：MCP `search` 工具 → 正式搜索服务 → 请求计划与源目录（`search.sources.<id>` 显式实例 + V2 扩展源 + 内置 provider）→ 调度器 → 单源执行器（预算/取消/并发/超时、结果校验清洗、错误归一化、用量归一化）→ 融合/重排/交付 → MCP 结果（`isError`、首段公开码、展示文本）。核心模块不导入具体适配器、不按供应商身份分支、不保存跨请求历史状态。测试从正式设置加载、扩展加载、搜索工厂与 MCP 回环入口发起，核对真实上游收到的请求/参数/次数、`metricsSink` 的源级终态与用量/计数，以及真实 MCP Client 收到的 `isError`、公开码、原因与候选。
 
 | 路径（`__tests__/` 下） | 核验内容 |
 | --- | --- |
-| `settings.test.ts`、`cli/config.test.ts` | 显式 `search.sources`（SearXNG、MCP HTTP/stdio）schema 与归一化；旧顶层 `searxng`、`search.routing.searxng_role`、`search.engines` 等拒绝并指出路径 |
-| `stateless-contract.test.ts` | `source-error` 13 类穷尽、状态 100–599、优先级与字段脱敏；`billing` 新字段校验、诊断与当次汇总（零/未知/混合单位币种/重复回包/不跨请求累计） |
-| `stateless-errors.test.ts` | T1 历史无关、T2 来源置换、T4 截止与取消、单源/正式/最终 MCP 端口 `isError` 与首码/类别一致 |
-| `stateless-ports.test.ts` | 真实 MCP HTTP/stdio 字段映射、三方融合与坏 JSON 不吞结果、双 SearXNG 隔离、零配置零探测、旧配置拒绝、未知源零出站 |
-| `stateless-chaos.test.ts` | 连接/正文故障、迟到响应、并发/取消终态、无重复计量与资源清理 |
+| `settings.test.ts`、`cli/config.test.ts` | 显式 `search.sources`（SearXNG、MCP HTTP/stdio）schema 与 `env:` 归一化；旧顶层 `searxng`、`search.routing.searxng_role`、`search.engines` 等拒绝并指出路径 |
+| `stateless-architecture.test.ts` | 用 TypeScript AST 检查执行、调度、计划、交付、融合、重排、用量等 14 个核心模块不得导入适配器、按供应商身份命名/判断或持有历史状态；另有合成反例证明规则能识别违规、忽略注释与纯展示文本 |
+| `stateless-contract.test.ts` | `source-error` 13 类穷尽、状态 100–599、判定优先级、脱敏字段边界；`billing` 字段校验、诊断、按单位/币种/实报估算口径分组、零与未知区分、覆盖范围与不跨请求累计 |
+| `stateless-errors.test.ts` | T1 历史无关（含随机故障序列）、T2 来源置换、T4 截止边界与头后取消隔离、单源与正式搜索错误码一致、最终 MCP `isError`/首码/类别/提示 |
+| `stateless-billing.test.ts` | T5 真实搜索端口三源并行（合法计费、失败带费、未知）、非法计费只留诊断且候选照常交付、metricsSink 缺失/抛错不影响结果且只调用一次、超时后迟到计费不入账 |
+| `stateless-chaos.test.ts` | T1 变体、T4 并发取消与迟到放行；G5 合法两两组合（SearXNG/V2 插件 × 响应类 × 角色 × 取消阶段）；正文超限默认 5 MiB 与 `fetch.max_bytes`；收尾无遗留计时器/fetch/门控 |
+| `stateless-ports.test.ts` | 真实 MCP HTTP/stdio 字段映射与工具 `isError` 穿透最终 MCP 端口；SearXNG + MCP + V2 插件三方融合（A/B/C、B/C/D、C/D/E 五个唯一命中、C 三源贡献；坏 JSON 保留其余四个结果并标记不完整）；双 SearXNG 实例按 ID 隔离不串地址；仅配置 MCP 时启动/健康检查/搜索零 SearXNG 探测；旧配置拒绝；未知源 ID 零出站并返回 `SEARCH_INVALID` |
+| `stateless-ports-permutations.test.ts` | 三方置换：SearXNG HTTP、MCP HTTP、V2 插件固定为同角色常驻源；穷尽成功/401/504 的 6 种分配与 503/401/504 全失败的 6 种分配；正式搜索服务与最终 MCP 客户端各跑一遍，核对每个真实适配器出站、源级状态/分类、部分失败保留成功候选并标不完整、全失败公开码与逐源原因 |
+| `mcp-credentials.test.ts` | 凭据只由配置加载器解析一次：HTTP header 与 stdio 子进程实际收到字面解析结果 `env:ASG_FIXTURE_2`，传输层不再次读取宿主同名环境变量，宿主密钥值不泄漏到请求头或子进程环境 |
+| `stateless-health.test.ts` | 显式启用 FlareSolverr（含默认地址）必须真实探测；无搜索源时不得探测 SearXNG |
+
+真实端口测试使用临时目录、随机回环端口、真实 MCP stdio 子进程与虚构凭据，不访问公网、不占固定端口、不产生真实扣费；夹具只编排原始线格式（SearXNG JSON 响应、MCP HTTP/stdio 工具结果），不替换 `runtime.search`、调度、校验或重排，也不模拟供应商余额/健康状态机。G5 覆盖已声明维度的合法两两组合而非任意三元竞态；三方置换用 401/503/504 直接响应，不等待真实超时。
+
+复现命令（需可写的临时目录；`TMPDIR` 可按环境调整）：
+
+```sh
+export TMPDIR="$HOME/.cache" NODE_DISABLE_COMPILE_CACHE=1
+
+# 真实端口：MCP HTTP/stdio、三方融合、双实例、三方置换、MCP 凭据
+npm test -- --no-cache --maxWorkers=2 __tests__/stateless-ports.test.ts __tests__/stateless-ports-permutations.test.ts __tests__/mcp-credentials.test.ts
+
+# 架构边界、纯函数契约、错误/用量/混沌、健康探测与配置校验
+npm test -- --no-cache --maxWorkers=2 __tests__/stateless-architecture.test.ts __tests__/stateless-contract.test.ts __tests__/stateless-errors.test.ts __tests__/stateless-billing.test.ts __tests__/stateless-chaos.test.ts __tests__/stateless-health.test.ts __tests__/settings.test.ts
+
+# 属性回归
+npm run test:fuzz -- --property search.stateful --seed 20261218 --runs 30
+npm run test:fuzz -- --property search.connection --seed 20261218 --runs 30
+```
 
 ## 虚拟时钟和 fuzz
 
