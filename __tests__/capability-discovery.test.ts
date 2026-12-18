@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resetExternalEngineProvidersForTests } from "../src/engines/registry.js";
+import * as engineRegistry from "../src/engines/registry.js";
 import { loadExtensions } from "../src/extensions/loader.js";
 import { closeGatewayRuntime } from "../src/server.js";
 import {
@@ -47,6 +47,7 @@ const LEAK_GUARD_ID = "leak_guard";
 const LEAK_GUARD_DISPLAY_NAME = "公开检索源";
 const LEAK_GUARD_DESCRIPTION = "公开可展示的中文用途说明，不含任何敏感值";
 const FAKE_PLUGIN_SECRET = "fake-plugin-secret-capability-marker";
+const BUILTIN_FETCH_SOURCE_ID = "builtin:web";
 const FETCH_PLUGIN_ID = "dynamic_fetch";
 const FETCH_PLUGIN_DISPLAY_NAME = "动态抓取扩展";
 const FETCH_PLUGIN_DESCRIPTION = "按站点规则抓取论文与公告板的 V2 扩展";
@@ -143,7 +144,7 @@ function defer(fn: () => Promise<void> | void): void {
 afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
   vi.restoreAllMocks();
-  resetExternalEngineProvidersForTests();
+  engineRegistry.resetExternalEngineProvidersForTests();
   await closeGatewayRuntime();
 });
 
@@ -494,6 +495,8 @@ function discoveryConfig(
 async function setupEmptyGateway(): Promise<GatewayHandle> {
   const root = createTempRoot("asg-capability-tools-");
   defer(() => removeTempRoot(root));
+  const providers = vi.spyOn(engineRegistry, "allProviders").mockReturnValue([]);
+  defer(() => providers.mockRestore());
   const port = await getFreeLoopbackPort();
   const loaded = loadGatewayConfig(root, buildGatewayConfig(root, port, {}));
   const gateway = await startGateway(loaded);
@@ -771,25 +774,26 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     expectSearchToolContract(searchTool);
   });
 
-  it("无插件无搜索源时仍可发现内建通用抓取 web 的 pdf 能力，tool 不限定包含 fetch、限定 search 为空", async () => {
+  it("无插件无搜索源时仍可发现内建通用抓取 builtin:web 的 pdf 能力，tool 不限定包含 fetch、限定 search 为空", async () => {
     const gateway = await setupEmptyGateway();
     const exact = await callCapabilities(gateway.client, {
+      tool: "fetch",
       query: "pdf",
       match: "exact",
       limit: 50,
     });
-    const row = expectFetchRow(exact.payload, "web", "pdf");
+    const row = expectFetchRow(exact.payload, BUILTIN_FETCH_SOURCE_ID, "pdf");
     expect(row).toMatchObject({ tool: "fetch", available: true });
     expect(row.displayName.length).toBeGreaterThan(0);
     expect(row.capability.name).toBe("pdf");
     expectConciseText(exact);
 
     const all = await callCapabilities(gateway.client, { limit: 50 });
-    expectFetchRow(all.payload, "web", "pdf");
+    expectFetchRow(all.payload, BUILTIN_FETCH_SOURCE_ID, "pdf");
     expect(all.payload.results.every((item) => item.tool === "fetch")).toBe(true);
 
     const fetchOnly = await callCapabilities(gateway.client, { tool: "fetch", limit: 50 });
-    expectFetchRow(fetchOnly.payload, "web", "pdf");
+    expectFetchRow(fetchOnly.payload, BUILTIN_FETCH_SOURCE_ID, "pdf");
 
     const searchOnly = await callCapabilities(gateway.client, { tool: "search", limit: 50 });
     expect(searchOnly.payload.total).toBe(0);
@@ -862,7 +866,7 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
       examples: FETCH_BOARD_EXAMPLES,
     });
 
-    const webPdf = expectFetchRow(blank.payload, "web", "pdf");
+    const webPdf = expectFetchRow(blank.payload, BUILTIN_FETCH_SOURCE_ID, "pdf");
     expect(webPdf.available).toBe(true);
     expectFetchRow(blank.payload, FETCH_PLUGIN_ID, FETCH_ARTICLE);
     expect(blank.payload.results.some((item) => item.tool === "search")).toBe(true);
@@ -1008,7 +1012,7 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     const all = await callCapabilities(client, { limit: 50 });
     expect(all.payload.results.some((row) => row.tool === "search")).toBe(true);
     expect(all.payload.results.some((row) => row.tool === "fetch")).toBe(true);
-    expectFetchRow(all.payload, "web", "pdf");
+    expectFetchRow(all.payload, BUILTIN_FETCH_SOURCE_ID, "pdf");
     expectFetchRow(all.payload, FETCH_PLUGIN_ID, FETCH_ARTICLE);
 
     const searchOnly = await callCapabilities(client, { tool: "search", limit: 50 });
@@ -1017,11 +1021,13 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     expect(searchOnly.payload.results.some((row) => row.sourceId === FETCH_PLUGIN_ID)).toBe(
       false,
     );
-    expect(searchOnly.payload.results.some((row) => row.sourceId === "web")).toBe(false);
+    expect(
+      searchOnly.payload.results.some((row) => row.sourceId === BUILTIN_FETCH_SOURCE_ID),
+    ).toBe(false);
 
     const fetchOnly = await callCapabilities(client, { tool: "fetch", limit: 50 });
     expect(fetchOnly.payload.results.every((row) => row.tool === "fetch")).toBe(true);
-    expectFetchRow(fetchOnly.payload, "web", "pdf");
+    expectFetchRow(fetchOnly.payload, BUILTIN_FETCH_SOURCE_ID, "pdf");
     expectFetchRow(fetchOnly.payload, FETCH_PLUGIN_ID, FETCH_ARTICLE);
     expect(fetchOnly.payload.results.some((row) => row.sourceId === MCP_SOURCE_ID)).toBe(false);
 
@@ -1120,7 +1126,7 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     const listed = await callCapabilities(fixture.gateway.client, { limit: 50 });
     expect(listed.payload.results.length).toBeGreaterThan(0);
     expect(listed.payload.results.every((row) => row.tool === "fetch")).toBe(true);
-    expectFetchRow(listed.payload, "web", "pdf");
+    expectFetchRow(listed.payload, BUILTIN_FETCH_SOURCE_ID, "pdf");
     const article = expectFetchRow(listed.payload, FETCH_PLUGIN_ID, FETCH_ARTICLE);
     expect(article).toMatchObject({
       tool: "fetch",
