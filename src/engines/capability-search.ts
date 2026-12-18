@@ -201,7 +201,9 @@ function fieldWords(text: string): string[] {
 }
 
 function wordEligible(word: string, term: string, limit: number): boolean {
-  return word.length >= MIN_FUZZY_LENGTH && Math.abs(word.length - term.length) <= limit;
+  // 容错额度由查询词长度决定（见 latinFuzzyLimit）；字段词只需落在编辑距离可达的长度窗口内。
+  // 不能对字段词另设最小长度，否则 4 字查询词无法通过 1 次插入/删除命中 3 字段词。
+  return Math.abs(word.length - term.length) <= limit;
 }
 
 function closestWordDistance(text: string, term: string, limit: number): number {
@@ -263,7 +265,9 @@ function singleEditApart(a: string, b: string): boolean {
 
 function windowSizes(length: number, limit: number): number[] {
   const sizes: number[] = [];
-  const minSize = Math.max(MIN_CJK_FUZZY_LENGTH, length - limit);
+  // 查询词已达 CJK 容错门槛；候选窗口只需在 1 次编辑可达范围内，
+  // 不能再按 MIN_CJK_FUZZY_LENGTH 排除更短的字段片段（否则 3 字查询词漏掉 2 字段词）。
+  const minSize = Math.max(1, length - limit);
   for (let size = minSize; size <= length + limit; size++) sizes.push(size);
   return sizes;
 }
