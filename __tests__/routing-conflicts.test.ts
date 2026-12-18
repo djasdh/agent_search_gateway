@@ -188,7 +188,6 @@ describe("P09 源标识解析：短名与别名统一消歧", () => {
       query: "q",
       catalog,
       routing: { categories: { news: policy } },
-      allowUnknownPassthrough: true,
     });
     expect(plan.issues.some((issue) => issue.reason === "ambiguous_source")).toBe(true);
     expect(plan.policy?.roles).toEqual({});

@@ -408,7 +408,6 @@ describe("原生源类别契约与网关调度", () => {
       catalog,
       routing,
       defaultFanout: 1,
-      allowUnknownPassthrough: true,
     });
     expect(generalPlan.candidates.find((c) => c.sourceId === "gateway.search:exa")?.role).toBe("rotating");
     expect(generalPlan.candidates.find((c) => c.sourceId === "web")?.role).toBe("fallback");
@@ -419,7 +418,6 @@ describe("原生源类别契约与网关调度", () => {
       catalog,
       routing,
       defaultFanout: 1,
-      allowUnknownPassthrough: true,
     });
     expect(newsPlan.resident).toEqual(["gateway.search:exa"]);
     const newsRotating = newsPlan.rotatingBatches.flatMap((batch) => batch.sources);
@@ -437,7 +435,6 @@ describe("原生源类别契约与网关调度", () => {
           news: { mode: "explicit" as const, rotating: ["gateway.search:tavily"] },
         },
       },
-      allowUnknownPassthrough: true,
     });
     expect(explicitPlan.candidates.find((c) => c.sourceId === "gateway.search:exa")?.skipReason).toBe("not_allowed");
     expect(explicitPlan.candidates.find((c) => c.sourceId === "gateway.search:firecrawl")?.skipReason).toBe(
@@ -860,7 +857,6 @@ describe("S-01..S-04 调度语义与源级观测", () => {
           },
         },
       },
-      allowUnknownPassthrough: true,
     });
     expect(plan.issues.some((issue) => issue.reason === "multiple_roles")).toBe(true);
     expect(plan.issues.some((issue) => issue.reason === "include_and_exclude")).toBe(true);
@@ -886,7 +882,6 @@ describe("S-01..S-04 调度语义与源级观测", () => {
           },
         },
       },
-      allowUnknownPassthrough: true,
     });
     const unsupported = plan.issues.find(
       (issue) => issue.reason === "unsupported_category" && issue.source === "gateway.search:zhihu",

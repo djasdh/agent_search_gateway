@@ -533,29 +533,6 @@ function rawCategoriesFor(
   return options.categories.length > 0 ? options.categories.join(",") : undefined;
 }
 
-function explicitEngineError(
-  displayName: string,
-  engineName: string,
-  message: string,
-  sourceId: string,
-): GatewaySearchResult {
-  return {
-    ok: false,
-    latencyMs: 0,
-    error: {
-      kind: "invalid",
-      message: categorizedMessage(
-        "invalid_request",
-        `${displayName}：${message}`,
-        "请检查显式引擎或源配置",
-      ),
-      source: sourceId,
-      category: "invalid_request",
-      retryable: false,
-    },
-  };
-}
-
 function validateNamedEngine(
   config: SearxngConfigSnapshot | undefined,
   engineName: string,

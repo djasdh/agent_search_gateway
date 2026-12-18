@@ -1,4 +1,3 @@
-import type { Logger } from "../logger.js";
 import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
 import { availableEngineSample, invalidSearchOutcome, splitList } from "./service-helpers.js";
 import type { SearxngScope } from "../engines/searxng-policy.js";
@@ -169,20 +168,6 @@ export async function probeSearxngConfig(
   } finally {
     timeout.dispose();
   }
-}
-
-/** 兼容旧调用的单次探测包装；不跨请求缓存。 */
-export function createSearxngConfigLoader(
-  searxngUrl: string,
-  logger: Logger,
-): (signal: AbortSignal) => Promise<SearxngConfigSnapshot | undefined> {
-  const baseUrl = searxngUrl.replace(/\/+$/, "");
-  return async (signal: AbortSignal): Promise<SearxngConfigSnapshot | undefined> => {
-    const outcome = await probeSearxngConfig(baseUrl, signal, 3000);
-    if (outcome.kind === "ok") return outcome.config;
-    if (outcome.kind === "timeout") logger.debug("enabled engines fetch failed: timeout");
-    return undefined;
-  };
 }
 
 /** 校验显式 `engines` 是否可用（复用当次 `/config` 快照，不额外发请求）。 */

@@ -298,7 +298,6 @@ async function runExplain(root: string, reporter: Reporter, args: string[]): Pro
     catalog,
     routing,
     defaultFanout: typeof search.fanout_default === "number" ? search.fanout_default : 1,
-    allowUnknownPassthrough: true,
   });
   const data = {
     category: explainCategoryData(definition, category),

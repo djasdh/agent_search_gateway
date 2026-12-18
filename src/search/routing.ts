@@ -109,8 +109,6 @@ export interface PlanRouteInput {
   sourceFilters?: string[];
   fanout?: number;
   defaultFanout?: number;
-  /** 兼容旧调用方；未知类别是否可用由源的 acceptsUnknownCategory 决定。 */
-  allowUnknownPassthrough?: boolean;
 }
 
 interface ResolvedRef {
