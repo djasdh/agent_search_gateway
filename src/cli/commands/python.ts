@@ -1,20 +1,17 @@
 /** `asg python`：在调用目录运行本地 Python 脚本，原子调用按需装配网关宿主。 */
 
-import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
-import type { PythonHost } from "../../python/host.js";
-import { runPython, type PythonPackages, type PythonRunResult } from "../../python/runner.js";
+import type { PythonRunResult } from "../../python/runner.js";
+import {
+  createPythonSession,
+  REQUIREMENT_PATTERN,
+  TIMEOUT_MS,
+} from "../../python/session.js";
 import type { CommandFn, CommandResult } from "../context.js";
 import { CliError, EXIT } from "../errors.js";
 import type { Reporter } from "../output.js";
-
-const TIMEOUT_MS = 5 * 60 * 1000;
-
-const REQUIREMENT_PATTERN =
-  /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:==[A-Za-z0-9](?:[A-Za-z0-9._+!-]*[A-Za-z0-9])?)?$/;
 
 const USAGE =
   "用法: asg python [--with <name[==version]>]... (-c <code> | - | <script.py>)\n\n" +
@@ -26,24 +23,6 @@ function usage(message: string): never {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function resolveExecutable(): string {
-  const configured = process.env.ASG_PYTHON?.trim();
-  if (configured) return configured;
-  const relative =
-    process.platform === "win32"
-      ? "interpreter/python.exe"
-      : "interpreter/bin/python3";
-  const bundled = fileURLToPath(new URL(`../../../runtime/python/${relative}`, import.meta.url));
-  if (!existsSync(bundled)) {
-    throw new CliError(
-      "PYTHON_MISSING",
-      EXIT.MISSING,
-      `未找到随包 Python 解释器：${bundled}（可通过 ASG_PYTHON 指定）`,
-    );
-  }
-  return bundled;
 }
 
 async function readStdin(): Promise<string> {
@@ -91,14 +70,6 @@ function parseWith(rest: string[]): { requirements: string[]; remaining: string[
   return { requirements, remaining: rest.slice(index) };
 }
 
-function packagesOption(root: string, requirements: string[]): PythonPackages | undefined {
-  if (requirements.length === 0) return undefined;
-  const wheelhouse = process.env.ASG_PYTHON_WHEELHOUSE?.trim();
-  return wheelhouse
-    ? { requirements, root, wheelhouse }
-    : { requirements, root };
-}
-
 function noExtra(rest: string[], label: string): void {
   if (rest.length > 0) usage(`${label} 不接受额外参数\n${USAGE}`);
 }
@@ -125,6 +96,7 @@ function signalExitCode(signal: NodeJS.Signals): number {
 }
 
 function toCliError(error: unknown): CliError {
+  if (error instanceof CliError) return error;
   const message = errorMessage(error);
   const spawnFailure = /无法启动|ENOENT/.test(message);
   return new CliError(
@@ -160,9 +132,7 @@ function finishRun(
 export const run: CommandFn = async ({ root, reporter, rest }) => {
   const parsed = parseWith(rest);
   const code = await loadCode(parsed.remaining);
-  const executable = resolveExecutable();
-  const cwd = process.cwd();
-  let hostPromise: Promise<PythonHost | null> | undefined;
+  const session = createPythonSession(root, process.cwd());
   let interrupted: NodeJS.Signals | null = null;
   const controller = new AbortController();
   const stop = (signal: NodeJS.Signals): void => {
@@ -176,25 +146,10 @@ export const run: CommandFn = async ({ root, reporter, rest }) => {
   process.on("SIGTERM", onSigterm);
 
   try {
-    const result = await runPython({
-      executable,
-      cwd,
-      code,
-      timeoutMs: TIMEOUT_MS,
-      signal: controller.signal,
-      packages: packagesOption(root, parsed.requirements),
-      call: async (method, params, signal) => {
-        if (signal.aborted) throw new Error("调用已取消");
-        if (!hostPromise) {
-          hostPromise = import("../../python/host.js").then((mod) =>
-            signal.aborted ? null : mod.createPythonHost({ root, cwd }),
-          );
-        }
-        const host = await hostPromise;
-        if (!host) throw new Error("调用已取消");
-        return host.call(method, params, signal);
-      },
-    });
+    const result = await session.run(
+      { code, packages: parsed.requirements, timeout_ms: TIMEOUT_MS },
+      controller.signal,
+    );
     return finishRun(result, reporter.mode);
   } catch (error) {
     if (!interrupted) throw toCliError(error);
@@ -206,10 +161,6 @@ export const run: CommandFn = async ({ root, reporter, rest }) => {
   } finally {
     process.off("SIGINT", onSigint);
     process.off("SIGTERM", onSigterm);
-    const pending = hostPromise;
-    if (pending) {
-      const host = await pending.catch(() => null);
-      await host?.close();
-    }
+    await session.close();
   }
 };
