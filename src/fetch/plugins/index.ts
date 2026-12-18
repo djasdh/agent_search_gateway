@@ -11,8 +11,5 @@ export type {
   FetchProviderRequirement,
   FetchProviderResult,
 } from "./types.js";
-export {
-  createFetchProviderRegistry,
-  FETCH_PROVIDER_SELECTION_ERROR_MESSAGE,
-} from "./registry.js";
+export { createFetchProviderRegistry } from "./registry.js";
 export type { FetchProviderRegistry } from "./registry.js";

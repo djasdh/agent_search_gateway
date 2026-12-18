@@ -52,8 +52,9 @@ description: 为 agent-search-gateway（asg）编写或发布 V2 插件时使用
    `requires` / `enabledPath`。网关自身搜索源实例（SearXNG、MCP HTTP/stdio）在
    `gateway.yaml → search.sources.<id>` 显式配置；旧顶层 `searxng` 与
    `search.routing.searxng_role` 等旧入口启动即拒绝。
-6. fetch 插件接管后的自身失败结果直接返回，不再回退通用抓取或升级浏览器渲染；入口 `capabilities` 可省略，元素为 `{ name, description?, aliases?, examples? }`（`description` / `aliases` / `examples` 可选），供本地 `search_capabilities` 发现，内部 `channels[].capabilities` 仍为字符串数组；`fetch.timeout_ms` 是 `fetch` / `web@` / 第三方对象读取共用的整次总期限，宿主超时或调用方取消返回 `FETCH_TIMEOUT`；插件自身异常仍走原契约（错误码透传或不回退失败）。对象读取宿主超时返回 `OBJECT_TIMEOUT`（`web@` 为 `FETCH_TIMEOUT`），`resolve` 仅真正调用方取消返回 `OBJECT_ABORTED`。
+6. fetch provider 身份统一使用 `manifest.id` / `id`（能力 `capabilities[].name` 仍必填保留）；`enabled(ctx)` 返回 false 或 URL 未匹配时走后续/通用抓取，`enabled` / `match` 抛错会中止本次请求；插件接管的 URL 其自身失败结果直接返回，不再回退通用抓取、FlareSolverr 或浏览器渲染，`web@` 保留通用抓取路径。入口 `capabilities` 可省略，元素为 `{ name, description?, aliases?, examples? }`（`description` / `aliases` / `examples` 可选），供本地 `search_capabilities` 发现，内部 `channels[].capabilities` 仍为字符串数组；`fetch.timeout_ms` 是 `fetch` / `web@` / 第三方对象读取共用的整次总期限，宿主超时或调用方取消返回 `FETCH_TIMEOUT`；插件自身异常仍走原契约（错误码透传或不回退失败）。对象读取宿主超时返回 `OBJECT_TIMEOUT`（`web@` 为 `FETCH_TIMEOUT`），`resolve` 仅真正调用方取消返回 `OBJECT_ABORTED`。
 7. `manifest.objects` 可声明业务对象；非空时入口导出 `resolve(address, { version?, signal }, ctx)`（`provides` 可为 `[]`），`type`/`schema` 必填且 `type` 插件内唯一，`schema` 仅作发现元数据（不走 `config_schema` 校验，当前不用于校验或 Catalog/CLI 展示）。对象按 `manifest.id@address` 寻址，网关保留 `web` / `file`；失败不转交、不猜测；插件自身异常仍按原契约透传 `code` 或 `OBJECT_RESOLVE_FAILED`。
+8. 扩展目录 `data/extensions` 不存在按无扩展正常处理；单个坏包只记录该插件加载错误并隔离，不影响其它插件与装配；宿主加载器整体异常（非单包错误）会使首次 MCP 会话初始化失败（HTTP 500，可重试）与 CLI engines/categories 明确失败，而不是服务器启动失败。
 
 ## 交付前
 

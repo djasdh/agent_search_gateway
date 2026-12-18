@@ -128,7 +128,6 @@ async function fetchArticle(url: URL, ctx: ExampleContext): Promise<ExampleResul
 export const examplePlugin = {
   id: "example",
   platform: "example",
-  name: "example",
   displayName: "Example",
   aliases: ["示例"],
   // 可选能力目录说明（供 search_capabilities 发现）；可省略，description / aliases / examples 可选。
@@ -141,7 +140,7 @@ export const examplePlugin = {
     },
   ],
 
-  /** 纯 URL 判断：不读配置、不发请求、不抛错。 */
+  /** 纯 URL 判断：不读配置、不发请求；正常不应抛错（抛错会中止本次请求）。 */
   match(url: URL): boolean {
     const host = url.hostname.toLowerCase();
     const onHost = host === "example.com" || host.endsWith(".example.com");

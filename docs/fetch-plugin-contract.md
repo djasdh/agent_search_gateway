@@ -1,7 +1,7 @@
 # 抓取 Provider 契约（FetchProvider）
 
 本文定义抓取插件（fetch provider）与抓取通道（fetch channel）的统一契约：
-平台 ID、`match` / `enabled` / `available` 语义、密钥引用与结果 helper。
+平台 ID、`match` / `enabled` / `available` 语义、密钥引用与结果约定。
 
 > 现行契约只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）；运行期类型统一为
 > `FetchProvider`。第三方插件的身份来自 manifest，配置、密钥与后端只读
@@ -19,7 +19,7 @@
 
 - V2 manifest 的 `fetch_channels[].id` 使用 `platform:channel`，platform 取第一段前缀；
 - 入口可以导出 `channels`；不导出时 manifest 的 `fetch_channels` 只用于展示；
-- 通道对象是静态元数据，不参与 `find`；
+- 通道对象是静态元数据，不参与 URL 选源；
 - 入口 `capabilities` 是可选的本地能力目录说明对象数组 `{ name, description?, aliases?, examples? }[]`；内部 `FetchChannel.capabilities` 仍为字符串数组；
 - 本地通用抓取的 `sourceId` 为 `builtin:web`，提供 `html` / `text` / `pdf` / `binary` 能力（见 `src/fetch/capabilities.ts`）；抓取执行仍按 URL 自动分发（通用抓取或接管插件），不是手选通道；`search_capabilities(tool="fetch")` 仅用于发现通用抓取能力与扩展声明。
 
@@ -73,7 +73,7 @@ export const exampleProvider: FetchProvider = {
 };
 ```
 
-`channels` 是维护面/通道层的元数据，不参与 `find`。入口 `capabilities` 可省略，省略时为 `[]`；元素只要求 `name` 必填，`description` / `aliases` / `examples` 均可选，供本地 `search_capabilities` 发现；`FetchChannel.capabilities` 内部仍为字符串数组。
+`channels` 是维护面/通道层的元数据，不参与 URL 选源。入口 `capabilities` 可省略，省略时为 `[]`；元素只要求 `name` 必填，`description` / `aliases` / `examples` 均可选，供本地 `search_capabilities` 发现；`FetchChannel.capabilities` 内部仍为字符串数组。
 
 ## Provider 契约
 
@@ -86,9 +86,8 @@ interface FetchCapability {
 }
 
 interface FetchProvider {
-  id: string;                 // 由 manifest.id 覆盖
+  id: string;                 // 由 manifest.id 覆盖；运行期 provider 身份统一使用它
   platform?: string;          // 可选回退值；缺省从 fetch_channels[0].id 前缀或 manifest.id 派生
-  name: string;               // 由 manifest.id 覆盖
   displayName: string;        // 由 manifest.name 覆盖
   description?: string;       // 源说明（本地能力目录元数据）
   aliases?: readonly string[];
@@ -104,24 +103,27 @@ interface FetchProvider {
 }
 ```
 
-Loader 统一从 V2 manifest 派生外部 provider 的身份：`id` / `name` 取 `manifest.id`，
+`FetchProvider` 的 provider 身份统一使用 `id`（等于 `manifest.id`）；`FetchCapability.name` 是必填能力名。
+
+Loader 统一从 V2 manifest 派生外部 provider 的身份：`id` 取 `manifest.id`，
 `displayName` 取 `manifest.name`，`description` 取入口 `fetch.description`（缺省回退 `manifest.description`）；
 `platform` 优先级为入口 `platform` > `fetch_channels[0].id` 前缀 > `manifest.id`。
 
 三个方法的分工：
 
-| 方法 | 语义 | 是否参与 `find` |
+| 方法 | 语义 | 是否参与选源 |
 | --- | --- | --- |
-| `match(url)` | 纯 URL 判断是否由该插件接管；不读配置、不抛错 | 是 |
-| `enabled(ctx)` | 统一开关（如 `ctx.pluginConfig?.enabled`）；返回 false 即跳过并回退通用抓取 | 是 |
+| `match(url)` | 纯 URL 判断是否由该插件接管；不读配置、正常不应抛错；抛错时中止本次抓取请求 | 是 |
+| `enabled(ctx)` | 统一开关（如 `ctx.pluginConfig?.enabled`）；返回 false 时跳过该 provider，继续后续匹配/最终通用抓取；抛错时中止本次抓取请求 | 是 |
 | `available(ctx)` | 维护面可用性（健康检查 / 列表） | **否** |
 
-注册表 `find` 的顺序固定为：`enabled` → `match`，任一抛错都视为不接管，
-不会影响后续插件，也不会影响通用抓取路径。
+抓取服务在读取通用抓取缓存前只完成一次唯一选源：按已加载顺序依次执行 `enabled(ctx)` → `match(url)`。
+正常未匹配、`enabled(ctx)` 返回 false 或 `web@` 对象读取保留通用抓取路径；`enabled` / `match` 抛错直接中止本次请求，
+不再视为“不接管”而继续回退。`directFetch` 只接受本次已选中的 provider，不查全局注册表或重复选择。
 
 插件**已接管**后，其自身失败结果（包括 `fetch` 抛错、返回 `ok: false`，或 HTTP 403 / 429 等）直接返回，
-不再回退通用抓取，也不会升级 FlareSolverr / 浏览器渲染；只有未匹配或 `enabled(ctx)` 返回 false 时
-才走通用抓取链路。插件匹配发生在通用缓存之前，插件结果不写入通用抓取缓存。
+不再回退通用抓取，也不会升级 FlareSolverr / 浏览器渲染；只有正常未匹配、`enabled(ctx)` 返回 false 或 `web@`
+通用路径才走通用抓取链路。选源发生在通用缓存之前；已接管插件的请求与失败都不经过通用抓取缓存，也不写入通用缓存。
 
 顶层 `fetch.timeout_ms` 限制一次抓取的总耗时（默认 15000 ms）。DNS、重定向、浏览器回退、插件请求与正文处理都不重置期限。
 调用方取消或总期限到达时，网关中止 `ctx.signal` 并结束等待，沿用 `FETCH_TIMEOUT`，文本区分取消与超时。
@@ -186,9 +188,21 @@ export const exampleProvider: FetchProvider = {
     const res = await globalThis.fetch(url, { signal: ctx.signal });
     if (!res.ok) {
       await res.body?.cancel();
-      return errorResult("EXAMPLE_HTTP", `HTTP ${res.status}`);
+      return {
+        ok: false,
+        status: res.status,
+        finalUrl: res.url || url.toString(),
+        errorCode: "EXAMPLE_HTTP",
+        errorMessage: `HTTP ${res.status}`,
+      };
     }
-    return htmlResult(await res.text(), res.url || url.toString());
+    return {
+      ok: true,
+      status: res.status,
+      contentType: res.headers.get("content-type") ?? "text/html",
+      finalUrl: res.url || url.toString(),
+      html: await res.text(),
+    };
   },
 };
 ```
@@ -205,7 +219,7 @@ extensions:
 
 - 只支持 `env:NAME`；`env:` 前后允许空白。
 - 环境变量缺失时解析为空串（等同未配置，不报错）。
-- 非 `env:` 的值原样返回，作为兼容保留。
+- 非 `env:` 的值按字面原文作为密钥值使用。
 - **推荐**：生产环境用环境变量注入密钥，不建议长期把明文密钥写在本程序的
   `secrets.yaml` 里。
 
@@ -217,29 +231,18 @@ const apiKey = ctx.pluginSecrets?.api_key; // 已解析 env:，未配置时 unde
 
 - 键是 `extensions.<manifest id>.<name>`。
 - 用 `asg extensions secret <id> --name <name> --stdin` 写入（值只从 stdin 读，不回显）。
-- `requires` 目前只作为维护面元数据，不参与 `find`；缺密钥时请在 `available()` 里自行判断
+- `requires` 目前只作为维护面元数据，不参与 URL 选源；缺密钥时请在 `available()` 里自行判断
   （或直接让 `fetch()` 返回稳定错误码）。
 
-## 结果 helper
-
-插件用统一 helper 构造结果，避免各写一套字段：
-
-```ts
-textResult(body, contentType, finalUrl?);        // 文本（bytes）
-htmlResult(html, finalUrl?);                     // HTML（交给 html2md）
-bytesResult(bytes, contentType, finalUrl?);     // 二进制 / PDF
-errorResult(code, message, { status?, finalUrl?, hint? });
-```
-
-`errorResult` 有 `hint` 时会把 `\n处理：<hint>` 追加到 `errorMessage`，
-与现有微博插件的错误风格一致；`code` 会透传到 `fetch` 结果的错误码前缀。
+## 结果约定
 
 `FetchProviderResult` 约定：
 
 - 成功：`ok: true` + `bytes` 或 `html` 二选一；
 - 失败：`ok: false` + `errorCode` / `errorMessage`，可选 `status`、`finalUrl`；
   核心不再白名单平台错误码，`errorCode` 原样透传并加 `[CODE]` 前缀；
-- 插件自管 headers / cookies / 会话 / 逐跳重定向，网关只看产物。
+- 插件自管 headers / cookies / 会话 / 逐跳重定向，网关只看产物；
+- 抓取产物落盘或元数据写入失败即视为本次抓取失败，不返回不可用的下载链接或 `file@` 引用。
 
 ## 新增一个抓取 Provider
 
@@ -248,9 +251,10 @@ errorResult(code, message, { status?, finalUrl?, hint? });
 
 1. 不需要改核心平台表：V2 manifest 用 `fetch_channels[].id` 声明平台/通道，
    平台前缀由第一段派生。
-2. 在插件仓库实现 `FetchProvider`：填写 `id` / `name` / `displayName` /
+2. 在插件仓库实现 `FetchProvider`：填写 `id` / `displayName` /
    `description` / `aliases` / 可选的 `capabilities`（`{ name, description?, aliases?, examples? }[]`）/ `requires`，
-   并实现 `match` 与 `fetch`；`channels[].capabilities` 仍用字符串数组。
+   并实现 `match` 与 `fetch`；`channels[].capabilities` 仍用字符串数组。provider 身份统一使用 `manifest.id`；
+   能力对象的 `capabilities[].name` 仍必填。
 3. `match` 只做纯 URL 判断；开关与参数读 `ctx.pluginConfig`（如
    `enabled: (ctx) => ctx.pluginConfig?.enabled !== false`）；维护面信息写到
    `available(ctx)` 与 `requires`；在 `channels` 里声明该平台实际使用的通道。
@@ -262,18 +266,21 @@ errorResult(code, message, { status?, finalUrl?, hint? });
    `asg extensions secret <id> --name <name> --stdin` 写入。不需要改核心
    `settings/schema.ts`。platform 从 `fetch_channels[0].id` 前缀派生。
 5. 插件入口导出命名 `fetch`，由 `asg extensions install` 安装到
-   `data/extensions/<id>/`；网关启动时自动加载。声明 `backends` 时，运行时用
+   `data/extensions/<id>/`；首次 MCP 会话初始化时自动加载。声明 `backends` 时，运行时用
    `ctx.pluginBackends.dir(id)` 取后端目录。
-6. 补测试：URL 匹配、`enabled` 禁用后 `find` 回退、配置默认值、协作取消/超时、结果字段与错误码。
+6. 补测试：URL 匹配、`enabled` 返回 false 时跳过并回退、`enabled` / `match` 抛错中止请求、配置默认值、协作取消/超时、结果字段与错误码。
 
-注册表会在构造时检查重复 `id`，重复直接 `throw`，避免静默覆盖。
+运行期按已加载扩展构造 provider 集合，构造时检查重复 `id`，重复直接 `throw`，避免静默覆盖。
+`FetchService` 在缓存前唯一选源后，把选中的 provider（或通用路径）交给只接受已选项的 `directFetch`。
 
 ## 外部插件
 
 `FetchProvider` 与 `src/fetch/channels/` 是稳定契约。运行时加载由
 `src/extensions/loader.ts` 负责：扫描 `data/extensions/<id>/asg-extension.json`，按 V2
-manifest 的 `provides` 读取命名导出 `fetch` / `engine`，再注入 fetch 注册表与 gateway
+manifest 的 `provides` 读取命名导出 `fetch` / `engine`，再注入运行期 provider 集合与 gateway
 engine overlay。加载器为实际 `fetch` 调用注入私有上下文、只读 `signal` 与按声明可用的服务句柄；
-元数据钩子、`match` 与 `setup` 不注入 `signal` 或任何服务。安装、校验与发布流程见 `docs/extensions.md`。
+元数据钩子、`match` 与 `setup` 不注入 `signal` 或任何服务。扩展根目录 `data/extensions` 不存在视为正常（无扩展）；
+单个坏包只记录该插件错误并隔离，不影响其它插件；宿主加载器整体异常（非单个插件错误）会使首次 MCP 会话初始化失败（HTTP 500，可重试）与 CLI 明确失败；HTTP 监听已先启动，不是服务器启动失败。
+安装、校验与发布流程见 `docs/extensions.md`。
 
 插件与网关同进程运行，没有沙箱；只安装可信来源。

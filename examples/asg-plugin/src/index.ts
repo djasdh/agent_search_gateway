@@ -164,9 +164,9 @@ async function requestExample(
 }
 
 export const fetch = {
+  // provider 身份由 manifest.id 提供（旧 name 日志字段已移除）；能力名仍在 capabilities[].name。
   id: "example-fetch",
   platform: "example",
-  name: "example-fetch",
   displayName: "Example Fetch Extension",
   description: "示例抓取扩展：接管 example.com 页面抓取",
   aliases: ["示例抓取"],
@@ -196,12 +196,12 @@ export const fetch = {
     },
   ],
 
-  /** 只做纯 URL 判断，不读配置、不抛错。 */
+  /** 只做纯 URL 判断，不读配置；正常不应抛错（抛错会中止本次请求）。 */
   match(url: URL): boolean {
     return url.hostname === "example.com" || url.hostname.endsWith(".example.com");
   },
 
-  /** 总开关；false 时宿主回退通用抓取。 */
+  /** 总开关；false 时宿主跳过本 provider 并回退后续/通用抓取（抛错会中止本次请求）。 */
   enabled(ctx?: ExampleFetchContext): boolean {
     return exampleConfig(ctx).enabled;
   },

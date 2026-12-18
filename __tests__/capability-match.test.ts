@@ -969,13 +969,17 @@ describe("discoverCapabilities 能力发现契约", () => {
     );
     expect(first.total).toBe(1);
     const examples = first.results[0]?.capability.examples;
+    const catalogExamples = catalog.sources[0]?.capabilities[0]?.examples;
     expect(examples).toEqual(["探测示例甲", "探测示例乙"]);
-    examples?.push("外部修改");
+    expect(examples).not.toBe(catalogExamples);
     const second = await discoverCapabilities(
       { search: catalog, fetch: [fetchProvider] },
       { query: "探测示例甲" },
     );
-    expect(second.results[0]?.capability.examples).toEqual(["探测示例甲", "探测示例乙"]);
+    const secondExamples = second.results[0]?.capability.examples;
+    expect(secondExamples).toEqual(["探测示例甲", "探测示例乙"]);
+    expect(secondExamples).not.toBe(examples);
+    expect(examples).toEqual(["探测示例甲", "探测示例乙"]);
     expect(catalogSnapshot(catalog)).toEqual(beforeCatalog);
     expect(fetchProvider.capabilities).toEqual([{ name: "page" }]);
     expect(fetchProvider.aliases).toEqual(["fetch_alias"]);

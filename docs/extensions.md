@@ -307,7 +307,7 @@ extensions:
 ### 4.4 校验、默认值与失败行为
 
 - 加载时先校验 manifest 与 `config_schema` 定义，再校验用户配置；未知键、类型错误、
-  枚举越界、`required` 缺失都会让该插件**整包跳过**，只记录 error + warn，不影响其它插件与网关启动。
+  枚举越界、`required` 缺失都会让该插件**整包跳过**，只记录 error + warn，不影响其它插件与 MCP/CLI 装配。
 - 配置不合法时不会 `import` 插件入口模块。
 - `asg extensions config` 写前用同一套 schema 校验；失败返回 `CONFIG_INVALID`，
   **不写文件、不重启**，目标文件保持原样。
@@ -862,8 +862,12 @@ export GITHUB_TOKEN=ghp_xxx
 
 ## 9. 运行时加载
 
-网关启动时（`createServer` 首次调用，进程级只执行一次）以及 `asg engines list|enable|disable|route|secret`
-会扫描 `data/extensions`：
+首次 MCP 会话初始化时（进程级只执行一次，此时 HTTP 监听已先启动）以及
+`asg engines list|enable|disable|route|secret`、`asg categories ...` 等 CLI 命令会扫描 `data/extensions`：
+
+- `data/extensions` 目录不存在视为正常（没有已安装扩展），不报错。
+- 宿主级加载器整体异常（区别于单个插件包错误）会让首次 MCP 会话初始化失败（HTTP 500，可重试）并让相关 CLI 命令明确失败，不静默降级为空扩展。
+- 单个插件包（manifest 解析/校验、入口 import、导出校验等）失败只记录该插件加载错误并隔离，不影响其它插件与该次装配。
 
 1. 发现 `data/extensions/<id>/asg-extension.json`（`api_version: 2`），
    目录名必须等于 `manifest.id`。
@@ -880,11 +884,15 @@ export GITHUB_TOKEN=ghp_xxx
    `version` 合法并与请求版本一致，网关补上原始 `ref`；缺少 `resolve` 或对象插件 id 重复只记录该插件
    加载错误，不影响其它插件。
 6. 按 `provides` 读取命名导出：
-   - `fetch`：`FetchProvider` 对象（`match` / `enabled` / `available` / `fetch`），manifest 覆盖 `id` / `name` / `displayName`；
+   - `fetch`：`FetchProvider` 对象（`match` / `enabled` / `available` / `fetch`），manifest 覆盖 `id` / `displayName`
+     （provider 身份统一使用 `manifest.id` / `id`；能力对象的 `capabilities[].name` 保留）；
      可选 `capabilities` 为 `{ name, description?, aliases?, examples? }[]`（省略为 `[]`，`description` / `aliases` / `examples` 可选），供本地 `search_capabilities` 发现，内部 `channels[].capabilities` 仍为字符串数组；
      旧的非空字符串数组会被拒绝。platform 优先级为入口 `platform` > `fetch_channels[0].id` 前缀 > `manifest.id`；
      实际 `fetch` 调用注入只读 `ctx.signal`（调用方取消 + `fetch.timeout_ms` 整次总期限）与按声明可用的服务句柄；
      `enabled` / `available` 只拿私有上下文，不注入 `signal` 或任何服务；`match(url)` 保持原函数；
+     `enabled(ctx)` 返回 false 时跳过该 provider 并继续后续匹配/通用抓取；`enabled` 或 `match` 抛错会中止本次抓取请求，
+     不再视为未接管；`FetchService` 在通用缓存前唯一选源，`directFetch` 只接受已选中的 provider，
+     正常未匹配、显式禁用与 `web@` 通用路径保留通用抓取；
      插件已接管后的自身失败结果直接返回，不再回退通用抓取或升级浏览器渲染；插件结果不写通用抓取缓存；
      宿主超时/取消返回 `FETCH_TIMEOUT`，插件自身异常仍走原契约；
    - `engine`：搜索源对象（必填 `id` / `group` / `name` / `runtime.search` / `capabilities`，
@@ -906,7 +914,7 @@ export GITHUB_TOKEN=ghp_xxx
    bench 正式运行期同样装配同一套扩展、对象与基础设施服务；完整 API、可用性与生命周期见
    [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8。
 9. 同一批外部插件内 id 重复视为扩展自身错误；重复插件会被跳过并记录错误。
-10. 单个插件加载失败只影响该插件，不影响网关启动与其它插件。
+10. 单个插件包加载失败只隔离该插件并记录错误，不影响其它插件与 MCP/CLI 装配；宿主级整体异常按上文导致首次 MCP 会话初始化失败（HTTP 500，可重试）或 CLI 明确失败。
 
 加载器为每个插件单独构造上下文，没有私有配置或凭据时也不会透传宿主配置或密钥树；对象 `resolve` 也
 只收到自身私有信息，不提供宿主 `logger` / 配置 / 密钥；`signal` 仅在 `resolve` 的 `options` 中传入。

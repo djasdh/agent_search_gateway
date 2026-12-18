@@ -546,7 +546,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 - `fetch` 的 `capability.name` 是能力名称（仅用于发现）；抓取执行仍由 `fetch` 按 URL 自动分发（通用抓取或接管插件）。
 - `search` 的 `capability.aliases` 仅用于本地能力目录发现，不参与类别路由；`fetch` 的 `aliases` 同属能力元数据。
 
-只输出上述白名单字段。公开展示/说明文本（`displayName`、`description`、`capability.description`、`capability.aliases`、`capability.examples`）会清洗敏感信息并受长度/条数限制（单字段或单条示例最多 500 字，`examples` 最多 10 条）；但 `sourceId`、`name`、`category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖，确保结果可直接传回 `search`。`query` 原文不回显在文本或结构化结果中；不返回 `provider` / `account` / `authHint` / `requires` / `skipReason` / `recall` 或密钥配置。查询失败时返回 `isError: true` 和固定提示 `能力目录查询失败，请检查配置或稍后重试。` 文本，不返回 `structuredContent`。
+只输出上述白名单字段。公开展示/说明文本及 fetch 能力名（`displayName`、`description`、`capability.name`、`capability.description`、`capability.aliases`、`capability.examples`）会清洗敏感信息并受长度/条数限制（单字段或单条示例最多 500 字，`examples` 最多 10 条）；但 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖，确保结果可直接传回 `search`。`query` 原文不回显在文本或结构化结果中；不返回 `provider` / `account` / `authHint` / `requires` / `skipReason` / `recall` 或密钥配置。查询失败时返回 `isError: true` 和固定提示 `能力目录查询失败，请检查配置或稍后重试。` 文本，不返回 `structuredContent`。
 
 示例（`arguments: { "query": "热榜", "limit": 5 }`）：
 
@@ -660,7 +660,7 @@ const stream = ctx.files.openReadStream(ref)  // 同步，Readable | undefined
 
 `download` 使用 GET，第二个参数及其各字段可选。`put` 接受非空 `Uint8Array`，`name` 可选。两者均受 `fetch.max_download_bytes` 限制，返回 `file@<SHA256>` 文件记录。`ctx.files` 只允许读取当前插件及账户保存过的文件。反图搜索另可读取请求授权的单个输入引用，即使未声明 `files` 也可调用这两个只读方法。插件不会获得宿主路径。
 
-网关下载地址沿用 `/files/<id>` 路由，持有该链接即可下载。该路由不识别插件账户，可用 `fetch.files_route: false` 关闭；关闭后通用抓取与插件返回的二进制产物仍落盘并给出 `file@` 引用，内联 `data:` 图片不落盘。
+网关下载地址沿用 `/files/<id>` 路由，持有该链接即可下载。该路由不识别插件账户，可用 `fetch.files_route: false` 关闭；关闭后通用抓取与插件返回的二进制产物仍落盘并给出 `file@` 引用，内联 `data:` 图片不落盘。抓取产物元数据写入失败即失败，不返回不可用的下载链接或 `file@` 引用。
 
 ### 7.4 持久缓存
 

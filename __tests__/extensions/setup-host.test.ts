@@ -320,7 +320,7 @@ describe("SetupHost 路径限制", () => {
     const root = makeRoot();
     const { host } = makeHost(root);
     fs.mkdirSync(host.paths.pluginDir, { recursive: true });
-    const pluginFile = path.join(host.paths.pluginDir, "asg-plugin.json");
+    const pluginFile = path.join(host.paths.pluginDir, "asg-extension.json");
     fs.writeFileSync(pluginFile, "{}", "utf8");
 
     await expect(

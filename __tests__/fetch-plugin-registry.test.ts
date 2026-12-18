@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createFetchProviderRegistry,
-  FETCH_PROVIDER_SELECTION_ERROR_MESSAGE,
 } from "../src/fetch/plugins/index.js";
 import type {
   FetchProvider,
@@ -12,7 +11,7 @@ import { directFetch, type DirectFetchDeps } from "../src/fetch/direct.js";
 import type { Logger } from "../src/logger.js";
 import { directDeps, makeSettings } from "./helpers/settings.js";
 
-const SELECTION_ERROR_MESSAGE = FETCH_PROVIDER_SELECTION_ERROR_MESSAGE;
+const SELECTION_ERROR_MESSAGE = "取件插件匹配失败";
 
 function ctx(): FetchProviderContext {
   return {};
