@@ -1,21 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createFetchProviderRegistry,
-  fetchProviderRegistry,
-  findProvider,
-  registeredProviders,
+  FETCH_PROVIDER_SELECTION_ERROR_MESSAGE,
 } from "../src/fetch/plugins/index.js";
 import type {
   FetchProvider,
   FetchProviderContext,
   FetchProviderResult,
 } from "../src/fetch/plugins/types.js";
-import { directFetch } from "../src/fetch/direct.js";
-import {
-  deepMerge,
-  directDeps,
-  makeSettings,
-} from "./helpers/settings.js";
+import { directFetch, type DirectFetchDeps } from "../src/fetch/direct.js";
+import type { Logger } from "../src/logger.js";
+import { directDeps, makeSettings } from "./helpers/settings.js";
+
+const SELECTION_ERROR_MESSAGE = FETCH_PROVIDER_SELECTION_ERROR_MESSAGE;
 
 function ctx(): FetchProviderContext {
   return {};
@@ -29,7 +26,6 @@ function fakeProvider(
   return {
     id,
     platform: id,
-    name: id,
     displayName: id,
     capabilities: [],
     match,
@@ -38,6 +34,15 @@ function fakeProvider(
     },
     ...extra,
   };
+}
+
+function captureThrow(run: () => unknown): unknown {
+  try {
+    run();
+  } catch (error) {
+    return error;
+  }
+  return undefined;
 }
 
 describe("FetchProviderRegistry", () => {
@@ -62,29 +67,49 @@ describe("FetchProviderRegistry", () => {
     expect(registry.find(new URL("https://example.com/"), ctx())?.id).toBe("enabled");
   });
 
-  it("match 抛错不影响后续 provider", () => {
+  it("match 抛错必须立即停止并报告固定错误，不尝试后续 provider", () => {
+    let okCalls = 0;
     const broken = fakeProvider("broken", () => {
-      throw new Error("boom");
+      throw new Error("match secret detail");
     });
-    const ok = fakeProvider("ok", () => true);
+    const ok = fakeProvider("ok", () => {
+      okCalls += 1;
+      return true;
+    });
     const registry = createFetchProviderRegistry([broken, ok]);
-    expect(registry.find(new URL("https://example.com/"), ctx())?.id).toBe("ok");
+    const error = captureThrow(() => registry.find(new URL("https://example.com/"), ctx()));
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ message: SELECTION_ERROR_MESSAGE });
+    expect(String(error)).not.toContain("match secret detail");
+    expect(okCalls).toBe(0);
   });
 
-  it("enabled 抛错也视为跳过", () => {
-    const broken = fakeProvider("broken", () => true, {
-      enabled: () => {
-        throw new Error("boom");
+  it("enabled 抛错必须立即停止并报告固定错误，不执行该 provider 的 match 与后续 provider", () => {
+    let brokenMatchCalls = 0;
+    let okCalls = 0;
+    const broken = fakeProvider(
+      "broken",
+      () => {
+        brokenMatchCalls += 1;
+        return true;
       },
+      {
+        enabled: () => {
+          throw new Error("enabled secret detail");
+        },
+      },
+    );
+    const ok = fakeProvider("ok", () => {
+      okCalls += 1;
+      return true;
     });
-    const ok = fakeProvider("ok", () => true);
     const registry = createFetchProviderRegistry([broken, ok]);
-    expect(registry.find(new URL("https://example.com/"), ctx())?.id).toBe("ok");
-  });
-
-  it("核心不再内置平台 provider", () => {
-    expect(registeredProviders()).toEqual([]);
-    expect(fetchProviderRegistry.list()).toEqual([]);
+    const error = captureThrow(() => registry.find(new URL("https://example.com/"), ctx()));
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ message: SELECTION_ERROR_MESSAGE });
+    expect(String(error)).not.toContain("enabled secret detail");
+    expect(brokenMatchCalls).toBe(0);
+    expect(okCalls).toBe(0);
   });
 });
 
@@ -102,15 +127,13 @@ describe("createFetchProviderRegistry 外部扩展合并", () => {
     expect(registry.find(new URL("https://example.com/"), ctx())).toBe(external);
   });
 
-  it("多个外部 provider 保持加载顺序，findProvider 反映默认注册表", () => {
+  it("多个外部 provider 保持加载顺序", () => {
     const first = fakeProvider("demo", () => true);
     const second = fakeProvider("another", () => true);
     const registry = createFetchProviderRegistry([first, second]);
 
     expect(registry.list().map((provider) => provider.id)).toEqual(["demo", "another"]);
     expect(registry.find(new URL("https://example.com/"), ctx())?.id).toBe("demo");
-    // 默认注册表没有注入外部 provider，findProvider 不应命中。
-    expect(findProvider(new URL("https://example.com/"), ctx())).toBeUndefined();
   });
 
   it("没有外部 provider 时注册表为空", () => {
@@ -126,25 +149,89 @@ describe("createFetchProviderRegistry 外部扩展合并", () => {
   });
 });
 
-describe("directFetch provider 回退", () => {
-  it("禁用 Bilibili 后不再走 provider 分支，改走通用抓取", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("stub network"));
+describe("directFetch 显式 provider 契约", () => {
+  it("未显式传入 provider 时不读取旧 deps.plugins.registry，直接走通用抓取", async () => {
+    let pluginCalls = 0;
+    const provider = fakeProvider("legacy-registry", () => true, {
+      async fetch() {
+        pluginCalls += 1;
+        return { ok: true, status: 200, contentType: "text/plain", bytes: Buffer.from("插件") };
+      },
+    });
+    const deps = {
+      ...directDeps(makeSettings({ fetch: { block_private_ips: false } })),
+      plugins: { registry: createFetchProviderRegistry([provider]) },
+    } as unknown as DirectFetchDeps;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("<html><body><p>通用抓取正文</p></body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      }),
+    );
     try {
-      const settings = makeSettings(
-        deepMerge({ bilibili: { enabled: false }, fetch: { block_private_ips: false } }, {}),
-      );
-      const result = await directFetch(
-        directDeps(settings),
-        "https://www.bilibili.com/video/BV1xx411c7mD",
-      );
+      const result = await directFetch(deps, "https://example.com/legacy");
+      expect(result.ok).toBe(true);
       expect(result.plugin).toBeUndefined();
-      expect(result.ok).toBe(false);
-      expect(result.errorKind).toBe("network");
-      expect(result.errorMessage).toContain("stub network");
+      expect(result.html).toContain("通用抓取正文");
+      expect(pluginCalls).toBe(0);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it("显式 provider 直接使用，不再执行 enabled / match 判定", async () => {
+    let enabledCalls = 0;
+    let matchCalls = 0;
+    let fetchCalls = 0;
+    const provider = fakeProvider(
+      "explicit-id",
+      () => {
+        matchCalls += 1;
+        return false;
+      },
+      {
+        displayName: "展示名",
+        enabled: () => {
+          enabledCalls += 1;
+          return false;
+        },
+        async fetch() {
+          fetchCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            contentType: "text/plain",
+            bytes: Buffer.from("explicit"),
+          };
+        },
+      },
+    );
+    const deps = directDeps(makeSettings({ fetch: { block_private_ips: false } }));
+    const result = await directFetch(deps, "https://example.com/explicit", undefined, { provider });
+    expect(result).toMatchObject({ ok: true, plugin: "explicit-id", text: "explicit" });
+    expect(enabledCalls).toBe(0);
+    expect(matchCalls).toBe(0);
+    expect(fetchCalls).toBe(1);
+  });
+
+  it("provider 身份、结果标注与日志使用 id，不依赖旧 name", async () => {
+    const lines: string[] = [];
+    const logger = {
+      debug: (message: string) => lines.push(message),
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+      close: () => {},
+    } as unknown as Logger;
+    const provider = fakeProvider("stable-provider-id", () => true, {
+      displayName: "展示名",
+    });
+    const deps = directDeps(makeSettings({ fetch: { block_private_ips: false } }));
+    const result = await directFetch(deps, "https://example.com/id", logger, { provider });
+    expect(result).toMatchObject({ ok: true, plugin: "stable-provider-id", text: "ok" });
+    expect(lines.join("\n")).toContain("stable-provider-id");
+    expect(lines.join("\n")).not.toContain("展示名");
   });
 
   it("插件只拿到运行期请求信号，不接收宿主 settings/secrets/getSecret/logger", async () => {
@@ -159,9 +246,8 @@ describe("directFetch provider 回退", () => {
     });
     const settings = makeSettings({ fetch: { block_private_ips: false } });
     const deps = directDeps(settings);
-    deps.plugins.registry = createFetchProviderRegistry([provider]);
 
-    const result = await directFetch(deps, "https://example.com/probe");
+    const result = await directFetch(deps, "https://example.com/probe", undefined, { provider });
     expect(result.ok).toBe(true);
     expect(result.plugin).toBe("probe");
     expect(seenKeys).toEqual(["signal"]);
@@ -190,9 +276,10 @@ describe("directFetch provider 回退", () => {
           },
         });
         const deps = directDeps(makeSettings({ fetch: { block_private_ips: false } }));
-        deps.plugins.registry = createFetchProviderRegistry([provider]);
 
-        const result = await directFetch(deps, "https://plugin.example/blocked");
+        const result = await directFetch(deps, "https://plugin.example/blocked", undefined, {
+          provider,
+        });
         expect(calls).toBe(1);
         expect(result.ok).toBe(false);
         expect(result.plugin).toBe("blocked");

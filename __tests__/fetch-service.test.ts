@@ -232,7 +232,6 @@ describe("createFetchService 路由", () => {
     const provider: FetchProvider = {
       id: "custom",
       platform: "custom",
-      name: "custom",
       displayName: "Custom",
       capabilities: [{ name: "page" }],
       match: () => true,
@@ -349,7 +348,6 @@ describe("插件接管与缓存 / 降级隔离", () => {
     const provider: FetchProvider = {
       id: "blocked-plugin",
       platform: "blocked",
-      name: "blocked-plugin",
       displayName: "Blocked Plugin",
       capabilities: [{ name: "page" }],
       match: () => true,
@@ -385,7 +383,6 @@ describe("插件接管与缓存 / 降级隔离", () => {
     const provider: FetchProvider = {
       id: "plugin-html",
       platform: "plugin",
-      name: "plugin-html",
       displayName: "Plugin HTML",
       capabilities: [{ name: "page" }],
       match: () => true,
@@ -426,7 +423,6 @@ describe("插件接管与缓存 / 降级隔离", () => {
     const provider: FetchProvider = {
       id: "takeover-plugin",
       platform: "takeover",
-      name: "takeover-plugin",
       displayName: "Takeover Plugin",
       capabilities: [{ name: "page" }],
       match: (url) => url.href === pluginUrl,
@@ -472,6 +468,126 @@ describe("插件接管与缓存 / 降级隔离", () => {
       expect(genericAgain.text).toContain("普通页");
       expect(genericAgain.text).not.toContain("插件接管");
     }
+  });
+});
+
+describe("插件选源失败与回退边界", () => {
+  async function expectSelectionFailure(
+    hooks: Partial<FetchProvider>,
+    rawMessage: string,
+  ): Promise<void> {
+    const cfg = makeConfig({ flaresolverr: { url: fsBase } });
+    const browser = makeFakeBrowser("<html><body><p>不应渲染</p></body></html>");
+    let pluginCalls = 0;
+    const provider: FetchProvider = {
+      id: "exploding-provider",
+      platform: "explode",
+      displayName: "Exploding Provider",
+      capabilities: [{ name: "page" }],
+      match: () => true,
+      fetch: async () => {
+        pluginCalls += 1;
+        return { ok: true, status: 200, contentType: "text/html", html: "<p>插件</p>" };
+      },
+      ...hooks,
+    };
+    cfg.plugins.registry = createFetchProviderRegistry([provider]);
+    const svc = createFetchService(cfg, silentLogger, browser.pool);
+    const beforeFs = fsCalled;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("隐式通用网络"));
+    try {
+      const r = await svc.fetch({ url: "https://explode.example/page", render: "always" });
+      expect(r).toEqual({
+        ok: false,
+        code: "FETCH_NETWORK",
+        text: "[FETCH_NETWORK] 取件插件匹配失败",
+      });
+      expect(r.text).not.toContain(rawMessage);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(browser.calls).toBe(0);
+      expect(fsCalled).toBe(beforeFs);
+      expect(pluginCalls).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  }
+
+  it("registry.enabled 抛错必须停止并报错，不跳过也不回退通用网络或浏览器", async () => {
+    await expectSelectionFailure(
+      {
+        enabled: () => {
+          throw new Error("enabled boom");
+        },
+      },
+      "enabled boom",
+    );
+  });
+
+  it("registry.match 抛错必须停止并报错，不跳过也不回退通用网络或浏览器", async () => {
+    await expectSelectionFailure(
+      {
+        match: () => {
+          throw new Error("match boom");
+        },
+      },
+      "match boom",
+    );
+  });
+
+  it("正常未命中（match=false）仍走通用抓取，不触发插件", async () => {
+    let pluginCalls = 0;
+    const provider: FetchProvider = {
+      id: "no-match-provider",
+      platform: "no-match",
+      displayName: "No Match",
+      capabilities: [{ name: "page" }],
+      match: () => false,
+      fetch: async () => {
+        pluginCalls += 1;
+        return { ok: true, status: 200, contentType: "text/html", html: "<p>插件</p>" };
+      },
+    };
+    const cfg = makeConfig();
+    cfg.plugins.registry = createFetchProviderRegistry([provider]);
+    const svc = createFetchService(cfg, silentLogger);
+    const r = await svc.fetch({ url: `${targetBase}/normal` });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.text).toContain("正常内容");
+    expect(pluginCalls).toBe(0);
+  });
+
+  it("每次抓取只判定一次 enabled / match，选中的 provider 不再重复判定", async () => {
+    const calls = { enabled: 0, match: 0, fetch: 0 };
+    const provider: FetchProvider = {
+      id: "once-provider",
+      platform: "once",
+      displayName: "Once Provider",
+      capabilities: [{ name: "page" }],
+      enabled: () => {
+        calls.enabled += 1;
+        return true;
+      },
+      match: () => {
+        calls.match += 1;
+        return true;
+      },
+      fetch: async () => {
+        calls.fetch += 1;
+        return {
+          ok: true,
+          status: 200,
+          contentType: "text/html",
+          html: "<html><head><title>插件</title></head><body><article><h1>插件正文</h1><p>插件内容</p></article></body></html>",
+        };
+      },
+    };
+    const cfg = makeConfig();
+    cfg.plugins.registry = createFetchProviderRegistry([provider]);
+    const svc = createFetchService(cfg, silentLogger);
+    const r = await svc.fetch({ url: "https://once.example/page" });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.text).toContain("插件正文");
+    expect(calls).toEqual({ enabled: 1, match: 1, fetch: 1 });
   });
 });
 
@@ -638,7 +754,6 @@ describe("fetch.files_route=false 产物引用", () => {
       const provider: FetchProvider = {
         id: "binary-plugin",
         platform: "binary",
-        name: "binary-plugin",
         displayName: "Binary Plugin",
         capabilities: [{ name: "binary" }],
         match: () => true,
@@ -813,7 +928,6 @@ describe("对象读取 resolve", () => {
     const provider: FetchProvider = {
       id: "intercept",
       platform: "intercept",
-      name: "intercept",
       displayName: "Intercept",
       capabilities: [{ name: "page" }],
       match: () => true,

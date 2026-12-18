@@ -8,31 +8,23 @@ import {
 } from "../utils/timeout.js";
 import { baseContentType, classifyContentType, formatBytes, looksLikeText, type PayloadKind } from "./convert.js";
 import { safeLogUrl } from "./page-content.js";
-import { fetchProviderRegistry } from "./plugins/index.js";
-import type { FetchProviderRegistry } from "./plugins/registry.js";
 import type { FetchProvider, FetchProviderResult } from "./plugins/types.js";
 import { isPrivateHost } from "./ssrf.js";
 import { cancelBody, cancelReader } from "./streams.js";
 import type { FetchSettings } from "../settings/index.js";
 
-/** directFetch 所需设置切片（通用抓取 + 取件插件注册表）。 */
+/** directFetch 所需设置切片。 */
 export interface DirectFetchDeps {
   fetch: FetchSettings;
-  plugins: {
-    /** 进程级合并后的注册表（含外部扩展）；缺省用内置注册表。 */
-    registry?: FetchProviderRegistry;
-  };
 }
 
-/** service 已选定路由时用于避免再次进入插件选择；缺省走正常注册表选择。 */
+/** directFetch 的可选运行参数；provider 仅接受上层已选中的实例。 */
 export interface DirectFetchOptions {
   signal?: AbortSignal;
   /** 内部复用入口：上层拥有并负责 dispose 的请求级期限；提供后独占使用且不新建计时器。 */
   deadline?: DeadlineHandle;
-  /** 已由调用方选中的 provider（跳过注册表查询）。 */
+  /** 已由调用方选中的 provider；缺省直接走通用抓取。 */
   provider?: FetchProvider;
-  /** 已确认无插件接管时直接走通用抓取（不再查询注册表）。 */
-  skipProviderSelection?: boolean;
 }
 
 const DEFAULT_UA =
@@ -65,7 +57,7 @@ export interface DirectFetchResult {
   /** kind=binary（PDF 也走这里，由 service 决定抽正文还是落盘） */
   bytes?: Buffer;
   truncated?: boolean;
-  /** 命中的取件 provider 名（可观测）。 */
+  /** 命中的取件 provider id（可观测）。 */
   plugin?: string;
   errorKind?: FetchErrorKind;
   errorMessage?: string;
@@ -114,7 +106,7 @@ function decodeBody(buf: Buffer, contentType: string, sniff: boolean): string {
  * 凭据型 URL（https://user:pass@host/）拒绝原因；无凭据返回 null。
  * 不返回原 URL：错误文本与日志都可能被回显，只需 hostname + pathname 定位目标。
  */
-function credentialRejectMessage(url: URL): string | null {
+export function credentialRejectMessage(url: URL): string | null {
   if (url.username === "" && url.password === "") return null;
   return `URL 不允许包含用户名或密码（目标 ${url.hostname}${url.pathname}）`;
 }
@@ -255,24 +247,24 @@ function abortedFetchResult(deadline: DeadlineHandle, timeoutMs: number): Direct
 }
 
 function providerAbortedResult(
-  providerName: string,
+  providerId: string,
   finalUrl: string,
   deadline: DeadlineHandle,
   timeoutMs: number,
 ): DirectFetchResult {
   return {
     ok: false,
-    plugin: providerName,
+    plugin: providerId,
     finalUrl,
     errorKind: "timeout",
     errorMessage: deadline.canceled() ? "抓取已取消" : `抓取超时 (>${timeoutMs}ms)`,
   };
 }
 
-function providerThrownResult(providerName: string, finalUrl: string, err: unknown): DirectFetchResult {
+function providerThrownResult(providerId: string, finalUrl: string, err: unknown): DirectFetchResult {
   return {
     ok: false,
-    plugin: providerName,
+    plugin: providerId,
     finalUrl,
     errorKind: "network",
     errorMessage: `插件抛错: ${err instanceof Error ? err.message : String(err)}`,
@@ -284,36 +276,36 @@ function providerFailureKind(status: number | undefined): FetchErrorKind {
   return status >= 400 ? "http" : "network";
 }
 
-function providerFailureMessage(providerName: string, detail: string, errorCode: string | undefined): string {
-  return errorCode ? `[${errorCode}] ${detail}` : `插件 ${providerName}: ${detail}`;
+function providerFailureMessage(providerId: string, detail: string, errorCode: string | undefined): string {
+  return errorCode ? `[${errorCode}] ${detail}` : `插件 ${providerId}: ${detail}`;
 }
 
 function providerFailureResult(
-  providerName: string,
+  providerId: string,
   originalUrl: string,
   r: FetchProviderResult,
 ): DirectFetchResult {
   const detail = r.errorMessage ?? "取件失败";
   return {
     ok: false,
-    plugin: providerName,
+    plugin: providerId,
     status: r.status,
     contentType: r.contentType,
     finalUrl: r.finalUrl ?? originalUrl,
     errorKind: providerFailureKind(r.status),
-    errorMessage: providerFailureMessage(providerName, detail, r.errorCode),
+    errorMessage: providerFailureMessage(providerId, detail, r.errorCode),
     errorCode: r.errorCode,
   };
 }
 
 function providerBytesResult(
-  providerName: string,
+  providerId: string,
   r: FetchProviderResult,
   bytes: Buffer,
   finalUrl: string,
 ): DirectFetchResult {
   const contentType = r.contentType ?? "application/octet-stream";
-  const shared = { ok: true, plugin: providerName, status: r.status, contentType, finalUrl } as const;
+  const shared = { ok: true, plugin: providerId, status: r.status, contentType, finalUrl } as const;
   const categorized = classifyContentType(contentType);
   if (categorized === "html") {
     return { ...shared, kind: "html", html: decodeBody(bytes, contentType, true) };
@@ -325,7 +317,7 @@ function providerBytesResult(
 }
 
 function providerSuccessResult(
-  providerName: string,
+  providerId: string,
   originalUrl: string,
   r: FetchProviderResult,
 ): DirectFetchResult {
@@ -333,7 +325,7 @@ function providerSuccessResult(
   if (r.html !== undefined) {
     return {
       ok: true,
-      plugin: providerName,
+      plugin: providerId,
       status: r.status,
       contentType: r.contentType ?? "text/html",
       finalUrl,
@@ -342,14 +334,14 @@ function providerSuccessResult(
     };
   }
   if (r.bytes && r.bytes.length > 0) {
-    return providerBytesResult(providerName, r, r.bytes, finalUrl);
+    return providerBytesResult(providerId, r, r.bytes, finalUrl);
   }
   return {
     ok: false,
-    plugin: providerName,
+    plugin: providerId,
     finalUrl: originalUrl,
     errorKind: "unsupported_type",
-    errorMessage: `插件 ${providerName} 未返回可识别产物`,
+    errorMessage: `插件 ${providerId} 未返回可识别产物`,
   };
 }
 
@@ -363,7 +355,7 @@ async function fetchViaProvider(
   const originalUrl = url.toString();
   const { signal } = deadline;
   const aborted = (): DirectFetchResult =>
-    providerAbortedResult(provider.name, originalUrl, deadline, timeoutMs);
+    providerAbortedResult(provider.id, originalUrl, deadline, timeoutMs);
   if (deadline.expired()) return aborted();
   let r: FetchProviderResult;
   try {
@@ -371,29 +363,11 @@ async function fetchViaProvider(
     r = await raceWithAbort(provider.fetch(url, { signal }), signal, deadline.timedOut);
   } catch (err) {
     if (deadline.expired()) return aborted();
-    return providerThrownResult(provider.name, originalUrl, err);
+    return providerThrownResult(provider.id, originalUrl, err);
   }
   if (deadline.expired()) return aborted();
-  if (!r.ok) return providerFailureResult(provider.name, originalUrl, r);
-  return providerSuccessResult(provider.name, originalUrl, r);
-}
-
-/**
- * 按 URL 选择接管该请求的 provider（不发起网络请求，也不检查 SSRF/协议）。
- * 非法 URL 或带凭据的 URL 一律视为未命中；服务层据此在缓存之前判定插件归属。
- */
-export function findFetchProvider(
-  urlStr: string,
-  registry: FetchProviderRegistry = fetchProviderRegistry,
-): FetchProvider | undefined {
-  let url: URL;
-  try {
-    url = new URL(urlStr);
-  } catch {
-    return undefined;
-  }
-  if (credentialRejectMessage(url)) return undefined;
-  return registry.find(url, {});
+  if (!r.ok) return providerFailureResult(provider.id, originalUrl, r);
+  return providerSuccessResult(provider.id, originalUrl, r);
 }
 
 function parseDirectTarget(
@@ -415,7 +389,7 @@ function parseDirectTarget(
 
 /**
  * 直接 HTTP 抓取目标 URL。
- * - 先查取件 provider 注册表，命中即交给 provider（跳过 SSRF 与通用重定向链）
+ * - 仅当调用方在 options.provider 传入已选实例时交给 provider（跳过 SSRF 与通用重定向链）
  * - 通用路径按 Content-Type 分派：html / text（轻转换在 service 层）/ 其余二进制
  * - SSRF 防护：blockPrivateIps=true 时拒绝私网主机（初始 URL 与每跳重定向）
  * - 跟随重定向（≤MAX_REDIRECTS）；二进制超 max_download_bytes 直接报 too_large
@@ -440,16 +414,6 @@ export async function directFetch(
   }
 }
 
-function resolveProvider(
-  deps: DirectFetchDeps,
-  url: URL,
-  options: DirectFetchOptions | undefined,
-): FetchProvider | undefined {
-  if (options?.provider) return options.provider;
-  if (options?.skipProviderSelection) return undefined;
-  return (deps.plugins.registry ?? fetchProviderRegistry).find(url, {});
-}
-
 export function resolveUserAgent(settings: FetchSettings): string {
   const configured = settings.user_agent;
   return configured && configured.length > 0 ? configured : DEFAULT_UA;
@@ -463,12 +427,12 @@ async function runDirectFetch(
   deadline: DeadlineHandle,
 ): Promise<DirectFetchResult> {
   const settings = deps.fetch;
-  // 取件 provider 优先（ADR-0007 D5）：匹配表由 provider 提供，网关无条件信任。
-  // enabled 由注册表统一过滤，禁用后自动回退通用抓取。上下文只含插件自身信息，由加载器包装层注入。
-  const provider = resolveProvider(deps, url, options);
+  // provider 由 FetchService 在缓存前一次性选中；未命中或禁用时直接走通用抓取。
+  // 上下文只含插件自身信息，由加载器包装层注入。
+  const provider = options?.provider;
   let result: DirectFetchResult;
   if (provider) {
-    logger?.debug(`fetch provider matched: ${provider.name} ${safeLogUrl(url.href)}`);
+    logger?.debug(`fetch provider matched: ${provider.id} ${safeLogUrl(url.href)}`);
     result = await fetchViaProvider(provider, url, settings.timeout_ms, deadline);
   } else {
     const ctx: DirectContext = { settings, deadline, ua: resolveUserAgent(settings) };

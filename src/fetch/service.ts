@@ -15,8 +15,8 @@ import { formatBytes } from "./convert.js";
 import { analyzeJsShell, countVisibleChars, type JsShellAnalysis } from "./content.js";
 import { parseDataImage } from "./data-uri.js";
 import {
+  credentialRejectMessage,
   directFetch,
-  findFetchProvider,
   type DirectFetchResult,
   type FetchErrorKind,
 } from "./direct.js";
@@ -36,7 +36,10 @@ import {
 } from "./page-content.js";
 import type { FetchProvider } from "./plugins/types.js";
 import type { FetchStore } from "./store.js";
-import type { FetchProviderRegistry } from "./plugins/registry.js";
+import {
+  FETCH_PROVIDER_SELECTION_ERROR_MESSAGE,
+  type FetchProviderRegistry,
+} from "./plugins/registry.js";
 import {
   ssrfOf,
   type BrowserSettings,
@@ -91,7 +94,7 @@ export interface FetchServiceDeps {
   /** `/files/<id>` 的对外基址（由根节点按 gateway.host/port 计算）。 */
   files_base_url: string;
   plugins: {
-    /** 进程级合并后的注册表（含外部扩展）；缺省用内置注册表。 */
+    /** 进程级合并后的注册表（含外部扩展）；未配置或未命中时走通用抓取。 */
     registry?: FetchProviderRegistry;
     /** 已加载的对象插件，按 manifest.id（pluginId）索引。 */
     objects?: ReadonlyMap<string, ObjectPlugin>;
@@ -138,6 +141,16 @@ function resolveWebTimeoutFailure(ref: string, timeoutMs: number): FetchResolveO
 function renderFailOutcome(message: string): FetchOutcome {
   const code = ErrorCodes.FETCH_RENDER_FAIL;
   return { ok: false, code, text: withCode(code, message) };
+}
+
+/** 插件选择失败：固定脱敏错误，不携带底层异常或 URL。 */
+function providerSelectionFailOutcome(): FetchOutcome {
+  const code = ErrorCodes.FETCH_NETWORK;
+  return {
+    ok: false,
+    code,
+    text: withCode(code, FETCH_PROVIDER_SELECTION_ERROR_MESSAGE),
+  };
 }
 
 function renderFailureDetail(errors: string[]): string {
@@ -841,14 +854,28 @@ export function createFetchService(
 
   function requestDirect(ctx: FetchRunContext): Promise<DirectFetchResult> {
     return directFetch(
-      { fetch: fetchSettings, plugins: { registry: deps.plugins.registry } },
+      { fetch: fetchSettings },
       ctx.url,
       logger,
       {
-        ...(ctx.provider ? { provider: ctx.provider } : { skipProviderSelection: true }),
+        ...(ctx.provider ? { provider: ctx.provider } : {}),
         deadline: ctx.deadline,
       },
     );
+  }
+
+  /** 按 URL 一次性选择取件 provider；非法或带凭据的 URL 视为未命中。 */
+  function selectProvider(rawUrl: string): FetchProvider | undefined {
+    const registry = deps.plugins.registry;
+    if (!registry) return undefined;
+    let url: URL;
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      return undefined;
+    }
+    if (credentialRejectMessage(url)) return undefined;
+    return registry.find(url, {});
   }
 
   async function runFetch(
@@ -857,6 +884,15 @@ export function createFetchService(
     runOptions: { bypassPlugins?: boolean; hideLocalPath?: boolean } = {},
   ): Promise<FetchOutcome> {
     checkDeadline(deadline);
+    // 插件选择在缓存之前一次性完成；抛错立即停止，不进入缓存、通用抓取或浏览器。
+    let provider: FetchProvider | undefined;
+    if (!runOptions.bypassPlugins) {
+      try {
+        provider = selectProvider(params.url);
+      } catch {
+        return providerSelectionFailOutcome();
+      }
+    }
     // 入口统一脱敏一次；后续各路径的 URL 都经过 directFetch 的凭据检查，不会带 userinfo。
     const ctx: FetchRunContext = {
       deadline,
@@ -864,10 +900,7 @@ export function createFetchService(
       maxChars: clampMaxChars(params.maxChars),
       mode: params.render ?? "auto",
       logUrl: safeLogUrl(params.url),
-      // web@ 保留对象必须走通用抓取：显式跳过 URL 插件匹配（后续 directFetch 也不再查表）。
-      provider: runOptions.bypassPlugins
-        ? undefined
-        : findFetchProvider(params.url, deps.plugins.registry),
+      provider,
       hideLocalPath: runOptions.hideLocalPath === true,
     };
     const cached = cachedFetchOutcome(ctx);

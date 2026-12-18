@@ -6,8 +6,8 @@
  * 产物为 HTML 或 bytes + contentType，由 service 层决定落盘还是转文本。
  *
  * 契约要点：
- * - `match(url)` 只看 URL，不读配置、不抛错（注册表仍会兜底 catch）；
- * - `enabled(ctx)` 是统一的开关，禁用后注册表直接跳过，回退通用抓取；
+ * - `match(url)` 只看 URL，不读配置；抛错时注册表停止选择并向上报告固定脱敏错误；
+ * - `enabled(ctx)` 是统一的开关，返回 false 时注册表跳过并走通用抓取；抛错时同样停止；
  * - `available(ctx)` 只用于维护面（健康检查 / 列表），**不参与** `find`；
  * - 实际 `fetch` 调用获得只读请求级 `ctx.signal`，元数据钩子不注入信号或基础设施服务。
  */
@@ -60,8 +60,6 @@ export interface FetchProvider {
   id: string;
   /** 平台 ID；从 fetch_channels 前缀派生，缺省回落到 manifest.id。 */
   platform: string;
-  /** Provider 名，兼容旧日志/结果标注。 */
-  name: string;
   displayName: string;
   description?: string;
   aliases?: readonly string[];
@@ -72,7 +70,7 @@ export interface FetchProvider {
 
   /** 是否接管该 URL：纯 URL 判断，不读配置、不抛错。 */
   match(url: URL): boolean;
-  /** 统一开关；返回 false 时注册表跳过该 provider，回退通用抓取。只拿私有上下文。 */
+  /** 统一开关；返回 false 时注册表跳过该 provider 并走通用抓取。只拿私有上下文。 */
   enabled?(ctx: PluginPrivateContext): boolean;
   /** 维护面可用性（健康检查 / 列表），不参与 find。只拿私有上下文。 */
   available?(ctx: PluginPrivateContext): boolean;

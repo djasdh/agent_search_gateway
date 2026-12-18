@@ -2,7 +2,7 @@
  * 插件可见的通用抓取与浏览器渲染能力（ctx.fetch / ctx.browser）。
  *
  * 边界：
- * - 底层始终显式跳过取件插件选择，不递归进入插件分发；
+ * - 底层显式走通用抓取路径，不参与取件插件选择，不递归进入插件分发；
  * - 复用 directFetch 的 SSRF / 协议 / 凭据 / 重定向 / 大小上限检查与正文提取；
  * - 不调用外部 FlareSolverr，不自动写持久缓存，不落盘内嵌图片或暴露本地路径；
  * - 浏览器渲染每次使用隔离 context，结束（含中止、迟到）即回收；
@@ -418,12 +418,12 @@ async function fetchDirect(
   url: string,
   deadline: DeadlineHandle,
 ): Promise<DirectFetchResult> {
-  // 显式跳过取件插件选择：底层通用抓取不再次进入插件分发，避免递归调用。
+  // 显式通用路径：不传已选 provider，底层不参与插件选择，避免递归调用。
   const direct = await directFetch(
-    { fetch: deps.fetch, plugins: {} },
+    { fetch: deps.fetch },
     url,
     deps.logger,
-    { skipProviderSelection: true, deadline },
+    { deadline },
   );
   assertDeadline(deadline);
   return direct;

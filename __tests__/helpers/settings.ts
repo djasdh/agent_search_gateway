@@ -64,10 +64,7 @@ export function browserToolDeps(settings: Settings): BrowserToolSettings {
 }
 
 export function directDeps(settings: Settings): DirectFetchDeps {
-  return {
-    fetch: settings.fetch,
-    plugins: {},
-  };
+  return { fetch: settings.fetch };
 }
 
 export function fetchServiceDeps(settings: Settings): FetchServiceDeps {
