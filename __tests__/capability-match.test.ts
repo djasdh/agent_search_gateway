@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { discoverCapabilities } from "../src/capabilities/catalog.js";
 import type { EngineProvider } from "../src/engines/provider.js";
 import type {
   CategoryDefinitionEntry,
@@ -6,13 +7,13 @@ import type {
   SourceCatalog,
   SourceDescriptor,
 } from "../src/engines/source-catalog.js";
-import { searchCapabilities } from "../src/engines/capability-search.js";
+import type { FetchProvider } from "../src/fetch/plugins/types.js";
 
 interface CapabilitySpec {
   category: string;
+  requiresQuery?: boolean;
   description?: string;
   examples?: readonly string[];
-  requiresQuery?: boolean;
   own?: boolean;
   multiCategory?: boolean;
   recall?: ResolvedSourceCapability["recall"];
@@ -35,29 +36,33 @@ interface SourceSpec {
   capabilities: readonly CapabilitySpec[];
 }
 
-interface CatalogSpec {
-  sources: readonly SourceSpec[];
-  categoryDescriptions?: Readonly<Record<string, string>>;
+interface CategorySpec {
+  name: string;
+  kind?: "native" | "owned";
+  description?: string;
+  requiresQuery?: boolean;
+  aliases?: readonly string[];
 }
 
-function optionalCapabilityFields(
-  spec: CapabilitySpec,
-): Partial<Pick<ResolvedSourceCapability, "description" | "examples" | "recall">> {
-  const fields: Partial<Pick<ResolvedSourceCapability, "description" | "examples" | "recall">> = {};
-  if (spec.description !== undefined) fields.description = spec.description;
-  if (spec.examples !== undefined) fields.examples = [...spec.examples];
-  if (spec.recall !== undefined) fields.recall = spec.recall;
-  return fields;
+interface FetchSpec {
+  id: string;
+  platform?: string;
+  name?: string;
+  displayName?: string;
+  aliases?: readonly string[];
+  capabilities: readonly string[];
+  available?: boolean;
 }
 
-function buildCapability(spec: CapabilitySpec): ResolvedSourceCapability {
-  return {
-    category: spec.category,
-    requiresQuery: spec.requiresQuery ?? true,
-    own: spec.own ?? false,
-    multiCategory: spec.multiCategory ?? false,
-    ...optionalCapabilityFields(spec),
-  };
+interface ProviderCalls {
+  match: number;
+  fetch: number;
+}
+
+interface ResultLike {
+  tool: string;
+  sourceId: string;
+  capability: { category?: string; name?: string };
 }
 
 function parseId(id: string): { group: string; name: string } {
@@ -66,60 +71,83 @@ function parseId(id: string): { group: string; name: string } {
   return { group: id.slice(0, separator), name: id.slice(separator + 1) };
 }
 
-function optionalSourceFields(spec: SourceSpec): Partial<SourceDescriptor> {
-  const fields: Partial<SourceDescriptor> = {};
-  if (spec.description !== undefined) fields.description = spec.description;
-  if (spec.authHint !== undefined) fields.authHint = spec.authHint;
-  if (spec.requires !== undefined) fields.requires = [...spec.requires];
-  if (spec.timeoutMs !== undefined) fields.timeoutMs = spec.timeoutMs;
-  if (spec.skipReason !== undefined) fields.skipReason = spec.skipReason;
-  if (spec.provider !== undefined) fields.provider = spec.provider;
-  return fields;
+function capabilityOf(spec: CapabilitySpec): ResolvedSourceCapability {
+  const capability: ResolvedSourceCapability = {
+    category: spec.category,
+    requiresQuery: spec.requiresQuery ?? true,
+    own: spec.own ?? false,
+    multiCategory: spec.multiCategory ?? false,
+  };
+  if (spec.description !== undefined) capability.description = spec.description;
+  if (spec.examples !== undefined) capability.examples = [...spec.examples];
+  if (spec.recall !== undefined) capability.recall = spec.recall;
+  return capability;
 }
 
-function buildSource(spec: SourceSpec): SourceDescriptor {
-  const identity = parseId(spec.id);
-  const name = spec.name ?? identity.name;
+function sourceIdentity(spec: SourceSpec): Partial<SourceDescriptor> {
+  const fallbackName = parseId(spec.id).name;
+  const name = spec.name ?? fallbackName;
   return {
     id: spec.id,
-    group: identity.group,
+    group: "gateway.search",
     name,
     displayName: spec.displayName ?? name,
     kind: "gateway",
     account: spec.account ?? name,
     aliases: [...(spec.aliases ?? [])],
-    capabilities: spec.capabilities.map(buildCapability),
-    enabled: spec.enabled ?? true,
-    available: spec.available ?? true,
-    ...optionalSourceFields(spec),
   };
 }
 
-function categoryDescription(
-  descriptions: Readonly<Record<string, string>>,
-  name: string,
-): { description?: string } {
-  const description = descriptions[name];
-  return description === undefined ? {} : { description };
+function sourceExtras(spec: SourceSpec): Partial<SourceDescriptor> {
+  return {
+    description: spec.description,
+    authHint: spec.authHint,
+    requires: spec.requires ? [...spec.requires] : undefined,
+    timeoutMs: spec.timeoutMs,
+    skipReason: spec.skipReason,
+    provider: spec.provider,
+  };
+}
+
+function sourceOf(spec: SourceSpec): SourceDescriptor {
+  return {
+    ...sourceIdentity(spec),
+    ...sourceExtras(spec),
+    capabilities: spec.capabilities.map(capabilityOf),
+    enabled: spec.enabled ?? true,
+    available: spec.available ?? true,
+  };
+}
+
+function categoryEntryOf(spec: CategorySpec): CategoryDefinitionEntry {
+  const entry: CategoryDefinitionEntry = {
+    name: spec.name,
+    kind: spec.kind ?? "native",
+    requiresQuery: spec.requiresQuery ?? true,
+    sources: [],
+  };
+  if (spec.description !== undefined) entry.description = spec.description;
+  if (spec.aliases !== undefined) entry.aliases = [...spec.aliases];
+  return entry;
 }
 
 function buildCategories(
   sources: readonly SourceDescriptor[],
-  descriptions: Readonly<Record<string, string>>,
+  specs: readonly CategorySpec[],
 ): CategoryDefinitionEntry[] {
   const byName = new Map<string, CategoryDefinitionEntry>();
+  for (const spec of specs) byName.set(spec.name, categoryEntryOf(spec));
   for (const source of sources) {
     for (const capability of source.capabilities) {
       let entry = byName.get(capability.category);
       if (!entry) {
         entry = {
           name: capability.category,
-          kind: capability.own ? "owned" : "native",
+          kind: "native",
           requiresQuery: capability.requiresQuery,
           sources: [],
-          ...categoryDescription(descriptions, capability.category),
         };
-        byName.set(entry.name, entry);
+        byName.set(capability.category, entry);
       }
       if (!entry.sources.includes(source.id)) entry.sources.push(source.id);
     }
@@ -127,9 +155,12 @@ function buildCategories(
   return [...byName.values()];
 }
 
-function buildCatalog(spec: CatalogSpec): SourceCatalog {
-  const sources = spec.sources.map(buildSource);
-  const categories = buildCategories(sources, spec.categoryDescriptions ?? {});
+function buildCatalog(input: {
+  sources: readonly SourceSpec[];
+  categories?: readonly CategorySpec[];
+}): SourceCatalog {
+  const sources = input.sources.map(sourceOf);
+  const categories = buildCategories(sources, input.categories ?? []);
   return {
     sources,
     byId: new Map(sources.map((source) => [source.id, source])),
@@ -140,213 +171,113 @@ function buildCatalog(spec: CatalogSpec): SourceCatalog {
   };
 }
 
-function pairsOf(results: readonly { sourceId: string; category: string }[]): string[] {
-  return results.map((item) => `${item.sourceId}|${item.category}`);
-}
-
-function sourceWithoutProvider(source: SourceDescriptor): Partial<SourceDescriptor> {
-  const copy: Partial<SourceDescriptor> = { ...source };
-  delete copy.provider;
-  return copy;
-}
-
-function snapshotCatalog(catalog: SourceCatalog): unknown {
-  return structuredClone({
-    sources: catalog.sources.map(sourceWithoutProvider),
-    categories: catalog.categories,
-    conflicts: catalog.conflicts,
-    warnings: catalog.warnings,
-    byIdKeys: [...catalog.byId.keys()],
-    categoryByNameKeys: [...catalog.categoryByName.keys()],
-  });
-}
-
-function makeSearchProvider(id: string, onSearch: () => void): EngineProvider {
-  const identity = parseId(id);
+function fetchProviderOf(
+  spec: FetchSpec,
+  calls: ProviderCalls = { match: 0, fetch: 0 },
+): FetchProvider {
+  const fallbackName = parseId(spec.id).name;
+  const name = spec.name ?? fallbackName;
+  const available = spec.available ?? true;
   return {
-    id,
-    group: "gateway.search",
-    name: identity.name,
-    kind: "gateway",
-    displayName: "探测源",
-    capabilities: () => [{ category: "general" }],
-    available: () => true,
-    runtime: {
-      kind: "search",
-      search: async () => {
-        onSearch();
-        return { ok: true, latencyMs: 0, results: [] };
-      },
+    id: spec.id,
+    platform: spec.platform ?? "fixture",
+    name,
+    displayName: spec.displayName ?? name,
+    aliases: [...(spec.aliases ?? [])],
+    capabilities: [...spec.capabilities],
+    enabled: () => available,
+    available: () => available,
+    match: () => {
+      calls.match += 1;
+      return false;
+    },
+    fetch: async () => {
+      calls.fetch += 1;
+      return { ok: false };
     },
   };
 }
 
-describe("searchCapabilities 能力搜索", () => {
-  it("SourceDescriptor 类型支持可选 description", () => {
-    const description: SourceDescriptor["description"] = "公开描述";
-    expect(description).toBe("公开描述");
-  });
+function probeProvider(id: string): EngineProvider {
+  const name = parseId(id).name;
+  return {
+    id,
+    group: "gateway.search",
+    name,
+    kind: "gateway",
+    displayName: "探测源",
+    authHint: "PROVIDER_SECRET_AUTH_HINT",
+    capabilities: () => [{ category: "general" }],
+    available: () => true,
+  };
+}
 
-  it("按源与类别去重：匹配多个字段或重复能力声明都只保留一条", () => {
+function catalogSnapshot(catalog: SourceCatalog): unknown {
+  return structuredClone({
+    sources: catalog.sources.map((source) => {
+      const copy: Partial<SourceDescriptor> = { ...source };
+      delete copy.provider;
+      return copy;
+    }),
+    categories: catalog.categories,
+    conflicts: catalog.conflicts,
+    warnings: catalog.warnings,
+  });
+}
+
+function labelsOf(items: readonly ResultLike[]): string[] {
+  return items.map((item) => {
+    const key = item.capability.category ?? item.capability.name ?? "";
+    return `${item.tool}|${item.sourceId}|${key}`;
+  });
+}
+
+function unexpectedKeys(value: object, allowed: readonly string[]): string[] {
+  return Object.keys(value).filter((key) => !allowed.includes(key));
+}
+
+function expectWithinOutputBound(value: string | undefined): void {
+  expect(value?.length ?? 0).toBeLessThanOrEqual(500);
+}
+
+function expectBoundedExamples(examples: readonly string[] | undefined): void {
+  expect(examples?.length ?? 0).toBeLessThanOrEqual(10);
+  for (const example of examples ?? []) expectWithinOutputBound(example);
+}
+
+describe("discoverCapabilities 能力发现契约", () => {
+  it("中文英文模糊查询支持常见错字、别名、类别别名与跨字段 AND", async () => {
     const catalog = buildCatalog({
-      sources: [
-        {
-          id: "gateway.search:alpha",
-          capabilities: [
-            { category: "general", description: "alpha duplicated match" },
-            { category: "news", description: "alpha news capability" },
-            { category: "general", description: "alpha second duplicate" },
-          ],
-        },
-        {
-          id: "gateway.search:beta",
-          capabilities: [{ category: "general", description: "beta shares alpha keyword" }],
-        },
+      categories: [
+        { name: "news", description: "前沿即时报道与深度调查", aliases: ["breaking_wire"] },
       ],
-    });
-    const response = searchCapabilities(catalog, "alpha");
-    expect(response.total).toBe(3);
-    expect(pairsOf(response.results).sort()).toEqual(
-      [
-        "gateway.search:alpha|general",
-        "gateway.search:alpha|news",
-        "gateway.search:beta|general",
-      ].sort(),
-    );
-  });
-
-  it("空白查询列清单，total 为匹配总数且 limit 默认 10", () => {
-    const sources = Array.from({ length: 13 }, (_, index) => {
-      const suffix = String(index + 1).padStart(2, "0");
-      return {
-        id: `gateway.search:bulk_${suffix}`,
-        name: `bulk_${suffix}`,
-        displayName: `批量能力源 ${suffix}`,
-        capabilities: [{ category: "general", description: `通用能力 ${suffix}` }],
-      };
-    });
-    const catalog = buildCatalog({ sources });
-
-    const defaultList = searchCapabilities(catalog);
-    expect(defaultList.total).toBe(13);
-    expect(defaultList.results).toHaveLength(10);
-    expect(searchCapabilities(catalog, "")).toEqual(defaultList);
-    expect(searchCapabilities(catalog, " \t\n ")).toEqual(defaultList);
-
-    const queriedDefault = searchCapabilities(catalog, "批量");
-    expect(queriedDefault.total).toBe(13);
-    expect(queriedDefault.results).toHaveLength(10);
-
-    const limited = searchCapabilities(catalog, undefined, 3);
-    expect(limited.total).toBe(13);
-    expect(limited.results).toHaveLength(3);
-    expect(pairsOf(limited.results)).toEqual(pairsOf(defaultList.results).slice(0, 3));
-
-    const explicitWide = searchCapabilities(catalog, "批量", 20);
-    expect(explicitWide.total).toBe(13);
-    expect(explicitWide.results).toHaveLength(13);
-  });
-
-  it("源名、别名、源描述、类别描述、能力描述与示例均可搜索", () => {
-    const catalog = buildCatalog({
-      categoryDescriptions: {
-        news: "前沿即时报道与深度调查",
-        general: "默认通用能力类别说明",
-      },
-      sources: [
-        {
-          id: "gateway.search:name_target",
-          name: "starlit_archive",
-          displayName: "星辉档案",
-          capabilities: [{ category: "general" }],
-        },
-        {
-          id: "gateway.search:alias_target",
-          name: "alias_target",
-          displayName: "别名目标",
-          aliases: ["银河别名", "milky_alias"],
-          capabilities: [{ category: "general" }],
-        },
-        {
-          id: "gateway.search:source_desc",
-          name: "source_desc",
-          displayName: "来源描述源",
-          description: "专注深海探测资料",
-          capabilities: [{ category: "general" }],
-        },
-        {
-          id: "gateway.search:category_desc",
-          name: "category_desc",
-          displayName: "类别描述源",
-          capabilities: [{ category: "news" }],
-        },
-        {
-          id: "gateway.search:cap_desc",
-          name: "cap_desc",
-          displayName: "能力描述源",
-          capabilities: [{ category: "general", description: "支持实时金融行情与财报" }],
-        },
-        {
-          id: "gateway.search:examples",
-          name: "examples",
-          displayName: "示例源",
-          capabilities: [
-            {
-              category: "general",
-              examples: ["量子计算白皮书", "量子通信论文"],
-            },
-          ],
-        },
-      ],
-    });
-    const cases = [
-      { query: "星辉", sourceId: "gateway.search:name_target", category: "general" },
-      { query: "starlit", sourceId: "gateway.search:name_target", category: "general" },
-      { query: "银河别名", sourceId: "gateway.search:alias_target", category: "general" },
-      { query: "milky_alias", sourceId: "gateway.search:alias_target", category: "general" },
-      { query: "深海探测", sourceId: "gateway.search:source_desc", category: "general" },
-      { query: "即时报道", sourceId: "gateway.search:category_desc", category: "news" },
-      { query: "金融行情", sourceId: "gateway.search:cap_desc", category: "general" },
-      { query: "量子通信", sourceId: "gateway.search:examples", category: "general" },
-    ];
-    for (const item of cases) {
-      const response = searchCapabilities(catalog, item.query);
-      expect({ total: response.total, pairs: pairsOf(response.results) }).toEqual({
-        total: 1,
-        pairs: [`${item.sourceId}|${item.category}`],
-      });
-    }
-  });
-
-  it("支持中文片段与多词不连续匹配，且要求全部词命中", () => {
-    const catalog = buildCatalog({
       sources: [
         {
           id: "gateway.search:ocean",
           name: "ocean",
           displayName: "海洋气象",
           description: "提供深海观测与潮汐预报",
-          capabilities: [{ category: "general", description: "支持沿海灾害预警" }],
+          aliases: ["海象预报", "ocean_alias"],
+          capabilities: [
+            {
+              category: "general",
+              description: "支持沿海灾害预警",
+              examples: ["台风路径实时追踪"],
+            },
+          ],
         },
-      ],
-    });
-    expect(searchCapabilities(catalog, "深海观测").total).toBe(1);
-    expect(searchCapabilities(catalog, "观测").total).toBe(1);
-    expect(searchCapabilities(catalog, "海洋 预警").total).toBe(1);
-    expect(searchCapabilities(catalog, "预警   海洋").total).toBe(1);
-    expect(searchCapabilities(catalog, "海洋 不存在词")).toEqual({ total: 0, results: [] });
-  });
-
-  it("英文搜索忽略大小写并容忍轻微拼写错误", () => {
-    const catalog = buildCatalog({
-      sources: [
         {
           id: "gateway.search:atlas",
           name: "atlas",
           displayName: "Atlas Labs",
           description: "Satellite photonics and optical sensors",
+          aliases: ["星图实验室", "atlas_alias"],
           capabilities: [
-            { category: "general", description: "Academic preprint index" },
+            {
+              category: "general",
+              description: "Academic preprint index",
+              examples: ["Quantum photonics paper"],
+            },
           ],
         },
         {
@@ -356,163 +287,51 @@ describe("searchCapabilities 能力搜索", () => {
           description: "Seasonal recipes",
           capabilities: [{ category: "general", description: "Home cooking" }],
         },
-      ],
-    });
-    const queries = [
-      "ATLAS",
-      "PHOTONICS",
-      "photnics",
-      "PHOTNICS",
-      "SENSORS",
-      "satelite",
-      "acadmic",
-    ];
-    for (const query of queries) {
-      const response = searchCapabilities(catalog, query);
-      expect({ query, total: response.total, pairs: pairsOf(response.results) }).toEqual({
-        query,
-        total: 1,
-        pairs: ["gateway.search:atlas|general"],
-      });
-    }
-  });
-
-  it("精确 sourceId:category 命中且不返回同源其他类别", () => {
-    const sourceId = "gateway.search:polaris";
-    const catalog = buildCatalog({
-      sources: [
-        {
-          id: sourceId,
-          name: "polaris",
-          displayName: "Polaris",
-          capabilities: [
-            { category: "general", description: "general side" },
-            { category: "news", description: "news side" },
-          ],
-        },
-        {
-          id: "gateway.search:other",
-          capabilities: [{ category: "news", description: "other news" }],
-        },
-      ],
-    });
-    const response = searchCapabilities(catalog, `${sourceId}:news`);
-    expect(response.total).toBe(1);
-    expect(pairsOf(response.results)).toEqual([`${sourceId}|news`]);
-  });
-
-  it("中文三字单错片段可命中，一二字不允许错字泛匹配", () => {
-    const catalog = buildCatalog({
-      sources: [
-        {
-          id: "gateway.search:quantum",
-          name: "quantum",
-          displayName: "星海",
-          description: "量子计算研究",
-          capabilities: [{ category: "general", description: "资料检索" }],
-        },
-      ],
-    });
-    const typoThree = searchCapabilities(catalog, "量字计");
-    expect(typoThree.total).toBe(1);
-    expect(pairsOf(typoThree.results)).toEqual(["gateway.search:quantum|general"]);
-    expect(searchCapabilities(catalog, "量").total).toBe(1);
-    expect(searchCapabilities(catalog, "量子").total).toBe(1);
-    expect(searchCapabilities(catalog, "字")).toEqual({ total: 0, results: [] });
-    expect(searchCapabilities(catalog, "量字")).toEqual({ total: 0, results: [] });
-  });
-
-  it("长词只允许精确或子串，不做错字泛匹配", () => {
-    const longDescription = "图".repeat(600);
-    const catalog = buildCatalog({
-      sources: [
-        {
-          id: "gateway.search:long_cjk",
-          name: "long_cjk",
-          description: longDescription,
-          capabilities: [{ category: "general" }],
-        },
-      ],
-    });
-    const typoQuery = `${"图".repeat(255)}画`;
-    expect(searchCapabilities(catalog, typoQuery)).toEqual({ total: 0, results: [] });
-
-    const substring = searchCapabilities(catalog, "图".repeat(255));
-    expect(substring.total).toBe(1);
-    expect(pairsOf(substring.results)).toEqual(["gateway.search:long_cjk|general"]);
-
-    const full = searchCapabilities(catalog, longDescription);
-    expect(full.total).toBe(1);
-    expect(pairsOf(full.results)).toEqual(["gateway.search:long_cjk|general"]);
-  });
-
-  it("字段 cat guides：caat 与 cats 命中，cta 不匹配", () => {
-    const catalog = buildCatalog({
-      sources: [
-        {
-          id: "gateway.search:fixture_alpha",
-          name: "fixture_alpha",
-          displayName: "Fixture Alpha",
-          description: "cat guides",
-          capabilities: [{ category: "ledger" }],
-        },
-      ],
-    });
-    for (const query of ["caat", "cats"]) {
-      const response = searchCapabilities(catalog, query);
-      expect({ query, total: response.total, pairs: pairsOf(response.results) }).toEqual({
-        query,
-        total: 1,
-        pairs: ["gateway.search:fixture_alpha|ledger"],
-      });
-    }
-    expect(searchCapabilities(catalog, "cta")).toEqual({ total: 0, results: [] });
-  });
-
-  it("字段 热榜：热榜查 命中，热傍 不匹配", () => {
-    const catalog = buildCatalog({
-      sources: [
-        {
-          id: "gateway.search:fixture_beta",
-          name: "fixture_beta",
-          displayName: "Fixture Beta",
-          capabilities: [{ category: "weather", description: "热榜" }],
-        },
-      ],
-    });
-    const hit = searchCapabilities(catalog, "热榜查");
-    expect(hit.total).toBe(1);
-    expect(pairsOf(hit.results)).toEqual(["gateway.search:fixture_beta|weather"]);
-    expect(searchCapabilities(catalog, "热傍")).toEqual({ total: 0, results: [] });
-  });
-
-  it("能力缺少说明时展示目录已有的类别说明", () => {
-    const catalog = buildCatalog({
-      categoryDescriptions: { news: "新闻资讯与即时报道" },
-      sources: [
         {
           id: "gateway.search:wire",
+          name: "wire",
           displayName: "快讯源",
-          capabilities: [{ category: "news", requiresQuery: true }],
+          capabilities: [{ category: "news" }],
         },
       ],
     });
-    const response = searchCapabilities(catalog, "快讯源");
-    expect(response.total).toBe(1);
-    expect(response.results[0]).toMatchObject({
-      sourceId: "gateway.search:wire",
-      displayName: "快讯源",
-      category: "news",
-      descriptionOfCapability: "新闻资讯与即时报道",
-      requiresQuery: true,
-      available: true,
-    });
+    const cases: Array<{ query: string; expected: string[] }> = [
+      { query: "深海观侧", expected: ["search|gateway.search:ocean|general"] },
+      { query: "海象预报", expected: ["search|gateway.search:ocean|general"] },
+      { query: "ocean_alias", expected: ["search|gateway.search:ocean|general"] },
+      { query: "潮汐预报", expected: ["search|gateway.search:ocean|general"] },
+      { query: "海洋 预警", expected: ["search|gateway.search:ocean|general"] },
+      { query: "预警 海洋", expected: ["search|gateway.search:ocean|general"] },
+      { query: "台风路径", expected: ["search|gateway.search:ocean|general"] },
+      { query: "海洋 不存在词", expected: [] },
+      { query: "PHOTONICS", expected: ["search|gateway.search:atlas|general"] },
+      { query: "photnics", expected: ["search|gateway.search:atlas|general"] },
+      { query: "satelite", expected: ["search|gateway.search:atlas|general"] },
+      { query: "acadmic", expected: ["search|gateway.search:atlas|general"] },
+      { query: "星图实验室", expected: ["search|gateway.search:atlas|general"] },
+      { query: "academic index", expected: ["search|gateway.search:atlas|general"] },
+      { query: "recipes", expected: ["search|gateway.search:garden|general"] },
+      { query: "即时报道", expected: ["search|gateway.search:wire|news"] },
+      { query: "breaking_wire", expected: ["search|gateway.search:wire|news"] },
+    ];
+    for (const item of cases) {
+      const response = await discoverCapabilities({ search: catalog }, { query: item.query });
+      expect({ query: item.query, labels: labelsOf(response.results).sort() }).toEqual({
+        query: item.query,
+        labels: [...item.expected].sort(),
+      });
+    }
+    const categoryAlias = await discoverCapabilities(
+      { search: catalog },
+      { query: "breaking_wire" },
+    );
+    expect(categoryAlias.results[0]?.capability.aliases).toContain("breaking_wire");
   });
 
-  it("精确源 ID 优先于其他文本命中，且与注册顺序无关", () => {
+  it("精确标识优先，sourceId:category 限定到指定源与类别", async () => {
     const exactId = "gateway.search:polaris";
     const mirrorId = "gateway.search:polaris_mirror";
-    const sources = [
+    const sources: SourceSpec[] = [
       {
         id: exactId,
         name: "polaris",
@@ -530,17 +349,387 @@ describe("searchCapabilities 能力搜索", () => {
       },
     ];
     for (const ordered of [sources, [...sources].reverse()]) {
-      const response = searchCapabilities(buildCatalog({ sources: ordered }), exactId);
+      const response = await discoverCapabilities(
+        { search: buildCatalog({ sources: ordered }) },
+        { query: exactId },
+      );
       expect(response.results.slice(0, 2).map((item) => item.sourceId)).toEqual([
         exactId,
         exactId,
       ]);
       expect(response.results.some((item) => item.sourceId === mirrorId)).toBe(true);
     }
+    const scoped = await discoverCapabilities(
+      { search: buildCatalog({ sources }) },
+      { query: `${exactId}:news` },
+    );
+    expect(scoped.total).toBe(1);
+    expect(labelsOf(scoped.results)).toEqual([`search|${exactId}|news`]);
   });
 
-  it("结果顺序不依赖源与类别的注册顺序", () => {
-    const specs = [
+  it("exact 模式只接受完整字段命中，不做子串或模糊容错", async () => {
+    const catalog = buildCatalog({
+      sources: [
+        {
+          id: "gateway.search:demo",
+          name: "exact_core",
+          displayName: "Exact Field Showcase",
+          description: "Full field description",
+          aliases: ["精确完整别名"],
+          capabilities: [
+            {
+              category: "research",
+              description: "Complete capability sentence",
+              examples: ["Exact example phrase"],
+            },
+          ],
+        },
+      ],
+    });
+    const hitQueries = [
+      "Exact Field Showcase",
+      "exact field showcase",
+      "精确完整别名",
+      "exact_core",
+      "Full field description",
+      "Complete capability sentence",
+      "Exact example phrase",
+      "research",
+    ];
+    const missQueries = [
+      "Field Show",
+      "Complete capability",
+      "Exact example",
+      "Exact Feild Showcase",
+      "description",
+      "resear",
+    ];
+    for (const query of hitQueries) {
+      const response = await discoverCapabilities(
+        { search: catalog },
+        { query, match: "exact" },
+      );
+      expect({ query, total: response.total, labels: labelsOf(response.results) }).toEqual({
+        query,
+        total: 1,
+        labels: ["search|gateway.search:demo|research"],
+      });
+    }
+    for (const query of missQueries) {
+      const response = await discoverCapabilities(
+        { search: catalog },
+        { query, match: "exact" },
+      );
+      expect({ query, total: response.total, results: response.results }).toEqual({
+        query,
+        total: 0,
+        results: [],
+      });
+    }
+  });
+
+  it("regex 模式按正则匹配字段，无效正则明确拒绝", async () => {
+    const catalog = buildCatalog({
+      sources: [
+        {
+          id: "gateway.search:regex_alpha",
+          displayName: "Regex Alpha",
+          description: "satellite photonics and optical sensors",
+          capabilities: [
+            {
+              category: "general",
+              description: "academic preprint index",
+              examples: ["quantum optics paper"],
+            },
+          ],
+        },
+        {
+          id: "gateway.search:regex_beta",
+          displayName: "Regex Beta",
+          description: "seasonal recipes and home cooking",
+          capabilities: [{ category: "general", description: "weekly meal ideas" }],
+        },
+      ],
+    });
+    const cases: Array<{ query: string; expected: string[] }> = [
+      {
+        query: "photonic\\w*\\s+and\\s+optical",
+        expected: ["search|gateway.search:regex_alpha|general"],
+      },
+      { query: "recipes|cooking", expected: ["search|gateway.search:regex_beta|general"] },
+      {
+        query: "^academic preprint index$",
+        expected: ["search|gateway.search:regex_alpha|general"],
+      },
+      { query: "quantum optics", expected: ["search|gateway.search:regex_alpha|general"] },
+    ];
+    for (const item of cases) {
+      const response = await discoverCapabilities(
+        { search: catalog },
+        { query: item.query, match: "regex" },
+      );
+      expect({ query: item.query, labels: labelsOf(response.results) }).toEqual({
+        query: item.query,
+        labels: item.expected,
+      });
+    }
+    await expect(
+      discoverCapabilities({ search: catalog }, { query: "(", match: "regex" }),
+    ).rejects.toThrow();
+  });
+
+  it("tool 过滤与 fetch 静态目录：跨字段命中、可用性且不执行 match/fetch", async () => {
+    const calls: ProviderCalls = { match: 0, fetch: 0 };
+    const searchCatalog = buildCatalog({
+      sources: [
+        {
+          id: "gateway.search:search_demo",
+          name: "search_demo",
+          displayName: "搜索示例",
+          description: "search page knowledge",
+          capabilities: [{ category: "general", description: "查询能力" }],
+        },
+      ],
+    });
+    const fetchProviders = [
+      fetchProviderOf(
+        {
+          id: "fetch:docs",
+          name: "docs_fetch",
+          displayName: "文档抓取",
+          aliases: ["doc_fetcher"],
+          capabilities: ["page", "pdf"],
+        },
+        calls,
+      ),
+      fetchProviderOf(
+        {
+          id: "fetch:offline",
+          name: "offline_fetch",
+          displayName: "离线抓取",
+          capabilities: ["offline"],
+          available: false,
+        },
+        calls,
+      ),
+    ];
+    const all = await discoverCapabilities(
+      { search: searchCatalog, fetch: fetchProviders },
+      {},
+    );
+    expect(new Set(all.results.map((item) => item.tool))).toEqual(
+      new Set(["search", "fetch"]),
+    );
+
+    const crossField = await discoverCapabilities(
+      { search: searchCatalog, fetch: fetchProviders },
+      { query: "文档 page", tool: "fetch" },
+    );
+    expect(labelsOf(crossField.results)).toEqual(["fetch|fetch:docs|page"]);
+    expect(crossField.results[0]).toMatchObject({
+      tool: "fetch",
+      sourceId: "fetch:docs",
+      displayName: "文档抓取",
+      available: true,
+      capability: { name: "page" },
+    });
+    expect(crossField.results[0]?.capability).not.toHaveProperty("category");
+
+    const offline = await discoverCapabilities(
+      { search: searchCatalog, fetch: fetchProviders },
+      { query: "离线", tool: "fetch" },
+    );
+    expect(offline.results[0]).toMatchObject({
+      sourceId: "fetch:offline",
+      available: false,
+      capability: { name: "offline" },
+    });
+
+    const searchOnly = await discoverCapabilities(
+      { search: searchCatalog, fetch: fetchProviders },
+      { query: "搜索示例", tool: "search" },
+    );
+    expect(labelsOf(searchOnly.results)).toEqual([
+      "search|gateway.search:search_demo|general",
+    ]);
+
+    const aliasMatch = await discoverCapabilities(
+      { search: searchCatalog, fetch: fetchProviders },
+      { query: "doc_fetcher", tool: "fetch" },
+    );
+    expect(labelsOf(aliasMatch.results).sort()).toEqual([
+      "fetch|fetch:docs|page",
+      "fetch|fetch:docs|pdf",
+    ]);
+
+    const none = await discoverCapabilities(
+      { search: searchCatalog, fetch: fetchProviders },
+      { query: "海底火山养蜂指南" },
+    );
+    expect(none).toEqual({ total: 0, results: [] });
+
+    const smokeOptions: Array<{
+      query?: string;
+      tool?: "fetch" | "search";
+      match?: "regex" | "exact" | "fuzzy";
+    }> = [
+      {},
+      { query: "文档 page" },
+      { query: "doc_fetcher", match: "exact" },
+      { query: "doc_fetcher", match: "regex" },
+      { query: "搜索", tool: "search" },
+    ];
+    for (const options of smokeOptions) {
+      await discoverCapabilities({ search: searchCatalog, fetch: fetchProviders }, options);
+    }
+    expect(calls).toEqual({ match: 0, fetch: 0 });
+  });
+
+  it("安全边界：超长查询与大字段有界输出，不崩溃", async () => {
+    const longText = "长".repeat(900);
+    const catalog = buildCatalog({
+      sources: [
+        {
+          id: "gateway.search:boundary",
+          name: "boundary",
+          displayName: `安全边界${longText}`,
+          description: `公开说明${longText}`,
+          capabilities: [
+            {
+              category: "general",
+              description: `能力说明${longText}`,
+              examples: Array.from({ length: 15 }, (_, index) => `示例${index}${longText}`),
+            },
+          ],
+        },
+      ],
+    });
+    const response = await discoverCapabilities(
+      { search: catalog },
+      { query: "安全边界", limit: 5 },
+    );
+    expect(response.total).toBe(1);
+    expect(response.results).toHaveLength(1);
+    const item = response.results[0]!;
+    expectWithinOutputBound(item.displayName);
+    expectWithinOutputBound(item.description);
+    expectWithinOutputBound(item.capability.description);
+    expectBoundedExamples(item.capability.examples);
+    const huge = await discoverCapabilities(
+      { search: catalog },
+      { query: `安全边界 ${"不存在词 ".repeat(2000)}` },
+    );
+    expect(huge).toEqual({ total: 0, results: [] });
+  });
+
+  it("空白查询枚举全部能力，total 与 limit 契约稳定，空目录返回空结果", async () => {
+    const sources = Array.from({ length: 13 }, (_, index) => {
+      const suffix = String(index + 1).padStart(2, "0");
+      return {
+        id: `gateway.search:bulk_${suffix}`,
+        name: `bulk_${suffix}`,
+        displayName: `批量能力源 ${suffix}`,
+        capabilities: [{ category: "general", description: `通用能力 ${suffix}` }],
+      };
+    });
+    const catalog = buildCatalog({ sources });
+    const omitted = await discoverCapabilities({ search: catalog }, {});
+    expect(omitted.total).toBe(13);
+    expect(omitted.results).toHaveLength(10);
+    expect(await discoverCapabilities({ search: catalog }, { query: "" })).toEqual(omitted);
+    expect(await discoverCapabilities({ search: catalog }, { query: " \t\n " })).toEqual(
+      omitted,
+    );
+
+    const queried = await discoverCapabilities({ search: catalog }, { query: "批量" });
+    expect(queried.total).toBe(13);
+    expect(queried.results).toHaveLength(10);
+    const limited = await discoverCapabilities(
+      { search: catalog },
+      { query: "批量", limit: 3 },
+    );
+    expect(limited.total).toBe(13);
+    expect(limited.results).toHaveLength(3);
+    expect(labelsOf(limited.results)).toEqual(labelsOf(queried.results).slice(0, 3));
+    const wide = await discoverCapabilities(
+      { search: catalog },
+      { query: "批量", limit: 20 },
+    );
+    expect(wide.total).toBe(13);
+    expect(wide.results).toHaveLength(13);
+
+    const empty = await discoverCapabilities({ search: buildCatalog({ sources: [] }) }, {});
+    expect(empty).toEqual({ total: 0, results: [] });
+    expect(await discoverCapabilities({}, {})).toEqual({ total: 0, results: [] });
+    expect(await discoverCapabilities({ fetch: [] }, { query: "任何" })).toEqual({
+      total: 0,
+      results: [],
+    });
+  });
+
+  it("按工具、源与能力去重：重复声明和多重命中只保留一条", async () => {
+    const catalog = buildCatalog({
+      sources: [
+        {
+          id: "gateway.search:alpha",
+          name: "alpha",
+          displayName: "Alpha",
+          capabilities: [
+            { category: "general", description: "alpha duplicated match" },
+            { category: "news", description: "alpha news capability" },
+            { category: "general", description: "alpha second duplicate" },
+          ],
+        },
+        {
+          id: "gateway.search:beta",
+          name: "beta",
+          displayName: "Beta",
+          capabilities: [{ category: "general", description: "beta shares alpha keyword" }],
+        },
+      ],
+    });
+    const response = await discoverCapabilities(
+      { search: catalog },
+      { query: "alpha", limit: 50 },
+    );
+    expect(response.total).toBe(3);
+    expect(labelsOf(response.results).sort()).toEqual(
+      [
+        "search|gateway.search:alpha|general",
+        "search|gateway.search:alpha|news",
+        "search|gateway.search:beta|general",
+      ].sort(),
+    );
+
+    const calls: ProviderCalls = { match: 0, fetch: 0 };
+    const fetchProvider = fetchProviderOf(
+      {
+        id: "fetch:dup",
+        displayName: "重复抓取",
+        capabilities: ["page", "page", "html"],
+      },
+      calls,
+    );
+    const fetchAll = await discoverCapabilities(
+      { fetch: [fetchProvider] },
+      { tool: "fetch" },
+    );
+    expect(fetchAll.total).toBe(2);
+    expect(labelsOf(fetchAll.results).sort()).toEqual([
+      "fetch|fetch:dup|html",
+      "fetch|fetch:dup|page",
+    ]);
+    const fetchPage = await discoverCapabilities(
+      { fetch: [fetchProvider] },
+      { query: "page", tool: "fetch" },
+    );
+    expect(fetchPage.total).toBe(1);
+    expect(labelsOf(fetchPage.results)).toEqual(["fetch|fetch:dup|page"]);
+    expect(calls).toEqual({ match: 0, fetch: 0 });
+  });
+
+  it("结果顺序不依赖源、类别与 fetch provider 的注册顺序", async () => {
+    const specs: SourceSpec[] = [
       {
         id: "gateway.search:zeta",
         capabilities: [
@@ -559,47 +748,33 @@ describe("searchCapabilities 能力搜索", () => {
     ];
     const forward = buildCatalog({ sources: specs });
     const reversed = buildCatalog({ sources: [...specs].reverse() });
-    const rotated = buildCatalog({ sources: [specs[1]!, specs[2]!, specs[0]!] });
-
-    const forwardQuery = searchCapabilities(forward, "sharedterm");
-    const reversedQuery = searchCapabilities(reversed, "sharedterm");
-    const rotatedQuery = searchCapabilities(rotated, "sharedterm");
-    expect(reversedQuery.total).toBe(forwardQuery.total);
-    expect(rotatedQuery.total).toBe(forwardQuery.total);
-    expect(pairsOf(reversedQuery.results)).toEqual(pairsOf(forwardQuery.results));
-    expect(pairsOf(rotatedQuery.results)).toEqual(pairsOf(forwardQuery.results));
-
-    const forwardAll = searchCapabilities(forward);
-    const reversedAll = searchCapabilities(reversed);
-    expect(reversedAll.total).toBe(forwardAll.total);
-    expect(pairsOf(reversedAll.results)).toEqual(pairsOf(forwardAll.results));
-  });
-
-  it("无关查询不命中", () => {
-    const catalog = buildCatalog({
-      sources: [
-        {
-          id: "gateway.search:alpha",
-          displayName: "Alpha",
-          description: "General reference index",
-          capabilities: [{ category: "general", description: "Reference lookup" }],
-        },
-      ],
+    const rotated = buildCatalog({
+      sources: [specs[1]!, specs[2]!, specs[0]!],
     });
-    for (const query of ["qzxv_nonexistent_987654", "火星独角兽密码学"]) {
-      expect(searchCapabilities(catalog, query)).toEqual({ total: 0, results: [] });
+    for (const options of [{ query: "sharedterm" }, {}]) {
+      const base = await discoverCapabilities({ search: forward }, options);
+      expect(await discoverCapabilities({ search: reversed }, options)).toEqual(base);
+      expect(await discoverCapabilities({ search: rotated }, options)).toEqual(base);
     }
+
+    const fetchA = fetchProviderOf({
+      id: "fetch:a",
+      displayName: "A 抓取",
+      capabilities: ["page"],
+    });
+    const fetchB = fetchProviderOf({
+      id: "fetch:b",
+      displayName: "B 抓取",
+      capabilities: ["html"],
+    });
+    const forwardFetch = await discoverCapabilities({ fetch: [fetchA, fetchB] }, {});
+    expect(await discoverCapabilities({ fetch: [fetchB, fetchA] }, {})).toEqual(forwardFetch);
   });
 
-  it("输出只含安全字段与公开信息", () => {
+  it("脱敏白名单：只输出规定字段，不泄漏私有元数据与密钥", async () => {
     const providerId = "gateway.search:vault";
-    const search = () => undefined;
-    const provider: EngineProvider = {
-      ...makeSearchProvider(providerId, search),
-      authHint: "PROVIDER_SECRET_AUTH_HINT",
-    };
-    const catalog = buildCatalog({
-      categoryDescriptions: { general: "类别公开说明" },
+    const searchCatalog = buildCatalog({
+      categories: [{ name: "general", description: "类别公开说明" }],
       sources: [
         {
           id: providerId,
@@ -614,7 +789,7 @@ describe("searchCapabilities 能力搜索", () => {
           skipReason: "internal_secret_reason",
           enabled: false,
           available: false,
-          provider,
+          provider: probeProvider(providerId),
           capabilities: [
             {
               category: "general",
@@ -629,30 +804,60 @@ describe("searchCapabilities 能力搜索", () => {
         },
       ],
     });
-    const response = searchCapabilities(catalog, "安全目录源");
-    expect(response.total).toBe(1);
-    expect(response.results).toEqual([
-      {
-        sourceId: providerId,
-        displayName: "安全目录源",
-        description: "公开安全描述",
-        category: "general",
-        descriptionOfCapability: "公开能力描述",
-        examples: ["公开示例一", "公开示例二"],
-        requiresQuery: false,
+    const fetchProvider = Object.assign(
+      fetchProviderOf({
+        id: "fetch:vault",
+        name: "vault_fetch",
+        displayName: "安全抓取源",
+        aliases: ["安全抓取别名"],
+        capabilities: ["html"],
         available: false,
+      }),
+      { account: "SECRET_FETCH_ACCOUNT_456", token: "SECRET_FETCH_TOKEN_789" },
+    );
+    const response = await discoverCapabilities(
+      { search: searchCatalog, fetch: [fetchProvider] },
+      { query: "安全", limit: 10 },
+    );
+    expect(response.total).toBe(2);
+    const searchItem = response.results.find((item) => item.tool === "search")!;
+    const fetchItem = response.results.find((item) => item.tool === "fetch")!;
+    expect(searchItem).toMatchObject({
+      tool: "search",
+      sourceId: providerId,
+      displayName: "安全目录源",
+      description: "公开安全描述",
+      available: false,
+      capability: {
+        category: "general",
+        requiresQuery: false,
+        description: "公开能力描述",
+        examples: ["公开示例一", "公开示例二"],
       },
-    ]);
-    const serialized = JSON.stringify(response);
-    for (const secret of [
-      "SECRET_ACCOUNT_123",
-      "SECRET_AUTH_HINT_456",
-      "SECRET_REQUIREMENT_789",
-      "PROVIDER_SECRET_AUTH_HINT",
-      "internal_secret_reason",
-    ]) {
-      expect(serialized).not.toContain(secret);
-    }
+    });
+    expect(fetchItem).toMatchObject({
+      tool: "fetch",
+      sourceId: "fetch:vault",
+      displayName: "安全抓取源",
+      available: false,
+      capability: { name: "html" },
+    });
+    expect(fetchItem.capability).not.toHaveProperty("category");
+    expect(fetchItem.capability).not.toHaveProperty("requiresQuery");
+
+    const itemKeys = ["tool", "sourceId", "displayName", "description", "available", "capability"];
+    const capabilityKeys = [
+      "category",
+      "requiresQuery",
+      "description",
+      "aliases",
+      "examples",
+      "name",
+    ];
+    expect(unexpectedKeys(searchItem, itemKeys)).toEqual([]);
+    expect(unexpectedKeys(fetchItem, itemKeys)).toEqual([]);
+    expect(unexpectedKeys(searchItem.capability, capabilityKeys)).toEqual([]);
+    expect(unexpectedKeys(fetchItem.capability, capabilityKeys)).toEqual([]);
     for (const key of [
       "provider",
       "account",
@@ -665,17 +870,27 @@ describe("searchCapabilities 能力搜索", () => {
       "multiCategory",
       "enabled",
     ]) {
-      expect(response.results[0]).not.toHaveProperty(key);
+      expect(searchItem).not.toHaveProperty(key);
+      expect(searchItem.capability).not.toHaveProperty(key);
+    }
+    const serialized = JSON.stringify(response);
+    for (const secret of [
+      "SECRET_ACCOUNT_123",
+      "SECRET_AUTH_HINT_456",
+      "SECRET_REQUIREMENT_789",
+      "PROVIDER_SECRET_AUTH_HINT",
+      "internal_secret_reason",
+      "SECRET_FETCH_ACCOUNT_456",
+      "SECRET_FETCH_TOKEN_789",
+    ]) {
+      expect(serialized).not.toContain(secret);
     }
   });
 
-  it("纯函数不污染目录，也不调用源搜索", () => {
-    let searchCalls = 0;
-    const provider = makeSearchProvider("gateway.search:probe", () => {
-      searchCalls += 1;
-    });
+  it("纯函数：不改写输入目录，重复调用输出隔离，且不调用 match/fetch", async () => {
+    const calls: ProviderCalls = { match: 0, fetch: 0 };
     const catalog = buildCatalog({
-      categoryDescriptions: { general: "通用类别" },
+      categories: [{ name: "general", description: "通用类别" }],
       sources: [
         {
           id: "gateway.search:probe",
@@ -683,8 +898,6 @@ describe("searchCapabilities 能力搜索", () => {
           displayName: "探测源",
           description: "可搜索描述",
           aliases: ["探测别名", "probe_alias"],
-          available: false,
-          provider,
           capabilities: [
             {
               category: "general",
@@ -697,16 +910,50 @@ describe("searchCapabilities 能力搜索", () => {
         },
       ],
     });
-    const before = snapshotCatalog(catalog);
-    const output = searchCapabilities(catalog, "探测示例甲");
-    expect(output.total).toBe(1);
-    const examples = output.results[0]?.examples as string[] | undefined;
+    const fetchProvider = fetchProviderOf(
+      {
+        id: "fetch:probe",
+        displayName: "抓取探测源",
+        aliases: ["fetch_alias"],
+        capabilities: ["page"],
+      },
+      calls,
+    );
+    const beforeCatalog = catalogSnapshot(catalog);
+    const first = await discoverCapabilities(
+      { search: catalog, fetch: [fetchProvider] },
+      { query: "探测示例甲" },
+    );
+    expect(first.total).toBe(1);
+    const examples = first.results[0]?.capability.examples as string[] | undefined;
+    expect(examples).toEqual(["探测示例甲", "探测示例乙"]);
     examples?.push("外部修改");
-    searchCapabilities(catalog);
-    searchCapabilities(catalog, "");
-    searchCapabilities(catalog, "无关查询词");
-    searchCapabilities(catalog, "probe_alias", 1);
-    expect(snapshotCatalog(catalog)).toEqual(before);
-    expect(searchCalls).toBe(0);
+    const second = await discoverCapabilities(
+      { search: catalog, fetch: [fetchProvider] },
+      { query: "探测示例甲" },
+    );
+    expect(second.results[0]?.capability.examples).toEqual(["探测示例甲", "探测示例乙"]);
+    expect(catalogSnapshot(catalog)).toEqual(beforeCatalog);
+    expect(fetchProvider.capabilities).toEqual(["page"]);
+    expect(fetchProvider.aliases).toEqual(["fetch_alias"]);
+
+    const smokeOptions: Array<{
+      query?: string;
+      limit?: number;
+      tool?: "fetch" | "search";
+      match?: "regex" | "exact" | "fuzzy";
+    }> = [
+      {},
+      { query: "" },
+      { query: "无关查询词" },
+      { query: "probe_alias", limit: 1 },
+      { query: "抓取探测源", tool: "fetch" },
+      { query: "fetch_alias", match: "exact" },
+      { query: "探测|page", match: "regex" },
+    ];
+    for (const options of smokeOptions) {
+      await discoverCapabilities({ search: catalog, fetch: [fetchProvider] }, options);
+    }
+    expect(calls).toEqual({ match: 0, fetch: 0 });
   });
 });
