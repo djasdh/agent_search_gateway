@@ -39,8 +39,9 @@ function extractArchive(archivePath, destination) {
   return new Promise((resolve, reject) => {
     const tar = spawn(
       'tar',
-      ['-xzf', '-', '-C', destination, '--strip-components=1', '-k'],
-      { stdio: ['pipe', 'ignore', 'pipe'] },
+      // 由 Node 切换目录，避免 Git Bash 的 tar 将 Windows 盘符路径当作 POSIX 路径。
+      ['-xzf', '-', '--strip-components=1', '-k'],
+      { cwd: destination, stdio: ['pipe', 'ignore', 'pipe'] },
     );
     let stderr = '';
     tar.stderr.on('data', (chunk) => {
