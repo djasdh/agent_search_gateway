@@ -1,0 +1,272 @@
+import { describe, expect, it, vi } from "vitest";
+import type { CapabilitySearchResult } from "../src/capabilities/catalog.js";
+import type { FetchOutcome, FetchResolveOutcome, FetchService } from "../src/fetch/service.js";
+import type { CleanedResult } from "../src/search/clean.js";
+import type { SearchOutcome, SearchService } from "../src/search/service-types.js";
+import { createPythonBridge } from "../src/python/bridge.js";
+
+const UNKNOWN_METHOD_CODE = "PYTHON_BRIDGE_UNKNOWN_METHOD";
+const INVALID_PARAMS_CODE = "PYTHON_BRIDGE_INVALID_PARAMS";
+const ABORTED_CODE = "PYTHON_BRIDGE_ABORTED";
+
+type DiscoverParams = {
+  query?: string;
+  tool?: "search" | "fetch";
+  match?: "regex" | "exact" | "fuzzy";
+  limit?: number;
+};
+
+type DiscoverFn = (params: DiscoverParams) => Promise<CapabilitySearchResult>;
+type PublishFn = (path: string, signal: AbortSignal) => Promise<unknown>;
+
+function createBridge() {
+  const search = vi.fn<SearchService["search"]>(async () => ({
+    ok: true,
+    text: "ok",
+    results: [],
+  }));
+  const fetch = vi.fn<FetchService["fetch"]>(async () => ({ ok: true, text: "" }));
+  const resolve = vi.fn<FetchService["resolve"]>(async (ref) => ({ ok: true, ref, text: "" }));
+  const discover = vi.fn<DiscoverFn>(async () => ({ total: 0, results: [] }));
+  const publish = vi.fn<PublishFn>(async () => ({ ok: true }));
+  const bridge = createPythonBridge({ search, fetch, resolve, discover, publish });
+  return { bridge, search, fetch, resolve, discover, publish };
+}
+
+describe("python bridge", () => {
+  it("search 将显式选源和限制转为正式参数，并只返回公开候选字段", async () => {
+    const { bridge, search } = createBridge();
+    const signal = new AbortController().signal;
+    const internalResult = {
+      ref: "web@https://example.com/article",
+      text: "数据库事务正文",
+      key: "article:1",
+      version: "v1",
+      score: 0.9,
+      range: [0, 0],
+      origins: [{ sourceId: "local_sx", rank: 1, ref: "web@https://example.com/article", engines: ["local_sx"] }],
+      url: "https://example.com/article",
+      display: { title: "标题" },
+      fusionScore: 0.8,
+      rerankScore: 0.7,
+      internalOnly: "不得透传",
+    } as CleanedResult & { internalOnly: string };
+    search.mockResolvedValue({
+      ok: true,
+      text: "渲染文本",
+      results: [internalResult],
+    });
+
+    const result = await bridge(
+      "search",
+      {
+        query: "数据库事务",
+        engines: ["local_sx", "web:google"],
+        categories: ["general", "news"],
+        limit: 8,
+      },
+      signal,
+    );
+
+    expect(search).toHaveBeenCalledWith({
+      query: "数据库事务",
+      engines: "local_sx,web:google",
+      categories: "general,news",
+      numResults: 8,
+      signal,
+    });
+    expect(result).toEqual([
+      {
+        ref: "web@https://example.com/article",
+        text: "数据库事务正文",
+        key: "article:1",
+        version: "v1",
+        score: 0.9,
+        range: [0, 0],
+      },
+    ]);
+  });
+
+  it("search 仅提供 query 时不注入多余参数", async () => {
+    const { bridge, search } = createBridge();
+    const signal = new AbortController().signal;
+
+    const result = await bridge("search", { query: "仅查询" }, signal);
+
+    expect(search).toHaveBeenCalledWith({ query: "仅查询", signal });
+    expect(result).toEqual([]);
+  });
+
+  it("search 失败时抛出后端稳定错误码", async () => {
+    const { bridge, search } = createBridge();
+    const signal = new AbortController().signal;
+    search.mockResolvedValue({
+      ok: false,
+      code: "SEARCH_AUTH_REQUIRED",
+      text: "[SEARCH_AUTH_REQUIRED] 需要登录",
+    });
+
+    await expect(bridge("search", { query: "失败" }, signal)).rejects.toMatchObject({
+      code: "SEARCH_AUTH_REQUIRED",
+    });
+  });
+
+  it("fetch 转发 URL 与取消信号并返回对象", async () => {
+    const { bridge, fetch } = createBridge();
+    const signal = new AbortController().signal;
+    const outcome: FetchOutcome = { ok: true, text: "正文" };
+    fetch.mockResolvedValue(outcome);
+
+    const result = await bridge("fetch", { url: "https://example.com/a" }, signal);
+
+    expect(fetch).toHaveBeenCalledWith({ url: "https://example.com/a", signal });
+    expect(result).toEqual(outcome);
+  });
+
+  it("fetch 失败时抛出后端稳定错误码", async () => {
+    const { bridge, fetch } = createBridge();
+    const signal = new AbortController().signal;
+    fetch.mockResolvedValue({
+      ok: false,
+      code: "FETCH_BLOCKED",
+      text: "[FETCH_BLOCKED] 目标被阻止",
+    });
+
+    await expect(bridge("fetch", { url: "https://example.com/a" }, signal)).rejects.toMatchObject({
+      code: "FETCH_BLOCKED",
+    });
+  });
+
+  it("resolve 转发 ref、可选 version 与取消信号并返回对象", async () => {
+    const { bridge, resolve } = createBridge();
+    const signal = new AbortController().signal;
+    const outcome: FetchResolveOutcome = {
+      ok: true,
+      ref: "web@https://example.com/article",
+      type: "web.page",
+      data: { title: "标题" },
+      version: "v2",
+      text: "正文",
+    };
+    resolve.mockResolvedValue(outcome);
+
+    const withoutVersion = await bridge(
+      "resolve",
+      { ref: "web@https://example.com/article" },
+      signal,
+    );
+    const withVersion = await bridge(
+      "resolve",
+      { ref: "web@https://example.com/article", version: "v2" },
+      signal,
+    );
+
+    expect(resolve).toHaveBeenNthCalledWith(1, "web@https://example.com/article", { signal });
+    expect(resolve).toHaveBeenNthCalledWith(2, "web@https://example.com/article", {
+      version: "v2",
+      signal,
+    });
+    expect(withoutVersion).toEqual(outcome);
+    expect(withVersion).toEqual(outcome);
+  });
+
+  it("resolve 失败时抛出后端稳定错误码", async () => {
+    const { bridge, resolve } = createBridge();
+    const signal = new AbortController().signal;
+    resolve.mockResolvedValue({
+      ok: false,
+      ref: "web@https://example.com/missing",
+      code: "OBJECT_NOT_FOUND",
+      text: "[OBJECT_NOT_FOUND] 对象不存在",
+    });
+
+    await expect(
+      bridge("resolve", { ref: "web@https://example.com/missing" }, signal),
+    ).rejects.toMatchObject({ code: "OBJECT_NOT_FOUND" });
+  });
+
+  it("discover 转发允许的参数并只返回 results 列表", async () => {
+    const { bridge, discover } = createBridge();
+    const signal = new AbortController().signal;
+    const results: CapabilitySearchResult["results"] = [
+      {
+        tool: "search",
+        sourceId: "local_sx",
+        displayName: "本地搜索",
+        available: true,
+        capability: { category: "general", requiresQuery: true },
+      },
+    ];
+    discover.mockResolvedValue({ total: 3, results });
+
+    const result = await bridge(
+      "discover",
+      { query: "热榜", tool: "search", match: "exact", limit: 5 },
+      signal,
+    );
+
+    expect(discover).toHaveBeenCalledWith({
+      query: "热榜",
+      tool: "search",
+      match: "exact",
+      limit: 5,
+    });
+    expect(result).toEqual(results);
+  });
+
+  it("publish 转发路径与取消信号并返回结果", async () => {
+    const { bridge, publish } = createBridge();
+    const signal = new AbortController().signal;
+    const published = { url: "https://img.example/uploaded.png" };
+    publish.mockResolvedValue(published);
+
+    const result = await bridge("publish", { path: "/tmp/image.png" }, signal);
+
+    expect(publish).toHaveBeenCalledWith("/tmp/image.png", signal);
+    expect(result).toEqual(published);
+  });
+
+  it("拒绝未知方法调用且不触碰任何后端", async () => {
+    const { bridge, search, fetch } = createBridge();
+    const signal = new AbortController().signal;
+
+    await expect(bridge("unknown", {}, signal)).rejects.toMatchObject({
+      code: UNKNOWN_METHOD_CODE,
+    });
+    expect(search).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("拒绝非法参数 imagePath 且不触碰搜索后端", async () => {
+    const { bridge, search } = createBridge();
+    const signal = new AbortController().signal;
+
+    await expect(
+      bridge("search", { query: "查询", imagePath: "/etc/passwd" }, signal),
+    ).rejects.toMatchObject({ code: INVALID_PARAMS_CODE });
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it("已取消信号立即拒绝并抛出稳定码，不触碰后端", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const { bridge, search, fetch, resolve, publish } = createBridge();
+
+    await expect(
+      bridge("search", { query: "查询" }, controller.signal),
+    ).rejects.toMatchObject({ code: ABORTED_CODE });
+    await expect(
+      bridge("fetch", { url: "https://example.com/a" }, controller.signal),
+    ).rejects.toMatchObject({ code: ABORTED_CODE });
+    await expect(
+      bridge("resolve", { ref: "web@https://example.com/a" }, controller.signal),
+    ).rejects.toMatchObject({ code: ABORTED_CODE });
+    await expect(
+      bridge("publish", { path: "/tmp/image.png" }, controller.signal),
+    ).rejects.toMatchObject({ code: ABORTED_CODE });
+    expect(search).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+  });
+});

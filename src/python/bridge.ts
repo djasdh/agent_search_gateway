@@ -1,0 +1,155 @@
+/**
+ * Python 子进程调用的原子服务桥接层。
+ * 固定方法白名单；zod 严格校验入参，出参只投影公开字段，失败与取消使用稳定错误码。
+ */
+
+import { z } from "zod";
+import type { CapabilitySearchResult } from "../capabilities/catalog.js";
+import type { FetchResolveOutcome, FetchService } from "../fetch/service.js";
+import type { SearchUnit } from "../search/candidate.js";
+import type { CleanedResult } from "../search/clean.js";
+import type { SearchService } from "../search/service-types.js";
+import { ErrorCodes } from "../utils/errors.js";
+import { raceWithAbort } from "../utils/timeout.js";
+
+export const PythonBridgeErrorCodes = {
+  UNKNOWN_METHOD: "PYTHON_BRIDGE_UNKNOWN_METHOD",
+  INVALID_PARAMS: "PYTHON_BRIDGE_INVALID_PARAMS",
+  ABORTED: "PYTHON_BRIDGE_ABORTED",
+} as const;
+
+export class PythonBridgeError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "PythonBridgeError";
+  }
+}
+
+const nonBlank = z.string("必须是字符串").refine((v) => v.trim().length > 0, "不能为空");
+const positiveInt = z.int("必须是整数").min(1, "必须大于等于 1");
+const listItem = nonBlank.refine((v) => !v.includes(","), "不能包含逗号");
+const csvList = z
+  .array(listItem, "必须是字符串数组")
+  .min(1, "至少包含一项")
+  .transform((items) => items.join(","));
+
+const searchSchema = z.strictObject({
+  query: nonBlank,
+  engines: csvList.optional(),
+  categories: csvList.optional(),
+  limit: positiveInt.optional(),
+});
+const fetchSchema = z.strictObject({ url: nonBlank });
+const resolveSchema = z.strictObject({ ref: nonBlank, version: nonBlank.optional() });
+const discoverSchema = z.strictObject({
+  query: z.string("必须是字符串").max(256, "不能超过 256 个字符").optional(),
+  tool: z.enum(["search", "fetch"]).optional(),
+  match: z.enum(["regex", "exact", "fuzzy"]).optional(),
+  limit: positiveInt.max(50, "不能超过 50").optional(),
+});
+const publishSchema = z.strictObject({ path: nonBlank });
+
+type Handler = (params: unknown, signal: AbortSignal) => Promise<unknown>;
+
+function parseParams<T>(schema: z.ZodType<T>, params: unknown): T {
+  const parsed = schema.safeParse(params);
+  if (parsed.success) return parsed.data;
+  const issue = parsed.error.issues[0];
+  const where = issue?.path.join(".") || "params";
+  throw new PythonBridgeError(
+    PythonBridgeErrorCodes.INVALID_PARAMS,
+    `参数无效：${where} ${issue?.message ?? ""}`.trim(),
+  );
+}
+
+/** 统一处理后端失败结果：优先沿用后端错误码，缺失时使用稳定兜底码。 */
+function checkOutcome<T extends { ok: boolean; code?: string; text: string }>(
+  outcome: T,
+  fallback: string,
+): T {
+  if (outcome.ok) return outcome;
+  throw new PythonBridgeError(outcome.code ?? fallback, outcome.text);
+}
+
+/** 仅投影公开候选字段，range 复制为独立二元组。 */
+function toPublicCandidate(item: CleanedResult): SearchUnit {
+  const { ref, text, key, version, score, range } = item;
+  return {
+    ref,
+    text,
+    ...(key !== undefined ? { key } : {}),
+    ...(version !== undefined ? { version } : {}),
+    ...(score !== undefined ? { score } : {}),
+    range: [range[0], range[1]] as SearchUnit["range"],
+  };
+}
+
+/** 创建固定方法表的桥接函数；任意其它方法名在触碰后端前拒绝。 */
+export function createPythonBridge(deps: {
+  search: SearchService["search"];
+  fetch: FetchService["fetch"];
+  resolve: FetchService["resolve"];
+  discover: (params: z.infer<typeof discoverSchema>) => Promise<CapabilitySearchResult>;
+  publish: (path: string, signal: AbortSignal) => Promise<unknown>;
+}): (method: string, params: unknown, signal: AbortSignal) => Promise<unknown> {
+  const handlers = new Map<string, Handler>([
+    ["search", async (raw, signal) => {
+      const { query, engines, categories, limit } = parseParams(searchSchema, raw);
+      const outcome = checkOutcome(
+        await deps.search({
+          query,
+          ...(engines !== undefined ? { engines } : {}),
+          ...(categories !== undefined ? { categories } : {}),
+          ...(limit !== undefined ? { numResults: limit } : {}),
+          signal,
+        }),
+        ErrorCodes.SEARCH_UPSTREAM,
+      );
+      return (outcome.results ?? []).map(toPublicCandidate);
+    }],
+    ["fetch", async (raw, signal) => {
+      const { url } = parseParams(fetchSchema, raw);
+      return checkOutcome(await deps.fetch({ url, signal }), ErrorCodes.FETCH_NETWORK);
+    }],
+    ["resolve", async (raw, signal): Promise<FetchResolveOutcome> => {
+      const { ref, version } = parseParams(resolveSchema, raw);
+      const outcome = checkOutcome(
+        await deps.resolve(ref, { ...(version !== undefined ? { version } : {}), signal }),
+        "OBJECT_RESOLVE_FAILED",
+      );
+      return outcome;
+    }],
+    ["discover", async (raw) => {
+      const input = parseParams(discoverSchema, raw);
+      return (await deps.discover(input)).results;
+    }],
+    ["publish", async (raw, signal) => {
+      const { path } = parseParams(publishSchema, raw);
+      return deps.publish(path, signal);
+    }],
+  ]);
+
+  return async (method, params, signal) => {
+    if (signal.aborted) {
+      throw new PythonBridgeError(PythonBridgeErrorCodes.ABORTED, "调用已取消");
+    }
+    const handler = handlers.get(method);
+    if (!handler) {
+      throw new PythonBridgeError(
+        PythonBridgeErrorCodes.UNKNOWN_METHOD,
+        `未知方法：${method}`,
+      );
+    }
+    try {
+      return await raceWithAbort(handler(params, signal), signal);
+    } catch (error) {
+      if (signal.aborted) {
+        throw new PythonBridgeError(PythonBridgeErrorCodes.ABORTED, "调用已取消");
+      }
+      throw error;
+    }
+  };
+}
