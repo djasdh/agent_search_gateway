@@ -2,6 +2,10 @@
 
 本项目以 MIT 许可开源（见 LICENSE）。以下列出直接依赖、引用的开源组件及其许可证，以及代码借鉴来源。
 
+## 随包 Python
+
+发行包的 `runtime/python/interpreter/` 使用 [python-build-standalone 20261215](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215) 的 CPython 3.12.16 标准 GIL `install_only_stripped` 二进制，按平台原样解压。CPython 采用 PSF License Version 2 及随附历史许可；上游[构建工程](https://github.com/astral-sh/python-build-standalone/tree/20261215)采用 MPL-2.0。保留归档内的许可文件，附加组件许可见发行包 `runtime/python/python-licenses.rst`（[上游汇编](https://github.com/astral-sh/python-build-standalone/blob/20261215/python-licenses.rst)，各平台实际组件有所区别）。Linux 版本动态链接系统 glibc（LGPL）等系统库；Windows 版本含 Microsoft Visual C++ 运行库，适用微软的再分发条款。
+
 ## npm 运行时依赖
 
 | 包 | 版本 | 许可证 | 用途 |

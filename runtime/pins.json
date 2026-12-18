@@ -15,5 +15,27 @@
       "win32-x64": "309abd7c821546325ae6c509b40d969c5e39034be2314d21b3f5e0517feda7a7"
     }
   },
-  "playwright": "1.62.1"
+  "playwright": "1.62.1",
+  "python": {
+    "version": "3.12.16",
+    "release": "20261215",
+    "assets": {
+      "linux-x64": {
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+        "sha256": "482ab7e324d42b0701f9ae88a8a86e9591b84a9a89d69e91d760796474609aad"
+      },
+      "linux-arm64": {
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+        "sha256": "377068f63325422b75679c9c1b3f9a73d5630ea545b289cfe4bc6b969dfd1c20"
+      },
+      "win32-x64": {
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+        "sha256": "51ce1061f62891598a63d3adefd55d4e6381ac82f2d2dbc7fe352511789831da"
+      }
+    },
+    "licenses": {
+      "url": "https://raw.githubusercontent.com/astral-sh/python-build-standalone/e71e6429170678ded6b7c5033cb9a71254df6260/python-licenses.rst",
+      "sha256": "e43fb936c6655d7996dba480d7ebdea492d6040ec388eb8ed9d1000f72de8cab"
+    }
+  }
 }

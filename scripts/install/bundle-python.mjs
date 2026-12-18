@@ -1,0 +1,124 @@
+#!/usr/bin/env node
+/** 打包随包 Python：下载校验 python-build-standalone，解压 python/ 到目标目录。 */
+import { spawn } from 'node:child_process';
+import { constants, createReadStream } from 'node:fs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { download as downloadFile, verifySha256 } from './http.mjs';
+
+const PIN_FILE = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  '..',
+  'runtime',
+  'pins.json',
+);
+const LICENSE_FILE = 'python-licenses.rst';
+const USAGE = '用法: node scripts/install/bundle-python.mjs <platform> <destination>';
+
+async function withTempDir(task) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'asg-python-'));
+  try {
+    return await task(dir);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function fetchVerified(url, sha256, file, download, label) {
+  if (!url || !/^[0-9a-f]{64}$/i.test(sha256 || '')) {
+    throw new Error(`缺少有效的 ${label} 地址或 SHA256`);
+  }
+  await download(url, file);
+  await verifySha256(file, sha256, label);
+}
+
+function extractArchive(archivePath, destination) {
+  return new Promise((resolve, reject) => {
+    const tar = spawn(
+      'tar',
+      ['-xzf', '-', '-C', destination, '--strip-components=1', '-k'],
+      { stdio: ['pipe', 'ignore', 'pipe'] },
+    );
+    let stderr = '';
+    tar.stderr.on('data', (chunk) => {
+      stderr = (stderr + chunk.toString('utf8')).slice(-2000);
+    });
+    tar.once('error', reject);
+    tar.once('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`解压 Python 归档失败: ${stderr.trim() || `tar 退出码 ${code}`}`));
+    });
+    tar.stdin.on('error', () => {});
+    const input = createReadStream(archivePath);
+    input.on('error', reject);
+    input.pipe(tar.stdin);
+  });
+}
+
+async function ensureEmptyDestination(destination) {
+  let stat;
+  try {
+    stat = await fs.lstat(destination);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (!stat.isDirectory()) throw new Error(`目标路径不是目录: ${destination}`);
+  if ((await fs.readdir(destination)).length > 0) {
+    throw new Error(`拒绝覆盖已有文件: ${destination}`);
+  }
+}
+
+export async function bundlePython({ platform, destination, pins, download = downloadFile }) {
+  const asset = pins?.assets?.[platform];
+  if (!asset) throw new Error(`pins 中没有平台 ${platform} 的 Python 资产`);
+  await withTempDir(async (tmp) => {
+    const archive = path.join(tmp, 'python.tar.gz');
+    await fetchVerified(asset.url, asset.sha256, archive, download, 'Python 归档');
+    await ensureEmptyDestination(destination);
+    await fs.mkdir(destination, { recursive: true });
+    await extractArchive(archive, destination);
+  });
+}
+
+async function bundleLicenses(pins, destination, download = downloadFile) {
+  const license = pins?.licenses;
+  const target = path.join(path.dirname(path.resolve(destination)), LICENSE_FILE);
+  await withTempDir(async (tmp) => {
+    const file = path.join(tmp, LICENSE_FILE);
+    await fetchVerified(license?.url, license?.sha256, file, download, LICENSE_FILE);
+    await fs.copyFile(file, target, constants.COPYFILE_EXCL).catch((error) => {
+      if (error.code === 'EEXIST') throw new Error(`拒绝覆盖已有文件: ${target}`);
+      throw error;
+    });
+  });
+}
+
+async function main(argv = process.argv.slice(2)) {
+  if (argv.length !== 2 || !argv[0] || !argv[1]) {
+    console.error(USAGE);
+    return 2;
+  }
+  const [platform, destinationArg] = argv;
+  const destination = path.resolve(destinationArg);
+  const pins = JSON.parse(await fs.readFile(PIN_FILE, 'utf8')).python;
+  await bundlePython({ platform, destination, pins });
+  await bundleLicenses(pins, destination);
+  return 0;
+}
+
+const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
+if (invokedPath === fileURLToPath(import.meta.url)) {
+  main().then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error) => {
+      console.error(`[bundle-python] 错误: ${error.message}`);
+      process.exitCode = 1;
+    },
+  );
+}
