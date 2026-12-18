@@ -7,7 +7,7 @@ import type {
   SourceCatalog,
   SourceDescriptor,
 } from "../src/engines/source-catalog.js";
-import type { FetchProvider } from "../src/fetch/plugins/types.js";
+import type { FetchCapability, FetchProvider } from "../src/fetch/plugins/types.js";
 
 interface CapabilitySpec {
   category: string;
@@ -46,11 +46,9 @@ interface CategorySpec {
 
 interface FetchSpec {
   id: string;
-  platform?: string;
-  name?: string;
   displayName?: string;
   aliases?: readonly string[];
-  capabilities: readonly string[];
+  capabilities: readonly FetchCapability[];
   available?: boolean;
 }
 
@@ -84,7 +82,17 @@ function capabilityOf(spec: CapabilitySpec): ResolvedSourceCapability {
   return capability;
 }
 
-function sourceIdentity(spec: SourceSpec): Partial<SourceDescriptor> {
+type SourceIdentity = Pick<
+  SourceDescriptor,
+  "id" | "group" | "name" | "displayName" | "kind" | "account" | "aliases"
+>;
+
+type SourceExtras = Pick<
+  SourceDescriptor,
+  "description" | "authHint" | "requires" | "timeoutMs" | "skipReason" | "provider"
+>;
+
+function sourceIdentity(spec: SourceSpec): SourceIdentity {
   const fallbackName = parseId(spec.id).name;
   const name = spec.name ?? fallbackName;
   return {
@@ -98,7 +106,7 @@ function sourceIdentity(spec: SourceSpec): Partial<SourceDescriptor> {
   };
 }
 
-function sourceExtras(spec: SourceSpec): Partial<SourceDescriptor> {
+function sourceExtras(spec: SourceSpec): SourceExtras {
   return {
     description: spec.description,
     authHint: spec.authHint,
@@ -110,13 +118,15 @@ function sourceExtras(spec: SourceSpec): Partial<SourceDescriptor> {
 }
 
 function sourceOf(spec: SourceSpec): SourceDescriptor {
-  return {
-    ...sourceIdentity(spec),
-    ...sourceExtras(spec),
-    capabilities: spec.capabilities.map(capabilityOf),
-    enabled: spec.enabled ?? true,
-    available: spec.available ?? true,
-  };
+  return Object.assign(
+    {
+      ...sourceIdentity(spec),
+      capabilities: spec.capabilities.map(capabilityOf),
+      enabled: spec.enabled ?? true,
+      available: spec.available ?? true,
+    } satisfies SourceDescriptor,
+    sourceExtras(spec),
+  );
 }
 
 function categoryEntryOf(spec: CategorySpec): CategoryDefinitionEntry {
@@ -171,20 +181,26 @@ function buildCatalog(input: {
   };
 }
 
+function copyFetchCapability(capability: FetchCapability): FetchCapability {
+  return {
+    ...capability,
+    ...(capability.aliases !== undefined ? { aliases: [...capability.aliases] } : {}),
+    ...(capability.examples !== undefined ? { examples: [...capability.examples] } : {}),
+  };
+}
+
 function fetchProviderOf(
   spec: FetchSpec,
   calls: ProviderCalls = { match: 0, fetch: 0 },
 ): FetchProvider {
   const fallbackName = parseId(spec.id).name;
-  const name = spec.name ?? fallbackName;
   const available = spec.available ?? true;
   return {
     id: spec.id,
-    platform: spec.platform ?? "fixture",
-    name,
-    displayName: spec.displayName ?? name,
+    platform: "fixture",
+    displayName: spec.displayName ?? fallbackName,
     aliases: [...(spec.aliases ?? [])],
-    capabilities: [...spec.capabilities],
+    capabilities: spec.capabilities.map(copyFetchCapability),
     enabled: () => available,
     available: () => available,
     match: () => {
@@ -478,14 +494,14 @@ describe("discoverCapabilities 能力发现契约", () => {
     ).rejects.toThrow();
   });
 
-  it("regex 模式拒绝超过 256 字符的模式", async () => {
+  it("regex 模式限制 256 字符并在执行超时后恢复", async () => {
     const catalog = buildCatalog({
       sources: [
         {
-          id: "gateway.search:regex_limit",
-          name: "regex_limit",
-          displayName: "Regex Limit",
-          capabilities: [{ category: "general", description: "限长正则源" }],
+          id: "gateway.search:regex_safety",
+          displayName: "Regex Safety",
+          description: `${"a".repeat(300)}!`,
+          capabilities: [{ category: "general", description: "可恢复正则源" }],
         },
       ],
     });
@@ -495,26 +511,8 @@ describe("discoverCapabilities 能力发现契约", () => {
         { query: "a".repeat(257), match: "regex" },
       ),
     ).rejects.toThrow();
-  });
-
-  it("regex 执行超时后下一次匹配仍正常", async () => {
-    const adversarialText = `${"a".repeat(300)}!`;
-    const catalog = buildCatalog({
-      sources: [
-        {
-          id: "gateway.search:regex_timeout",
-          name: "regex_timeout",
-          displayName: "Regex Timeout",
-          description: adversarialText,
-          capabilities: [{ category: "general", description: "可恢复正则源" }],
-        },
-      ],
-    });
     await expect(
-      discoverCapabilities(
-        { search: catalog },
-        { query: "^(a+)+$", match: "regex" },
-      ),
+      discoverCapabilities({ search: catalog }, { query: "^(a+)+$", match: "regex" }),
     ).rejects.toThrow();
     const recovered = await discoverCapabilities(
       { search: catalog },
@@ -522,7 +520,7 @@ describe("discoverCapabilities 能力发现契约", () => {
     );
     expect(recovered.total).toBe(1);
     expect(labelsOf(recovered.results)).toEqual([
-      "search|gateway.search:regex_timeout|general",
+      "search|gateway.search:regex_safety|general",
     ]);
   });
 
@@ -543,19 +541,17 @@ describe("discoverCapabilities 能力发现契约", () => {
       fetchProviderOf(
         {
           id: "fetch:docs",
-          name: "docs_fetch",
           displayName: "文档抓取",
           aliases: ["doc_fetcher"],
-          capabilities: ["page", "pdf"],
+          capabilities: [{ name: "page" }, { name: "pdf" }],
         },
         calls,
       ),
       fetchProviderOf(
         {
           id: "fetch:offline",
-          name: "offline_fetch",
           displayName: "离线抓取",
-          capabilities: ["offline"],
+          capabilities: [{ name: "offline" }],
           available: false,
         },
         calls,
@@ -658,7 +654,7 @@ describe("discoverCapabilities 能力发现契约", () => {
     );
     expect(response.total).toBe(1);
     expect(response.results).toHaveLength(1);
-    const item = response.results[0]!;
+    const item = response.results[0];
     expectWithinOutputBound(item.displayName);
     expectWithinOutputBound(item.description);
     expectWithinOutputBound(item.capability.description);
@@ -754,7 +750,7 @@ describe("discoverCapabilities 能力发现契约", () => {
       {
         id: "fetch:dup",
         displayName: "重复抓取",
-        capabilities: ["page", "page", "html"],
+        capabilities: [{ name: "page" }, { name: "page" }, { name: "html" }],
       },
       calls,
     );
@@ -797,7 +793,7 @@ describe("discoverCapabilities 能力发现契约", () => {
     const forward = buildCatalog({ sources: specs });
     const reversed = buildCatalog({ sources: [...specs].reverse() });
     const rotated = buildCatalog({
-      sources: [specs[1]!, specs[2]!, specs[0]!],
+      sources: [specs[1], specs[2], specs[0]],
     });
     for (const options of [{ query: "sharedterm" }, {}]) {
       const base = await discoverCapabilities({ search: forward }, options);
@@ -808,12 +804,12 @@ describe("discoverCapabilities 能力发现契约", () => {
     const fetchA = fetchProviderOf({
       id: "fetch:a",
       displayName: "A 抓取",
-      capabilities: ["page"],
+      capabilities: [{ name: "page" }],
     });
     const fetchB = fetchProviderOf({
       id: "fetch:b",
       displayName: "B 抓取",
-      capabilities: ["html"],
+      capabilities: [{ name: "html" }],
     });
     const forwardFetch = await discoverCapabilities({ fetch: [fetchA, fetchB] }, {});
     expect(await discoverCapabilities({ fetch: [fetchB, fetchA] }, {})).toEqual(forwardFetch);
@@ -855,10 +851,9 @@ describe("discoverCapabilities 能力发现契约", () => {
     const fetchProvider = Object.assign(
       fetchProviderOf({
         id: "fetch:vault",
-        name: "vault_fetch",
         displayName: "安全抓取源",
         aliases: ["安全抓取别名"],
-        capabilities: ["html"],
+        capabilities: [{ name: "html" }],
         available: false,
       }),
       { account: "SECRET_FETCH_ACCOUNT_456", token: "SECRET_FETCH_TOKEN_789" },
@@ -963,7 +958,7 @@ describe("discoverCapabilities 能力发现契约", () => {
         id: "fetch:probe",
         displayName: "抓取探测源",
         aliases: ["fetch_alias"],
-        capabilities: ["page"],
+        capabilities: [{ name: "page" }],
       },
       calls,
     );
@@ -973,7 +968,7 @@ describe("discoverCapabilities 能力发现契约", () => {
       { query: "探测示例甲" },
     );
     expect(first.total).toBe(1);
-    const examples = first.results[0]?.capability.examples as string[] | undefined;
+    const examples = first.results[0]?.capability.examples;
     expect(examples).toEqual(["探测示例甲", "探测示例乙"]);
     examples?.push("外部修改");
     const second = await discoverCapabilities(
@@ -982,7 +977,7 @@ describe("discoverCapabilities 能力发现契约", () => {
     );
     expect(second.results[0]?.capability.examples).toEqual(["探测示例甲", "探测示例乙"]);
     expect(catalogSnapshot(catalog)).toEqual(beforeCatalog);
-    expect(fetchProvider.capabilities).toEqual(["page"]);
+    expect(fetchProvider.capabilities).toEqual([{ name: "page" }]);
     expect(fetchProvider.aliases).toEqual(["fetch_alias"]);
 
     const smokeOptions: Array<{
