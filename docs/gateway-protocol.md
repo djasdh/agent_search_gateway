@@ -1,6 +1,6 @@
 # 网关协议
 
-本文描述统一对象与搜索协议及当前落地边界。以下字段表采用协议层示意命名（snake_case）；现行运行期 TypeScript 契约使用 camelCase（如 `sourceId`、`requestId`），V2 manifest 以 `asg-extension.json` 为准，详见 [Extension V2 接口契约](extension-v2-contract.md)。
+本文描述统一对象与搜索协议、正式支持范围与边界。以下字段表采用协议层示意命名（snake_case）；现行运行期 TypeScript 契约使用 camelCase（如 `sourceId`、`requestId`），V2 manifest 以 `asg-extension.json` 为准，详见 [Extension V2 接口契约](extension-v2-contract.md)。
 
 搜索语义是**无状态**的：一次搜索只取决于本次请求、显式配置、源能力、外部输入和本次执行条件。429、余额耗尽和失败记录只影响本次请求；网关不保留跨请求冷却、额度封禁、健康评分、轮换游标或累计账本。允许请求内排队、取消、截止、去重和连接池/重连；插件可显式使用隔离的缓存、文件和索引，核心不自动读写历史结果。状态与验收契约见[无状态搜索网关需求](stateless-search-requirements.md)。
 
@@ -143,7 +143,7 @@
 
 - 每个 `search.sources.<id>` 构建独立源实例，支持 `type: searxng` 与 `type: mcp`。未配置 SearXNG 时启动、健康检查、搜索与 bench 均不注册、不探测它。
 - SearXNG 支持多个并存实例按 ID 隔离；显式选择实例内具名引擎写作 `<实例ID>:<引擎名>`（如 `web:google`），由该实例的 `/config` 快照校验，不按引擎名隐式回退。`/config` 探测在单次请求内按实例复用、不跨请求缓存；正文读取上限取 `fetch.max_bytes`（缺省 5 MiB），超限归 `invalid_response`。
-- MCP 支持 Streamable HTTP（`transport.type: http`）与本地 stdio（`transport.type: stdio`）。每次搜索创建独立 MCP `Client` 与 transport，结束、失败或取消均关闭；仅调用配置的 `tool`。`timeout_ms` 缺省 15000 ms，并与请求剩余预算取最小值；传输不跟随 HTTP 重定向（3xx 归 `protocol_error`）、不自动重试/重连；HTTP 与 stdio 响应上限均为 4 MiB，超限归 `invalid_response`。stdio 只传配置解析后的显式 `env` 副本，`stderr` 忽略，不继承宿主未配置环境变量或密钥。
+- MCP 支持 Streamable HTTP（`transport.type: http`）与本地 stdio（`transport.type: stdio`）。每次搜索创建独立 MCP `Client` 与 transport，结束、失败或取消均关闭；仅调用配置的 `tool`。`timeout_ms` 缺省 15000 ms，并与请求剩余预算取最小值；传输不跟随 HTTP 重定向（3xx 归 `protocol_error`）、不自动重试/重连；HTTP 与 stdio 响应上限均为 4 MiB，超限归 `invalid_response`。stdio 只传配置解析后的显式 `env` 副本（SDK 固定合并少量安全默认可继承变量，如 POSIX 的 `HOME`/`LOGNAME`/`PATH`/`SHELL`/`TERM`/`USER`），`stderr` 忽略，不继承宿主其它环境变量或密钥。
 - 凭据只来自配置：`transport.headers` 与 `transport.env` 的值支持 `env:NAME`，由配置加载器解析一次；环境变量缺失解析为空串。传输层直接复制已解析值，不再次读取宿主环境，也不递归解析值中的 `env:` 文本。
 - MCP 输入映射只写 `input.query`（必填）与可选的 `input.limit`（有召回目标时写入），不传递任意额外工具参数。输出只读取 `result.structuredContent` 对象，不解析 `content` 自由文本：`output.items` 必须指向数组，每项由 `output.ref` 读取公开 http/https URL（可带 `web@` 前缀，拒绝凭据与其它协议）并规范为 `web@<url>`，`output.text` 必须为字符串，`output.score` 可选且为有限数字（路径存在但类型非法则整源失败）；`output.billing` 可选，先读响应根字段，缺失时取首个包含该字段的条目的值。通用映射不表达 `key` / `version` / `range` / `display` / 对象引用，也不拆分段落。
 - MCP 工具 `isError: true` 归 `unknown`，不透传原始工具错误文本，但仍按配置的 `billing` 路径提取可能的费用。传输与协议分类：HTTP 401→`authentication`、403→`permission_denied`、408/504→`timeout`、429→`rate_limited`（解析有效 `Retry-After`）、500/502/503→`unavailable`、3xx→`protocol_error`、其它状态→`unknown`；缺少 tools 能力或 MCP `-32601`→`unsupported`；`-32001`→`timeout`、`-32000`→`unavailable`、`-32600`/`-32700`→`protocol_error`；传输层网络异常→`network`；未映射错误→`unknown`。最终仍由公共分类端口归一化一次，输出映射不合法或缺 `structuredContent` 归 `invalid_response`。

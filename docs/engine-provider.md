@@ -37,6 +37,8 @@ interface EngineProvider {
   enabled?(ctx): boolean;  // 引擎自身的启用状态
   enabledPath?: readonly string[]; // gateway.search / gateway.upstream 写回 gateway.yaml 的布尔路径（外部扩展的 enabledPathV2 归一化结果）
   runtime?: EngineRuntime;
+  /** 可选预检：返回当次已验证范围的 runtime、跳过原因、本地非法或提示。 */
+  prepareSearch?(options: SourceSearchOptions, ctx: EngineProviderContext): Promise<SearchPreparation>;
   account?: string;        // 源级并发等分组标识；不形成跨请求额度/冷却状态
   aliases?: readonly string[]; // 同一搜索源的别名
   timeoutMs?(ctx): number | undefined; // 源默认超时，服务层再与请求剩余预算取最小
@@ -70,6 +72,13 @@ interface EngineRuntime {
     options: SourceSearchOptions,
     ctx: EngineProviderContext,
   ): Promise<GatewaySearchResult>;
+}
+
+interface SearchPreparation {
+  runtime?: EngineRuntime;
+  skipReason?: string;
+  invalid?: string;
+  note?: string;
 }
 ```
 
