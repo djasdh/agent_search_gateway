@@ -1,0 +1,158 @@
+name: platform
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: "目标平台"
+        required: true
+        type: string
+      os:
+        description: "运行器系统"
+        required: true
+        type: string
+      tag:
+        description: "要构建的 tag（为空时使用触发引用）"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    if: github.repository == 'djasdh/agent_search_gateway'
+    runs-on: ${{ inputs.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装依赖并构建
+        run: |
+          npm ci
+          npm run build
+
+      - name: 只保留生产依赖
+        run: npm ci --omit=dev
+
+      - name: 打包完整包
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          if [ "$GITHUB_REF" = refs/heads/dev ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+            VERSION="$(node -p 'require("./package.json").version')-dev.${GITHUB_RUN_ID}"
+          fi
+          export BUILD_COMMIT="$(git rev-parse HEAD)"
+          NAME="agent-search-gateway-${VERSION}-${{ inputs.platform }}"
+          STAGE="release/${NAME}"
+          mkdir -p "$STAGE"
+          cp -r dist node_modules bin package.json package-lock.json \
+            gateway.yaml.example secrets.yaml.example scripts runtime skills \
+            LICENSE THIRD_PARTY_LICENSES.md "$STAGE/"
+          test -f "$STAGE/runtime/python/asg_data.py"
+          # 每个发行包只携带本平台的 CPython；从最终目录执行，避免误用构建机的解释器。
+          node scripts/install/bundle-python.mjs "${{ inputs.platform }}" "$STAGE/runtime/python/interpreter"
+          unset ASG_PYTHON
+          PY_VERSION="$(node -p 'require("./runtime/pins.json").python.version')"
+          SMOKE="$(mktemp -d)"
+          printf 'ad_filter: {enabled: false}\nbrowser: {enabled: false}\n' > "$SMOKE/gateway.yaml"
+          node "$STAGE/dist/cli/asg.js" --root "$SMOKE" python -c "import asg, ssl, sqlite3, sys, platform; assert platform.python_version() == '$PY_VERSION'; assert any(x['sourceId'] == 'builtin:web' for x in asg.discover('pdf', tool='fetch', match='exact')); print(sys.executable)"
+          # 离线验证内嵌 pip、依赖导入及第二次执行的缓存复用。
+          PYTHON="$STAGE/runtime/python/interpreter/bin/python3"
+          if [ "${{ inputs.platform }}" = "win32-x64" ]; then
+            PYTHON="$STAGE/runtime/python/interpreter/python.exe"
+          fi
+          # 用刚解压的内嵌解释器预装数据依赖：不写 .pyc 以免残留构建路径，
+          # bundle-data.py 仅在临时 target 安装后移动库与许可。
+          "$PYTHON" -I -B "$STAGE/scripts/install/bundle-data.py"
+          # 以同一解释器运行发行包内的数据冒烟（从 $STAGE/runtime/python/asg_data.py 导入）。
+          "$PYTHON" -I -B "$STAGE/scripts/install/smoke-data.py"
+          "$PYTHON" scripts/install/smoke-python.py "$SMOKE/wheels"
+          export ASG_PYTHON_WHEELHOUSE="$(node -p 'require("node:path").resolve(process.argv[1])' "$SMOKE/wheels")"
+          for pass in 1 2; do
+            node "$STAGE/dist/cli/asg.js" --root "$SMOKE" python --with asg-smoke==1.0 -c 'import asg_smoke; assert asg_smoke.answer == 42'
+            if [ "$pass" = 1 ]; then rm "$SMOKE/wheels/"*.whl; fi
+          done
+          node scripts/install/smoke-python-mcp.mjs "$STAGE" "$SMOKE"
+          # 原生 searxng 安装所需资源（settings 模板 + 免费扩展引擎）
+          mkdir -p "$STAGE/searxng-ext/searx/engines"
+          cp searxng-ext/settings.template.yml "$STAGE/searxng-ext/"
+          cp searxng-ext/searx/engines/cnki.py "$STAGE/searxng-ext/searx/engines/"
+          cp searxng-ext/LICENSE "$STAGE/searxng-ext/"
+          node -e "
+            const fs = require('node:fs');
+            fs.writeFileSync(
+              process.argv[1],
+              JSON.stringify({
+                version: process.argv[2],
+                platform: process.argv[3],
+                commit: process.env.BUILD_COMMIT,
+                built_at: new Date().toISOString(),
+              }, null, 2) + '\n',
+            );
+          " "$STAGE/version.json" "$VERSION" "${{ inputs.platform }}"
+          if [ "${{ inputs.platform }}" = "win32-x64" ]; then
+            # Git Bash 的 GNU tar 不支持 -a 生成 zip；用 Compress-Archive。
+            # 优先 pwsh 7：.NET Core 写标准 / 分隔符；PS 5.1 会写 \，其他工具兼容性差。
+            if command -v pwsh >/dev/null 2>&1; then
+              pwsh -NoProfile -NonInteractive -Command "Compress-Archive -LiteralPath 'release/${NAME}' -DestinationPath 'release/${NAME}.zip' -CompressionLevel Optimal"
+            else
+              powershell -NoProfile -NonInteractive -Command "Compress-Archive -LiteralPath 'release/${NAME}' -DestinationPath 'release/${NAME}.zip' -CompressionLevel Optimal"
+            fi
+          else
+            tar -czf "release/${NAME}.tar.gz" -C release "$NAME"
+          fi
+          ls -lh release/
+          node scripts/install/make-runtime.mjs release runtime/pins.json "$VERSION" "release/runtime-${{ inputs.platform }}.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.platform }}
+          path: |
+            release/*.tar.gz
+            release/*.zip
+            release/runtime-*.json
+          if-no-files-found: error
+          retention-days: 1
+
+  install-e2e:
+    needs: build
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.platform }}
+          path: artifacts
+      - name: 从压缩包全新安装并验证稳定入口
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset ASG_PYTHON ASG_PYTHON_WHEELHOUSE
+          mv "artifacts/runtime-${{ inputs.platform }}.json" artifacts/runtime.json
+          ROOT="$RUNNER_TEMP/ASG Test"
+          node scripts/install/e2e-install.mjs artifacts "$ROOT"
+          node "$ROOT/bin/asg.mjs" --version
+          node "$ROOT/bin/asg.mjs" config validate
+          VERSION="$(node -p 'require("./artifacts/runtime.json").version')"
+          PKG="$ROOT/data/releases/$VERSION-${{ inputs.platform }}"
+          GITHUB_SHA="$(git rev-parse HEAD)" node "$PKG/scripts/install/e2e-installed.mjs" "$ROOT" "$RUNNER_TEMP/asg-work"

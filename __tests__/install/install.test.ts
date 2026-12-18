@@ -135,7 +135,9 @@ describe("searxng 安装资源", () => {
     expect(installSh).not.toMatch(/quota|tavily|zhihu|firecrawl|youcom|exaapi/i);
     expect(spawnSync("bash", ["-n", join(extDir, "install.sh")]).status).toBe(0);
 
-    const workflow = readFileSync(join(ROOT, ".github/workflows/release.yml"), "utf8");
+    const workflow = ["release.yml", "platform.yml"]
+      .map((name) => readFileSync(join(ROOT, ".github/workflows", name), "utf8"))
+      .join("\n");
     expect(workflow).toContain("searxng-ext/settings.template.yml");
     expect(workflow).toContain("searxng-ext/searx/engines/cnki.py");
     expect(workflow).toContain("searxng-ext/LICENSE");
@@ -919,5 +921,53 @@ describe("FlareSolverr 的 Xvfb 依赖", () => {
 
   it("无 stderr 时说明是健康检查超时", () => {
     expect(summarizeSmokeFailure("", 90_000)).toContain("90 秒");
+  });
+});
+
+describe("CI 发布工作流依赖契约", () => {
+  const readWorkflow = (name: string) =>
+    parse(readFileSync(join(ROOT, ".github/workflows", name), "utf8")) as any;
+
+  it("release.yml 以 fail-fast:false 三平台矩阵调用 platform.yml", () => {
+    const platform = readWorkflow("release.yml").jobs.platform;
+    expect(platform.uses).toBe("./.github/workflows/platform.yml");
+    expect(platform.strategy).toMatchObject({ "fail-fast": false });
+    expect(platform.strategy.matrix.include).toEqual([
+      { platform: "linux-x64", os: "ubuntu-latest" },
+      { platform: "linux-arm64", os: "ubuntu-24.04-arm" },
+      { platform: "win32-x64", os: "windows-latest" },
+    ]);
+    expect(platform.with).toEqual({
+      platform: "${{ matrix.platform }}",
+      os: "${{ matrix.os }}",
+      tag: "${{ inputs.tag || '' }}",
+    });
+  });
+
+  it("platform.yml 独立 runner 与同平台工件按 platform 输入对应", () => {
+    const workflow = readWorkflow("platform.yml");
+    expect(Object.keys(workflow.on)).toEqual(["workflow_call"]);
+    expect(Object.keys(workflow.on.workflow_call.inputs).sort()).toEqual(["os", "platform", "tag"]);
+    const { build, "install-e2e": e2e } = workflow.jobs;
+    expect(Object.keys(workflow.jobs).sort()).toEqual(["build", "install-e2e"]);
+    expect(build["runs-on"]).toBe("${{ inputs.os }}");
+    expect(e2e["runs-on"]).toBe("${{ inputs.os }}");
+    expect(e2e.needs).toBe("build");
+    const upload = build.steps.find((step: any) => step.uses?.startsWith("actions/upload-artifact@"));
+    const download = e2e.steps.find((step: any) =>
+      step.uses?.startsWith("actions/download-artifact@"),
+    );
+    expect(upload.with.name).toBe("${{ inputs.platform }}");
+    expect(download.with.name).toBe("${{ inputs.platform }}");
+    const hasRuntime = (steps: any[]) =>
+      steps.some((step) => String(step.run ?? "").includes("runtime-${{ inputs.platform }}.json"));
+    expect(hasRuntime(build.steps)).toBe(true);
+    expect(hasRuntime(e2e.steps)).toBe(true);
+  });
+
+  it("publish 依赖 platform 全部成功且仅标签或手动运行", () => {
+    const publish = readWorkflow("release.yml").jobs.publish;
+    expect(publish.needs).toBe("platform");
+    expect(publish.if).toContain("github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'");
   });
 });
