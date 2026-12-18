@@ -7,7 +7,7 @@
 - `asg python` 在本地以当前用户权限运行可信 Python 脚本，并让脚本直接调用网关的五个原子函数：`discover`、`search`、`fetch`、`resolve`、`publish`。
 - **不是沙箱**：不要用它运行不可信代码；除 `publish` 的本地产物路径检查外，不要依赖它提供系统级隔离。
 - **本地不依赖 HTTP 监听**：执行脚本和调用原子函数不需要先启动网关的 HTTP/MCP 服务，也不需要通过 HTTP 回环访问网关；配置中的搜索源或插件仍可能按自身配置访问外部网络。
-- **无新 MCP 工具**：五个原子函数只是 Python 脚本内的本地调用接口，不是新的 MCP 工具、工具参数或 HTTP 接口；现有 MCP 契约不变。
+- **默认不新增 MCP/HTTP 接口**：五个原子函数只是 Python 脚本内的本地调用接口。只有显式启动 `asg python --mcp` 才提供本地 stdio MCP 接入（仅一个 `python` 工具）；不新增 HTTP 端点，现有 HTTP MCP 契约不变。
 - 入口形式沿用 Python 官方命令行文档的三种脚本来源：`-c`、脚本文件、`-`（标准输入）。实际由 `asg` 本地引导脚本执行源码，当前范围以下文列出的参数和返回为准。
 
 设置 `ASG_PYTHON` 时使用该值作为解释器命令（例如 `ASG_PYTHON=python3` 或解释器绝对路径）；未设置或值为空白时查找随包解释器，找不到会以 `PYTHON_MISSING` 报错。随包解释器随网关发行包更新，独立于 SearXNG 的虚拟环境；不要直接向该目录安装持久依赖。不带 `--with` 时不会自动安装或解析第三方包，需要时请自行准备环境并通过 `ASG_PYTHON` 指定；`--with` 的依赖隔离见下文。
@@ -250,8 +250,43 @@ PY
 
 `--root` 可以是空目录；生成的 `report.xlsx` 位于调用工作目录。多个依赖可重复传入 `--with`。
 
+## 本地 MCP 接入：`asg python --mcp`
+
+以 `asg python --mcp` 启动本地服务。**只连接可信客户端**：它能以启动用户的权限执行代码和安装依赖。现有 HTTP 网关不提供这个工具。
+
+服务通过 stdin/stdout 交换按行分隔的 JSON-RPC，日志走 stderr。客户端取消请求会终止对应脚本，关闭 stdin 会结束整个服务。脚本的 `stdout`、`stderr`、`exitCode` 作为 `structuredContent` 返回，非零退出时标记 `isError`。文本预览最多 4096 字符，结构化输出沿用上文每路 1 MiB 的上限。
+
+stdio 只暴露一个工具 `python`：
+
+| 参数 | 类型 | 必填 | 约束 |
+| --- | --- | --- | --- |
+| `code` | `string` | 是 | 要执行的 Python 源码 |
+| `packages` | `string[]` | 否 | 元素规则与 `--with` 相同；省略时不安装依赖 |
+| `timeout_ms` | 正整数 | 否 | 1–300000；默认 300000（5 分钟） |
+
+每次调用启动新的 Python 解释器，变量和模块状态互不共享。所有调用共享启动时的工作目录，并发写文件时请使用不同文件名。配置根由启动时的 `--root` 决定，依赖与缓存规则同 `--with`。用 `print(publish(path)["ref"])` 将文件引用交给客户端。
+
+配置示例（仅示意启动程序与参数，字段名和结构以所用客户端文档为准）：
+
+```json
+{
+  "command": "node",
+  "args": ["/绝对路径/bin/asg.mjs", "python", "--mcp"]
+}
+```
+
+需要指定配置根时，在 `python` 前加全局选项 `--root /路径`。工具参数示例：
+
+```json
+{
+  "code": "from asg import publish\nwith open('out.txt', 'w', encoding='utf-8') as f:\n    f.write('ok')\nprint(publish('out.txt')['ref'])",
+  "timeout_ms": 60000
+}
+```
+
 ## 参考
 
 - Python 官方文档：[Command line and environment](https://docs.python.org/3/using/cmdline.html)
+- MCP 官方文档：[Transports — stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
 - pip 官方文档：[pip install](https://pip.pypa.io/en/stable/cli/pip_install/)、[Caching](https://pip.pypa.io/en/stable/topics/caching/)、[Repeatable Installs](https://pip.pypa.io/en/stable/topics/repeatable-installs/)
 - 项目内契约：[网关协议](gateway-protocol.md)、[Extension V2 接口契约](extension-v2-contract.md)
