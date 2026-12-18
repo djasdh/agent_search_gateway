@@ -23,12 +23,19 @@ export type PythonCall = (
   signal: AbortSignal,
 ) => Promise<unknown>;
 
+export interface PythonPackages {
+  requirements: string[];
+  root: string;
+  wheelhouse?: string;
+}
+
 export interface PythonRunOptions {
   executable: string;
   cwd: string;
   code: string;
   timeoutMs: number;
   signal?: AbortSignal;
+  packages?: PythonPackages;
   call: PythonCall;
 }
 
@@ -210,7 +217,9 @@ class PythonProcessRun {
       }, delay);
     }
     try {
-      this.child.stdin.write(encodeLine({ type: "init", code: this.options.code }));
+      this.child.stdin.write(
+        encodeLine({ type: "init", code: this.options.code, packages: this.options.packages }),
+      );
     } catch (error) {
       this.fail(new Error(`无法向 Python 发送初始化代码：${errorText(error)}`));
     }

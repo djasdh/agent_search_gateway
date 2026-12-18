@@ -1,6 +1,6 @@
 """运行本地 Python 脚本，并通过隔离的标准流与宿主进行双向控制。"""
 
-import base64, json, os, sys, threading, types
+import base64, json, os, site, sys, sysconfig, threading, types
 
 sys.dont_write_bytecode = True
 MAX_CONTROL_BYTES = 1024 * 1024
@@ -23,6 +23,26 @@ def _write_all(fd, data):
         if written <= 0:
             raise OSError("写入控制通道失败")
         view = view[written:]
+
+
+def _init_packages(message):
+    raw = message.get("packages")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise AsgError("主机 packages 配置格式错误", None)
+    requirements = raw.get("requirements")
+    root = raw.get("root")
+    wheelhouse = raw.get("wheelhouse")
+    valid = (
+        isinstance(requirements, list)
+        and all(isinstance(item, str) and item for item in requirements)
+        and isinstance(root, str) and bool(root)
+        and (wheelhouse is None or isinstance(wheelhouse, str))
+    )
+    if not valid:
+        raise AsgError("主机 packages 配置格式错误", None)
+    return requirements, root, wheelhouse or None
 
 
 def _encode(message):
@@ -66,7 +86,7 @@ class _Bridge:
         code = message.get("code")
         if message.get("type") != "init" or not isinstance(code, str):
             raise AsgError("主机初始化消息格式错误", None)
-        return code
+        return code, _init_packages(message)
 
     def call(self, method, params):
         with self._call_lock:
@@ -149,33 +169,75 @@ def _finish_stdout(pump):
     pump.join()
 
 
-def _execute(code, bridge, pump):
+def _execute(code, bridge):
     module = types.ModuleType("_asg_bootstrap")
     module.call = bridge.call
     module.AsgError = AsgError
     sys.modules["_asg_bootstrap"] = module
     namespace = {"__name__": "__main__", "__file__": "<asg-python>", "__package__": None}
-    try:
-        exec(compile(code, "<asg-python>", "exec"), namespace, namespace)
-    finally:
-        _finish_stdout(pump)
+    exec(compile(code, "<asg-python>", "exec"), namespace, namespace)
+
+
+def _path_keys(paths):
+    return {
+        os.path.normcase(os.path.realpath(path))
+        for path in paths
+        if isinstance(path, str) and path
+    }
+
+
+def _package_insert_index():
+    config = sysconfig.get_paths()
+    stdlib = _path_keys((config.get("stdlib"), config.get("platstdlib")))
+    sites = _path_keys(
+        (
+            config.get("purelib"),
+            config.get("platlib"),
+            site.getusersitepackages(),
+            *site.getsitepackages(),
+        )
+    )
+    entries = [
+        os.path.normcase(os.path.realpath(entry)) if entry else ""
+        for entry in sys.path
+    ]
+    last_stdlib = max(
+        (index for index, entry in enumerate(entries) if entry in stdlib),
+        default=-1,
+    )
+    for index, entry in enumerate(entries):
+        if index > last_stdlib and entry in sites:
+            return index
+    return len(entries)
+
+
+def _setup_packages(packages):
+    from packages import prepare_packages
+
+    requirements, root, wheelhouse = packages
+    directory = prepare_packages(requirements, root, wheelhouse)
+    if not isinstance(directory, str) or not directory:
+        raise AsgError("依赖安装模块未返回包目录", None)
+    sys.path.insert(max(1, _package_insert_index()), directory)
 
 
 def _main():
     protocol_in, protocol_out, stdout_read = _isolate_stdio()
     bridge = _Bridge(protocol_in, protocol_out)
-    code = bridge.read_init()
+    code, packages = bridge.read_init()
     _configure_streams()
-    runtime_dir = os.path.dirname(os.path.abspath(__file__))
-    if runtime_dir not in sys.path:
-        sys.path.insert(0, runtime_dir)
-    cwd = os.getcwd()
-    if cwd not in sys.path:
-        sys.path.append(cwd)
-    sys.argv = ["<asg-python>"]
     pump = _OutputPump(stdout_read, bridge)
     pump.start()
-    _execute(code, bridge, pump)
+    try:
+        if packages is not None:
+            _setup_packages(packages)
+        cwd = os.getcwd()
+        if cwd not in sys.path:
+            sys.path.append(cwd)
+        sys.argv = ["<asg-python>"]
+        _execute(code, bridge)
+    finally:
+        _finish_stdout(pump)
 
 
 if __name__ == "__main__":
