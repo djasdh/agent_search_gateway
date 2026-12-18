@@ -42,6 +42,25 @@ function isAllowedControl(code: number): boolean {
   return code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c;
 }
 
+function decodeNonEmptyUtf8(buf: Buffer): string | undefined {
+  try {
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+    return decoded.length === 0 ? undefined : decoded;
+  } catch {
+    return undefined;
+  }
+}
+
+function countDisallowedControls(decoded: string): number {
+  let control = 0;
+  for (let i = 0; i < decoded.length; i++) {
+    const code = decoded.charCodeAt(i);
+    if (isAllowedControl(code)) continue;
+    if (code < 0x20 || code === 0x7f) control += 1;
+  }
+  return control;
+}
+
 /**
  * 兜底嗅探已读到的字节是否像文本。
  * 用于 Content-Type 缺失或只有 application/octet-stream 的场景：这类响应常是纯文本，
@@ -51,22 +70,9 @@ function isAllowedControl(code: number): boolean {
 export function looksLikeText(buf: Buffer): boolean {
   if (buf.length === 0) return false;
   if (buf.includes(0)) return false;
-
-  let decoded: string;
-  try {
-    decoded = new TextDecoder("utf-8", { fatal: true }).decode(buf);
-  } catch {
-    return false;
-  }
-  if (decoded.length === 0) return false;
-
-  let control = 0;
-  for (let i = 0; i < decoded.length; i++) {
-    const code = decoded.charCodeAt(i);
-    if (isAllowedControl(code)) continue;
-    if (code < 0x20 || code === 0x7f) control += 1;
-  }
-  return control / decoded.length <= 0.01;
+  const decoded = decodeNonEmptyUtf8(buf);
+  if (decoded === undefined) return false;
+  return countDisallowedControls(decoded) / decoded.length <= 0.01;
 }
 
 /** 落盘文件扩展名（按 Content-Type 推断；未知回退 .bin）。 */
@@ -138,44 +144,67 @@ function clip(s: string, max: number): RenderedText {
   return { text: `${s.slice(0, max)}\n\n…(内容已截断)`, truncated: true };
 }
 
+interface DelimitedState {
+  rows: string[][];
+  row: string[];
+  field: string;
+  inQuotes: boolean;
+}
+
+/** 返回 true 表示已消费下一个字符（`""` 转义）。 */
+function consumeQuotedChar(state: DelimitedState, ch: string, next: string | undefined): boolean {
+  if (ch !== '"') {
+    state.field += ch;
+    return false;
+  }
+  if (next === '"') {
+    state.field += '"';
+    return true;
+  }
+  state.inQuotes = false;
+  return false;
+}
+
+function finishRow(state: DelimitedState): void {
+  state.row.push(state.field);
+  state.field = "";
+  state.rows.push(state.row);
+  state.row = [];
+}
+
+function consumeUnquotedChar(state: DelimitedState, ch: string, delim: string): void {
+  if (ch === '"') {
+    state.inQuotes = true;
+    return;
+  }
+  if (ch === delim) {
+    state.row.push(state.field);
+    state.field = "";
+    return;
+  }
+  if (ch === "\n") {
+    finishRow(state);
+    return;
+  }
+  if (ch !== "\r") state.field += ch;
+}
+
 /** 简单分隔符解析：支持双引号包裹、`""` 转义；不做 RFC 4180 的换行内引号支持。 */
 function parseDelimited(body: string, delim: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let field = "";
-  let inQuotes = false;
+  const state: DelimitedState = { rows: [], row: [], field: "", inQuotes: false };
   for (let i = 0; i < body.length; i++) {
     const ch = body[i]!;
-    if (inQuotes) {
-      if (ch === '"') {
-        if (body[i + 1] === '"') {
-          field += '"';
-          i++;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        field += ch;
-      }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === delim) {
-      row.push(field);
-      field = "";
-    } else if (ch === "\n") {
-      row.push(field);
-      field = "";
-      rows.push(row);
-      row = [];
-    } else if (ch !== "\r") {
-      field += ch;
+    if (state.inQuotes) {
+      if (consumeQuotedChar(state, ch, body[i + 1])) i++;
+    } else {
+      consumeUnquotedChar(state, ch, delim);
     }
   }
-  if (field.length > 0 || row.length > 0) {
-    row.push(field);
-    rows.push(row);
+  if (state.field.length > 0 || state.row.length > 0) {
+    state.row.push(state.field);
+    state.rows.push(state.row);
   }
-  return rows;
+  return state.rows;
 }
 
 function escapeCell(s: string): string {

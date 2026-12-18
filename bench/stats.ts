@@ -234,32 +234,49 @@ export const LATENCY_KEYS = [
   "criticalPathWallMs",
 ] as const;
 
+interface GroupCounters {
+  errors: Record<string, number>;
+  outcomes: Record<string, number>;
+  semantic: Record<string, number>;
+  noUpstreamReasons: Record<string, number>;
+  missing: Set<string>;
+}
+
+function criticalPathMissingKey(item: string): string {
+  return item === "criticalPath" || item.startsWith("criticalPath.") ? item : `criticalPath.${item}`;
+}
+
+function accumulateGroupRecord(record: RequestRecord, counters: GroupCounters): void {
+  if (record.errorCode) counterIncrement(counters.errors, record.errorCode);
+  if (record.outcomeKind) counterIncrement(counters.outcomes, record.outcomeKind);
+  counterIncrement(counters.semantic, record.semanticStatus);
+  if (!record.upstreamInvoked) counterIncrement(counters.noUpstreamReasons, record.upstreamInvokedReason);
+  for (const item of record.metricsMissing) counters.missing.add(item);
+  for (const item of record.criticalPathMissing) counters.missing.add(criticalPathMissingKey(item));
+}
+
+function computeGroupLatency(records: readonly RequestRecord[]): Record<string, NumericStats> {
+  const latency: Record<string, NumericStats> = {};
+  for (const key of LATENCY_KEYS) {
+    latency[key] = numericStats(latencyValues(records, key));
+  }
+  return latency;
+}
+
 export function computeRequestGroupStats(
   group: string,
   records: readonly RequestRecord[],
   plannedCount = records.length,
 ): RequestGroupStats {
-  const errors: Record<string, number> = {};
-  const outcomes: Record<string, number> = {};
-  const semantic: Record<string, number> = {};
-  const noUpstreamReasons: Record<string, number> = {};
-  const missing = new Set<string>();
-  for (const record of records) {
-    if (record.errorCode) counterIncrement(errors, record.errorCode);
-    if (record.outcomeKind) counterIncrement(outcomes, record.outcomeKind);
-    counterIncrement(semantic, record.semanticStatus);
-    if (!record.upstreamInvoked) counterIncrement(noUpstreamReasons, record.upstreamInvokedReason);
-    for (const item of record.metricsMissing) missing.add(item);
-    for (const item of record.criticalPathMissing) {
-      missing.add(item === "criticalPath" || item.startsWith("criticalPath.") ? item : `criticalPath.${item}`);
-    }
-  }
-  const latency: Record<string, NumericStats> = {};
-  for (const key of LATENCY_KEYS) {
-    latency[key] = numericStats(latencyValues(records, key));
-  }
+  const counters: GroupCounters = {
+    errors: {},
+    outcomes: {},
+    semantic: {},
+    noUpstreamReasons: {},
+    missing: new Set<string>(),
+  };
+  for (const record of records) accumulateGroupRecord(record, counters);
   const upstreamQueried = records.filter((r) => r.upstreamInvoked);
-  const noUpstreamCount = records.length - upstreamQueried.length;
   const finalCountKnown = records.filter((r) => r.finalCount !== undefined);
   return {
     group,
@@ -271,8 +288,8 @@ export function computeRequestGroupStats(
       upstreamQueried.filter((r) => r.realtimeUpstreamHit === true).length,
       upstreamQueried.length,
     ),
-    noUpstreamCount,
-    noUpstreamReasons,
+    noUpstreamCount: records.length - upstreamQueried.length,
+    noUpstreamReasons: counters.noUpstreamReasons,
     finalNonEmptyRate: rateStat(
       finalCountKnown.filter((r) => (r.finalCount ?? 0) > 0).length,
       records.length,
@@ -283,205 +300,365 @@ export function computeRequestGroupStats(
     degradedRate: rateStat(records.filter((r) => r.degraded).length, records.length),
     cancelRate: rateStat(records.filter((r) => r.cancelled).length, records.length),
     incompleteRate: rateStat(records.filter((r) => r.incomplete).length, records.length),
-    latency,
-    errorCodes: errors,
-    outcomeKinds: outcomes,
-    semanticStatusCounts: semantic,
-    missingMetrics: [...missing].sort(),
+    latency: computeGroupLatency(records),
+    errorCodes: counters.errors,
+    outcomeKinds: counters.outcomes,
+    semanticStatusCounts: counters.semantic,
+    missingMetrics: [...counters.missing].sort(),
   };
 }
 
+function isRateLimitError(error: NonNullable<SourceExecutionMetric["error"]>): boolean {
+  if (error.kind === "rate_limited" || error.status === 429) return true;
+  if (error.retryAfterMs !== undefined) return true;
+  return /RATE_LIMIT|TOO_MANY_REQUESTS/i.test(error.upstreamCode ?? "");
+}
+
 export function isSourceRateLimited(source: SourceExecutionMetric): boolean {
-  const error = source.error;
-  return (
-    source.skipReason === "rate_limited" ||
-    error?.kind === "rate_limited" ||
-    error?.status === 429 ||
-    error?.retryAfterMs !== undefined ||
-    /RATE_LIMIT|TOO_MANY_REQUESTS/i.test(error?.upstreamCode ?? "")
-  );
+  if (source.skipReason === "rate_limited") return true;
+  return source.error ? isRateLimitError(source.error) : false;
+}
+
+function isQuotaExhaustedError(error: NonNullable<SourceExecutionMetric["error"]>): boolean {
+  if (error.kind === "quota_exhausted" || error.quotaExhausted === true) return true;
+  return error.status === 402;
 }
 
 export function isSourceQuotaExhausted(source: SourceExecutionMetric): boolean {
+  if (source.skipReason === "quota_exhausted") return true;
+  if (source.error && isQuotaExhaustedError(source.error)) return true;
+  return source.billing?.quotaExhausted === true;
+}
+
+interface SourceEntry {
+  requestId: string;
+  source: SourceExecutionMetric;
+}
+
+interface SourceAccumulator {
+  requestIds: Set<string>;
+  sourceIds: Set<string>;
+  statusCounts: Record<string, number>;
+  errorKinds: Record<string, number>;
+  missing: Set<string>;
+  independentTotal: number;
+  sharedTotal: number;
+  withContribution: number;
+}
+
+function createSourceAccumulator(): SourceAccumulator {
+  return {
+    requestIds: new Set<string>(),
+    sourceIds: new Set<string>(),
+    statusCounts: {},
+    errorKinds: {},
+    missing: new Set<string>(),
+    independentTotal: 0,
+    sharedTotal: 0,
+    withContribution: 0,
+  };
+}
+
+function hasSourceContribution(source: SourceExecutionMetric): boolean {
   return (
-    source.skipReason === "quota_exhausted" ||
-    source.error?.kind === "quota_exhausted" ||
-    source.error?.quotaExhausted === true ||
-    source.billing?.quotaExhausted === true ||
-    source.error?.status === 402
+    source.called &&
+    (source.independentContribution !== undefined || source.sharedCandidates !== undefined)
   );
 }
 
-export function computeSourceStats(
+function recordSourceMissing(source: SourceExecutionMetric, missing: Set<string>): void {
+  if (!source.called) return;
+  if (source.callMs === undefined) missing.add("callMs");
+  if (source.cleanedCount === undefined) missing.add("cleanedCount");
+  if (source.startedAtMs === undefined || source.endedAtMs === undefined) {
+    missing.add("startedAtMs/endedAtMs");
+  }
+  if (source.queueMs === undefined) missing.add("queueMs");
+}
+
+function accumulateSourceEntry(entry: SourceEntry, acc: SourceAccumulator): void {
+  acc.requestIds.add(entry.requestId);
+  acc.sourceIds.add(entry.source.sourceId);
+  counterIncrement(acc.statusCounts, entry.source.status);
+  if (entry.source.error) counterIncrement(acc.errorKinds, entry.source.error.kind);
+  if (hasSourceContribution(entry.source)) {
+    acc.withContribution += 1;
+    acc.independentTotal += entry.source.independentContribution ?? 0;
+    acc.sharedTotal += entry.source.sharedCandidates ?? 0;
+  }
+  recordSourceMissing(entry.source, acc.missing);
+}
+
+function addContributionMissing(calledCount: number, acc: SourceAccumulator): void {
+  if (calledCount > 0 && acc.withContribution < calledCount) {
+    acc.missing.add("independentContribution");
+  }
+}
+
+function countStatus(statusCounts: Record<string, number>, status: string): number {
+  return statusCounts[status] ?? 0;
+}
+
+function buildSourceStats(
   group: string,
-  entries: ReadonlyArray<{ requestId: string; source: SourceExecutionMetric }>,
+  sources: SourceExecutionMetric[],
+  calledSources: SourceExecutionMetric[],
+  acc: SourceAccumulator,
 ): SourceStats {
-  const requestIds = new Set<string>();
-  const sourceIds = new Set<string>();
-  const statusCounts: Record<string, number> = {};
-  const errorKinds: Record<string, number> = {};
-  const missing = new Set<string>();
-  let independentTotal = 0;
-  let sharedTotal = 0;
-  let withContribution = 0;
-  for (const { requestId, source } of entries) {
-    requestIds.add(requestId);
-    sourceIds.add(source.sourceId);
-    counterIncrement(statusCounts, source.status);
-    if (source.error) counterIncrement(errorKinds, source.error.kind);
-    if (
-      source.called &&
-      (source.independentContribution !== undefined || source.sharedCandidates !== undefined)
-    ) {
-      withContribution += 1;
-      independentTotal += source.independentContribution ?? 0;
-      sharedTotal += source.sharedCandidates ?? 0;
-    }
-    if (source.called && source.callMs === undefined) missing.add("callMs");
-    if (source.called && source.cleanedCount === undefined) missing.add("cleanedCount");
-    if (source.called && (source.startedAtMs === undefined || source.endedAtMs === undefined)) {
-      missing.add("startedAtMs/endedAtMs");
-    }
-    if (source.called && source.queueMs === undefined) missing.add("queueMs");
-  }
-  const sources = entries.map((entry) => entry.source);
-  const calledSources = sources.filter((source) => source.called);
-  if (calledSources.length > 0 && withContribution < calledSources.length) {
-    missing.add("independentContribution");
-  }
-  const missingCount = calledSources.length - withContribution;
   return {
     group,
     sampleCount: sources.length,
-    requestCount: requestIds.size,
-    sourceIds: [...sourceIds].sort(),
+    requestCount: acc.requestIds.size,
+    sourceIds: [...acc.sourceIds].sort(),
     plannedCount: sources.filter((s) => s.planned).length,
     calledCount: sources.filter((s) => s.called).length,
-    statusCounts,
-    failedCount: statusCounts.failed ?? 0,
-    timeoutCount: statusCounts.timeout ?? 0,
-    cancelledCount: statusCounts.cancelled ?? 0,
-    emptyCount: statusCounts.empty ?? 0,
-    successCount: statusCounts.success ?? 0,
-    skippedCount: statusCounts.skipped ?? 0,
-    notTriggeredCount: statusCounts.not_triggered ?? 0,
+    statusCounts: acc.statusCounts,
+    failedCount: countStatus(acc.statusCounts, "failed"),
+    timeoutCount: countStatus(acc.statusCounts, "timeout"),
+    cancelledCount: countStatus(acc.statusCounts, "cancelled"),
+    emptyCount: countStatus(acc.statusCounts, "empty"),
+    successCount: countStatus(acc.statusCounts, "success"),
+    skippedCount: countStatus(acc.statusCounts, "skipped"),
+    notTriggeredCount: countStatus(acc.statusCounts, "not_triggered"),
     rateLimitedCount: sources.filter(isSourceRateLimited).length,
     quotaExhaustedCount: sources.filter(isSourceQuotaExhausted).length,
     callMs: numericStats(sources.map((s) => s.callMs)),
     queueMs: numericStats(sources.map((s) => s.queueMs)),
     rawCount: numericStats(sources.map((s) => s.rawCount)),
     cleanedCount: numericStats(sources.map((s) => s.cleanedCount)),
-    errorKinds,
+    errorKinds: acc.errorKinds,
     contribution: {
-      known: calledSources.length > 0 && withContribution === calledSources.length,
-      independentTotal,
-      sharedTotal,
-      observationsWithContribution: withContribution,
-      missingCount,
+      known: calledSources.length > 0 && acc.withContribution === calledSources.length,
+      independentTotal: acc.independentTotal,
+      sharedTotal: acc.sharedTotal,
+      observationsWithContribution: acc.withContribution,
+      missingCount: calledSources.length - acc.withContribution,
     },
-    missingMetrics: [...missing].sort(),
+    missingMetrics: [...acc.missing].sort(),
   };
+}
+
+export function computeSourceStats(
+  group: string,
+  entries: ReadonlyArray<{ requestId: string; source: SourceExecutionMetric }>,
+): SourceStats {
+  const acc = createSourceAccumulator();
+  for (const entry of entries) accumulateSourceEntry(entry, acc);
+  const sources = entries.map((entry) => entry.source);
+  const calledSources = sources.filter((source) => source.called);
+  addContributionMissing(calledSources.length, acc);
+  return buildSourceStats(group, sources, calledSources, acc);
+}
+
+interface BatchTimingGroup {
+  starts: number[];
+  ends: number[];
+}
+
+type BatchOrder = "sequential" | "overlapping" | "unknown";
+
+function collectBatchTimings(sources: readonly SourceExecutionMetric[]): Map<number, BatchTimingGroup> {
+  const batches = new Map<number, BatchTimingGroup>();
+  for (const source of sources) {
+    const batch = source.batch!;
+    const entry = batches.get(batch) ?? { starts: [], ends: [] };
+    if (source.startedAtMs !== undefined) entry.starts.push(source.startedAtMs);
+    if (source.endedAtMs !== undefined) entry.ends.push(source.endedAtMs);
+    batches.set(batch, entry);
+  }
+  return batches;
+}
+
+function hasIncompleteBatchTiming(ordered: Array<[number, BatchTimingGroup]>): boolean {
+  return ordered.some(([, value]) => value.starts.length === 0 || value.ends.length === 0);
+}
+
+function hasBatchOverlap(ordered: Array<[number, BatchTimingGroup]>): boolean {
+  let previousEnd = Math.max(...ordered[0]![1].ends);
+  let overlapping = false;
+  for (let i = 1; i < ordered.length; i++) {
+    const group = ordered[i]![1];
+    const start = Math.min(...group.starts);
+    if (start < previousEnd - 0.5) overlapping = true;
+    previousEnd = Math.max(previousEnd, Math.max(...group.ends));
+  }
+  return overlapping;
+}
+
+function classifyBatchOrder(batches: Map<number, BatchTimingGroup>): BatchOrder {
+  const ordered = [...batches.entries()].sort((a, b) => a[0] - b[0]);
+  if (hasIncompleteBatchTiming(ordered)) return "unknown";
+  return hasBatchOverlap(ordered) ? "overlapping" : "sequential";
+}
+
+function accumulateBatchRecord(
+  record: RequestRecord,
+  counts: CriticalPathSummary["batchTimeline"],
+): void {
+  const called = record.sourceMetrics.filter((s) => s.called && s.batch !== undefined);
+  if (called.length === 0) return;
+  counts.recordsWithBatches += 1;
+  const batches = collectBatchTimings(called);
+  if (batches.size <= 1) return;
+  counts.multiBatchRecords += 1;
+  const order = classifyBatchOrder(batches);
+  if (order === "overlapping") counts.overlappingBatchRecords += 1;
+  else if (order === "sequential") counts.sequentialBatchRecords += 1;
+  else counts.unknownBatchOrderRecords += 1;
 }
 
 function batchDependencyStats(records: readonly RequestRecord[]): CriticalPathSummary["batchTimeline"] {
-  let recordsWithBatches = 0;
-  let multiBatchRecords = 0;
-  let sequentialBatchRecords = 0;
-  let overlappingBatchRecords = 0;
-  let unknownBatchOrderRecords = 0;
-  for (const record of records) {
-    const called = record.sourceMetrics.filter((s) => s.called && s.batch !== undefined);
-    if (called.length === 0) continue;
-    recordsWithBatches += 1;
-    const batches = new Map<number, { starts: number[]; ends: number[] }>();
-    for (const source of called) {
-      const batch = source.batch!;
-      const entry = batches.get(batch) ?? { starts: [], ends: [] };
-      if (source.startedAtMs !== undefined) entry.starts.push(source.startedAtMs);
-      if (source.endedAtMs !== undefined) entry.ends.push(source.endedAtMs);
-      batches.set(batch, entry);
-    }
-    if (batches.size <= 1) continue;
-    multiBatchRecords += 1;
-    const ordered = [...batches.entries()].sort((a, b) => a[0] - b[0]);
-    if (ordered.some(([, value]) => value.starts.length === 0 || value.ends.length === 0)) {
-      unknownBatchOrderRecords += 1;
-      continue;
-    }
-    let sequential = true;
-    let overlapping = false;
-    let previousEnd = Math.max(...ordered[0]![1].ends);
-    for (let i = 1; i < ordered.length; i++) {
-      const start = Math.min(...ordered[i]![1].starts);
-      const end = Math.max(...ordered[i]![1].ends);
-      if (start < previousEnd - 0.5) overlapping = true;
-      if (start < previousEnd - 0.5) sequential = false;
-      previousEnd = Math.max(previousEnd, end);
-    }
-    if (overlapping) overlappingBatchRecords += 1;
-    else if (sequential) sequentialBatchRecords += 1;
-    else unknownBatchOrderRecords += 1;
-  }
+  const counts: CriticalPathSummary["batchTimeline"] = {
+    recordsWithBatches: 0,
+    multiBatchRecords: 0,
+    sequentialBatchRecords: 0,
+    overlappingBatchRecords: 0,
+    unknownBatchOrderRecords: 0,
+  };
+  for (const record of records) accumulateBatchRecord(record, counts);
+  return counts;
+}
+
+interface CriticalPathAccumulator {
+  blockingStageCounts: Record<string, number>;
+  blockingSourceCounts: Record<string, number>;
+  stageValues: Map<string, Array<number | undefined>>;
+  missing: Set<string>;
+  metricsOriginCount: number;
+  singleOriginCount: number;
+  missingOriginCount: number;
+  overlapDetectedCount: number;
+  sourceIntervalCount: number;
+}
+
+function createCriticalPathAccumulator(): CriticalPathAccumulator {
   return {
-    recordsWithBatches,
-    multiBatchRecords,
-    sequentialBatchRecords,
-    overlappingBatchRecords,
-    unknownBatchOrderRecords,
+    blockingStageCounts: {},
+    blockingSourceCounts: {},
+    stageValues: new Map<string, Array<number | undefined>>(),
+    missing: new Set<string>(),
+    metricsOriginCount: 0,
+    singleOriginCount: 0,
+    missingOriginCount: 0,
+    overlapDetectedCount: 0,
+    sourceIntervalCount: 0,
   };
 }
 
-export function computeCriticalPathSummary(records: readonly RequestRecord[]): CriticalPathSummary {
-  const blockingStageCounts: Record<string, number> = {};
-  const blockingSourceCounts: Record<string, number> = {};
-  const stageValues = new Map<string, Array<number | undefined>>();
-  const missing = new Set<string>();
-  let metricsOriginCount = 0;
-  let singleOriginCount = 0;
-  let missingOriginCount = 0;
-  let overlapDetectedCount = 0;
-  let sourceIntervalCount = 0;
-  for (const record of records) {
-    for (const item of record.criticalPathMissing) missing.add(item);
-    const cp = record.criticalPath;
-    if (!cp) {
-      missingOriginCount += 1;
-      continue;
-    }
-    if (record.criticalPathOrigin === "metrics") metricsOriginCount += 1;
-    else if (record.criticalPathOrigin === "single-source") singleOriginCount += 1;
-    else missingOriginCount += 1;
-    counterIncrement(blockingStageCounts, cp.blockingStage);
-    if (cp.blockingSource) counterIncrement(blockingSourceCounts, cp.blockingSource);
-    if (cp.sourceIntervals.length > 0) sourceIntervalCount += cp.sourceIntervals.length;
-    if (cp.upstreamSpanMs > 0 && cp.upstreamWorkMs > cp.upstreamSpanMs + 0.01) overlapDetectedCount += 1;
-    for (const [stage, value] of Object.entries(cp.stages)) {
-      const list = stageValues.get(stage) ?? [];
-      list.push(finite(value));
-      stageValues.set(stage, list);
-    }
+function addCriticalPathOrigin(
+  origin: RequestRecord["criticalPathOrigin"],
+  acc: CriticalPathAccumulator,
+): void {
+  if (origin === "metrics") acc.metricsOriginCount += 1;
+  else if (origin === "single-source") acc.singleOriginCount += 1;
+  else acc.missingOriginCount += 1;
+}
+
+function addStageValues(
+  stageValues: Map<string, Array<number | undefined>>,
+  stages: Record<string, number>,
+): void {
+  for (const [stage, value] of Object.entries(stages)) {
+    const list = stageValues.get(stage) ?? [];
+    list.push(finite(value));
+    stageValues.set(stage, list);
   }
+}
+
+function accumulateCriticalPathRecord(record: RequestRecord, acc: CriticalPathAccumulator): void {
+  for (const item of record.criticalPathMissing) acc.missing.add(item);
+  const cp = record.criticalPath;
+  if (!cp) {
+    acc.missingOriginCount += 1;
+    return;
+  }
+  addCriticalPathOrigin(record.criticalPathOrigin, acc);
+  counterIncrement(acc.blockingStageCounts, cp.blockingStage);
+  if (cp.blockingSource) counterIncrement(acc.blockingSourceCounts, cp.blockingSource);
+  if (cp.sourceIntervals.length > 0) acc.sourceIntervalCount += cp.sourceIntervals.length;
+  if (cp.upstreamSpanMs > 0 && cp.upstreamWorkMs > cp.upstreamSpanMs + 0.01) {
+    acc.overlapDetectedCount += 1;
+  }
+  addStageValues(acc.stageValues, cp.stages);
+}
+
+function buildStageStats(stageValues: Map<string, Array<number | undefined>>): Record<string, NumericStats> {
   const stageStats: Record<string, NumericStats> = {};
   for (const key of [...stageValues.keys()].sort()) {
     stageStats[key] = numericStats(stageValues.get(key)!);
   }
+  return stageStats;
+}
+
+export function computeCriticalPathSummary(records: readonly RequestRecord[]): CriticalPathSummary {
+  const acc = createCriticalPathAccumulator();
+  for (const record of records) accumulateCriticalPathRecord(record, acc);
   return {
-    metricsOriginCount,
-    singleOriginCount,
-    missingOriginCount,
+    metricsOriginCount: acc.metricsOriginCount,
+    singleOriginCount: acc.singleOriginCount,
+    missingOriginCount: acc.missingOriginCount,
     upstreamWorkMs: numericStats(records.map((r) => r.criticalPath?.upstreamWorkMs)),
     upstreamSpanMs: numericStats(records.map((r) => r.criticalPath?.upstreamSpanMs)),
     globalQueueMs: numericStats(records.map((r) => r.criticalPath?.globalQueueMs)),
     concurrencyPeak: numericStats(records.map((r) => r.criticalPath?.concurrencyPeak)),
     wallMs: numericStats(records.map((r) => r.criticalPath?.wallMs)),
-    blockingStageCounts,
-    blockingSourceCounts,
-    overlapDetectedCount,
-    stageStats,
-    sourceIntervalCount,
+    blockingStageCounts: acc.blockingStageCounts,
+    blockingSourceCounts: acc.blockingSourceCounts,
+    overlapDetectedCount: acc.overlapDetectedCount,
+    stageStats: buildStageStats(acc.stageValues),
+    sourceIntervalCount: acc.sourceIntervalCount,
     batchTimeline: batchDependencyStats(records),
-    missingMetrics: [...missing].sort(),
+    missingMetrics: [...acc.missing].sort(),
   };
+}
+
+interface SummaryGroupings {
+  categoryGroups: Map<string, RequestRecord[]>;
+  bySourceEntries: Map<string, SourceEntry[]>;
+  byBatchEntries: Map<string, SourceEntry[]>;
+}
+
+function createSummaryGroupings(): SummaryGroupings {
+  return {
+    categoryGroups: new Map<string, RequestRecord[]>(),
+    bySourceEntries: new Map<string, SourceEntry[]>(),
+    byBatchEntries: new Map<string, SourceEntry[]>(),
+  };
+}
+
+function pushGroupItem<T>(map: Map<string, T[]>, key: string, item: T): void {
+  const list = map.get(key) ?? [];
+  list.push(item);
+  map.set(key, list);
+}
+
+function batchKeyOf(source: SourceExecutionMetric): string {
+  return source.batch !== undefined ? `batch-${source.batch}` : "unbatched";
+}
+
+function addRecordGroupings(record: RequestRecord, groups: SummaryGroupings): void {
+  pushGroupItem(groups.categoryGroups, record.categoryKey, record);
+  for (const source of record.sourceMetrics) {
+    const entry: SourceEntry = { requestId: record.requestId, source };
+    pushGroupItem(groups.bySourceEntries, source.sourceId, entry);
+    pushGroupItem(groups.byBatchEntries, batchKeyOf(source), entry);
+  }
+}
+
+function groupCategoryStats(groups: Map<string, RequestRecord[]>): Record<string, RequestGroupStats> {
+  const byCategory: Record<string, RequestGroupStats> = {};
+  for (const [key, list] of groups) {
+    byCategory[key] = computeRequestGroupStats(key, list);
+  }
+  return byCategory;
+}
+
+function groupSourceStats(entries: Map<string, SourceEntry[]>): Record<string, SourceStats> {
+  const result: Record<string, SourceStats> = {};
+  for (const key of [...entries.keys()].sort()) {
+    result[key] = computeSourceStats(key, entries.get(key)!);
+  }
+  return result;
 }
 
 export function computeSummary(
@@ -491,35 +668,8 @@ export function computeSummary(
 ): RunSummary {
   const missingIds = options.missingRequestIds ?? manifest.missingRequestIds ?? [];
   const planned = manifest.progress.plannedCount || manifest.dataset.totalQueries;
-  const byCategory: Record<string, RequestGroupStats> = {};
-  const bySourceEntries = new Map<string, Array<{ requestId: string; source: SourceExecutionMetric }>>();
-  const byBatchEntries = new Map<string, Array<{ requestId: string; source: SourceExecutionMetric }>>();
-  const categoryGroups = new Map<string, RequestRecord[]>();
-  for (const record of records) {
-    const list = categoryGroups.get(record.categoryKey) ?? [];
-    list.push(record);
-    categoryGroups.set(record.categoryKey, list);
-    for (const source of record.sourceMetrics) {
-      const sourceList = bySourceEntries.get(source.sourceId) ?? [];
-      sourceList.push({ requestId: record.requestId, source });
-      bySourceEntries.set(source.sourceId, sourceList);
-      const batchKey = source.batch !== undefined ? `batch-${source.batch}` : "unbatched";
-      const batchList = byBatchEntries.get(batchKey) ?? [];
-      batchList.push({ requestId: record.requestId, source });
-      byBatchEntries.set(batchKey, batchList);
-    }
-  }
-  for (const [key, list] of categoryGroups) {
-    byCategory[key] = computeRequestGroupStats(key, list);
-  }
-  const bySource: Record<string, SourceStats> = {};
-  for (const key of [...bySourceEntries.keys()].sort()) {
-    bySource[key] = computeSourceStats(key, bySourceEntries.get(key)!);
-  }
-  const byBatch: Record<string, SourceStats> = {};
-  for (const key of [...byBatchEntries.keys()].sort()) {
-    byBatch[key] = computeSourceStats(key, byBatchEntries.get(key)!);
-  }
+  const groups = createSummaryGroupings();
+  for (const record of records) addRecordGroupings(record, groups);
   const overall = computeRequestGroupStats("overall", records, planned);
   const criticalPathSummary = computeCriticalPathSummary(records);
   const missing = new Set<string>([
@@ -543,9 +693,9 @@ export function computeSummary(
       missingRequestIds: [...missingIds],
     },
     overall,
-    byCategory,
-    bySource,
-    byBatch,
+    byCategory: groupCategoryStats(groups.categoryGroups),
+    bySource: groupSourceStats(groups.bySourceEntries),
+    byBatch: groupSourceStats(groups.byBatchEntries),
     criticalPathSummary,
     missingMetrics: [...missing].sort(),
   };

@@ -236,6 +236,47 @@ describe("CLI categories：共用能力索引与类别路由管理", () => {
     expect(config.search.routing.categories.general.fallback).toEqual(["gateway.upstream:deepseek"]);
   });
 
+  it("P08：CLI explain 报告自有类别非 owner 路由冲突，route 拒绝写入", async () => {
+    const root = tempRoot();
+    write(
+      path.join(root, "gateway.yaml"),
+      gatewayConfig([
+        "  reverse_image:",
+        "    enabled: false",
+        "  routing:",
+        "    categories:",
+        "      bbdemo:",
+        "        resident: [searxng:google]",
+      ].join("\n")),
+    );
+    installFixture(root);
+    write(
+      path.join(root, "secrets.yaml"),
+      ["extensions:", "  bb-search:", "    token: \"fixture-token\"", ""].join("\n"),
+      0o600,
+    );
+
+    const explained = await categoriesRun({ root, reporter, rest: ["explain", "bbdemo"] });
+    expect(explained.data).toMatchObject({
+      plan: { issues: [{
+        path: "search.routing.categories.bbdemo.resident[0]",
+        category: "bbdemo",
+        source: "searxng:google",
+        reason: "unsupported_category",
+        message: expect.stringMatching(/gateway\.search:bbdemo.*非所有者/),
+      }] },
+    });
+
+    await expect(
+      categoriesRun({
+        root,
+        reporter,
+        rest: ["route", "searxng:google", "--category", "bbdemo", "resident"],
+      }),
+    ).rejects.toMatchObject({ code: "CONFIG_INVALID", exitCode: 4 });
+    expect(restartCalls).toHaveLength(0);
+  });
+
   it("类别路由写入复用已有大小写变体类别键，避免配置重复且运行期不可见", async () => {
     const root = tempRoot();
     write(

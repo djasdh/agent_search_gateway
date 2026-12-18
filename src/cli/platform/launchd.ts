@@ -49,30 +49,41 @@ export function printRoot(text: string): string | undefined {
   return /working directory = ([^\n]+)/.exec(text)?.[1]?.trim();
 }
 
+function readPlist(home: string): string {
+  try {
+    return fs.readFileSync(launchdPlistPath(home), "utf8");
+  } catch {
+    // 未安装时没有 plist。
+    return "";
+  }
+}
+
+function inspectLaunchState(stdout: string): { active: boolean; state?: string } {
+  const stateMatch = /state = ([^\n]+)/.exec(stdout);
+  const state = stateMatch?.[1]?.trim();
+  const hasPid = /pid = \d+/.test(stdout);
+  return { active: state === "running" || hasPid, state };
+}
+
+function resolveOwnerRoot(plist: string, stdout: string, loaded: boolean): string | undefined {
+  return plistRoot(plist) ?? (loaded ? printRoot(stdout) : undefined);
+}
+
 /** 只认属于当前安装根的 LaunchAgent。 */
 export function detect(env: PlatformEnv, root: string): DetectResult {
   const printed = env.runner("launchctl", ["print", target(env)], { timeoutMs: 5000 });
   const loaded = printed.ok;
-  let active = false;
-  let state: string | undefined;
+  const launchState = loaded
+    ? inspectLaunchState(printed.stdout)
+    : { active: false, state: undefined };
 
-  if (loaded) {
-    const stateMatch = /state = ([^\n]+)/.exec(printed.stdout);
-    if (stateMatch) state = stateMatch[1]!.trim();
-    const hasPid = /pid = \d+/.test(printed.stdout);
-    active = state === "running" || hasPid;
-  }
-
-  let plist = "";
-  try {
-    plist = fs.readFileSync(launchdPlistPath(env.home), "utf8");
-  } catch {
-    // 未安装时没有 plist。
-  }
-
-  const ownerRoot = plistRoot(plist) ?? (loaded ? printRoot(printed.stdout) : undefined);
+  const ownerRoot = resolveOwnerRoot(readPlist(env.home), printed.stdout, loaded);
   if (!ownerRoot) {
-    return { registered: false, active: false, detail: state ?? "未注册或无法识别安装根" };
+    return {
+      registered: false,
+      active: false,
+      detail: launchState.state ?? "未注册或无法识别安装根",
+    };
   }
   if (!samePath(ownerRoot, root, "darwin")) {
     return {
@@ -84,8 +95,8 @@ export function detect(env: PlatformEnv, root: string): DetectResult {
 
   return {
     registered: true,
-    active,
-    detail: state ?? (loaded ? "已加载" : "未加载"),
+    active: launchState.active,
+    detail: launchState.state ?? (loaded ? "已加载" : "未加载"),
   };
 }
 

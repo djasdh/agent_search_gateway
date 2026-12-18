@@ -16,6 +16,27 @@ export function normalizeRecallCount(value: number | undefined): number | undefi
   return normalized >= 1 ? normalized : undefined;
 }
 
+type CountCapability = Extract<RecallCapability, { mode: "count" }>;
+
+function chooseCountLimit(
+  count: CountCapability | undefined,
+  explicit: number | undefined,
+  defaultLimit: number | undefined,
+  gatewayDefault: number | undefined,
+): number | undefined {
+  if (count?.adjustable === false) return defaultLimit ?? gatewayDefault;
+  return explicit ?? defaultLimit ?? gatewayDefault;
+}
+
+function resolveCountRecall(count: CountCapability | undefined, explicit: number | undefined, fallback: number): number | undefined {
+  const maxLimit = normalizeRecallCount(count?.maxLimit);
+  const defaultLimit = normalizeRecallCount(count?.defaultLimit);
+  const gatewayDefault = normalizeRecallCount(fallback);
+  const chosen = chooseCountLimit(count, explicit, defaultLimit, gatewayDefault);
+  if (chosen === undefined) return undefined;
+  return maxLimit === undefined ? chosen : Math.min(chosen, maxLimit);
+}
+
 export function resolveSourceRecall(
   capability: RecallCapability | undefined,
   requested: number | undefined,
@@ -24,15 +45,6 @@ export function resolveSourceRecall(
   if (capability?.mode === "source") return undefined;
   const explicit = normalizeRecallCount(requested);
   if (capability?.mode === "page") return explicit;
-
   const count = capability?.mode === "count" ? capability : undefined;
-  const maxLimit = normalizeRecallCount(count?.maxLimit);
-  const defaultLimit = normalizeRecallCount(count?.defaultLimit);
-  const gatewayDefault = normalizeRecallCount(fallback);
-  const chosen =
-    count?.adjustable === false
-      ? (defaultLimit ?? gatewayDefault)
-      : (explicit ?? defaultLimit ?? gatewayDefault);
-  if (chosen === undefined) return undefined;
-  return maxLimit === undefined ? chosen : Math.min(chosen, maxLimit);
+  return resolveCountRecall(count, explicit, fallback);
 }

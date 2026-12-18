@@ -17,6 +17,7 @@ import {
   sourceSupportsCategories,
   addNamedSearxngSource,
   type SourceCatalog,
+  type SourceDescriptor,
 } from "../../engines/source-catalog.js";
 import { normalizeCategory } from "../../search/categories.js";
 import { GATEWAY_SOURCES } from "../../settings/gateway-sources.js";
@@ -158,6 +159,58 @@ async function runList(root: string, reporter: Reporter, args: string[]): Promis
   return { data, human: humanCategoryList(catalog) };
 }
 
+function explainReverseCategory(search: Record<string, unknown>): string {
+  const reverse = asObject(search.reverse_image);
+  return normalizeCategory(
+    typeof reverse.category === "string" ? reverse.category : "search_by_image",
+  );
+}
+
+function explainReverseSources(
+  category: string,
+  reverseCategory: string,
+  reverse: Record<string, unknown>,
+  catalog: SourceCatalog,
+): string[] {
+  if (category !== reverseCategory || reverse.enabled === false) return [];
+  const names = reverse.sources === undefined ? GATEWAY_SOURCES : stringArray(reverse.sources);
+  return names
+    .map((name) => `gateway.reverse_image:${name}`)
+    .filter((id) => catalog.byId.has(id));
+}
+
+function explainCategoryData(
+  definition: SourceCatalog["categories"][number] | undefined,
+  category: string,
+): Record<string, unknown> {
+  if (!definition) {
+    return { name: category, kind: "unknown", description: "", requires_query: true, sources: [] };
+  }
+  return {
+    name: definition.name,
+    kind: definition.kind,
+    description: definition.description ?? "",
+    requires_query: definition.requiresQuery,
+    ...(definition.owner ? { owner: definition.owner } : {}),
+    sources: [...definition.sources],
+  };
+}
+
+function explainPolicy(
+  policy: ReturnType<typeof buildRoutePlan>["policy"],
+): Record<string, unknown> | undefined {
+  if (!policy) return undefined;
+  return {
+    mode: policy.mode,
+    default_role: policy.defaultRole,
+    searxng_role: policy.searxngRole,
+    roles: policy.roles,
+    exclude: [...policy.exclude],
+    order: policy.order,
+    fanout: policy.fanout,
+  };
+}
+
 async function runExplain(root: string, reporter: Reporter, args: string[]): Promise<CommandResult> {
   const raw = args[0];
   if (!raw || args.length > 1) {
@@ -169,11 +222,8 @@ async function runExplain(root: string, reporter: Reporter, args: string[]): Pro
   const search = asObject(ctx.configPlain.search);
   const routing = asObject(search.routing) as unknown as SearchRoutingConfig;
   const reverse = asObject(search.reverse_image);
-  const reverseCategory = normalizeCategory(typeof reverse.category === "string" ? reverse.category : "search_by_image");
-  const reverseImageSources = category === reverseCategory && reverse.enabled !== false
-    ? (reverse.sources === undefined ? GATEWAY_SOURCES : stringArray(reverse.sources))
-        .map((name) => `gateway.reverse_image:${name}`).filter((id) => catalog.byId.has(id))
-    : [];
+  const reverseCategory = explainReverseCategory(search);
+  const reverseImageSources = explainReverseSources(category, reverseCategory, reverse, catalog);
   const plan = buildRoutePlan({
     categories: [category],
     query: "*",
@@ -184,27 +234,8 @@ async function runExplain(root: string, reporter: Reporter, args: string[]): Pro
     allowUnknownPassthrough: true,
   });
   const data = {
-    category: definition
-      ? {
-          name: definition.name,
-          kind: definition.kind,
-          description: definition.description ?? "",
-          requires_query: definition.requiresQuery,
-          ...(definition.owner ? { owner: definition.owner } : {}),
-          sources: [...definition.sources],
-        }
-      : { name: category, kind: "unknown", description: "", requires_query: true, sources: [] },
-    policy: plan.policy
-      ? {
-          mode: plan.policy.mode,
-          default_role: plan.policy.defaultRole,
-          searxng_role: plan.policy.searxngRole,
-          roles: plan.policy.roles,
-          exclude: [...plan.policy.exclude],
-          order: plan.policy.order,
-          fanout: plan.policy.fanout,
-        }
-      : undefined,
+    category: explainCategoryData(definition, category),
+    policy: explainPolicy(plan.policy),
     plan: {
       mode: plan.mode,
       signature: plan.signature,
@@ -225,169 +256,263 @@ function routingCategories(doc: ReturnType<typeof loadEngineContext>["config"]["
   return asObject(routing.categories) as Record<string, CategoryRoutingPolicy>;
 }
 
-/** 供 categories 与 engines route 共用的类别路由写入逻辑。 */
-export async function applyCategoryRoute(
-  root: string,
-  reporter: Reporter,
-  sourceRaw: string,
-  categoryRaw: string,
-  role: string | undefined,
-  clear: boolean,
-  restartFn: RestartFn = restart,
-): Promise<CommandResult> {
-  const usageText = clear
+type CategoryRole = "resident" | "rotating" | "fallback" | "exclude";
+type CategoryRoleLists = Record<CategoryRole, string[]>;
+
+const CATEGORY_ROLE_KEYS: readonly CategoryRole[] = [
+  "resident",
+  "rotating",
+  "fallback",
+  "exclude",
+];
+
+function routeUsageText(clear: boolean): string {
+  return clear
     ? "用法: asg categories clear <source> --category <category>"
     : "用法: asg categories route <source> --category <category> <resident|rotating|fallback|exclude>";
+}
+
+function requireValidRouteRole(role: string | undefined, clear: boolean, usageText: string): void {
   if (!clear && (!role || !CATEGORY_ROLES.has(role))) {
     throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
   }
+}
+
+function requireCategoryName(categoryRaw: string): string {
   const category = normalizeCategory(categoryRaw ?? "");
   if (!category || category.includes(",")) {
     throw new CliError("UNEXPECTED", EXIT.USAGE, "--category 需要一个有效类别名");
   }
+  return category;
+}
 
-  const { ctx, catalog } = await loadCatalog(root, reporter);
-  const searxngEngineName = (ref: string): string | undefined => {
-    const trimmed = ref.trim();
-    if (!trimmed.startsWith("searxng:")) return undefined;
-    const name = trimmed.slice("searxng:".length).trim();
-    return name.length > 0 ? name : undefined;
-  };
-  const requestedSearxng = searxngEngineName(sourceRaw);
+function searxngEngineName(ref: string): string | undefined {
+  const trimmed = ref.trim();
+  if (!trimmed.startsWith("searxng:")) return undefined;
+  const name = trimmed.slice("searxng:".length).trim();
+  return name.length > 0 ? name : undefined;
+}
+
+function assertRequestedSearxngRouteActive(
+  requestedSearxng: string | undefined,
+  clear: boolean,
+): void {
   if (
-    !clear &&
-    requestedSearxng !== undefined &&
-    isRetiredCommercialSearxngEngine(requestedSearxng)
+    clear ||
+    requestedSearxng === undefined ||
+    !isRetiredCommercialSearxngEngine(requestedSearxng)
   ) {
-    throw new CliError(
-      "CONFIG_INVALID",
-      EXIT.INVALID,
-      `SearXNG 商业源 searxng:${requestedSearxng} 已退出，不再支持类别路由；请改用网关原生源`,
-      { engine: `searxng:${requestedSearxng}` },
-    );
+    return;
   }
+  throw new CliError(
+    "CONFIG_INVALID",
+    EXIT.INVALID,
+    `SearXNG 商业源 searxng:${requestedSearxng} 已退出，不再支持类别路由；请改用网关原生源`,
+    { engine: `searxng:${requestedSearxng}` },
+  );
+}
+
+function addLocalSearxngSource(
+  catalog: SourceCatalog,
+  ctx: ReturnType<typeof loadEngineContext>,
+  requestedSearxng: string | undefined,
+): void {
+  if (requestedSearxng === undefined) return;
   // 首次为本地 SearXNG 已有引擎写策略时，catalog 中尚无其描述；
   // 仅按请求的具体引用补充，避免把 settings.yml 里的旧商业源一并引入。
-  if (
-    requestedSearxng !== undefined &&
-    !catalog.byId.has(`searxng:${requestedSearxng}`) &&
-    ctx.searxng.some((engine) => engine.name === requestedSearxng)
-  ) {
-    addNamedSearxngSource(catalog, requestedSearxng);
-  }
+  if (catalog.byId.has(`searxng:${requestedSearxng}`)) return;
+  if (!ctx.searxng.some((engine) => engine.name === requestedSearxng)) return;
+  addNamedSearxngSource(catalog, requestedSearxng);
+}
+
+function resolveCategorySource(catalog: SourceCatalog, sourceRaw: string): SourceDescriptor {
   const found = lookupSource(catalog, sourceRaw);
-  if (!found.ok) {
-    if (found.reason === "ambiguous") {
-      throw new CliError(
-        "ENGINE_AMBIGUOUS",
-        EXIT.INVALID,
-        `源标识有歧义：${sourceRaw}（${found.matches.join(", ")}），请使用完整源标识`,
-        { engines: found.matches },
-      );
-    }
-    throw new CliError("ENGINE_NOT_FOUND", EXIT.INVALID, `未知源：${sourceRaw}`, {
-      engines: [sourceRaw],
-    });
-  }
-  const source = found.source;
-  if (
-    !clear &&
-    source.id.startsWith("searxng:") &&
-    isRetiredCommercialSearxngEngine(source.id.slice("searxng:".length))
-  ) {
+  if (found.ok) return found.source;
+  if (found.reason === "ambiguous") {
     throw new CliError(
-      "CONFIG_INVALID",
+      "ENGINE_AMBIGUOUS",
       EXIT.INVALID,
-      `SearXNG 商业源 ${source.id} 已退出，不再支持类别路由；请改用网关原生源`,
-      { engine: source.id },
+      `源标识有歧义：${sourceRaw}（${found.matches.join(", ")}），请使用完整源标识`,
+      { engines: found.matches },
     );
   }
-  if (!clear && role !== "exclude") {
-    const knownCategory = catalog.categoryByName.get(category);
-    if (knownCategory?.kind === "owned" && knownCategory.owner && knownCategory.owner !== source.id) {
-      throw new CliError(
-        "CONFIG_INVALID",
-        EXIT.INVALID,
-        `类别 ${category} 属于源 ${knownCategory.owner}，不能分配给 ${source.id}`,
-      );
-    }
-    if (
-      !sourceSupportsCategories(source, [category]) &&
-      !(source.isSearxng && (source.searxngEngine !== undefined || !knownCategory))
-    ) {
-      throw new CliError(
-        "CONFIG_INVALID",
-        EXIT.INVALID,
-        `源 ${source.id} 不支持类别 ${category}`,
-      );
-    }
-  }
+  throw new CliError("ENGINE_NOT_FOUND", EXIT.INVALID, `未知源：${sourceRaw}`, {
+    engines: [sourceRaw],
+  });
+}
 
-  const categories = routingCategories(ctx.config.doc);
-  // 复用已存在的大小写变体类别键，避免写入重复键后被运行期先命中的旧键遮蔽。
-  const existingKey = Object.keys(categories).find(
-    (key) => normalizeCategory(key) === category,
+function assertCategorySourceActive(source: SourceDescriptor, clear: boolean): void {
+  if (clear || !source.id.startsWith("searxng:")) return;
+  if (!isRetiredCommercialSearxngEngine(source.id.slice("searxng:".length))) return;
+  throw new CliError(
+    "CONFIG_INVALID",
+    EXIT.INVALID,
+    `SearXNG 商业源 ${source.id} 已退出，不再支持类别路由；请改用网关原生源`,
+    { engine: source.id },
   );
-  const storageCategory = existingKey ?? category;
-  const current: CategoryRoutingPolicy = { ...(existingKey ? categories[existingKey]! : {}) };
-  const lists: Record<"resident" | "rotating" | "fallback" | "exclude", string[]> = {
+}
+
+function assertCategoryOwnership(
+  catalog: SourceCatalog,
+  source: SourceDescriptor,
+  category: string,
+  role: string | undefined,
+  clear: boolean,
+): void {
+  if (clear || role === "exclude") return;
+  const knownCategory = catalog.categoryByName.get(category);
+  if (
+    knownCategory?.kind !== "owned" ||
+    !knownCategory.owner ||
+    knownCategory.owner === source.id
+  ) {
+    return;
+  }
+  throw new CliError(
+    "CONFIG_INVALID",
+    EXIT.INVALID,
+    `类别 ${category} 属于源 ${knownCategory.owner}，不能分配给 ${source.id}`,
+  );
+}
+
+function sourceAcceptsCategory(
+  source: SourceDescriptor,
+  category: string,
+  knownCategory: SourceCatalog["categories"][number] | undefined,
+): boolean {
+  return (
+    sourceSupportsCategories(source, [category]) ||
+    Boolean(source.isSearxng && (source.searxngEngine !== undefined || !knownCategory))
+  );
+}
+
+function assertCategorySupport(
+  catalog: SourceCatalog,
+  source: SourceDescriptor,
+  category: string,
+  role: string | undefined,
+  clear: boolean,
+): void {
+  if (clear || role === "exclude") return;
+  const knownCategory = catalog.categoryByName.get(category);
+  if (sourceAcceptsCategory(source, category, knownCategory)) return;
+  throw new CliError(
+    "CONFIG_INVALID",
+    EXIT.INVALID,
+    `源 ${source.id} 不支持类别 ${category}`,
+  );
+}
+
+function findExistingCategoryKey(
+  categories: Record<string, CategoryRoutingPolicy>,
+  category: string,
+): string | undefined {
+  return Object.keys(categories).find((key) => normalizeCategory(key) === category);
+}
+
+function currentCategoryPolicy(
+  categories: Record<string, CategoryRoutingPolicy>,
+  existingKey: string | undefined,
+): CategoryRoutingPolicy {
+  if (!existingKey) return {};
+  return { ...categories[existingKey]! };
+}
+
+function categoryRoleLists(current: CategoryRoutingPolicy): CategoryRoleLists {
+  return {
     resident: stringArray(current.resident),
     rotating: stringArray(current.rotating),
     fallback: stringArray(current.fallback),
     exclude: stringArray(current.exclude),
   };
-  const refMatches = (ref: string): boolean => {
-    const foundRef = lookupSource(catalog, ref);
-    return foundRef.ok && foundRef.source.id === source.id;
-  };
-  const changedPaths: string[] = [];
-  const before = JSON.stringify(lists);
-  for (const key of ["resident", "rotating", "fallback", "exclude"] as const) {
-    const next = lists[key].filter((ref) => !refMatches(ref));
-    if (next.length !== lists[key].length) {
-      lists[key] = next;
-      changedPaths.push(`search.routing.categories.${category}.${key}`);
-    }
-  }
-  if (!clear) {
-    const target = role as "resident" | "rotating" | "fallback" | "exclude";
-    if (!lists[target].some((ref) => ref === source.id)) {
-      lists[target] = [...lists[target], source.id];
-      if (!changedPaths.includes(`search.routing.categories.${category}.${target}`)) {
-        changedPaths.push(`search.routing.categories.${category}.${target}`);
-      }
-    }
-  }
-  const after = JSON.stringify(lists);
-  if (before === after) {
-    return {
-      data: {
-        source: source.id,
-        category,
-        routing: clear ? [] : [role!],
-        changed: [],
-        restart: "none",
-        restarted: false,
-      },
-      human: clear
-        ? `路由未变化: ${source.id} 未在类别 ${category} 中`
-        : `路由未变化: ${source.id} 在类别 ${category} 中已是 ${role}`,
-    };
-  }
+}
 
-  const nextPolicy: CategoryRoutingPolicy = {
+function refMatchesSource(catalog: SourceCatalog, sourceId: string, ref: string): boolean {
+  const foundRef = lookupSource(catalog, ref);
+  return foundRef.ok && foundRef.source.id === sourceId;
+}
+
+function pruneSourceFromLists(
+  lists: CategoryRoleLists,
+  changedPaths: string[],
+  catalog: SourceCatalog,
+  sourceId: string,
+  category: string,
+): void {
+  for (const key of CATEGORY_ROLE_KEYS) {
+    const next = lists[key].filter((ref) => !refMatchesSource(catalog, sourceId, ref));
+    if (next.length === lists[key].length) continue;
+    lists[key] = next;
+    changedPaths.push(`search.routing.categories.${category}.${key}`);
+  }
+}
+
+function addSourceToRole(
+  lists: CategoryRoleLists,
+  changedPaths: string[],
+  category: string,
+  role: string,
+  sourceId: string,
+): void {
+  const target = role as CategoryRole;
+  const path = `search.routing.categories.${category}.${target}`;
+  if (lists[target].some((ref) => ref === sourceId)) return;
+  lists[target] = [...lists[target], sourceId];
+  if (!changedPaths.includes(path)) changedPaths.push(path);
+}
+
+function unchangedCategoryRoute(
+  sourceId: string,
+  category: string,
+  role: string | undefined,
+  clear: boolean,
+): CommandResult {
+  return {
+    data: {
+      source: sourceId,
+      category,
+      routing: clear ? [] : [role!],
+      changed: [],
+      restart: "none",
+      restarted: false,
+    },
+    human: clear
+      ? `路由未变化: ${sourceId} 未在类别 ${category} 中`
+      : `路由未变化: ${sourceId} 在类别 ${category} 中已是 ${role}`,
+  };
+}
+
+function nextCategoryPolicy(
+  current: CategoryRoutingPolicy,
+  lists: CategoryRoleLists,
+): CategoryRoutingPolicy {
+  return {
     ...current,
     resident: lists.resident,
     rotating: lists.rotating,
     fallback: lists.fallback,
     exclude: lists.exclude,
   };
-  const issues = validateCategoryPolicy(category, nextPolicy, catalog);
-  if (issues.length > 0) {
-    throw new CliError("CONFIG_INVALID", EXIT.INVALID, `路由配置冲突：${formatRoutingIssues(issues)}`, {
-      issues,
-    });
-  }
+}
+
+function assertCategoryPolicyValid(
+  category: string,
+  policy: CategoryRoutingPolicy,
+  catalog: SourceCatalog,
+): void {
+  const issues = validateCategoryPolicy(category, policy, catalog);
+  if (issues.length === 0) return;
+  throw new CliError("CONFIG_INVALID", EXIT.INVALID, `路由配置冲突：${formatRoutingIssues(issues)}`, {
+    issues,
+  });
+}
+
+function persistCategoryPolicy(
+  ctx: ReturnType<typeof loadEngineContext>,
+  reporter: Reporter,
+  storageCategory: string,
+  lists: CategoryRoleLists,
+): void {
   const base = ["search", "routing", "categories", storageCategory] as const;
   setYamlPath(ctx.config.doc, [...base, "resident"], lists.resident);
   setYamlPath(ctx.config.doc, [...base, "rotating"], lists.rotating);
@@ -400,6 +525,48 @@ export async function applyCategoryRoute(
   });
   for (const warning of warnings) reporter.info(`警告: ${warning}`);
   writeConfigFile(ctx.paths.config, text);
+}
+
+/** 供 categories 与 engines route 共用的类别路由写入逻辑。 */
+export async function applyCategoryRoute(
+  root: string,
+  reporter: Reporter,
+  sourceRaw: string,
+  categoryRaw: string,
+  role: string | undefined,
+  clear: boolean,
+  restartFn: RestartFn = restart,
+): Promise<CommandResult> {
+  const usageText = routeUsageText(clear);
+  requireValidRouteRole(role, clear, usageText);
+  const category = requireCategoryName(categoryRaw);
+
+  const { ctx, catalog } = await loadCatalog(root, reporter);
+  const requestedSearxng = searxngEngineName(sourceRaw);
+  assertRequestedSearxngRouteActive(requestedSearxng, clear);
+  addLocalSearxngSource(catalog, ctx, requestedSearxng);
+  const source = resolveCategorySource(catalog, sourceRaw);
+  assertCategorySourceActive(source, clear);
+  assertCategoryOwnership(catalog, source, category, role, clear);
+  assertCategorySupport(catalog, source, category, role, clear);
+
+  const categories = routingCategories(ctx.config.doc);
+  // 复用已存在的大小写变体类别键，避免写入重复键后被运行期先命中的旧键遮蔽。
+  const existingKey = findExistingCategoryKey(categories, category);
+  const storageCategory = existingKey ?? category;
+  const current = currentCategoryPolicy(categories, existingKey);
+  const lists = categoryRoleLists(current);
+  const changedPaths: string[] = [];
+  const before = JSON.stringify(lists);
+  pruneSourceFromLists(lists, changedPaths, catalog, source.id, category);
+  if (!clear) addSourceToRole(lists, changedPaths, category, role!, source.id);
+  if (before === JSON.stringify(lists)) {
+    return unchangedCategoryRoute(source.id, category, role, clear);
+  }
+
+  const nextPolicy = nextCategoryPolicy(current, lists);
+  assertCategoryPolicyValid(category, nextPolicy, catalog);
+  persistCategoryPolicy(ctx, reporter, storageCategory, lists);
   await restartFn(root, reporter);
   const routing = clear ? [] : [role!];
   return {
@@ -421,38 +588,72 @@ export async function applyCategoryRoute(
   };
 }
 
+function takeCategoryRole(rest: string[], usageText: string): string | undefined {
+  const roleFlag = takeValue(rest, "--role");
+  if (roleFlag !== undefined) {
+    if (rest.length > 0) throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
+    return roleFlag;
+  }
+  if (rest.length === 1) return rest[0];
+  if (rest.length > 1) throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
+  return undefined;
+}
+
+function requireCategoryRole(role: string | undefined, usageText: string): string {
+  if (!role || !CATEGORY_ROLES.has(role)) {
+    throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
+  }
+  return role;
+}
+
+function requireCategoryRaw(
+  categoryRaw: string | undefined,
+  usageText: string,
+): string {
+  if (!categoryRaw || !categoryRaw.trim()) {
+    throw new CliError("UNEXPECTED", EXIT.USAGE, `${usageText}（需要 --category）`);
+  }
+  return categoryRaw;
+}
+
+interface ParsedCategoryMutation {
+  sourceRaw: string;
+  categoryRaw: string;
+  role: string | undefined;
+}
+
+function parseCategoryMutation(
+  args: string[],
+  clear: boolean,
+): ParsedCategoryMutation {
+  const usageText = routeUsageText(clear);
+  const [sourceRaw, ...rest] = args;
+  if (!sourceRaw) throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
+  const categoryRaw = takeValue(rest, "--category");
+  const role = clear
+    ? undefined
+    : requireCategoryRole(takeCategoryRole(rest, usageText), usageText);
+  const validCategory = requireCategoryRaw(categoryRaw, usageText);
+  if (clear && rest.length > 0) throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
+  return { sourceRaw, categoryRaw: validCategory, role };
+}
+
 async function mutateCategoryRoute(
   root: string,
   reporter: Reporter,
   args: string[],
   clear: boolean,
 ): Promise<CommandResult> {
-  const usageText = clear
-    ? "用法: asg categories clear <source> --category <category>"
-    : "用法: asg categories route <source> --category <category> <resident|rotating|fallback|exclude>";
-  const [sourceRaw, ...rest] = args;
-  if (!sourceRaw) throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
-  const categoryRaw = takeValue(rest, "--category");
-  let role: string | undefined;
-  if (!clear) {
-    const roleFlag = takeValue(rest, "--role");
-    if (roleFlag !== undefined) {
-      if (rest.length > 0) throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
-      role = roleFlag;
-    } else if (rest.length === 1) {
-      role = rest[0];
-    } else if (rest.length > 1) {
-      throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
-    }
-    if (!role || !CATEGORY_ROLES.has(role)) {
-      throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
-    }
-  }
-  if (!categoryRaw || !categoryRaw.trim()) {
-    throw new CliError("UNEXPECTED", EXIT.USAGE, `${usageText}（需要 --category）`);
-  }
-  if (clear && rest.length > 0) throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
-  return applyCategoryRoute(root, reporter, sourceRaw, categoryRaw, role, clear, restart);
+  const parsed = parseCategoryMutation(args, clear);
+  return applyCategoryRoute(
+    root,
+    reporter,
+    parsed.sourceRaw,
+    parsed.categoryRaw,
+    parsed.role,
+    clear,
+    restart,
+  );
 }
 
 export const run: CommandFn = async ({ root, reporter, rest }) => {

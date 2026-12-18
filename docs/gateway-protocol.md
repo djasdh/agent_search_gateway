@@ -2,6 +2,8 @@
 
 本文描述统一对象与搜索协议及当前落地边界。以下字段表采用协议层示意命名（snake_case）；现行运行期 TypeScript 契约使用 camelCase（如 `sourceId`、`requestId`），V2 manifest 以 `asg-extension.json` 为准，详见 [Extension V2 接口契约](extension-v2-contract.md)。
 
+复杂度检查、虚拟时钟和 fuzz 反例重放见[网关回归检查](testing.md)。
+
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `plugin_id` | `string` | 插件标识，也是对象引用的寻址前缀；V2 中等于 `manifest.id` |
@@ -32,9 +34,9 @@
 | `api_version` | `integer` | 是 | 支持的协议版本 |
 | `sources` | `Source[]` | 否 | 提供的搜索源 |
 | `objects` | `ObjectDefinition[]` | 否 | 提供的对象类型 |
-| `services` | `string[]` | 否 | 建议项，声明需要使用的基础设施能力（规划；当前未实现对应公共 `ctx.*` 服务） |
+| `services` | `string[]` | 否 | 按需声明 `http`、`fetch`、`browser`、`files`、`cache`、`index` |
 
-> 现行 V2 实际 manifest 为 `asg-extension.json`（`api_version: 2`）：`plugin_id` 对应 `manifest.id`，搜索源声明用 `search_engines`（仅展示，运行时以入口 `engine` 为准），对象声明用 `objects`，`provides` 仅允许 `search` / `fetch` 且可为空数组；`sources` / `services` 是协议层示意，不是当前 V2 manifest 字段。详见 [Extension V2 接口契约](extension-v2-contract.md)。
+> 现行 V2 实际 manifest 为 `asg-extension.json`（`api_version: 2`）：`plugin_id` 对应 `manifest.id`，搜索源声明用 `search_engines`（仅展示，运行时以入口 `engine` 为准），对象声明用 `objects`，`provides` 仅允许 `search` / `fetch` 且可为空数组。`services` 可省略或为空数组，拒绝重复与未知项。`sources` 是协议层示意，不是当前 V2 manifest 字段。详见 [Extension V2 接口契约](extension-v2-contract.md)。
 >
 > 正文 JSON 示例中的字段名（如 `source_id`、`requires_query`、`default_limit`、`max_limit`）沿用协议层示意命名；现行运行期 `SourceCapability` / `RecallCapability` 使用 camelCase（`requiresQuery`、`multiCategory`、`defaultLimit`、`maxLimit`），见 [引擎 Provider 注册层](engine-provider.md)。`objects[].schema` 目前只由 loader 解析并随对象声明保留作发现元数据，不用于校验，也尚未进入 CLI/Catalog 展示面。
 
@@ -93,11 +95,7 @@
       }
     }
   ],
-  "services": [
-    "http",
-    "cache",
-    "index"
-  ]
+  "services": ["http", "cache", "index"]
 }
 ```
 
@@ -168,7 +166,7 @@
 - 现行 V2 中 `plugin_id` 等于 `manifest.id`。网关保留 `web@` / `file@` 命名空间；第三方声明非空 `objects` 时 `manifest.id` 不能为 `web` / `file`。
 - 网关不按 `address` 内容猜测插件或对象类型；失败也不转交给 URL 抓取或其它插件。
 
-搜索候选中还会额外校验引用地址：`web@` 后必须是合法 http/https URL；`file@` 后必须是 64 位小写十六进制 SHA256。
+搜索和读取共用以上引用规则。搜索还要求 `web@` 后是合法 http/https URL、`file@` 后是 64 位小写十六进制 SHA256，其它前缀已注册对象插件。非法引用在分段前按来源和候选位置报告，不计入有效命中。
 
 ### 3.2 读取入口与结果
 
@@ -187,9 +185,12 @@ interface FetchResolveOutcome {
 ```
 
 - 成功：`ok: true`，含原始 `ref`、`type`、`data`、可选 `version` 与文本 `text`。
-- 失败：`ok: false`，含原始 `ref`、稳定 `code` 与 `text`。网关错误码包括：无效引用或地址 `OBJECT_INVALID_REF`（空段或第三方插件 `address` 含 NUL）、调用方取消 `OBJECT_ABORTED`、未找到 `OBJECT_NOT_FOUND`、版本不匹配 `OBJECT_VERSION_MISMATCH`、插件返回形状非法 `OBJECT_INVALID_RESULT`、插件抛错且未提供错误码 `OBJECT_RESOLVE_FAILED`；`web@` 通用抓取失败沿用对应的 `FETCH_*` 错误码。失败直接返回，不回退、不转交 URL 抓取或其它插件。
+- 失败：`ok: false`，含原始 `ref`、稳定 `code` 与 `text`。无效引用、未找到、版本不匹配、插件返回结构非法分别为 `OBJECT_INVALID_REF`、`OBJECT_NOT_FOUND`、`OBJECT_VERSION_MISMATCH`、`OBJECT_INVALID_RESULT`。`web@` 通用抓取失败沿用 `FETCH_*`。
+- `fetch.timeout_ms` 是整次抓取或读取的总期限（默认 15000 ms），DNS、重定向、浏览器回退、正文处理与落盘共享预算。对象读取超时返回 `OBJECT_TIMEOUT`，其中 `web@` 沿用 `FETCH_TIMEOUT`。只有调用方取消才映射为 `OBJECT_ABORTED`。
 - `web@` 走通用 URL 抓取（不经过 URL 抓取插件接管，不提供版本）；`file@` 只读取文件存储，返回脱敏元数据与 `version`（文件 id）。
-- 第三方对象插件：manifest `objects` 非空时入口需导出 `resolve(address, { version?, signal }, ctx)`（`provides` 可为空数组），返回 `{ type, data, version? }`；`ctx` 只含插件自身的 `pluginConfig` / `pluginSecrets` / `pluginBackends`，不提供宿主配置、密钥或 `logger`。`type` 必须在 `manifest.objects` 中声明，`data` 必须存在，`version` 若提供须非空且与请求版本一致。`resolve` 抛错即失败：异常对象带非空字符串 `code` 时，网关去除首尾空白后作为失败 `code` 透传（建议使用 `OBJECT_*` 形式的大写稳定标识，如 `OBJECT_DENIED` / `OBJECT_DISABLED`）；否则为 `OBJECT_RESOLVE_FAILED`。仅调用方 `signal` 中止才映射为 `OBJECT_ABORTED`；插件自身抛出的超时或中止错误不会伪装成调用方取消。
+- 第三方插件声明非空 `objects` 时须导出 `resolve(address, { version?, signal }, ctx)`，`provides` 可为空数组。上下文只包含自身的 `pluginConfig` / `pluginSecrets` / `pluginBackends` 和第 7 节中已授权且可用的服务，不提供宿主配置、密钥或 `logger`。
+- 插件返回 `{ type, data, version? }`。`type` 必须在 `manifest.objects` 中声明，`data` 必须存在。提供的 `version` 须非空，调用方指定了版本时必须精确匹配。
+- 插件抛出的异常（包括内部超时或中止）若带非空字符串 `code`，去除首尾空白后透传，如 `OBJECT_DENIED` / `OBJECT_DISABLED`；否则返回 `OBJECT_RESOLVE_FAILED`。
 
 ## 4. 搜索调用
 
@@ -235,8 +236,14 @@ search(query: string, options: SourceSearchOptions, ctx)
 | `version` | string | 否 | 对象版本 |
 | `score` | number | 否 | 来源原始分数 |
 
-`range` 和 `ranges` 互斥。公共候选只有上述七个字段；展示信息不属于候选，不能混入候选对象。示例中的
-`example@` 前缀为插件 `manifest.id` 的示意。
+公共候选只有上述七个字段，展示信息放在 `display` 中。示例中的 `example@` 表示插件的 `manifest.id`。
+
+`range` 和 `ranges` 互斥。行号从 0 开始，首尾均包含，LF 和 CRLF 都算一次换行。
+
+- 两者都省略时，每个非空白行生成一个单元。空白行占行号，不独立产出命中。
+- `ranges` 只选取指定范围，保留段内原文和换行。范围必须有序、不重叠且不越界；非法范围会报告来源和位置，不回退到默认分行。
+- `range` 表示已分段的单元，行号指向原集合。网关不再拆分，也不按当前片段的长度重算行号。
+- 以 `(key ?? ref, version, range)` 区分命中。跨源合并保留各自的原始引用；同一对象的不同版本、不同分段分别交付。`num_results` 只限制最终交付的单元数，不改变单源召回目标。
 
 **普通网页搜索：**
 
@@ -324,8 +331,10 @@ interface SearchDisplayItem {
 - 唯一公共候选是 `SearchCandidate` 的七个字段；展示字段不得混入候选列表。
 - `display.items` 按 `results` 原始下标对齐（不是按 `ref`，同一引用可有多个版本或分段）；缺失或非法展示值不伪造、不补齐，只按空或丢弃处理。
 - `display` 只用于渲染，不参与对象身份、去重、排序、来源排名或 `engine_boost`；展示项里的 `engines` 不能替代真实已注册源或 SearXNG 引擎标签。SearXNG 的权重标签由适配器记录自 SearXNG 响应，不采用插件自报的展示标签。
+- 命中保留原始 `ref`、`range`、命中文本及适用的 `version`，网页和图片也遵循该规则。展示摘要不能替代分段命中；展示截断不改变原文、行号或排序输入。
 - `source_id`、源内排名、融合分、重排分、执行状态由网关补充；各来源上报的原始名次与 `score` 保留在对应来源记录中，不被覆盖。
-- 单源不做跨源名次归一化，原始分数与名次保留；`rerank.enabled` 时仍可按 `(融合分 ?? 原始分) × engine_boost` 排序。`score` 缺失不按 0 比较：无分候选不参与数值重排并保持原位，有分候选之间稳定排序；多源按名次写入融合分与重排分。
+- 清洗后只有一个来源提供有效候选时，关闭轻量重排保留源内顺序；开启后，有分候选按 `score × engine_boost` 稳定降序排列，缺分候选保持原位。
+- 至少两个来源提供有效候选时，所有类别（含反图）统一按源内名次计算融合分，缺少原始 `score` 的候选也参与。按融合分降序排列，只有 `rerank.enabled=true` 时才乘以真实来源的 `engine_boost`。同分按计划顺序、源内顺序排列。文本候选还可独立进行语义重排。
 
 ---
 
@@ -338,30 +347,25 @@ interface SearchDisplayItem {
 
 搜索源内部使用商业 API、网页抓取、App 接口、私有后端还是本地向量索引，均由搜索源自行决定。
 
-## 7. 基础设施协议（规划）
+## 7. 基础设施协议
 
-> 当前版本尚未向插件注入下表的公共 `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.cache` / `ctx.index`
-> 及通用 `ctx.files.download/put` 等服务；已提供的是 V2 私有 `pluginConfig` / `pluginSecrets` /
-> `pluginBackends` 与搜索反图请求内的只读 `ctx.files.get/openReadStream`。下表中的公共基础设施契约为
-> 后续规划，不代表已经实现的 API；私有后端部分已按 V2 提供。
+插件在 V2 manifest 的 `services` 中声明所需服务。仅 `runtime.search`、`fetch.fetch`、对象 `resolve` 实际调用时注入，未声明或不可用的服务字段缺省。元数据钩子与 `setup` 不获得服务。`provides: ["fetch"]` 表示接管 URL，`services: ["fetch"]` 表示使用通用抓取，两者独立。
 
-基础设施规划由网关提供，插件通过声明的 `services` 按需调用，也可以使用自己的客户端及 V2 私有后端。
+| 服务标识 | 调用入口 | 能力 | 可用条件 |
+|---|---|---|---|
+| `http` | `ctx.http` | 基础 HTTP 请求 | 已装配网络服务 |
+| `fetch` | `ctx.fetch` | 网页抓取、正文提取 | 已装配网络服务 |
+| `browser` | `ctx.browser` | 隔离渲染 | 本地浏览器池已启用 |
+| `files` | `ctx.files` | 下载、存储、读取 | 已装配 `FetchStore`；反图另有临时只读授权 |
+| `cache` | `ctx.cache` | 持久缓存 | `plugin_cache.enabled` 且内置 SQLite 可用 |
+| `index` | `ctx.index` | 对象分段向量索引 | `plugin_index.enabled`、Embedding 探针成功且内置 SQLite 与 `sqlite-vec` 可用 |
 
-| 服务标识 | 调用入口 | 能力 |
-|---|---|---|
-| `http` | `ctx.http` | 基础 HTTP 请求 |
-| `fetch` | `ctx.fetch` | 通用抓取、正文提取 |
-| `browser` | `ctx.browser` | 浏览器渲染 |
-| `files` | `ctx.files` | 文件下载、存储、读取 |
-| `cache` | `ctx.cache` | 持久缓存 |
-| `index` | `ctx.index` | 向量索引 |
-
-以下为建议的调用契约。
+调用结束、取消或运行期关闭时，宿主收回句柄并中止未完成的操作。`cache.remember` 内调用的服务跟随共享加载任务；反图输入的读取授权仅限本次请求。缓存、索引与持久文件授权共用 `manifest.id` + 账户作用域，生命周期各自独立。账户别名与缺省指纹规则见 [Extension V2 接口契约](extension-v2-contract.md) 3.6 节。
 
 ### 7.1 HTTP
 
 ```ts
-ctx.http.request(url, options)
+const response = await ctx.http.request(url, options)
 ```
 
 | 字段 | 类型 | 必填 | 含义 |
@@ -373,7 +377,9 @@ ctx.http.request(url, options)
 | `timeoutMs` | integer | 否 | 请求超时 |
 | `signal` | AbortSignal | 否 | 取消信号 |
 
-返回标准 `Response`，由插件自行解析。
+`options` 可省略。响应体按 `fetch.max_bytes` 有界读取，返回标准 `Response`，包括非 2xx 响应，由插件自行解析。最多跟随 5 次重定向，逐跳检查协议、URL 凭据及私网限制；跨源不转发凭据和请求体。
+
+网络请求、抓取、渲染和下载均受宿主请求取消与剩余期限约束。`timeoutMs` 可进一步缩短 `fetch.timeout_ms`，`signal` 可额外取消本次操作；DNS、重定向与响应体读取不重置期限。
 
 ### 7.2 抓取与浏览器
 
@@ -381,19 +387,19 @@ ctx.http.request(url, options)
 
 | 接口 | 输入 | 返回 |
 |---|---|---|
-| `ctx.fetch.page` | `url, options?` | 提取后的正文 |
-| `ctx.fetch.extract` | `html, baseUrl?` | 提取后的正文 |
-| `ctx.browser.render` | `url, options?` | 渲染后的 HTML |
+| `ctx.fetch.page` | `url, { render?, maxChars?, timeoutMs?, signal? }?` | `Promise<string>`，网页、文本或 PDF 正文 |
+| `ctx.fetch.extract` | `html, baseUrl?` | `Promise<string>`，本地提取 Markdown，不发请求 |
+| `ctx.browser.render` | `url, { timeoutMs?, signal? }?` | `Promise<string>`，隔离上下文渲染的 HTML |
 
-底层调用不再次进入插件分发。
+`page` 直接调用通用抓取，跳过插件选择；`render` 可选 `auto`（默认）、`never`、`always`。插件页面渲染使用本地浏览器，不与其他调用共享页面、Cookie 或站点存储。需要下载二进制文件时显式使用 `files.download`。
 
 ### 7.3 文件管理
 
 ```ts
-ctx.files.download(url, options?)
-ctx.files.put(bytes, metadata)
-ctx.files.get(ref)
-ctx.files.openReadStream(ref)
+const remote = await ctx.files.download(url, { name, headers, timeoutMs, signal })
+const local = await ctx.files.put(bytes, { name, contentType })
+const metadata = ctx.files.get(ref)           // 同步，未授权或不存在时为 undefined
+const stream = ctx.files.openReadStream(ref)  // 同步，Readable | undefined
 ```
 
 文件记录：
@@ -404,37 +410,31 @@ ctx.files.openReadStream(ref)
 | `name` | string | 文件名称 |
 | `contentType` | string | MIME 类型 |
 | `size` | integer | 文件字节数 |
-| `url` | string | 下载地址 |
+| `url` | string | 可选的网关下载地址；关闭 `fetch.files_route` 时省略 |
 
-反图插件收到 `file@abc123` 后，自行调用文件服务读取。
+`download` 使用 GET，第二个参数及其各字段可选。`put` 接受非空 `Uint8Array`，`name` 可选。两者均受 `fetch.max_download_bytes` 限制，返回 `file@<SHA256>` 文件记录。`ctx.files` 只允许读取当前插件及账户保存过的文件。反图搜索另可读取请求授权的单个输入引用，即使未声明 `files` 也可调用这两个只读方法。插件不会获得宿主路径。
+
+网关下载地址沿用 `/files/<id>` 路由，持有该链接即可下载。该路由不识别插件账户，可用 `fetch.files_route: false` 关闭；关闭后通用抓取与插件返回的二进制产物仍落盘并给出 `file@` 引用，内联 `data:` 图片不落盘。
 
 ### 7.4 持久缓存
 
+完整契约见 [Extension V2 接口契约](extension-v2-contract.md) 3.6 节；核心 API 为异步 `get` / `set` / `delete` / `remember`：
+
 ```ts
-ctx.cache.get(key)
-ctx.cache.set(key, value, ttlMs)
-ctx.cache.delete(key)
-ctx.cache.remember(key, ttlMs, loader)
+ctx.cache.get(key)                     // Promise<unknown | undefined>；未命中 undefined
+ctx.cache.set(key, value, ttlMs)       // Promise<void>
+ctx.cache.delete(key)                  // Promise<void>
+ctx.cache.remember(key, ttlMs, loader) // Promise<unknown>
 ```
 
-| 字段 | 类型 | 含义 |
-|---|---|---|
-| `key` | string | 插件私有缓存键 |
-| `value` | JSON | 可序列化数据 |
-| `ttlMs` | integer | 有效期，毫秒 |
-| `loader` | function | 缓存未命中时执行的加载函数 |
-
-- 未命中返回 `undefined`。
-- 同键并发加载只执行一次，等待者独立取消。
-- 按插件及账户隔离，支持跨会话和重启复用。
-- 缓存内容和失效时机由插件决定。
+同一运行期内，同作用域同键并发冷加载共享首次 `loader` 与 TTL，等待者独立取消或超时。使用自有客户端时，`loader` 应传递宿主提供的 `sharedSignal`。全部等待者退出后，迟到结果不得写入。已提交数据可跨会话与重启复用。
 
 ### 7.5 向量索引
 
 ```ts
-ctx.index.put(candidate)
-ctx.index.search(query, limit)
-ctx.index.delete(identity)
+await ctx.index.put(candidate)                    // 整对象提交；成功后立即可查
+const hits = await ctx.index.search(query, limit) // limit 为 1–1000 的整数
+await ctx.index.delete(identity)                  // identity = key ?? ref
 ```
 
 **写入字段**复用 `SearchCandidate`：
@@ -444,6 +444,7 @@ ctx.index.delete(identity)
 | `ref` | string | 是 | 对象引用 |
 | `text` | string | 是 | 索引正文 |
 | `ranges` | Range[] | 否 | 分段范围 |
+| `range` | Range | 否 | 已分段单元的原始位置，与 `ranges` 互斥 |
 | `key` | string | 否 | 业务对象身份 |
 | `version` | string | 否 | 对象版本 |
 
@@ -461,10 +462,9 @@ ctx.index.delete(identity)
 ]
 ```
 
-- 删除使用 `key`，未提供时使用完整 `ref`。
-- 索引命中保留原始范围，不重复分段。
-- 插件自行决定是否将命中交给网关重排。
-- Embedding 由网关内部统一管理，索引和重排共用计算能力。
+- `plugin_index.enabled` 默认关闭。开启后，索引与当次语义重排复用 `embedding` 客户端，插件只应提交允许发送给该模型的检索文本。关闭索引不影响语义重排，关闭向量服务仍可使用其他服务及非向量排序。
+- 每次 `put` 按 `key ?? ref` 替换该对象的全部分段，空分段集会清空旧命中。失败保留先前提交的版本。入库复用第 5 节的候选校验与分段规则，不保存来源 `score`。`delete` 按同一身份删除全部分段。
+- `search` 只返回本作用域内的命中，保留原始 `ref`、`text`、`range`、可选 `key` 和 `version`，按余弦相似度降序。插件决定是否把命中作为当次候选交给网关。例如 `hits.map(({ similarity, ...unit }) => ({ ...unit, score: similarity }))`，已有 `range` 不会再分段。
 
 ### 7.6 插件私有后端
 
@@ -480,9 +480,9 @@ ctx.pluginBackends.state(id)
 
 插件可以通过现有安装机制交付专用客户端、SDK、独立程序及私有服务，并与上述公共基础设施混合使用。
 
-## 8. 基础设施数据流转图（规划）
+## 8. 基础设施数据流转图
 
-以下为后续规划架构，不代表当前版本已实现。当前版本不提供公共 HTTP/缓存/索引/向量服务，插件搜索只返回当次候选，不自动写回历史语料。
+网关只排序当次返回的候选，不自动缓存或回放最终结果，不自动写入或召回历史索引。正式服务和 bench 共用运行期装配；插件服务不增加 MCP 工具或参数。
 
 ```mermaid
 flowchart TD
@@ -499,7 +499,7 @@ flowchart TD
     Fetch --> HTTP
     Fetch --> Browser["浏览器"]
     Fetch --> Extract["正文提取"]
-    Fetch -->|二进制文件| File
+    G -->|通用抓取的二进制产物| File
     File -->|下载| HTTP
 
     File <--> Disk[("文件系统")]
@@ -514,7 +514,7 @@ flowchart TD
 
 ### 8.1 向量索引怎么实现
 
-复用现有 `src/search/embedding/store.ts`，将原来以 URL 为主键的语料库改造成对象分段索引。
+`src/extensions/vector-index.ts` 负责请求与向量生成，`src/search/embedding/store.ts` 管理 `data/plugin-index.sqlite`。仅在首次显式操作时打开持久库。
 
 ```mermaid
 flowchart LR
@@ -533,7 +533,7 @@ SQLite 保存：
 
 | 字段 | 含义 |
 |---|---|
-| `id` | 分段内部标识，关联向量 |
+| `id` | 分段内部标识 |
 | `scope` | 插件及账户作用域 |
 | `identity` | `key` 或完整 `ref` |
 | `ref` | 对象引用 |
@@ -541,26 +541,26 @@ SQLite 保存：
 | `start_line` | 起始行 |
 | `end_line` | 结束行 |
 | `text` | 原始分段正文 |
-| `content_hash` | 内容指纹 |
+| `content_hash` | 分段原文的 SHA256，用于关联和复用向量 |
 
-sqlite-vec 保存分段 ID 和向量，按作用域及模型兼容性隔离检索。
+`sqlite-vec` 按作用域、模型兼容性和维度隔离向量表，先隔离再取最近邻。同一正文可以对应多条不同位置的命中。
 
-- 写入：内容指纹去重，批量生成向量，事务替换旧分段。
-- 查询：查询文本向量化，执行 KNN，关联 SQLite 取回原始分段。
-- 删除：同时删除正文记录和向量，通过写入代次阻止迟到任务恢复数据。
-- 重建：直接使用保存的正文重新生成向量。
+- 写入：申请持久写入代次，按指纹复用已有向量，在事务外批量生成缺失向量。提交前复核代次与期限，在短事务中替换正文和向量。
+- 查询：将查询文本向量化，执行 KNN，按指纹关联 SQLite 取回原始分段。
+- 删除：推进代次，删除正文和不再引用的向量，迟到任务无法恢复旧对象。
+- 重建：模型、端点、维度、前缀、输入长度或文本处理规则变化后，下次显式查询使用本作用域已保存的原文补齐向量。只更新仍匹配已提交代次的记录，不重新抓取网站。
 
 ### 8.2 缓存怎么实现
 
-SQLite 持久化数据，进程级 `Map` 合并正在执行的同键加载任务。
+SQLite 持久化数据（`data/plugin-cache.sqlite`），进程级 `Map` 合并同一运行期内相同作用域和键（`scope + key`）的在途冷加载任务。
 
 ```mermaid
 flowchart LR
-    A["cache.remember"] --> B{"SQLite 有效缓存"}
-    B -->|命中| R["返回数据"]
-    B -->|未命中| C{"同键任务存在"}
+    A["cache.remember"] --> C{"Map 中相同 scope + key 在途任务存在"}
     C -->|是| D["等待已有任务"]
-    C -->|否| E["执行 loader"]
+    C -->|否| B{"SQLite 有效缓存"}
+    B -->|命中| R["返回数据"]
+    B -->|未命中| E["注册任务并执行 loader"]
     E -->|成功| F["写入 SQLite"]
     F --> R
     D --> R
@@ -570,17 +570,17 @@ flowchart LR
 
 | 字段 | 含义 |
 |---|---|
-| `scope` | 插件及账户作用域 |
+| `scope` | 作用域摘要（插件 + 账户别名或私有配置/密钥指纹） |
 | `key` | 插件私有键 |
-| `value` | 序列化数据 |
+| `value` | JSON 序列化数据 |
 | `expires_at` | 过期时间 |
-| `size_bytes` | 数据大小 |
+| `size_bytes` | JSON UTF-8 字节数 |
 | `last_access_at` | 最近访问时间 |
+| `access_seq` | 单调递增访问序号，LRU 淘汰顺序 |
 
-- 联合主键：`scope + key`。
-- 同键共享任务，等待者独立取消。
-- 按 TTL 和容量清理。
-- 缓存和向量索引独立管理。
+- 联合主键：`scope + key`；SQLite 触发器仅维护 `cache_meta` 的全库字节数与条目数，`next_seq` 由每次写入和读取命中时的显式递增语句更新。
+- `last_access_at` 记录访问时间，LRU 顺序另由 `access_seq` 判定；SQLite 同步短事务写入。
+- 首次使用按需打开数据库（未使用不建库），首次打开与定期 GC 按 TTL 和 LRU 清理；缓存与向量索引独立管理。
 
 ### 8.3 文件怎么实现
 
@@ -610,10 +610,10 @@ data/downloads/
 ```
 
 - 文件内容使用 SHA256 去重。
-- 文件元数据记录类型、大小、来源等信息。
-- 文件引用关联访问范围和实际文件。
+- 侧车记录公共文件元数据及各作用域的授权、名称与类型；相同内容共享物理文件。
+- 文件引用关联访问范围和实际文件。临时反图输入不会因此获得持久授权。
 - 支持流式读取。
-- 复用现有 TTL 和容量清理机制。
+- 各作用域的授权从本作用域最近一次成功保存起计时，到 `fetch.download_ttl_ms` 即失效。物理文件复用现有 TTL 和容量清理机制。
 
 ### 8.4 组件之间的依赖关系
 

@@ -129,6 +129,53 @@ function freePort() {
   });
 }
 
+function trackSmokeProcess(child) {
+  let output = '';
+  let exited = false;
+  const append = (chunk) => {
+    output = (output + chunk.toString('utf8')).slice(-8000);
+  };
+  child.stdout?.on('data', append);
+  child.stderr?.on('data', append);
+  child.once('error', (error) => {
+    exited = true;
+    output = `${output}\n${error.message}`;
+  });
+  child.once('exit', () => {
+    exited = true;
+  });
+  return {
+    getOutput: () => output,
+    isExited: () => exited,
+  };
+}
+
+async function probeSmokeHealth(port) {
+  const requestTimeout = startTimeout(1500);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/`, {
+      signal: requestTimeout.signal,
+    });
+    const ok = res.ok;
+    await res.body?.cancel().catch(() => {});
+    return ok;
+  } catch {
+    // 继续等
+    return false;
+  } finally {
+    requestTimeout.dispose();
+  }
+}
+
+async function waitForSmokeHealth(port, isExited, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (!isExited() && Date.now() < deadline) {
+    if (await probeSmokeHealth(port)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  return false;
+}
+
 /**
  * 启动自检：官方二进制自带一套动态库，在部分新发行版上会与系统 /bin/sh 冲突
  * （例如 Arch 的 readline 符号缺失），表现为启动即退出。
@@ -157,43 +204,8 @@ async function smokeTest(binary, cwd, timeoutMs = 120_000, options = {}) {
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
   });
-
-  let output = '';
-  let exited = false;
-  const append = (chunk) => {
-    output = (output + chunk.toString('utf8')).slice(-8000);
-  };
-  child.stdout?.on('data', append);
-  child.stderr?.on('data', append);
-  child.once('error', (error) => {
-    exited = true;
-    output = `${output}\n${error.message}`;
-  });
-  child.once('exit', () => {
-    exited = true;
-  });
-
-  let healthy = false;
-  const deadline = Date.now() + timeoutMs;
-  while (!exited && Date.now() < deadline) {
-    const requestTimeout = startTimeout(1500);
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/`, {
-        signal: requestTimeout.signal,
-      });
-      const ok = res.ok;
-      await res.body?.cancel().catch(() => {});
-      if (ok) {
-        healthy = true;
-        break;
-      }
-    } catch {
-      // 继续等
-    } finally {
-      requestTimeout.dispose();
-    }
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
+  const tracker = trackSmokeProcess(child);
+  const healthy = await waitForSmokeHealth(port, tracker.isExited, timeoutMs);
 
   // 自检结束就清干净：FlareSolverr + 它拉起的 Xvfb / chrome 都不能留。
   killProcessTree(child);
@@ -202,7 +214,7 @@ async function smokeTest(binary, cwd, timeoutMs = 120_000, options = {}) {
     return { healthy: true };
   }
 
-  return { healthy: false, detail: summarizeSmokeFailure(output, timeoutMs) };
+  return { healthy: false, detail: summarizeSmokeFailure(tracker.getOutput(), timeoutMs) };
 }
 
 /** 结束自检进程及其子进程（POSIX 用进程组，Windows 退回单进程）。 */
@@ -221,6 +233,31 @@ function killProcessTree(child) {
   if (typeof timer.unref === 'function') timer.unref();
 }
 
+function nonEmptyLines(value) {
+  return String(value || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function pickSmokeFailureKey(lines) {
+  const reverse = [...lines].reverse();
+  const pick = (re) => reverse.find((line) => re.test(line));
+  return (
+    pick(/FileNotFoundError|No such file or directory/i) ??
+    pick(/Exception:|Error:/) ??
+    pick(/ERROR/)
+  );
+}
+
+function smokeFailureHint(stderr, detail) {
+  if (/Xvfb/i.test(stderr)) return `${detail}；${XVFB_HINT}`;
+  if (/readline/i.test(stderr)) {
+    return `${detail}；FlareSolverr 自带的 libreadline 与系统 /bin/sh 冲突，可尝试移除包内 libreadline。`;
+  }
+  return detail;
+}
+
 /**
  * 自检失败原因摘要。
  *
@@ -229,27 +266,15 @@ function killProcessTree(child) {
  * 这里优先挑出异常行，并附带对应平台的处理提示。
  */
 export function summarizeSmokeFailure(stderr, timeoutMs = 120_000) {
-  const lines = String(stderr || '')
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+  const raw = String(stderr || '');
+  const lines = nonEmptyLines(raw);
   if (lines.length === 0) {
     return `启动后 ${Math.round(timeoutMs / 1000)} 秒内未通过健康检查`;
   }
 
-  const reverse = [...lines].reverse();
-  const pick = (re) => reverse.find((line) => re.test(line));
-  const key =
-    pick(/FileNotFoundError|No such file or directory/i) ??
-    pick(/Exception:|Error:/) ??
-    pick(/ERROR/);
-
+  const key = pickSmokeFailureKey(lines);
   const detail = (key ?? lines[lines.length - 1]).slice(0, 500);
-  if (/Xvfb/i.test(String(stderr))) return `${detail}；${XVFB_HINT}`;
-  if (/readline/i.test(String(stderr))) {
-    return `${detail}；FlareSolverr 自带的 libreadline 与系统 /bin/sh 冲突，可尝试移除包内 libreadline。`;
-  }
-  return detail;
+  return smokeFailureHint(raw, detail);
 }
 
 /** PyInstaller 自带的 libreadline 会通过 LD_LIBRARY_PATH 影响子进程 /bin/sh。 */
@@ -288,13 +313,107 @@ export async function disableBundledReadline(binaryDir) {
   return renamed;
 }
 
+function flaresolverrVersion(pins) {
+  return pins?.flaresolverr?.version || 'unknown';
+}
+
+function flaresolverrSha256(pins, platform) {
+  return pins?.flaresolverr?.sha256?.[platform] || '';
+}
+
 export function flaresolverrAsset(pins, platform) {
   const asset = pins?.flaresolverr?.assets?.[platform];
   if (!asset) return null;
   return {
     url: asset,
-    version: pins.flaresolverr.version || 'unknown',
-    sha256: pins?.flaresolverr?.sha256?.[platform] || '',
+    version: flaresolverrVersion(pins),
+    sha256: flaresolverrSha256(pins, platform),
+  };
+}
+
+function assertFlareSolverrAssetUrl(asset) {
+  if (!asset.url.startsWith('https://')) {
+    throw new Error(`FlareSolverr 资产地址必须是 https: ${asset.url}`);
+  }
+}
+
+async function ensureFlareSolverrBinary({ depsDir, destDir, platform, asset, logger }) {
+  const binaryName = platform.startsWith('win32') ? 'flaresolverr.exe' : 'flaresolverr';
+  let binary = await findBinary(destDir, binaryName).catch(() => null);
+  if (binary) return binary;
+
+  const archiveName = path.basename(new URL(asset.url).pathname);
+  const archive = path.join(depsDir, archiveName);
+  logger?.(`下载 FlareSolverr ${asset.version} (${platform}) ...`);
+  await download(asset.url, archive, { logger });
+  await verifySha256(archive, asset.sha256, archiveName);
+  await extractArchive(archive, platform, destDir);
+  await fs.rm(archive, { force: true });
+  binary = await findBinary(destDir, binaryName);
+  if (!binary) throw new Error(`FlareSolverr 解压后未找到 ${binaryName}`);
+  if (!platform.startsWith('win32')) await fs.chmod(binary, 0o755);
+  return binary;
+}
+
+async function writeFlareSolverrVersion(depsDir, platform, asset, binary) {
+  await fs.writeFile(
+    path.join(depsDir, 'version.json'),
+    `${JSON.stringify({ version: asset.version, platform, binary, installed_at: new Date().toISOString() }, null, 2)}\n`,
+  );
+}
+
+function flarePathEnv(platform, xvfb) {
+  if (platform.startsWith('win32') || !xvfb) return {};
+  return { PATH: prependPath(xvfb.dir, process.env.PATH) };
+}
+
+function logXvfbStatus(xvfb, platform, logger) {
+  if (xvfb) {
+    logger?.(`已找到 Xvfb: ${xvfb.binary}`);
+    return;
+  }
+  if (!platform.startsWith('win32')) {
+    logger?.(`未找到 Xvfb。${XVFB_HINT}`);
+  }
+}
+
+function prepareFlareSolverrEnv(platform, logger) {
+  // FlareSolverr 的浏览器依赖 Xvfb；先找好并注入 PATH，自检与运行时都用同一份。
+  const xvfb = platform.startsWith('win32') ? null : findXvfb();
+  const pathEnv = flarePathEnv(platform, xvfb);
+  logXvfbStatus(xvfb, platform, logger);
+  return pathEnv;
+}
+
+async function performFlareSolverrSmoke(binary, pathEnv, logger) {
+  logger?.('FlareSolverr 启动自检 ...');
+  const binaryDir = path.dirname(binary);
+  let smoke = await smokeTest(binary, binaryDir, 60_000, { env: pathEnv });
+  if (smoke.healthy || !isReadlineConflict(smoke.detail)) return smoke;
+
+  const moved = await disableBundledReadline(binaryDir);
+  if (moved.length === 0) return smoke;
+  logger?.(
+    `检测到内置 libreadline 与系统 /bin/sh 冲突，已禁用：${moved
+      .map((file) => path.basename(file))
+      .join(', ')}`,
+  );
+  // 首次启动 undetected_chromedriver 可能还要下载/初始化，给第二次自检更长时间。
+  smoke = await smokeTest(binary, binaryDir, 180_000, { env: pathEnv });
+  return smoke;
+}
+
+async function handleFlareSolverrSmoke({ binary, pathEnv, asset, logger, options }) {
+  if (options?.smokeTest === false) return null;
+  const smoke = await performFlareSolverrSmoke(binary, pathEnv, logger);
+  if (smoke.healthy) return null;
+  logger?.(`FlareSolverr 自检失败，已关闭该能力：${smoke.detail}`);
+  return {
+    enabled: false,
+    version: asset.version,
+    binary,
+    reason: `FlareSolverr 在当前系统无法启动（${smoke.detail}）；已关闭该能力，安装继续`,
+    launch: null,
   };
 }
 
@@ -307,70 +426,27 @@ export async function installFlareSolverr({ root, platform, pins, logger, port =
       launch: null,
     };
   }
-  if (!asset.url.startsWith('https://')) {
-    throw new Error(`FlareSolverr 资产地址必须是 https: ${asset.url}`);
-  }
+  assertFlareSolverrAssetUrl(asset);
 
   const depsDir = path.join(root, 'data', 'deps', 'flaresolverr');
   const destDir = path.join(depsDir, platform);
   await fs.mkdir(depsDir, { recursive: true });
 
-  const binaryName = platform.startsWith('win32') ? 'flaresolverr.exe' : 'flaresolverr';
-  let binary = await findBinary(destDir, binaryName).catch(() => null);
-  if (!binary) {
-    const archiveName = path.basename(new URL(asset.url).pathname);
-    const archive = path.join(depsDir, archiveName);
-    logger?.(`下载 FlareSolverr ${asset.version} (${platform}) ...`);
-    await download(asset.url, archive, { logger });
-    await verifySha256(archive, asset.sha256, archiveName);
-    await extractArchive(archive, platform, destDir);
-    await fs.rm(archive, { force: true });
-    binary = await findBinary(destDir, binaryName);
-    if (!binary) throw new Error(`FlareSolverr 解压后未找到 ${binaryName}`);
-    if (!platform.startsWith('win32')) await fs.chmod(binary, 0o755);
-  }
+  const binary = await ensureFlareSolverrBinary({
+    depsDir,
+    destDir,
+    platform,
+    asset,
+    logger,
+  });
 
-  await fs.writeFile(
-    path.join(depsDir, 'version.json'),
-    `${JSON.stringify({ version: asset.version, platform, binary, installed_at: new Date().toISOString() }, null, 2)}\n`,
-  );
+  await writeFlareSolverrVersion(depsDir, platform, asset, binary);
 
   // FlareSolverr 的浏览器依赖 Xvfb；先找好并注入 PATH，自检与运行时都用同一份。
-  const xvfb = platform.startsWith('win32') ? null : findXvfb();
-  const pathEnv =
-    !platform.startsWith('win32') && xvfb ? { PATH: prependPath(xvfb.dir, process.env.PATH) } : {};
-  if (xvfb) {
-    logger?.(`已找到 Xvfb: ${xvfb.binary}`);
-  } else if (!platform.startsWith('win32')) {
-    logger?.(`未找到 Xvfb。${XVFB_HINT}`);
-  }
+  const pathEnv = prepareFlareSolverrEnv(platform, logger);
 
-  if (options?.smokeTest !== false) {
-    logger?.('FlareSolverr 启动自检 ...');
-    let smoke = await smokeTest(binary, path.dirname(binary), 60_000, { env: pathEnv });
-    if (!smoke.healthy && isReadlineConflict(smoke.detail)) {
-      const moved = await disableBundledReadline(path.dirname(binary));
-      if (moved.length > 0) {
-        logger?.(
-          `检测到内置 libreadline 与系统 /bin/sh 冲突，已禁用：${moved
-            .map((file) => path.basename(file))
-            .join(', ')}`,
-        );
-        // 首次启动 undetected_chromedriver 可能还要下载/初始化，给第二次自检更长时间。
-        smoke = await smokeTest(binary, path.dirname(binary), 180_000, { env: pathEnv });
-      }
-    }
-    if (!smoke.healthy) {
-      logger?.(`FlareSolverr 自检失败，已关闭该能力：${smoke.detail}`);
-      return {
-        enabled: false,
-        version: asset.version,
-        binary,
-        reason: `FlareSolverr 在当前系统无法启动（${smoke.detail}）；已关闭该能力，安装继续`,
-        launch: null,
-      };
-    }
-  }
+  const failure = await handleFlareSolverrSmoke({ binary, pathEnv, asset, logger, options });
+  if (failure) return failure;
 
   return {
     enabled: true,

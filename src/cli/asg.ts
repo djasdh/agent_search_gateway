@@ -5,7 +5,7 @@ import process from "node:process";
 import { parseInvocation } from "./args.js";
 import type { CommandFn } from "./context.js";
 import { CliError, EXIT, asCliError } from "./errors.js";
-import { Reporter } from "./output.js";
+import { Reporter, type ResultPayload } from "./output.js";
 import { resolveRoot, version } from "./root.js";
 
 const USAGE = `用法: asg <命令> [选项]
@@ -55,14 +55,88 @@ const COMMANDS: Record<string, Loader> = {
   doctor: () => import("./commands/doctor.js").then((m) => m.run),
 };
 
+// 带子命令的顶层命令在输出里带上子命令（config.set / engines.list ...）。
+const SUBCOMMANDS = new Set([
+  "config",
+  "engines",
+  "categories",
+  "extensions",
+  "browser",
+  "adlist",
+  "update",
+]);
+
+function parseErrorExit(error: unknown): number {
+  const cliError = asCliError(error);
+  process.stderr.write(`${cliError.message}\n\n${USAGE}`);
+  return cliError.exitCode;
+}
+
+function resultNameFor(command: string, rest: string[]): string {
+  const subcommand = SUBCOMMANDS.has(command) ? rest[0] : undefined;
+  return subcommand ? `${command}.${subcommand}` : command;
+}
+
+function successPayload(command: string, result: Awaited<ReturnType<CommandFn>>): ResultPayload {
+  return {
+    schema_version: 1,
+    ok: result.ok ?? true,
+    command,
+    data: result.data,
+    ...(result.error ? { error: result.error } : {}),
+  };
+}
+
+function failurePayload(command: string, cliError: CliError): ResultPayload {
+  return {
+    schema_version: 1,
+    ok: false,
+    command,
+    error: {
+      code: cliError.code,
+      message: cliError.message,
+      ...(cliError.details === undefined ? {} : { details: cliError.details }),
+    },
+  };
+}
+
+function reportCommandError(
+  error: unknown,
+  reporter: Reporter,
+  command: string,
+): number {
+  const cliError = asCliError(error);
+  // 只有真正的内部失败（退出码 1）才打印堆栈；参数错误 / 校验失败是正常流程。
+  if (cliError.code === "UNEXPECTED" && cliError.exitCode === EXIT.FAIL && error instanceof Error && error.stack) {
+    reporter.info(error.stack);
+  }
+  reporter.result(failurePayload(command, cliError));
+  return cliError.exitCode;
+}
+
+async function executeCommand(
+  loader: Loader,
+  root: string,
+  reporter: Reporter,
+  rest: string[],
+  resultName: string,
+): Promise<number> {
+  try {
+    const run = await loader();
+    const result = await run({ root, reporter, rest });
+    reporter.result(successPayload(resultName, result), result.human);
+    return result.exitCode ?? EXIT.OK;
+  } catch (error) {
+    return reportCommandError(error, reporter, resultName);
+  }
+}
+
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   let invocation;
   try {
     invocation = parseInvocation(argv);
   } catch (error) {
-    const cliError = asCliError(error);
-    process.stderr.write(`${cliError.message}\n\n${USAGE}`);
-    return cliError.exitCode;
+    return parseErrorExit(error);
   }
 
   const { globals, command, rest } = invocation;
@@ -91,56 +165,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
 
   const root = resolveRoot(globals.root);
-  // 带子命令的顶层命令在输出里带上子命令（config.set / engines.list ...）。
-  const SUBCOMMANDS = new Set([
-    "config",
-    "engines",
-    "categories",
-    "extensions",
-    "browser",
-    "adlist",
-    "update",
-  ]);
-  const subcommand = SUBCOMMANDS.has(command) ? rest[0] : undefined;
-  const resultName = subcommand ? `${command}.${subcommand}` : command;
-
-  try {
-    const run = await loader();
-    const result = await run({ root, reporter, rest });
-    reporter.result(
-      {
-        schema_version: 1,
-        ok: result.ok ?? true,
-        command: resultName,
-        data: result.data,
-        ...(result.error ? { error: result.error } : {}),
-      },
-      result.human,
-    );
-    return result.exitCode ?? EXIT.OK;
-  } catch (error) {
-    const cliError = asCliError(error);
-    // 只有真正的内部失败（退出码 1）才打印堆栈；参数错误 / 校验失败是正常流程。
-    if (
-      cliError.code === "UNEXPECTED" &&
-      cliError.exitCode === EXIT.FAIL &&
-      error instanceof Error &&
-      error.stack
-    ) {
-      reporter.info(error.stack);
-    }
-    reporter.result({
-      schema_version: 1,
-      ok: false,
-      command: resultName,
-      error: {
-        code: cliError.code,
-        message: cliError.message,
-        ...(cliError.details === undefined ? {} : { details: cliError.details }),
-      },
-    });
-    return cliError.exitCode;
-  }
+  return executeCommand(loader, root, reporter, rest, resultNameFor(command, rest));
 }
 
 const invoked = process.argv[1] ? process.argv[1] : "";

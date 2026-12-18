@@ -24,19 +24,39 @@ function assertOk(result: CommandResult, action: string): void {
   }
 }
 
-/** 从 `schtasks /fo LIST /v` 的 Task To Run 解析安装根。 */
-export function taskRoot(text: string): string | undefined {
-  const line = /^(?:Task To Run|要运行的任务)\s*[:：]\s*(.*)$/im.exec(text)?.[1]?.trim();
-  if (!line) return undefined;
-
-  const tokens = line.match(/"[^"]*"|\S+/g) ?? [];
+function rootFromTaskTokens(tokens: string[]): string | undefined {
   for (const token of tokens) {
     const root = rootFromLauncherPath(token.replace(/^"|"$/g, ""), "win32");
     if (root) return root;
   }
+  return undefined;
+}
 
-  const fallback = /([A-Za-z]:\\[^"\r\n]*?\\bin\\asg\.mjs)/i.exec(line)?.[1];
-  return fallback ? rootFromLauncherPath(fallback, "win32") : undefined;
+function taskLine(text: string): string | undefined {
+  const match = /^(?:Task To Run|要运行的任务)\s*[:：]\s*(.*)$/im.exec(text);
+  if (!match) return undefined;
+  return match[1]!.trim();
+}
+
+function splitTaskTokens(line: string): string[] {
+  const tokens = line.match(/"[^"]*"|\S+/g);
+  return tokens ?? [];
+}
+
+function fallbackTaskRoot(line: string): string | undefined {
+  const match = /([A-Za-z]:\\[^"\r\n]*?\\bin\\asg\.mjs)/i.exec(line);
+  if (!match) return undefined;
+  return rootFromLauncherPath(match[1]!, "win32");
+}
+
+/** 从 `schtasks /fo LIST /v` 的 Task To Run 解析安装根。 */
+export function taskRoot(text: string): string | undefined {
+  const line = taskLine(text);
+  if (!line) return undefined;
+
+  const fromToken = rootFromTaskTokens(splitTaskTokens(line));
+  if (fromToken) return fromToken;
+  return fallbackTaskRoot(line);
 }
 
 /** 只认属于当前安装根的计划任务。 */

@@ -37,6 +37,32 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
   });
 }
 
+function requestUrl(input: string | URL | Request): string {
+  if (typeof input === "string") return input;
+  return input instanceof URL ? input.toString() : input.url;
+}
+
+function normalizeRequestHeaders(headers: RequestInit["headers"]): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  const rawHeaders = (headers ?? {}) as Record<string, string>;
+  for (const [key, value] of Object.entries(rawHeaders)) normalized[key.toLowerCase()] = String(value);
+  return normalized;
+}
+
+function parseRequestBody(body: RequestInit["body"]): Record<string, unknown> | undefined {
+  if (typeof body !== "string" || body.length === 0) return undefined;
+  return JSON.parse(body) as Record<string, unknown>;
+}
+
+function toRecordedCall(input: string | URL | Request, init: RequestInit): RecordedCall {
+  return {
+    url: requestUrl(input),
+    method: init.method ?? "GET",
+    headers: normalizeRequestHeaders(init.headers),
+    body: parseRequestBody(init.body),
+  };
+}
+
 function stubFetch(
   handler: (call: RecordedCall, signal?: AbortSignal) => Response | Promise<Response>,
 ): RecordedCall[] {
@@ -44,15 +70,7 @@ function stubFetch(
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: string | URL | Request, init: RequestInit = {}) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      const headers: Record<string, string> = {};
-      const rawHeaders = (init.headers ?? {}) as Record<string, string>;
-      for (const [key, value] of Object.entries(rawHeaders)) headers[key.toLowerCase()] = String(value);
-      const body =
-        typeof init.body === "string" && init.body.length > 0
-          ? (JSON.parse(init.body) as Record<string, unknown>)
-          : undefined;
-      const call: RecordedCall = { url, method: init.method ?? "GET", headers, body };
+      const call = toRecordedCall(input, init);
       calls.push(call);
       return await handler(call, init.signal ?? undefined);
     }),
@@ -82,79 +100,163 @@ function makeSvc(
   };
 }
 
-function nativeFetchHandler(
-  overrides: Partial<Record<"exa" | "tavily" | "firecrawl" | "zhihu", (call: RecordedCall) => Response | Promise<Response>>> = {},
-) {
-  return (call: RecordedCall, signal?: AbortSignal): Response | Promise<Response> => {
+type NativeOverride = (call: RecordedCall) => Response | Promise<Response>;
+type NativeOverrides = Partial<Record<"exa" | "tavily" | "firecrawl" | "zhihu", NativeOverride>>;
+
+function exaResponse(): Response {
+  return jsonResponse({
+    results: [{ url: "https://exa.example/hit", title: "Exa Hit", highlights: ["exa content"] }],
+  });
+}
+
+function tavilyResponse(): Response {
+  return jsonResponse({
+    results: [{ url: "https://tavily.example/hit", title: "Tavily Hit", content: "tavily content" }],
+  });
+}
+
+function firecrawlResponse(call: RecordedCall): Response {
+  const news = Array.isArray(call.body?.sources) && call.body.sources.includes("news");
+  return jsonResponse({
+    success: true,
+    data: news
+      ? { news: [{ url: "https://firecrawl.example/news", title: "Firecrawl News", snippet: "news" }] }
+      : { web: [{ url: "https://firecrawl.example/web", title: "Firecrawl Web", description: "web" }] },
+  });
+}
+
+function zhihuSiteResponse(): Response {
+  return jsonResponse({
+    Code: 0,
+    Data: {
+      Items: [
+        {
+          Url: "https://zhuanlan.zhihu.com/p/1",
+          Title: "Zhihu Site Hit",
+          ContentText: "site content",
+          EditTime: 1700000000,
+        },
+      ],
+    },
+  });
+}
+
+function zhihuWebResponse(): Response {
+  return jsonResponse({
+    Code: 0,
+    Data: {
+      Items: [
+        {
+          Url: "https://example.com/zhihu-web",
+          Title: "Zhihu Web Hit",
+          ContentText: "web content",
+          EditTime: 1700000000,
+        },
+      ],
+    },
+  });
+}
+
+function searxngResponse(overrides: NativeOverrides): Response {
+  if (overrides.exa) return jsonResponse({ results: [] });
+  return jsonResponse({
+    results: [
+      {
+        url: "https://searxng.example/hit",
+        title: "Searxng Fallback Hit",
+        content: "fallback",
+        engine: "mock",
+        score: 0.8,
+      },
+    ],
+  });
+}
+
+function respondWithOverride(
+  override: NativeOverride | undefined,
+  call: RecordedCall,
+  fallback: () => Response,
+): Response | Promise<Response> {
+  return override ? override(call) : fallback();
+}
+
+function nativeFetchHandler(overrides: NativeOverrides = {}) {
+  return (call: RecordedCall, _signal?: AbortSignal): Response | Promise<Response> => {
     if (call.url.startsWith("https://api.exa.ai/search")) {
-      if (overrides.exa) return overrides.exa(call);
-      return jsonResponse({
-        results: [{ url: "https://exa.example/hit", title: "Exa Hit", highlights: ["exa content"] }],
-      });
+      return respondWithOverride(overrides.exa, call, exaResponse);
     }
     if (call.url.startsWith("https://api.tavily.com/search")) {
-      if (overrides.tavily) return overrides.tavily(call);
-      return jsonResponse({
-        results: [{ url: "https://tavily.example/hit", title: "Tavily Hit", content: "tavily content" }],
-      });
+      return respondWithOverride(overrides.tavily, call, tavilyResponse);
     }
     if (call.url.startsWith("https://api.firecrawl.dev/v2/search")) {
-      if (overrides.firecrawl) return overrides.firecrawl(call);
-      const news = Array.isArray(call.body?.sources) && call.body.sources.includes("news");
-      return jsonResponse({
-        success: true,
-        data: news
-          ? { news: [{ url: "https://firecrawl.example/news", title: "Firecrawl News", snippet: "news" }] }
-          : { web: [{ url: "https://firecrawl.example/web", title: "Firecrawl Web", description: "web" }] },
-      });
+      return respondWithOverride(overrides.firecrawl, call, () => firecrawlResponse(call));
     }
     if (call.url.startsWith("https://developer.zhihu.com/api/v1/content/zhihu_search")) {
-      if (overrides.zhihu) return overrides.zhihu(call);
-      return jsonResponse({
-        Code: 0,
-        Data: {
-          Items: [
-            {
-              Url: "https://zhuanlan.zhihu.com/p/1",
-              Title: "Zhihu Site Hit",
-              ContentText: "site content",
-              EditTime: 1700000000,
-            },
-          ],
-        },
-      });
+      return respondWithOverride(overrides.zhihu, call, zhihuSiteResponse);
     }
     if (call.url.startsWith("https://developer.zhihu.com/api/v1/content/global_search")) {
-      if (overrides.zhihu) return overrides.zhihu(call);
-      return jsonResponse({
-        Code: 0,
-        Data: {
-          Items: [
-            {
-              Url: "https://example.com/zhihu-web",
-              Title: "Zhihu Web Hit",
-              ContentText: "web content",
-              EditTime: 1700000000,
-            },
-          ],
-        },
-      });
+      return respondWithOverride(overrides.zhihu, call, zhihuWebResponse);
     }
     if (call.url.startsWith("http://searxng.test/")) {
-      if (overrides.exa) return jsonResponse({ results: [] });
-      return jsonResponse({
-        results: [
-          {
-            url: "https://searxng.example/hit",
-            title: "Searxng Fallback Hit",
-            content: "fallback",
-            engine: "mock",
-            score: 0.8,
-          },
-        ],
-      });
+      return searxngResponse(overrides);
     }
     throw new Error(`unexpected fetch: ${call.url}`);
+  };
+}
+
+function lastMetric(metrics: SearchMetrics[]): SearchMetrics | undefined {
+  return metrics.at(-1);
+}
+
+function lastMetricFirstSource(metrics: SearchMetrics[]) {
+  return lastMetric(metrics)?.sourceMetrics?.[0];
+}
+
+function lastMetricSourceById(metrics: SearchMetrics[], sourceId: string) {
+  return lastMetric(metrics)?.sourceMetrics?.find((source) => source.sourceId === sourceId);
+}
+
+function metricSourceById(metric: SearchMetrics, sourceId: string) {
+  return metric.sourceMetrics?.find((source) => source.sourceId === sourceId);
+}
+
+function metricRouteResident(metric: SearchMetrics) {
+  return metric.routePlan?.resident;
+}
+
+interface RecordedHotOptions {
+  query: string;
+  categories: readonly string[];
+  keys: string[];
+  signal?: AbortSignal;
+}
+
+function recordedKeys(received: RecordedHotOptions | undefined): string[] {
+  return received?.keys ?? [];
+}
+
+function makeHotOwnerProvider(capture: (options: RecordedHotOptions) => void): EngineProvider {
+  return {
+    id: "gateway.search:hotowner",
+    group: "gateway.search",
+    name: "hotowner",
+    kind: "gateway",
+    displayName: "Hot Owner",
+    capabilities: () => [{ category: "hot_cat", own: true, requiresQuery: false }],
+    available: () => true,
+    enabled: () => true,
+    runtime: {
+      kind: "search",
+      search: async (query, options) => {
+        capture({
+          query,
+          categories: options.categories,
+          keys: Object.keys(options),
+          signal: options.signal,
+        });
+        return okResult("Hot Hit", "https://hot.example/one");
+      },
+    },
   };
 }
 
@@ -361,14 +463,14 @@ describe("原生源类别契约与网关调度", () => {
 
   it("A-08：同一账户额度耗尽后，后续新闻请求遵守共享额度状态且其他源仍可用", async () => {
     let exaCalls = 0;
-    const calls = stubFetch((call) => {
+    stubFetch((call) => {
       if (call.url.startsWith("https://api.exa.ai/search")) {
         exaCalls += 1;
         return jsonResponse({ error: "quota exhausted" }, 402);
       }
       return nativeFetchHandler()(call);
     });
-    const { settings, svc } = makeSvc(
+    const { svc } = makeSvc(
       { search: { exa: { enabled: true } } },
       NATIVE_SECRETS,
     );
@@ -408,14 +510,14 @@ describe("原生源类别契约与网关调度", () => {
     const auth = await svc.search({ query: "auth query", categories: "general", engines: "gateway.search:exa" });
     expect(auth.ok).toBe(false);
     expect(auth.code).toBe(ErrorCodes.SEARCH_AUTH_REQUIRED);
-    expect(metrics.at(-1)?.errorCode).toBe(ErrorCodes.SEARCH_AUTH_REQUIRED);
-    expect(metrics.at(-1)?.sourceMetrics?.[0]?.error?.status).toBe(401);
+    expect(lastMetric(metrics)?.errorCode).toBe(ErrorCodes.SEARCH_AUTH_REQUIRED);
+    expect(lastMetricFirstSource(metrics)?.error?.status).toBe(401);
 
     mode = "empty";
     const empty = await svc.search({ query: "empty query", categories: "general", engines: "gateway.search:exa" });
     expect(empty.ok).toBe(true);
     expect(empty.text).toContain("没有找到结果");
-    expect(metrics.at(-1)?.outcome).toBe("empty");
+    expect(lastMetric(metrics)?.outcome).toBe("empty");
 
     mode = "hang";
     const timeout = await svc.search({ query: "timeout query", categories: "general", engines: "gateway.search:exa" });
@@ -431,7 +533,7 @@ describe("原生源类别契约与网关调度", () => {
     const cooled = await svc.search({ query: "rate query 2", categories: "general", engines: "gateway.search:exa" });
     expect(cooled.ok).toBe(false);
     expect(metrics.length).toBe(callsBefore + 1);
-    expect(metrics.at(-1)?.sourceMetrics?.[0]?.skipReason).toBe("rate_limited");
+    expect(lastMetricFirstSource(metrics)?.skipReason).toBe("rate_limited");
   });
 
   it("SearXNG /config 探测超时按 SEARCH_TIMEOUT 返回并说明原因", async () => {
@@ -593,12 +695,12 @@ describe("S-01..S-04 调度语义与源级观测", () => {
     expect(calls.filter((name) => name === "resident")).toHaveLength(1);
     expect(calls).toEqual(["resident", "empty1", "timeout1"]);
     const m = metrics.at(-1)!;
-    expect(m.routePlan?.resident).toEqual(["gateway.search:resident"]);
-    expect(m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:resident")?.called).toBe(true);
-    expect(m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:empty1")?.status).toBe("empty");
-    expect(m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:timeout1")?.status).toBe("timeout");
-    expect(m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:fallback1")?.status).toBe("not_triggered");
-    expect(m.sourceMetrics?.find((s) => s.sourceId === "gateway.search:fallback1")?.skipReason).toBe("results_available");
+    expect(metricRouteResident(m)).toEqual(["gateway.search:resident"]);
+    expect(metricSourceById(m, "gateway.search:resident")?.called).toBe(true);
+    expect(metricSourceById(m, "gateway.search:empty1")?.status).toBe("empty");
+    expect(metricSourceById(m, "gateway.search:timeout1")?.status).toBe("timeout");
+    expect(metricSourceById(m, "gateway.search:fallback1")?.status).toBe("not_triggered");
+    expect(metricSourceById(m, "gateway.search:fallback1")?.skipReason).toBe("results_available");
   });
 
   it("A-05：所有前置源为空时才触发兜底，且已调用/不可用源不重复执行", async () => {
@@ -1404,16 +1506,12 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(first.code).toBe(ErrorCodes.SEARCH_UPSTREAM);
     expect(quotaCalls).toBe(1);
     expect(siblingCalls).toBe(0);
-    expect(
-      metrics.at(-1)?.sourceMetrics?.find((s) => s.sourceId === "gateway.search:quotaSharedA"),
-    ).toMatchObject({
+    expect(lastMetricSourceById(metrics, "gateway.search:quotaSharedA")).toMatchObject({
       called: true,
       status: "failed",
       error: { quotaExhausted: true },
     });
-    expect(
-      metrics.at(-1)?.sourceMetrics?.find((s) => s.sourceId === "gateway.search:quotaSharedB"),
-    ).toMatchObject({
+    expect(lastMetricSourceById(metrics, "gateway.search:quotaSharedB")).toMatchObject({
       called: false,
       status: "skipped",
       skipReason: "quota_exhausted",
@@ -1426,13 +1524,13 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     });
     expect(later.ok).toBe(false);
     expect(siblingCalls).toBe(0);
-    expect(metrics.at(-1)?.sourceMetrics?.[0]).toMatchObject({
+    expect(lastMetricFirstSource(metrics)).toMatchObject({
       sourceId: "gateway.search:quotaSharedB",
       called: false,
       status: "skipped",
       skipReason: "quota_exhausted",
     });
-    expect(metrics.at(-1)?.sourceMetrics?.[0]?.error?.kind).toBe("quota_exhausted");
+    expect(lastMetricFirstSource(metrics)?.error?.kind).toBe("quota_exhausted");
   });
 
   it("C-04/E-04：新调度路径仅在 /config 确认 SearXNG 未声明时保留未知类别提示", async () => {
@@ -1647,31 +1745,10 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
   });
 
   it("C-02：自有热榜类别直接调用所属源且允许空关键词；不可用时不得静默改通用搜索", async () => {
-    let received:
-      | { query: string; categories: readonly string[]; keys: string[]; signal?: AbortSignal }
-      | undefined;
-    const hotProvider: EngineProvider = {
-      id: "gateway.search:hotowner",
-      group: "gateway.search",
-      name: "hotowner",
-      kind: "gateway",
-      displayName: "Hot Owner",
-      capabilities: () => [{ category: "hot_cat", own: true, requiresQuery: false }],
-      available: () => true,
-      enabled: () => true,
-      runtime: {
-        kind: "search",
-        search: async (query, options) => {
-          received = {
-            query,
-            categories: options.categories,
-            keys: Object.keys(options),
-            signal: options.signal,
-          };
-          return okResult("Hot Hit", "https://hot.example/one");
-        },
-      },
-    };
+    let received: RecordedHotOptions | undefined;
+    const hotProvider = makeHotOwnerProvider((options) => {
+      received = options;
+    });
     setExternalEngineProviders([hotProvider]);
     const { svc } = makeSvc({
       search: {
@@ -1684,11 +1761,11 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(received?.query).toBe("");
     expect(received?.categories).toEqual(["hot_cat"]);
     expect(received?.signal).toBeInstanceOf(AbortSignal);
-    expect(received?.keys).not.toContain("hot");
-    expect(received?.keys).not.toContain("limit");
-    expect(received?.keys).not.toContain("timeoutMs");
-    expect(received?.keys).not.toContain("category");
-    for (const key of received?.keys ?? []) {
+    expect(recordedKeys(received)).not.toContain("hot");
+    expect(recordedKeys(received)).not.toContain("limit");
+    expect(recordedKeys(received)).not.toContain("timeoutMs");
+    expect(recordedKeys(received)).not.toContain("category");
+    for (const key of recordedKeys(received)) {
       expect(["categories", "recallLimit", "signal"]).toContain(key);
     }
 

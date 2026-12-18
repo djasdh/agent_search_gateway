@@ -31,38 +31,50 @@ const ENDPOINTS = {
 const MAX_RESULTS = { zhihu: 10, "zhihu-web": 20 } as const;
 const CONTENT_MAX_CHARS = 500;
 
-const NAMED_ENTITIES: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  nbsp: " ",
-  hellip: "…",
-  mdash: "—",
-  ndash: "–",
-  ldquo: "“",
-  rdquo: "”",
-  lsquo: "‘",
-  rsquo: "’",
-};
+const NAMED_ENTITIES = new Map<string, string>([
+  ["amp", "&"],
+  ["lt", "<"],
+  ["gt", ">"],
+  ["quot", '"'],
+  ["apos", "'"],
+  ["nbsp", " "],
+  ["hellip", "…"],
+  ["mdash", "—"],
+  ["ndash", "–"],
+  ["ldquo", "“"],
+  ["rdquo", "”"],
+  ["lsquo", "‘"],
+  ["rsquo", "’"],
+]);
+
+function numericCodepoint(body: string): number {
+  const isHex = body[1]?.toLowerCase() === "x";
+  const radix = isHex ? 16 : 10;
+  const digits = isHex ? body.slice(2) : body.slice(1);
+  return Number.parseInt(digits, radix);
+}
+
+function isValidCodepoint(code: number): boolean {
+  return Number.isFinite(code) && code > 0 && code <= 0x10ffff;
+}
+
+function decodeNumericEntity(match: string, body: string): string {
+  const code = numericCodepoint(body);
+  if (!isValidCodepoint(code)) return match;
+  try {
+    return String.fromCodePoint(code);
+  } catch {
+    return match;
+  }
+}
+
+function decodeEntity(match: string, body: string): string {
+  if (body.startsWith("#")) return decodeNumericEntity(match, body);
+  return NAMED_ENTITIES.get(body) ?? NAMED_ENTITIES.get(body.toLowerCase()) ?? match;
+}
 
 function decodeEntities(text: string): string {
-  return text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (match, body: string) => {
-    if (body.startsWith("#")) {
-      const isHex = body[1]?.toLowerCase() === "x";
-      const code = Number.parseInt(isHex ? body.slice(2) : body.slice(1), isHex ? 16 : 10);
-      if (Number.isFinite(code) && code > 0 && code <= 0x10ffff) {
-        try {
-          return String.fromCodePoint(code);
-        } catch {
-          return match;
-        }
-      }
-      return match;
-    }
-    return NAMED_ENTITIES[body] ?? NAMED_ENTITIES[body.toLowerCase()] ?? match;
-  });
+  return text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, decodeEntity);
 }
 
 function htmlToText(value: string): string {
@@ -117,107 +129,77 @@ function truncateContent(value: string): string {
   return `${head}…`;
 }
 
+function pickZhihuMessage(parsed: Record<string, unknown>): string | undefined {
+  for (const key of ["Message", "Msg", "Error", "message", "msg", "error"]) {
+    const value = optionalString(parsed[key]);
+    if (value) return value;
+  }
+  return undefined;
+}
+
 function zhihuDetail(parsed: Record<string, unknown> | undefined, text: string): string | undefined {
   if (parsed) {
-    const msg =
-      optionalString(parsed.Message) ??
-      optionalString(parsed.Msg) ??
-      optionalString(parsed.Error) ??
-      optionalString(parsed.message) ??
-      optionalString(parsed.msg) ??
-      optionalString(parsed.error);
+    const msg = pickZhihuMessage(parsed);
     if (msg) return msg;
   }
   return optionalString(text);
 }
 
+interface ZhihuCodeSpec {
+  kind: NativeSearchError["kind"];
+  text: string;
+  retryable: boolean;
+  quotaExhausted?: boolean;
+}
+
+const ZHIHU_CODE_SPECS = new Map<string, ZhihuCodeSpec>([
+  ["10001", { kind: "invalid", text: "请求参数错误", retryable: false }],
+  ["20001", { kind: "auth", text: "鉴权失败", retryable: false }],
+  ["30001", { kind: "api", text: "请求限流", retryable: true }],
+  ["30002", { kind: "api", text: "额度已耗尽", retryable: false, quotaExhausted: true }],
+  ["30003", { kind: "api", text: "请求被风控拒绝", retryable: false }],
+  ["50002", { kind: "api", text: "上游搜索失败", retryable: true }],
+  ["90001", { kind: "api", text: "上游内部错误", retryable: true }],
+]);
+
 function mapZhihuCode(
-  source: NativeSearchSource,
   label: string,
   code: string,
   detail: string | undefined,
   apiKey: string,
 ): Pick<NativeSearchError, "kind" | "message" | "retryable" | "quotaExhausted"> {
   const suffix = detail ? `：${sanitizeDetail(detail, apiKey)}` : "";
-  switch (code) {
-    case "10001":
-      return {
-        kind: "invalid",
-        message: `${label} 请求参数错误（Code 10001）${suffix}`,
-        retryable: false,
-      };
-    case "20001":
-      return {
-        kind: "auth",
-        message: `${label} 鉴权失败（Code 20001）${suffix}`,
-        retryable: false,
-      };
-    case "30001":
-      return {
-        kind: "api",
-        message: `${label} 请求限流（Code 30001）${suffix}`,
-        retryable: true,
-      };
-    case "30002":
-      return {
-        kind: "api",
-        message: `${label} 额度已耗尽（Code 30002）${suffix}`,
-        retryable: false,
-        quotaExhausted: true,
-      };
-    case "30003":
-      return {
-        kind: "api",
-        message: `${label} 请求被风控拒绝（Code 30003）${suffix}`,
-        retryable: false,
-      };
-    case "50002":
-      return {
-        kind: "api",
-        message: `${label} 上游搜索失败（Code 50002）${suffix}`,
-        retryable: true,
-      };
-    case "90001":
-      return {
-        kind: "api",
-        message: `${label} 上游内部错误（Code 90001）${suffix}`,
-        retryable: true,
-      };
-    default:
-      return {
-        kind: "api",
-        message: `${label} 返回错误（Code ${code}）${suffix}`,
-        retryable: false,
-      };
+  const spec = ZHIHU_CODE_SPECS.get(code);
+  if (!spec) {
+    return {
+      kind: "api",
+      message: `${label} 返回错误（Code ${code}）${suffix}`,
+      retryable: false,
+    };
   }
+  const result: Pick<NativeSearchError, "kind" | "message" | "retryable" | "quotaExhausted"> = {
+    kind: spec.kind,
+    message: `${label} ${spec.text}（Code ${code}）${suffix}`,
+    retryable: spec.retryable,
+  };
+  if (spec.quotaExhausted) result.quotaExhausted = true;
+  return result;
 }
 
-function zhihuHttpFailure(
+function zhihuCodeOf(rawCode: unknown): string | undefined {
+  if (typeof rawCode === "number" || typeof rawCode === "string") return String(rawCode);
+  return undefined;
+}
+
+function zhihuStatusFailure(
   source: NativeSearchSource,
   label: string,
   status: number,
-  headers: Headers,
-  text: string,
-  apiKey: string,
+  code: string | undefined,
+  suffix: string,
+  retryAfterMs: number | undefined,
   started: number,
 ): NativeSearchFailure {
-  const parsed = parseJsonObject(text);
-  const detail = zhihuDetail(parsed, text);
-  const rawCode = parsed?.Code;
-  const code =
-    typeof rawCode === "number" || typeof rawCode === "string" ? String(rawCode) : undefined;
-  const retryAfterMs = parseRetryAfter(headers);
-  const suffix = detail ? `：${sanitizeDetail(detail, apiKey)}` : "";
-
-  if (code && code !== "0") {
-    return failure(source, started, {
-      ...mapZhihuCode(source, label, code, detail, apiKey),
-      status,
-      upstreamCode: code,
-      retryAfterMs,
-    });
-  }
-
   if (status === 401 || status === 403) {
     return failure(source, started, {
       kind: "auth",
@@ -265,6 +247,183 @@ function zhihuHttpFailure(
   });
 }
 
+function zhihuHttpFailure(
+  source: NativeSearchSource,
+  label: string,
+  status: number,
+  headers: Headers,
+  text: string,
+  apiKey: string,
+  started: number,
+): NativeSearchFailure {
+  const parsed = parseJsonObject(text);
+  const detail = zhihuDetail(parsed, text);
+  const code = zhihuCodeOf(parsed?.Code);
+  const retryAfterMs = parseRetryAfter(headers);
+  const suffix = detail ? `：${sanitizeDetail(detail, apiKey)}` : "";
+
+  if (code && code !== "0") {
+    return failure(source, started, {
+      ...mapZhihuCode(label, code, detail, apiKey),
+      status,
+      upstreamCode: code,
+      retryAfterMs,
+    });
+  }
+  return zhihuStatusFailure(source, label, status, code, suffix, retryAfterMs, started);
+}
+
+function zhihuInvalidFailure(
+  source: NativeSearchSource,
+  label: string,
+  reason: string | undefined,
+  status: number,
+  started: number,
+): NativeSearchFailure {
+  const suffix = reason ? `：${reason}` : "";
+  return failure(source, started, {
+    kind: "invalid",
+    message: `${label} 返回格式异常${suffix}`,
+    status,
+    retryable: false,
+  });
+}
+
+function buildZhihuUrl(source: "zhihu" | "zhihu-web", query: string, count: number): string {
+  const params = new URLSearchParams();
+  params.set("Query", query);
+  params.set("Count", String(count));
+  if (source === "zhihu-web") params.set("SearchDB", "all");
+  return `${BASE_URL}${ENDPOINTS[source]}?${params.toString()}`;
+}
+
+function zhihuHeaders(apiKey: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${apiKey}`,
+    "X-Request-Timestamp": String(Math.floor(Date.now() / 1000)),
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+}
+
+function zhihuCodeFailure(
+  payload: Record<string, unknown>,
+  source: NativeSearchSource,
+  label: string,
+  apiKey: string,
+  status: number,
+  started: number,
+): NativeSearchFailure | undefined {
+  const codeRaw = payload.Code;
+  if (codeRaw === undefined || codeRaw === null) {
+    return zhihuInvalidFailure(source, label, "缺少 Code", status, started);
+  }
+  const code = String(codeRaw);
+  if (code === "0") return undefined;
+  const detail = zhihuDetail(payload, "");
+  return failure(source, started, {
+    ...mapZhihuCode(label, code, detail, apiKey),
+    status,
+    upstreamCode: code,
+  });
+}
+
+type ZhihuPayloadResult =
+  | { ok: true; payload: Record<string, unknown> }
+  | { ok: false; failure: NativeSearchFailure };
+
+function zhihuPayloadResult(
+  data: unknown,
+  source: NativeSearchSource,
+  label: string,
+  apiKey: string,
+  status: number,
+  started: number,
+): ZhihuPayloadResult {
+  if (!isRecord(data)) {
+    return {
+      ok: false,
+      failure: zhihuInvalidFailure(source, label, undefined, status, started),
+    };
+  }
+  const codeFailure = zhihuCodeFailure(data, source, label, apiKey, status, started);
+  if (codeFailure) return { ok: false, failure: codeFailure };
+  return { ok: true, payload: data };
+}
+
+function hasZhihuValue(value: unknown): boolean {
+  return value !== undefined && value !== null;
+}
+
+type ZhihuItemsResult =
+  | { ok: true; items: unknown[] }
+  | { ok: false; failure: NativeSearchFailure };
+
+function zhihuItems(
+  payload: Record<string, unknown>,
+  source: NativeSearchSource,
+  label: string,
+  status: number,
+  started: number,
+): ZhihuItemsResult {
+  const rawData = payload.Data;
+  if (hasZhihuValue(rawData) && !isRecord(rawData)) {
+    return {
+      ok: false,
+      failure: zhihuInvalidFailure(source, label, "Data 不是对象", status, started),
+    };
+  }
+  const rawItems = isRecord(rawData) ? rawData.Items : undefined;
+  if (!hasZhihuValue(rawItems)) return { ok: true, items: [] };
+  if (!Array.isArray(rawItems)) {
+    return {
+      ok: false,
+      failure: zhihuInvalidFailure(source, label, "Data.Items 不是数组", status, started),
+    };
+  }
+  return { ok: true, items: rawItems };
+}
+
+function zhihuTitle(rawTitle: string | undefined, url: string): string {
+  const text = rawTitle ? htmlToText(rawTitle) : "";
+  return text || url;
+}
+
+function zhihuContent(raw: Record<string, unknown>): string {
+  const text = optionalString(raw.ContentText) ?? "";
+  return truncateContent(htmlToText(text));
+}
+
+function zhihuHit(raw: unknown, source: "zhihu" | "zhihu-web"): WebHit | undefined {
+  if (!isRecord(raw)) return undefined;
+  const rawUrl = optionalString(raw.Url);
+  if (!rawUrl) return undefined;
+  const url = stripUtm(rawUrl);
+  if (!url) return undefined;
+
+  const hit: WebHit = {
+    url,
+    title: zhihuTitle(optionalString(raw.Title), url),
+    content: zhihuContent(raw),
+    engine: source,
+  };
+  const publishedDate = publishedDateFromEditTime(raw.EditTime);
+  if (publishedDate) hit.publishedDate = publishedDate;
+  return hit;
+}
+
+function collectZhihuHits(
+  items: unknown[],
+  source: "zhihu" | "zhihu-web",
+): WebHit[] {
+  const hits: WebHit[] = [];
+  for (const raw of items) {
+    const hit = zhihuHit(raw, source);
+    if (hit) hits.push(hit);
+  }
+  return hits;
+}
+
 export async function searchZhihu(
   source: "zhihu" | "zhihu-web",
   query: string,
@@ -274,24 +433,14 @@ export async function searchZhihu(
 ): Promise<NativeSearchResult> {
   const label = source === "zhihu-web" ? "知乎全网" : "知乎";
   const count = clampLimit(options.limit, 1, MAX_RESULTS[source]);
-  const params = new URLSearchParams();
-  params.set("Query", query);
-  params.set("Count", String(count));
-  if (source === "zhihu-web") params.set("SearchDB", "all");
-  const url = `${BASE_URL}${ENDPOINTS[source]}?${params.toString()}`;
-  const headers = {
-    Authorization: `Bearer ${options.apiKey}`,
-    "X-Request-Timestamp": String(Math.floor(Date.now() / 1000)),
-    "Content-Type": "application/json",
-    Accept: "application/json",
-  };
+  const url = buildZhihuUrl(source, query, count);
 
   const outcome = await requestJson({
     source,
     label,
     url,
     method: "GET",
-    headers,
+    headers: zhihuHeaders(options.apiKey),
     apiKey: options.apiKey,
     timeoutMs,
     externalSignal: options.signal,
@@ -300,77 +449,36 @@ export async function searchZhihu(
 
   if (outcome.type === "error") return outcome.result;
   if (outcome.type === "http") {
-    return zhihuHttpFailure(source, label, outcome.status, outcome.headers, outcome.text, options.apiKey, started);
+    return zhihuHttpFailure(
+      source,
+      label,
+      outcome.status,
+      outcome.headers,
+      outcome.text,
+      options.apiKey,
+      started,
+    );
   }
 
-  const payload = outcome.data;
-  if (!isRecord(payload)) {
-    return failure(source, started, {
-      kind: "invalid",
-      message: `${label} 返回格式异常`,
-      status: outcome.status,
-      retryable: false,
-    });
-  }
-  const codeRaw = payload.Code;
-  if (codeRaw === undefined || codeRaw === null) {
-    return failure(source, started, {
-      kind: "invalid",
-      message: `${label} 返回格式异常：缺少 Code`,
-      status: outcome.status,
-      retryable: false,
-    });
-  }
-  const code = String(codeRaw);
-  if (code !== "0") {
-    const detail = zhihuDetail(payload, "");
-    return failure(source, started, {
-      ...mapZhihuCode(source, label, code, detail, options.apiKey),
-      status: outcome.status,
-      upstreamCode: code,
-    });
-  }
+  const parsedPayload = zhihuPayloadResult(
+    outcome.data,
+    source,
+    label,
+    options.apiKey,
+    outcome.status,
+    started,
+  );
+  if (!parsedPayload.ok) return parsedPayload.failure;
 
-  const rawData = payload.Data;
-  if (rawData !== undefined && rawData !== null && !isRecord(rawData)) {
-    return failure(source, started, {
-      kind: "invalid",
-      message: `${label} 返回格式异常：Data 不是对象`,
-      status: outcome.status,
-      retryable: false,
-    });
-  }
-  const rawItems = isRecord(rawData) ? rawData.Items : undefined;
-  let items: unknown[];
-  if (rawItems === undefined || rawItems === null) {
-    items = [];
-  } else if (!Array.isArray(rawItems)) {
-    return failure(source, started, {
-      kind: "invalid",
-      message: `${label} 返回格式异常：Data.Items 不是数组`,
-      status: outcome.status,
-      retryable: false,
-    });
-  } else {
-    items = rawItems;
-  }
+  const parsedItems = zhihuItems(
+    parsedPayload.payload,
+    source,
+    label,
+    outcome.status,
+    started,
+  );
+  if (!parsedItems.ok) return parsedItems.failure;
 
-  const hits: WebHit[] = [];
-  for (const raw of items) {
-    if (!isRecord(raw)) continue;
-    const rawUrl = optionalString(raw.Url);
-    if (!rawUrl) continue;
-    const url = stripUtm(rawUrl);
-    if (!url) continue;
-
-    const rawTitle = optionalString(raw.Title);
-    const title = (rawTitle ? htmlToText(rawTitle) : "") || url;
-    const content = truncateContent(htmlToText(optionalString(raw.ContentText) ?? ""));
-    const hit: WebHit = { url, title, content, engine: source };
-    const publishedDate = publishedDateFromEditTime(raw.EditTime);
-    if (publishedDate) hit.publishedDate = publishedDate;
-    hits.push(hit);
-  }
-
+  const hits = collectZhihuHits(parsedItems.items, source);
   return webSearchResult(hits.slice(0, count), Math.max(0, Date.now() - started));
 }

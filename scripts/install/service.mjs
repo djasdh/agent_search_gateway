@@ -35,19 +35,29 @@ const WINDOWS_TASK_NAME = 'AgentSearchGateway';
 // 通用工具
 // ---------------------------------------------------------------------------
 
-function normalizePlatform(platform) {
-  const value = String(platform || process.platform).toLowerCase();
-  if (value === 'linux' || value.startsWith('linux-')) return 'linux';
-  if (
+function isLinuxPlatform(value) {
+  return value === 'linux' || value.startsWith('linux-');
+}
+
+function isMacPlatform(value) {
+  return (
     value === 'darwin' ||
     value === 'mac' ||
     value === 'macos' ||
     value.startsWith('darwin-') ||
     value.startsWith('macos-')
-  ) {
-    return 'darwin';
-  }
-  if (value === 'win32' || value === 'windows' || value.startsWith('win32-')) return 'win32';
+  );
+}
+
+function isWindowsPlatform(value) {
+  return value === 'win32' || value === 'windows' || value.startsWith('win32-');
+}
+
+function normalizePlatform(platform) {
+  const value = String(platform || process.platform).toLowerCase();
+  if (isLinuxPlatform(value)) return 'linux';
+  if (isMacPlatform(value)) return 'darwin';
+  if (isWindowsPlatform(value)) return 'win32';
   throw new Error(`不支持的操作系统：${value}（仅支持 linux / darwin / win32）`);
 }
 
@@ -76,6 +86,40 @@ function formatCommand(command, args) {
   return [command, ...args].map(quoteForDisplay).join(' ');
 }
 
+function dryRunState(dryRun, value) {
+  return dryRun ? null : value;
+}
+
+function buildSpawnOptions({ cwd, env, timeout }) {
+  return {
+    cwd,
+    env: env || process.env,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout,
+  };
+}
+
+function commandFailureMessage(display, result) {
+  const detail = (result.stderr || result.stdout || '').trim();
+  return `命令执行失败（退出码 ${result.status}）：${display}${detail ? `\n${detail}` : ''}`;
+}
+
+function handleSpawnResult({ result, command, display, allowFailure }) {
+  if (result.error) {
+    if (!allowFailure) {
+      throw new Error(`无法执行 ${command}：${result.error.message}`);
+    }
+    return result;
+  }
+
+  if (result.status !== 0 && !allowFailure) {
+    throw new Error(commandFailureMessage(display, result));
+  }
+
+  return result;
+}
+
 function execute(command, args, options = {}) {
   const {
     dryRun = false,
@@ -92,29 +136,8 @@ function execute(command, args, options = {}) {
     return { status: 0, stdout: '', stderr: '', dryRun: true };
   }
 
-  const result = spawnSync(command, args, {
-    cwd,
-    env: env || process.env,
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout,
-  });
-
-  if (result.error) {
-    if (!allowFailure) {
-      throw new Error(`无法执行 ${command}：${result.error.message}`);
-    }
-    return result;
-  }
-
-  if (result.status !== 0 && !allowFailure) {
-    const detail = (result.stderr || result.stdout || '').trim();
-    throw new Error(
-      `命令执行失败（退出码 ${result.status}）：${display}${detail ? `\n${detail}` : ''}`,
-    );
-  }
-
-  return result;
+  const result = spawnSync(command, args, buildSpawnOptions({ cwd, env, timeout }));
+  return handleSpawnResult({ result, command, display, allowFailure });
 }
 
 function ensureDir(dir) {
@@ -243,18 +266,33 @@ function readPlistRoot(plistPath) {
   }
 }
 
+function rootFromTaskToken(token) {
+  const value = token.replace(/^"|"$/g, '');
+  if (path.win32.basename(value).toLowerCase() !== 'asg.mjs') return undefined;
+  const binDir = path.win32.dirname(value);
+  if (path.win32.basename(binDir).toLowerCase() !== 'bin') return undefined;
+  return path.win32.dirname(binDir);
+}
+
+function taskToRunLine(output) {
+  const match = /^(?:Task To Run|要运行的任务)\s*[:：]\s*(.*)$/im.exec(output);
+  return match ? match[1].trim() : undefined;
+}
+
+function taskToRunFallback(line) {
+  const match = /([A-Za-z]:\\[^"\r\n]*?\\bin\\asg\.mjs)/i.exec(line);
+  return match ? match[1] : undefined;
+}
+
 function windowsTaskRoot(output) {
-  const line = /^(?:Task To Run|要运行的任务)\s*[:：]\s*(.*)$/im.exec(output)?.[1]?.trim();
+  const line = taskToRunLine(output);
   if (!line) return undefined;
   const tokens = line.match(/"[^"]*"|\S+/g) || [];
   for (const token of tokens) {
-    const value = token.replace(/^"|"$/g, '');
-    if (path.win32.basename(value).toLowerCase() !== 'asg.mjs') continue;
-    const binDir = path.win32.dirname(value);
-    if (path.win32.basename(binDir).toLowerCase() !== 'bin') continue;
-    return path.win32.dirname(binDir);
+    const root = rootFromTaskToken(token);
+    if (root !== undefined) return root;
   }
-  const fallback = /([A-Za-z]:\\[^"\r\n]*?\\bin\\asg\.mjs)/i.exec(line)?.[1];
+  const fallback = taskToRunFallback(line);
   if (!fallback) return undefined;
   return path.win32.dirname(path.win32.dirname(fallback));
 }
@@ -286,6 +324,27 @@ function systemdManualHint(unitPath) {
   ].join('\n');
 }
 
+function writeLinuxUnit({ root, nodePath, launcherPath, unitPath, dryRun, log }) {
+  fs.writeFileSync(unitPath, renderSystemdUnit({ root, nodePath, launcherPath }), {
+    encoding: 'utf8',
+    mode: 0o644,
+  });
+  fs.chmodSync(unitPath, 0o644);
+  log.info(`${dryRun ? '[dry-run] ' : ''}已写入 systemd 用户单元：${unitPath}`);
+}
+
+function enableLinuxService({ dryRun, log, unitPath }) {
+  try {
+    execute('systemctl', ['--user', 'daemon-reload'], { dryRun, logger: log });
+    execute('systemctl', ['--user', 'enable', '--now', SYSTEMD_UNIT_NAME], {
+      dryRun,
+      logger: log,
+    });
+  } catch (error) {
+    throw new Error(`${error.message}\n${systemdManualHint(unitPath)}`);
+  }
+}
+
 async function installLinux({ root, nodePath, log, dryRun }) {
   const launcherPath = launcherPathFor(root);
   const unitPath = systemdUnitPath();
@@ -309,12 +368,7 @@ async function installLinux({ root, nodePath, log, dryRun }) {
     };
   }
 
-  fs.writeFileSync(unitPath, renderSystemdUnit({ root, nodePath, launcherPath }), {
-    encoding: 'utf8',
-    mode: 0o644,
-  });
-  fs.chmodSync(unitPath, 0o644);
-  log.info(`${dryRun ? '[dry-run] ' : ''}已写入 systemd 用户单元：${unitPath}`);
+  writeLinuxUnit({ root, nodePath, launcherPath, unitPath, dryRun, log });
 
   const availability = dryRun ? { ok: true } : checkSystemdUser(log);
   if (!availability.ok) {
@@ -323,15 +377,7 @@ async function installLinux({ root, nodePath, log, dryRun }) {
     );
   }
 
-  try {
-    execute('systemctl', ['--user', 'daemon-reload'], { dryRun, logger: log });
-    execute('systemctl', ['--user', 'enable', '--now', SYSTEMD_UNIT_NAME], {
-      dryRun,
-      logger: log,
-    });
-  } catch (error) {
-    throw new Error(`${error.message}\n${systemdManualHint(unitPath)}`);
-  }
+  enableLinuxService({ dryRun, log, unitPath });
 
   log.info(`${dryRun ? '[dry-run] ' : ''}已启用并启动 systemd 用户服务：${SYSTEMD_UNIT_NAME}`);
   return {
@@ -339,10 +385,45 @@ async function installLinux({ root, nodePath, log, dryRun }) {
     method: 'systemd-user',
     path: unitPath,
     unitPath,
-    enabled: dryRun ? null : true,
-    active: dryRun ? null : true,
+    enabled: dryRunState(dryRun, true),
+    active: dryRunState(dryRun, true),
     dryRun,
   };
+}
+
+function disableLinuxService({ dryRun, log, availability }) {
+  if (!availability.ok) {
+    log.warn(`systemd --user 不可用（${availability.detail}），仅删除单元文件`);
+    return;
+  }
+  execute('systemctl', ['--user', 'disable', '--now', SYSTEMD_UNIT_NAME], {
+    dryRun,
+    allowFailure: true,
+    logger: log,
+  });
+}
+
+function removeLinuxUnit({ unitPath, dryRun, log }) {
+  if (!fs.existsSync(unitPath)) {
+    log.info(`未找到 systemd 用户单元：${unitPath}`);
+    return false;
+  }
+  if (dryRun) {
+    log.info(`[dry-run] 删除 ${unitPath}`);
+    return false;
+  }
+  fs.rmSync(unitPath, { force: true });
+  log.info(`已删除 systemd 用户单元：${unitPath}`);
+  return true;
+}
+
+function reloadSystemd({ dryRun, log, availability }) {
+  if (!availability.ok) return;
+  execute('systemctl', ['--user', 'daemon-reload'], {
+    dryRun,
+    allowFailure: true,
+    logger: log,
+  });
 }
 
 async function uninstallLinux({ root, log, dryRun }) {
@@ -363,36 +444,9 @@ async function uninstallLinux({ root, log, dryRun }) {
   }
   const availability = dryRun ? { ok: true } : checkSystemdUser(log);
 
-  if (availability.ok) {
-    execute('systemctl', ['--user', 'disable', '--now', SYSTEMD_UNIT_NAME], {
-      dryRun,
-      allowFailure: true,
-      logger: log,
-    });
-  } else {
-    log.warn(`systemd --user 不可用（${availability.detail}），仅删除单元文件`);
-  }
-
-  let removed = false;
-  if (fs.existsSync(unitPath)) {
-    if (dryRun) {
-      log.info(`[dry-run] 删除 ${unitPath}`);
-    } else {
-      fs.rmSync(unitPath, { force: true });
-      removed = true;
-      log.info(`已删除 systemd 用户单元：${unitPath}`);
-    }
-  } else {
-    log.info(`未找到 systemd 用户单元：${unitPath}`);
-  }
-
-  if (availability.ok) {
-    execute('systemctl', ['--user', 'daemon-reload'], {
-      dryRun,
-      allowFailure: true,
-      logger: log,
-    });
-  }
+  disableLinuxService({ dryRun, log, availability });
+  const removed = removeLinuxUnit({ unitPath, dryRun, log });
+  reloadSystemd({ dryRun, log, availability });
 
   log.info(`${dryRun ? '[dry-run] ' : ''}已卸载 systemd 用户服务`);
   return {
@@ -401,6 +455,35 @@ async function uninstallLinux({ root, log, dryRun }) {
     path: unitPath,
     removed,
     dryRun,
+  };
+}
+
+function firstLine(result) {
+  return (result.stdout || result.stderr || '').trim().split('\n')[0];
+}
+
+function queryLinuxStatus(log) {
+  const enabledResult = execute('systemctl', ['--user', 'is-enabled', SYSTEMD_UNIT_NAME], {
+    allowFailure: true,
+    logger: log,
+  });
+  const activeResult = execute('systemctl', ['--user', 'is-active', SYSTEMD_UNIT_NAME], {
+    allowFailure: true,
+    logger: log,
+  });
+  return {
+    enabledText: firstLine(enabledResult),
+    activeText: firstLine(activeResult),
+  };
+}
+
+function linuxStatusFrom({ installed, availability, status }) {
+  if (!installed) {
+    return { enabled: 'not-found', active: availability.ok ? 'inactive' : 'unknown' };
+  }
+  return {
+    enabled: status?.enabledText || 'unknown',
+    active: status?.activeText || 'unknown',
   };
 }
 
@@ -423,26 +506,13 @@ async function statusLinux({ log, dryRun }) {
   }
 
   const availability = checkSystemdUser(log);
-  let enabled = installed ? 'unknown' : 'not-found';
-  let active = 'unknown';
-
+  let status;
   if (!availability.ok) {
     log.warn(`systemd --user 不可用：${availability.detail}`);
   } else {
-    const enabledResult = execute('systemctl', ['--user', 'is-enabled', SYSTEMD_UNIT_NAME], {
-      allowFailure: true,
-      logger: log,
-    });
-    const activeResult = execute('systemctl', ['--user', 'is-active', SYSTEMD_UNIT_NAME], {
-      allowFailure: true,
-      logger: log,
-    });
-    const enabledText = (enabledResult.stdout || enabledResult.stderr || '').trim().split('\n')[0];
-    const activeText = (activeResult.stdout || activeResult.stderr || '').trim().split('\n')[0];
-    if (installed && enabledText) enabled = enabledText;
-    if (installed && activeText) active = activeText;
-    if (!installed) active = 'inactive';
+    status = queryLinuxStatus(log);
   }
+  const { enabled, active } = linuxStatusFrom({ installed, availability, status });
 
   log.info(`单元文件：${unitPath}（${installed ? '存在' : '不存在'}）`);
   log.info(`启用状态：${enabled}`);
@@ -526,6 +596,51 @@ function currentUid() {
   return (result.stdout || '').trim() || '501';
 }
 
+function writeMacosPlist({ plistPath, root, nodePath, launcherPath, logs, dryRun, log }) {
+  fs.writeFileSync(plistPath, renderMacosPlist({ root, nodePath, launcherPath }), {
+    encoding: 'utf8',
+    mode: 0o644,
+  });
+  fs.chmodSync(plistPath, 0o644);
+  log.info(`${dryRun ? '[dry-run] ' : ''}已写入 LaunchAgent：${plistPath}`);
+  log.info(`服务日志：${logs.stdout} / ${logs.stderr}`);
+}
+
+function macosLoadErrorMessage(domain, plistPath, loadDetail) {
+  return (
+    `launchctl 加载 LaunchAgent 失败${loadDetail ? `：${loadDetail}` : ''}\n` +
+    `请手动执行：\n  launchctl bootout ${domain} "${plistPath}"\n  launchctl bootstrap ${domain} "${plistPath}"\n` +
+    `或：\n  launchctl unload "${plistPath}"\n  launchctl load -w "${plistPath}"`
+  );
+}
+
+function fallbackLoadMacos({ domain, plistPath, log }) {
+  execute('launchctl', ['unload', plistPath], {
+    allowFailure: true,
+    logger: log,
+  });
+  const loaded = execute('launchctl', ['load', '-w', plistPath], {
+    allowFailure: true,
+    logger: log,
+  });
+  if (loaded.status !== 0) {
+    const loadDetail = (loaded.stderr || loaded.stdout || '').trim();
+    throw new Error(macosLoadErrorMessage(domain, plistPath, loadDetail));
+  }
+}
+
+function bootstrapMacos({ domain, plistPath, dryRun, log }) {
+  const bootstrap = execute('launchctl', ['bootstrap', domain, plistPath], {
+    dryRun,
+    allowFailure: true,
+    logger: log,
+  });
+  if (dryRun || bootstrap.status === 0) return;
+  const detail = (bootstrap.stderr || bootstrap.stdout || '').trim();
+  log.warn(`launchctl bootstrap 失败，回退到旧版 unload/load${detail ? `：${detail}` : ''}`);
+  fallbackLoadMacos({ domain, plistPath, log });
+}
+
 async function installMacos({ root, nodePath, log, dryRun }) {
   const launcherPath = launcherPathFor(root);
   const plistPath = macosPlistPath();
@@ -551,13 +666,7 @@ async function installMacos({ root, nodePath, log, dryRun }) {
     };
   }
 
-  fs.writeFileSync(plistPath, renderMacosPlist({ root, nodePath, launcherPath }), {
-    encoding: 'utf8',
-    mode: 0o644,
-  });
-  fs.chmodSync(plistPath, 0o644);
-  log.info(`${dryRun ? '[dry-run] ' : ''}已写入 LaunchAgent：${plistPath}`);
-  log.info(`服务日志：${logs.stdout} / ${logs.stderr}`);
+  writeMacosPlist({ plistPath, root, nodePath, launcherPath, logs, dryRun, log });
 
   const domain = `gui/${currentUid()}`;
 
@@ -568,32 +677,7 @@ async function installMacos({ root, nodePath, log, dryRun }) {
     logger: log,
   });
 
-  const bootstrap = execute('launchctl', ['bootstrap', domain, plistPath], {
-    dryRun,
-    allowFailure: true,
-    logger: log,
-  });
-
-  if (!dryRun && bootstrap.status !== 0) {
-    const detail = (bootstrap.stderr || bootstrap.stdout || '').trim();
-    log.warn(`launchctl bootstrap 失败，回退到旧版 unload/load${detail ? `：${detail}` : ''}`);
-    execute('launchctl', ['unload', plistPath], {
-      allowFailure: true,
-      logger: log,
-    });
-    const loaded = execute('launchctl', ['load', '-w', plistPath], {
-      allowFailure: true,
-      logger: log,
-    });
-    if (loaded.status !== 0) {
-      const loadDetail = (loaded.stderr || loaded.stdout || '').trim();
-      throw new Error(
-        `launchctl 加载 LaunchAgent 失败${loadDetail ? `：${loadDetail}` : ''}\n` +
-          `请手动执行：\n  launchctl bootout ${domain} "${plistPath}"\n  launchctl bootstrap ${domain} "${plistPath}"\n` +
-          `或：\n  launchctl unload "${plistPath}"\n  launchctl load -w "${plistPath}"`,
-      );
-    }
-  }
+  bootstrapMacos({ domain, plistPath, dryRun, log });
 
   log.info(`${dryRun ? '[dry-run] ' : ''}已加载 LaunchAgent：${MACOS_LABEL}`);
   return {
@@ -602,9 +686,37 @@ async function installMacos({ root, nodePath, log, dryRun }) {
     path: plistPath,
     plistPath,
     label: MACOS_LABEL,
-    loaded: dryRun ? null : true,
+    loaded: dryRunState(dryRun, true),
     dryRun,
   };
+}
+
+function bootoutMacos({ domain, plistPath, dryRun, log }) {
+  const bootout = execute('launchctl', ['bootout', domain, plistPath], {
+    dryRun,
+    allowFailure: true,
+    logger: log,
+  });
+  if (!dryRun && bootout.status !== 0) {
+    execute('launchctl', ['unload', plistPath], {
+      allowFailure: true,
+      logger: log,
+    });
+  }
+}
+
+function removeMacosPlist({ plistPath, dryRun, log }) {
+  if (!fs.existsSync(plistPath)) {
+    log.info(`未找到 LaunchAgent：${plistPath}`);
+    return false;
+  }
+  if (dryRun) {
+    log.info(`[dry-run] 删除 ${plistPath}`);
+    return false;
+  }
+  fs.rmSync(plistPath, { force: true });
+  log.info(`已删除 LaunchAgent：${plistPath}`);
+  return true;
 }
 
 async function uninstallMacos({ root, log, dryRun }) {
@@ -626,30 +738,8 @@ async function uninstallMacos({ root, log, dryRun }) {
     };
   }
 
-  const bootout = execute('launchctl', ['bootout', domain, plistPath], {
-    dryRun,
-    allowFailure: true,
-    logger: log,
-  });
-  if (!dryRun && bootout.status !== 0) {
-    execute('launchctl', ['unload', plistPath], {
-      allowFailure: true,
-      logger: log,
-    });
-  }
-
-  let removed = false;
-  if (fs.existsSync(plistPath)) {
-    if (dryRun) {
-      log.info(`[dry-run] 删除 ${plistPath}`);
-    } else {
-      fs.rmSync(plistPath, { force: true });
-      removed = true;
-      log.info(`已删除 LaunchAgent：${plistPath}`);
-    }
-  } else {
-    log.info(`未找到 LaunchAgent：${plistPath}`);
-  }
+  bootoutMacos({ domain, plistPath, dryRun, log });
+  const removed = removeMacosPlist({ plistPath, dryRun, log });
 
   log.info(`${dryRun ? '[dry-run] ' : ''}已卸载 LaunchAgent 服务`);
   return {
@@ -660,6 +750,36 @@ async function uninstallMacos({ root, log, dryRun }) {
     removed,
     dryRun,
   };
+}
+
+function parseLaunchctlPrint(output) {
+  const stateMatch = output.match(/state = ([^\n]+)/);
+  const pidMatch = output.match(/pid = (\d+)/);
+  return {
+    state: stateMatch ? stateMatch[1].trim() : 'unknown',
+    pid: pidMatch ? Number(pidMatch[1]) : null,
+  };
+}
+
+function queryMacosListed(log) {
+  const listed = execute('launchctl', ['list', MACOS_LABEL], {
+    allowFailure: true,
+    logger: log,
+  });
+  if (listed.status === 0) return { loaded: true, state: 'loaded', pid: null };
+  return { loaded: false, state: 'unknown', pid: null };
+}
+
+function queryMacosStatus(log) {
+  const domain = `gui/${currentUid()}`;
+  const printed = execute('launchctl', ['print', `${domain}/${MACOS_LABEL}`], {
+    allowFailure: true,
+    logger: log,
+  });
+  if (printed.status === 0) {
+    return { loaded: true, ...parseLaunchctlPrint(printed.stdout || '') };
+  }
+  return queryMacosListed(log);
 }
 
 async function statusMacos({ log, dryRun }) {
@@ -680,36 +800,11 @@ async function statusMacos({ log, dryRun }) {
     };
   }
 
-  const domain = `gui/${currentUid()}`;
-  let loaded = false;
-  let stateText = 'unknown';
-  let pid = null;
-
-  const printed = execute('launchctl', ['print', `${domain}/${MACOS_LABEL}`], {
-    allowFailure: true,
-    logger: log,
-  });
-  if (printed.status === 0) {
-    loaded = true;
-    const output = printed.stdout || '';
-    const stateMatch = output.match(/state = ([^\n]+)/);
-    const pidMatch = output.match(/pid = (\d+)/);
-    if (stateMatch) stateText = stateMatch[1].trim();
-    if (pidMatch) pid = Number(pidMatch[1]);
-  } else {
-    const listed = execute('launchctl', ['list', MACOS_LABEL], {
-      allowFailure: true,
-      logger: log,
-    });
-    if (listed.status === 0) {
-      loaded = true;
-      stateText = 'loaded';
-    }
-  }
+  const status = queryMacosStatus(log);
 
   log.info(`LaunchAgent 文件：${plistPath}（${installed ? '存在' : '不存在'}）`);
-  log.info(`加载状态：${loaded ? '已加载' : '未加载'}（${stateText}）`);
-  if (pid) log.info(`进程 PID：${pid}`);
+  log.info(`加载状态：${status.loaded ? '已加载' : '未加载'}（${status.state}）`);
+  if (status.pid) log.info(`进程 PID：${status.pid}`);
 
   return {
     platform: 'darwin',
@@ -718,9 +813,9 @@ async function statusMacos({ log, dryRun }) {
     plistPath,
     label: MACOS_LABEL,
     installed,
-    loaded,
-    state: stateText,
-    pid,
+    loaded: status.loaded,
+    state: status.state,
+    pid: status.pid,
     dryRun,
   };
 }
@@ -734,35 +829,17 @@ function windowsTaskCommand(nodePath, launcherPath) {
   return `"${nodePath}" "${launcherPath}" serve`;
 }
 
-async function installWindows({ root, nodePath, log, dryRun }) {
-  const launcherPath = launcherPathFor(root);
-  const taskCommand = windowsTaskCommand(nodePath, launcherPath);
-
+function queryWindowsTaskRoot({ log }) {
   const existing = execute(
     'schtasks',
     ['/query', '/tn', WINDOWS_TASK_NAME, '/fo', 'LIST', '/v'],
     { allowFailure: true, dryRun: false, logger: log },
   );
-  const existingRoot =
-    existing && existing.status === 0 ? windowsTaskRoot(existing.stdout || '') : undefined;
-  if (existingRoot && !sameRoot(existingRoot, root)) {
-    log.warn(`已存在指向其他安装根的计划任务：${WINDOWS_TASK_NAME}`);
-    log.warn(`  现有安装根：${existingRoot}`);
-    log.warn(`  本次安装根：${root}`);
-    log.warn('已跳过自启注册；本次安装可继续用 asg start（pid supervisor）启动。');
-    return {
-      platform: 'win32',
-      method: 'schtasks',
-      path: launcherPath,
-      launcherPath,
-      taskName: WINDOWS_TASK_NAME,
-      registered: false,
-      skipped: 'other-root',
-      existingRoot,
-      dryRun,
-    };
-  }
+  if (existing && existing.status === 0) return windowsTaskRoot(existing.stdout || '');
+  return undefined;
+}
 
+function createWindowsTask({ taskCommand, dryRun, log }) {
   const args = [
     '/create',
     '/tn',
@@ -783,6 +860,31 @@ async function installWindows({ root, nodePath, log, dryRun }) {
         `  schtasks /create /tn ${WINDOWS_TASK_NAME} /sc onlogon /tr "${taskCommand}" /f`,
     );
   }
+}
+
+async function installWindows({ root, nodePath, log, dryRun }) {
+  const launcherPath = launcherPathFor(root);
+  const taskCommand = windowsTaskCommand(nodePath, launcherPath);
+  const existingRoot = queryWindowsTaskRoot({ log });
+  if (existingRoot && !sameRoot(existingRoot, root)) {
+    log.warn(`已存在指向其他安装根的计划任务：${WINDOWS_TASK_NAME}`);
+    log.warn(`  现有安装根：${existingRoot}`);
+    log.warn(`  本次安装根：${root}`);
+    log.warn('已跳过自启注册；本次安装可继续用 asg start（pid supervisor）启动。');
+    return {
+      platform: 'win32',
+      method: 'schtasks',
+      path: launcherPath,
+      launcherPath,
+      taskName: WINDOWS_TASK_NAME,
+      registered: false,
+      skipped: 'other-root',
+      existingRoot,
+      dryRun,
+    };
+  }
+
+  createWindowsTask({ taskCommand, dryRun, log });
 
   log.info(`${dryRun ? '[dry-run] ' : ''}已注册登录计划任务：${WINDOWS_TASK_NAME}`);
   log.info(`任务命令：${taskCommand}`);
@@ -793,20 +895,44 @@ async function installWindows({ root, nodePath, log, dryRun }) {
     launcherPath,
     taskName: WINDOWS_TASK_NAME,
     taskCommand,
-    registered: dryRun ? null : true,
+    registered: dryRunState(dryRun, true),
     dryRun,
   };
 }
 
+function windowsDeleteError(detail) {
+  return (
+    `删除计划任务失败${detail ? `：${detail}` : ''}\n` +
+    `请以管理员身份打开 PowerShell 手动执行：\n  schtasks /delete /tn ${WINDOWS_TASK_NAME} /f`
+  );
+}
+
+function deleteWindowsTask({ log }) {
+  const query = execute('schtasks', ['/query', '/tn', WINDOWS_TASK_NAME], {
+    allowFailure: true,
+    logger: log,
+  });
+  if (query.status !== 0) {
+    log.info(`计划任务未注册：${WINDOWS_TASK_NAME}`);
+    return false;
+  }
+
+  const deleted = execute('schtasks', ['/delete', '/tn', WINDOWS_TASK_NAME, '/f'], {
+    allowFailure: true,
+    logger: log,
+  });
+  if (deleted.status !== 0) {
+    const detail = (deleted.stderr || deleted.stdout || '').trim();
+    throw new Error(windowsDeleteError(detail));
+  }
+
+  log.info(`已删除登录计划任务：${WINDOWS_TASK_NAME}`);
+  return true;
+}
+
 async function uninstallWindows({ root, log, dryRun }) {
   if (!dryRun) {
-    const existing = execute(
-      'schtasks',
-      ['/query', '/tn', WINDOWS_TASK_NAME, '/fo', 'LIST', '/v'],
-      { allowFailure: true, logger: log },
-    );
-    const existingRoot =
-      existing && existing.status === 0 ? windowsTaskRoot(existing.stdout || '') : undefined;
+    const existingRoot = queryWindowsTaskRoot({ log });
     if (root && existingRoot && !sameRoot(existingRoot, root)) {
       log.warn(`跳过卸载：计划任务属于其他安装根（${existingRoot}）`);
       return {
@@ -832,39 +958,12 @@ async function uninstallWindows({ root, log, dryRun }) {
     };
   }
 
-  const query = execute('schtasks', ['/query', '/tn', WINDOWS_TASK_NAME], {
-    allowFailure: true,
-    logger: log,
-  });
-  if (query.status !== 0) {
-    log.info(`计划任务未注册：${WINDOWS_TASK_NAME}`);
-    return {
-      platform: 'win32',
-      method: 'schtasks',
-      taskName: WINDOWS_TASK_NAME,
-      removed: false,
-      dryRun,
-    };
-  }
-
-  const deleted = execute('schtasks', ['/delete', '/tn', WINDOWS_TASK_NAME, '/f'], {
-    allowFailure: true,
-    logger: log,
-  });
-  if (deleted.status !== 0) {
-    const detail = (deleted.stderr || deleted.stdout || '').trim();
-    throw new Error(
-      `删除计划任务失败${detail ? `：${detail}` : ''}\n` +
-        `请以管理员身份打开 PowerShell 手动执行：\n  schtasks /delete /tn ${WINDOWS_TASK_NAME} /f`,
-    );
-  }
-
-  log.info(`已删除登录计划任务：${WINDOWS_TASK_NAME}`);
+  const removed = deleteWindowsTask({ log });
   return {
     platform: 'win32',
     method: 'schtasks',
     taskName: WINDOWS_TASK_NAME,
-    removed: true,
+    removed,
     dryRun,
   };
 }

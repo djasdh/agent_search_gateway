@@ -167,9 +167,16 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** runner 收到未知消息时用它过滤；只做结构最小校验，真正的参数校验在 host。 */
-export function isWorkerToParentMessage(value: unknown): value is WorkerToParentMessage {
-  if (!isRecord(value)) return false;
+function isCallMessage(value: Record<string, unknown>): boolean {
+  return (
+    typeof value.id === "number" &&
+    Number.isInteger(value.id) &&
+    isSetupRpcMethod(value.method) &&
+    Array.isArray(value.args)
+  );
+}
+
+function isWorkerMessagePayload(value: Record<string, unknown>): boolean {
   switch (value.type) {
     case "log":
       return typeof value.message === "string";
@@ -178,15 +185,15 @@ export function isWorkerToParentMessage(value: unknown): value is WorkerToParent
     case "done":
       return true;
     case "call":
-      return (
-        typeof value.id === "number" &&
-        Number.isInteger(value.id) &&
-        isSetupRpcMethod(value.method) &&
-        Array.isArray(value.args)
-      );
+      return isCallMessage(value);
     default:
       return false;
   }
+}
+
+/** runner 收到未知消息时用它过滤；只做结构最小校验，真正的参数校验在 host。 */
+export function isWorkerToParentMessage(value: unknown): value is WorkerToParentMessage {
+  return isRecord(value) && isWorkerMessagePayload(value);
 }
 
 /** worker 收到父进程消息时用它做最小校验。 */

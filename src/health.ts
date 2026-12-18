@@ -28,6 +28,23 @@ export interface HealthSettings {
   embedding: EmbeddingSettings;
 }
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function errorCauseCode(err: unknown): string {
+  const cause = (err as { cause?: { code?: unknown } } | null)?.cause;
+  if (!cause || typeof cause !== "object") return "";
+  const code = (cause as { code?: unknown }).code;
+  return typeof code === "string" ? code : "";
+}
+
+function formatProbeError(err: unknown): string {
+  const message = errorMessage(err);
+  const code = errorCauseCode(err);
+  return code ? `${message} (${code})` : message;
+}
+
 async function probe(url: string, timeoutMs = 3000): Promise<BackendProbe> {
   const timeout = startTimeout(timeoutMs);
   const start = Date.now();
@@ -42,10 +59,7 @@ async function probe(url: string, timeoutMs = 3000): Promise<BackendProbe> {
     return { status: "down", latencyMs, error: `HTTP ${res.status}` };
   } catch (err) {
     const latencyMs = Date.now() - start;
-    const message = err instanceof Error ? err.message : String(err);
-    const cause = (err as { cause?: { code?: unknown } } | null)?.cause;
-    const code = cause && typeof cause === "object" && typeof cause.code === "string" ? cause.code : "";
-    return { status: "down", latencyMs, error: code ? `${message} (${code})` : message };
+    return { status: "down", latencyMs, error: formatProbeError(err) };
   } finally {
     timeout.dispose();
   }

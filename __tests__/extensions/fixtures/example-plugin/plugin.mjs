@@ -26,6 +26,7 @@ export async function setup(ctx) {
   ctx.progress("done", backendDir);
   return {
     action: ctx.action,
+    contextKeys: Object.getOwnPropertyNames(ctx),
     backends: [...ctx.backends],
     plugin: ctx.plugin,
     host: ctx.host,

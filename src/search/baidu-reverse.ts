@@ -39,8 +39,33 @@ interface BaiduSimipicDetail {
   data?: { list?: unknown };
 }
 
+interface BaiduImagePayload {
+  bytes: Uint8Array;
+  filename: string;
+  mime: string;
+}
+
+interface BaiduUploadResponse {
+  status?: number;
+  msg?: string;
+  data?: { url?: string };
+}
+
+interface BaiduUploadOk {
+  ok: true;
+  up: BaiduUploadResponse;
+}
+
 function asString(v: unknown): string | undefined {
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
+}
+
+function firstString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    const s = asString(value);
+    if (s) return s;
+  }
+  return undefined;
 }
 
 function hostOf(url: string | undefined): string | undefined {
@@ -64,15 +89,21 @@ export function extractBaiduCardData(html: string): BaiduCard[] | undefined {
   }
 }
 
+function sameTitle(it: Record<string, unknown>, host: string | undefined): string {
+  const title = asString(it.title);
+  if (title) return title;
+  return host ? `图片来源：${host}` : "百度识图：完全相同";
+}
+
 /** 完全相同图（same.list[]）→ WebHit。 */
 function sameItemToResult(it: Record<string, unknown>): WebHit | undefined {
-  const img = asString(it.image_src) ?? asString(it.imageSrc);
-  const url = asString(it.url) ?? asString(it.fromUrl);
+  const img = firstString(it.image_src, it.imageSrc);
+  const url = firstString(it.url, it.fromUrl);
   if (!img && !url) return undefined;
   const host = hostOf(url);
   return {
     url: url ?? img,
-    title: asString(it.title) ?? (host ? `图片来源：${host}` : "百度识图：完全相同"),
+    title: sameTitle(it, host),
     content: "百度识图 · 完全相同",
     engine: "baidu",
     // 百度不提供相似度（PicImageSearch 亦已废弃该字段）→ 给「完全相同图」一个强分，
@@ -83,29 +114,76 @@ function sameItemToResult(it: Record<string, unknown>): WebHit | undefined {
   };
 }
 
+function similarImage(it: Record<string, unknown>): string | undefined {
+  return firstString(it.thumbUrl, it.image_src, it.middleUrl, it.objUrl);
+}
+
+function similarSourceUrl(it: Record<string, unknown>): string | undefined {
+  return firstString(it.fromUrl, it.url);
+}
+
+function asDimension(v: unknown): number | undefined {
+  return typeof v === "number" ? v : undefined;
+}
+
+function similarResolution(it: Record<string, unknown>): string | undefined {
+  const w = asDimension(it.width);
+  const h = asDimension(it.height);
+  if (w === undefined || h === undefined) return undefined;
+  return `${w} x ${h}`;
+}
+
+function similarTitle(it: Record<string, unknown>, host: string | undefined): string {
+  const rawTitle = it.title;
+  const title = Array.isArray(rawTitle) ? asString(rawTitle[0]) : asString(rawTitle);
+  if (title) return title;
+  return host ? `相似图：${host}` : "百度识图：相似图";
+}
+
+function similarResultUrl(
+  it: Record<string, unknown>,
+  url: string | undefined,
+  img: string | undefined,
+): string | undefined {
+  return url ?? asString(it.objUrl) ?? img;
+}
+
 /** 相似图（simipic 详情 data.list[]）→ WebHit。 */
 function similarItemToResult(it: Record<string, unknown>): WebHit | undefined {
-  const img =
-    asString(it.thumbUrl) ?? asString(it.image_src) ?? asString(it.middleUrl) ?? asString(it.objUrl);
-  const url = asString(it.fromUrl) ?? asString(it.url);
+  const img = similarImage(it);
+  const url = similarSourceUrl(it);
   if (!img && !url) return undefined;
-  const w = typeof it.width === "number" ? it.width : undefined;
-  const h = typeof it.height === "number" ? it.height : undefined;
-  const resolution = w !== undefined && h !== undefined ? `${w} x ${h}` : undefined;
   const host = hostOf(url);
-  const title = (Array.isArray(it.title) ? asString(it.title[0]) : asString(it.title)) ??
-    (host ? `相似图：${host}` : "百度识图：相似图");
   return {
-    url: url ?? asString(it.objUrl) ?? img,
-    title,
+    url: similarResultUrl(it, url, img),
+    title: similarTitle(it, host),
     content: "百度识图 · 相似图",
     engine: "baidu",
     // 「相似图」给中位分（同上，仅为排序可比的约定）
     score: 0.5,
     imgSrc: img,
     thumbnailSrc: img,
-    resolution,
+    resolution: similarResolution(it),
   };
+}
+
+function appendMappedHits(
+  out: WebHit[],
+  items: unknown,
+  mapItem: (it: Record<string, unknown>) => WebHit | undefined,
+): void {
+  if (!Array.isArray(items)) return;
+  for (const it of items) {
+    if (!it || typeof it !== "object") continue;
+    const r = mapItem(it as Record<string, unknown>);
+    if (r) out.push(r);
+  }
+}
+
+function findCardTplData(cards: BaiduCard[], cardName: string): Record<string, unknown> | undefined {
+  const card = cards.find((c) => c.cardName === cardName);
+  if (!card) return undefined;
+  return card.tplData ? card.tplData : undefined;
 }
 
 /** cardData + 相似图详情 → 候选（完全相同图在前，相似图在后）。 */
@@ -115,24 +193,9 @@ export function baiduToResults(
   maxResults: number,
 ): WebHit[] {
   const out: WebHit[] = [];
-
-  const same = cards.find((c) => c.cardName === "same")?.tplData;
-  const sameList = same && Array.isArray((same as { list?: unknown }).list) ? (same as { list: unknown[] }).list : [];
-  for (const it of sameList) {
-    if (!it || typeof it !== "object") continue;
-    const r = sameItemToResult(it as Record<string, unknown>);
-    if (r) out.push(r);
-  }
-
-  const list = simipicDetail?.data?.list;
-  if (Array.isArray(list)) {
-    for (const it of list) {
-      if (!it || typeof it !== "object") continue;
-      const r = similarItemToResult(it as Record<string, unknown>);
-      if (r) out.push(r);
-    }
-  }
-
+  const sameData = findCardTplData(cards, "same");
+  appendMappedHits(out, sameData ? sameData.list : undefined, sameItemToResult);
+  appendMappedHits(out, simipicDetail?.data?.list, similarItemToResult);
   return out.slice(0, Math.max(0, maxResults));
 }
 
@@ -152,6 +215,344 @@ function canceledResult(label: string): SourceCall {
   return { ok: false, error: { kind: "timeout", message: `${label} 请求已取消或超时` } };
 }
 
+type BaiduDeadlineStart = { ok: true; deadline: Deadline } | { ok: false; result: SourceCall };
+
+function startBaiduDeadline(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  label: string,
+): BaiduDeadlineStart {
+  if (signal?.aborted) return { ok: false, result: canceledResult(label) };
+  const deadline = createDeadline(signal, timeoutMs);
+  if (deadline.signal.aborted) {
+    deadline.dispose();
+    return { ok: false, result: canceledResult(label) };
+  }
+  return { ok: true, deadline };
+}
+
+async function cancelResponseBody(res: Response): Promise<void> {
+  const body = res.body;
+  if (body) await body.cancel().catch(() => {});
+}
+
+function responseMime(res: Response): string {
+  const raw = res.headers.get("content-type") ?? "image/jpeg";
+  const head = raw.split(";")[0]?.trim();
+  return head || "image/jpeg";
+}
+
+function baiduBaseUrl(baseUrl: string | undefined): string {
+  return (baseUrl ?? "https://graph.baidu.com").replace(/\/+$/, "");
+}
+
+type BaiduDownload = { ok: true; payload: BaiduImagePayload } | { ok: false; result: SourceCall };
+
+async function readBaiduDownload(
+  res: Response,
+  opts: BaiduReverseOptions,
+  deadline: Deadline,
+): Promise<BaiduDownload> {
+  const buf = new Uint8Array(await withAbortSignal(res.arrayBuffer(), deadline.signal));
+  if (opts.maxBytes > 0 && buf.byteLength > opts.maxBytes) {
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        error: { kind: "api", message: `百度识图：图片 ${buf.byteLength} 字节，超过上限 ${opts.maxBytes}` },
+      },
+    };
+  }
+  return {
+    ok: true,
+    payload: { bytes: buf, filename: "image", mime: responseMime(res) },
+  };
+}
+
+async function downloadBaiduImage(
+  url: string,
+  opts: BaiduReverseOptions,
+  signal?: AbortSignal,
+): Promise<BaiduDownload> {
+  const label = "百度识图（下载图片）";
+  const started = startBaiduDeadline(signal, opts.timeoutMs, label);
+  if (!started.ok) return { ok: false, result: started.result };
+  const deadline = started.deadline;
+  try {
+    const res = await withAbortSignal(
+      fetch(url, { signal: deadline.signal, redirect: "follow" }),
+      deadline.signal,
+    );
+    if (!res.ok) {
+      await cancelResponseBody(res);
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          error: { kind: "http", status: res.status, message: `百度识图：下载待查图片 HTTP ${res.status}` },
+        },
+      };
+    }
+    if (deadline.signal.aborted) {
+      await cancelResponseBody(res);
+      return { ok: false, result: canceledResult(label) };
+    }
+    return await readBaiduDownload(res, opts, deadline);
+  } catch (err) {
+    return {
+      ok: false,
+      result: { ok: false, error: requestFailure(err, deadline, opts.timeoutMs, label) },
+    };
+  } finally {
+    deadline.dispose();
+  }
+}
+
+async function prepareBaiduPayload(
+  opts: BaiduReverseOptions,
+  input: ImageInput,
+  signal?: AbortSignal,
+): Promise<BaiduDownload> {
+  if (input.kind === "bytes") {
+    return {
+      ok: true,
+      payload: { bytes: input.bytes, filename: input.filename, mime: input.mime },
+    };
+  }
+  return downloadBaiduImage(input.url, opts, signal);
+}
+
+function buildBaiduUploadForm(payload: BaiduImagePayload): FormData {
+  const form = new FormData();
+  form.append("from", "pc");
+  form.append("image", new Blob([payload.bytes as BlobPart], { type: payload.mime }), payload.filename);
+  return form;
+}
+
+function parseBaiduUploadJson(text: string): { ok: true; value: BaiduUploadResponse } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(text) as BaiduUploadResponse };
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function readBaiduUpload(
+  res: Response,
+  deadline: Deadline,
+): Promise<BaiduUploadOk | { ok: false; result: SourceCall }> {
+  if (!res.ok) {
+    await cancelResponseBody(res);
+    return {
+      ok: false,
+      result: { ok: false, error: { kind: "http", status: res.status, message: `百度识图上传 HTTP ${res.status}` } },
+    };
+  }
+  if (deadline.signal.aborted) {
+    await cancelResponseBody(res);
+    return { ok: false, result: canceledResult("百度识图") };
+  }
+  const text = await withAbortSignal(res.text(), deadline.signal);
+  const parsed = parseBaiduUploadJson(text);
+  if (!parsed.ok) {
+    return { ok: false, result: { ok: false, error: { kind: "invalid_json", message: "百度识图上传返回非 JSON" } } };
+  }
+  return { ok: true, up: parsed.value };
+}
+
+async function uploadBaiduImage(
+  base: string,
+  opts: BaiduReverseOptions,
+  payload: BaiduImagePayload,
+  signal?: AbortSignal,
+): Promise<BaiduUploadOk | { ok: false; result: SourceCall }> {
+  const started = startBaiduDeadline(signal, opts.timeoutMs, "百度识图");
+  if (!started.ok) return { ok: false, result: started.result };
+  const deadline = started.deadline;
+  try {
+    const form = buildBaiduUploadForm(payload);
+    const res = await withAbortSignal(
+      fetch(`${base}/upload`, {
+        method: "POST",
+        headers: { "Acs-Token": "" },
+        body: form,
+        signal: deadline.signal,
+        redirect: "follow",
+      }),
+      deadline.signal,
+    );
+    return await readBaiduUpload(res, deadline);
+  } catch (err) {
+    return {
+      ok: false,
+      result: { ok: false, error: requestFailure(err, deadline, opts.timeoutMs, "百度识图") },
+    };
+  } finally {
+    deadline.dispose();
+  }
+}
+
+function baiduUploadUrl(up: BaiduUploadResponse): { ok: true; url: string } | { ok: false; result: SourceCall } {
+  const dataUrl = up.data?.url;
+  if (typeof dataUrl === "string" && dataUrl.length > 0) return { ok: true, url: dataUrl };
+  const statusPart = up.status !== undefined ? `status=${up.status}` : "";
+  const msg = [statusPart, up.msg ?? ""].filter(Boolean).join(" ");
+  return {
+    ok: false,
+    result: { ok: false, error: { kind: "api", message: `百度识图上传被拒（${msg || "无 data.url"}）` } },
+  };
+}
+
+async function fetchBaiduResultPage(
+  url: string,
+  opts: BaiduReverseOptions,
+  signal?: AbortSignal,
+): Promise<{ ok: true; html: string } | { ok: false; result: SourceCall }> {
+  const started = startBaiduDeadline(signal, opts.timeoutMs, "百度识图");
+  if (!started.ok) return { ok: false, result: started.result };
+  const deadline = started.deadline;
+  try {
+    const res = await withAbortSignal(
+      fetch(url, { signal: deadline.signal, redirect: "follow" }),
+      deadline.signal,
+    );
+    if (!res.ok) {
+      await cancelResponseBody(res);
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          error: { kind: "http", status: res.status, message: `百度识图结果页 HTTP ${res.status}` },
+        },
+      };
+    }
+    if (deadline.signal.aborted) {
+      await cancelResponseBody(res);
+      return { ok: false, result: canceledResult("百度识图") };
+    }
+    const html = await withAbortSignal(res.text(), deadline.signal);
+    return { ok: true, html };
+  } catch (err) {
+    return {
+      ok: false,
+      result: { ok: false, error: requestFailure(err, deadline, opts.timeoutMs, "百度识图") },
+    };
+  } finally {
+    deadline.dispose();
+  }
+}
+
+function baiduCardsOrError(html: string): { ok: true; cards: BaiduCard[] } | { ok: false; result: SourceCall } {
+  const cards = extractBaiduCardData(html);
+  if (!cards) {
+    return {
+      ok: false,
+      result: { ok: false, error: { kind: "api", message: "百度识图结果页结构变化（未找到 cardData）" } },
+    };
+  }
+  return { ok: true, cards };
+}
+
+function hasNoResult(cards: BaiduCard[]): boolean {
+  return cards.some((c) => c.cardName === "noresult");
+}
+
+function simipicFirstUrl(cards: BaiduCard[]): string | undefined {
+  const simipic = findCardTplData(cards, "simipic");
+  if (!simipic) return undefined;
+  return asString(simipic.firstUrl);
+}
+
+function parseBaiduDetail(text: string): BaiduSimipicDetail | undefined {
+  try {
+    return JSON.parse(text) as BaiduSimipicDetail;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchBaiduSimipicDetail(
+  firstUrl: string,
+  opts: BaiduReverseOptions,
+  signal?: AbortSignal,
+): Promise<{ ok: true; detail?: BaiduSimipicDetail } | { ok: false; result: SourceCall }> {
+  const started = startBaiduDeadline(signal, opts.timeoutMs, "百度识图");
+  if (!started.ok) return { ok: false, result: started.result };
+  const deadline = started.deadline;
+  try {
+    const res = await withAbortSignal(
+      fetch(firstUrl, { signal: deadline.signal, redirect: "follow" }),
+      deadline.signal,
+    );
+    if (!res.ok) {
+      await cancelResponseBody(res);
+      return { ok: true };
+    }
+    if (deadline.signal.aborted) {
+      await cancelResponseBody(res);
+      return { ok: false, result: canceledResult("百度识图") };
+    }
+    const text = await withAbortSignal(res.text(), deadline.signal);
+    return { ok: true, detail: parseBaiduDetail(text) };
+  } catch (err) {
+    if (deadline.canceled()) {
+      return {
+        ok: false,
+        result: { ok: false, error: requestFailure(err, deadline, opts.timeoutMs, "百度识图") },
+      };
+    }
+    return { ok: true };
+  } finally {
+    deadline.dispose();
+  }
+}
+
+async function fetchBaiduDetailForCards(
+  cards: BaiduCard[],
+  opts: BaiduReverseOptions,
+  signal?: AbortSignal,
+): Promise<{ ok: true; detail?: BaiduSimipicDetail } | { ok: false; result: SourceCall }> {
+  const firstUrl = simipicFirstUrl(cards);
+  if (!firstUrl) return { ok: true };
+  return fetchBaiduSimipicDetail(firstUrl, opts, signal);
+}
+
+async function finishBaiduResults(
+  html: string,
+  opts: BaiduReverseOptions,
+  signal: AbortSignal | undefined,
+  start: number,
+): Promise<SourceCall> {
+  const parsed = baiduCardsOrError(html);
+  if (!parsed.ok) return parsed.result;
+  if (hasNoResult(parsed.cards)) {
+    return { ok: true, results: [], latencyMs: Date.now() - start };
+  }
+  const detail = await fetchBaiduDetailForCards(parsed.cards, opts, signal);
+  if (!detail.ok) return detail.result;
+  return {
+    ok: true,
+    results: baiduToResults(parsed.cards, detail.detail, opts.maxResults),
+    latencyMs: Date.now() - start,
+  };
+}
+
+async function searchBaiduWithPayload(
+  base: string,
+  opts: BaiduReverseOptions,
+  payload: BaiduImagePayload,
+  signal: AbortSignal | undefined,
+  start: number,
+): Promise<SourceCall> {
+  const uploaded = await uploadBaiduImage(base, opts, payload, signal);
+  if (!uploaded.ok) return uploaded.result;
+  const dataUrl = baiduUploadUrl(uploaded.up);
+  if (!dataUrl.ok) return dataUrl.result;
+  const page = await fetchBaiduResultPage(dataUrl.url, opts, signal);
+  if (!page.ok) return page.result;
+  return finishBaiduResults(page.html, opts, signal, start);
+}
+
 /**
  * 跑百度识图三步。URL 输入时先把图下载成字节（百度只吃文件上传）。
  * 失败不抛裸异常，返回结构化错误。
@@ -162,161 +563,10 @@ export async function searchBaiduReverse(
   signal?: AbortSignal,
 ): Promise<SourceCall> {
   const start = Date.now();
-  const base = (opts.baseUrl ?? "https://graph.baidu.com").replace(/\/+$/, "");
+  const base = baiduBaseUrl(opts.baseUrl);
   if (signal?.aborted) return canceledResult("百度识图");
 
-  let bytes: Uint8Array;
-  let filename: string;
-  let mime: string;
-  if (input.kind === "bytes") {
-    bytes = input.bytes;
-    filename = input.filename;
-    mime = input.mime;
-  } else {
-    if (signal?.aborted) return canceledResult("百度识图（下载图片）");
-    const deadline = createDeadline(signal, opts.timeoutMs);
-    try {
-      if (deadline.signal.aborted) return canceledResult("百度识图（下载图片）");
-      const r = await withAbortSignal(
-        fetch(input.url, { signal: deadline.signal, redirect: "follow" }),
-        deadline.signal,
-      );
-      if (!r.ok) {
-        await r.body?.cancel().catch(() => {});
-        return { ok: false, error: { kind: "http", status: r.status, message: `百度识图：下载待查图片 HTTP ${r.status}` } };
-      }
-      if (deadline.signal.aborted) {
-        await r.body?.cancel().catch(() => {});
-        return canceledResult("百度识图（下载图片）");
-      }
-      const buf = new Uint8Array(await withAbortSignal(r.arrayBuffer(), deadline.signal));
-      if (opts.maxBytes > 0 && buf.byteLength > opts.maxBytes) {
-        return {
-          ok: false,
-          error: { kind: "api", message: `百度识图：图片 ${buf.byteLength} 字节，超过上限 ${opts.maxBytes}` },
-        };
-      }
-      bytes = buf;
-      filename = "image";
-      mime = (r.headers.get("content-type") ?? "image/jpeg").split(";")[0]?.trim() || "image/jpeg";
-    } catch (err) {
-      return {
-        ok: false,
-        error: requestFailure(err, deadline, opts.timeoutMs, "百度识图（下载图片）"),
-      };
-    } finally {
-      deadline.dispose();
-    }
-  }
-
-  // ① 上传
-  if (signal?.aborted) return canceledResult("百度识图");
-  let up: { status?: number; msg?: string; data?: { url?: string } };
-  const uploadDeadline = createDeadline(signal, opts.timeoutMs);
-  try {
-    if (uploadDeadline.signal.aborted) return canceledResult("百度识图");
-    const form = new FormData();
-    form.append("from", "pc");
-    form.append("image", new Blob([bytes as BlobPart], { type: mime }), filename);
-    const upRes = await withAbortSignal(
-      fetch(`${base}/upload`, {
-        method: "POST",
-        headers: { "Acs-Token": "" },
-        body: form,
-        signal: uploadDeadline.signal,
-        redirect: "follow",
-      }),
-      uploadDeadline.signal,
-    );
-    if (!upRes.ok) {
-      await upRes.body?.cancel().catch(() => {});
-      return { ok: false, error: { kind: "http", status: upRes.status, message: `百度识图上传 HTTP ${upRes.status}` } };
-    }
-    if (uploadDeadline.signal.aborted) {
-      await upRes.body?.cancel().catch(() => {});
-      return canceledResult("百度识图");
-    }
-    const text = await withAbortSignal(upRes.text(), uploadDeadline.signal);
-    try {
-      up = JSON.parse(text) as typeof up;
-    } catch {
-      return { ok: false, error: { kind: "invalid_json", message: "百度识图上传返回非 JSON" } };
-    }
-  } catch (err) {
-    return { ok: false, error: requestFailure(err, uploadDeadline, opts.timeoutMs, "百度识图") };
-  } finally {
-    uploadDeadline.dispose();
-  }
-  const dataUrl = up.data?.url;
-  if (typeof dataUrl !== "string" || dataUrl.length === 0) {
-    const msg = [up.status !== undefined ? `status=${up.status}` : "", up.msg ?? ""].filter(Boolean).join(" ");
-    return { ok: false, error: { kind: "api", message: `百度识图上传被拒（${msg || "无 data.url"}）` } };
-  }
-
-  // ② 结果页 → cardData
-  if (signal?.aborted) return canceledResult("百度识图");
-  let html: string;
-  const pageDeadline = createDeadline(signal, opts.timeoutMs);
-  try {
-    if (pageDeadline.signal.aborted) return canceledResult("百度识图");
-    const pageRes = await withAbortSignal(
-      fetch(dataUrl, { signal: pageDeadline.signal, redirect: "follow" }),
-      pageDeadline.signal,
-    );
-    if (!pageRes.ok) {
-      await pageRes.body?.cancel().catch(() => {});
-      return { ok: false, error: { kind: "http", status: pageRes.status, message: `百度识图结果页 HTTP ${pageRes.status}` } };
-    }
-    if (pageDeadline.signal.aborted) {
-      await pageRes.body?.cancel().catch(() => {});
-      return canceledResult("百度识图");
-    }
-    html = await withAbortSignal(pageRes.text(), pageDeadline.signal);
-  } catch (err) {
-    return { ok: false, error: requestFailure(err, pageDeadline, opts.timeoutMs, "百度识图") };
-  } finally {
-    pageDeadline.dispose();
-  }
-  const cards = extractBaiduCardData(html);
-  if (!cards) {
-    return { ok: false, error: { kind: "api", message: "百度识图结果页结构变化（未找到 cardData）" } };
-  }
-  if (cards.some((c) => c.cardName === "noresult")) {
-    return { ok: true, results: [], latencyMs: Date.now() - start };
-  }
-
-  // ③ 相似图详情（失败不影响已拿到的 same 结果）
-  let detail: BaiduSimipicDetail | undefined;
-  const simipic = cards.find((c) => c.cardName === "simipic")?.tplData;
-  const firstUrl = asString(simipic?.firstUrl);
-  if (firstUrl) {
-    if (signal?.aborted) return canceledResult("百度识图");
-    const detailDeadline = createDeadline(signal, opts.timeoutMs);
-    try {
-      if (detailDeadline.signal.aborted) return canceledResult("百度识图");
-      const dRes = await withAbortSignal(
-        fetch(firstUrl, { signal: detailDeadline.signal, redirect: "follow" }),
-        detailDeadline.signal,
-      );
-      if (dRes.ok) {
-        if (detailDeadline.signal.aborted) {
-          await dRes.body?.cancel().catch(() => {});
-          return canceledResult("百度识图");
-        }
-        const text = await withAbortSignal(dRes.text(), detailDeadline.signal);
-        detail = JSON.parse(text) as BaiduSimipicDetail;
-      } else {
-        await dRes.body?.cancel().catch(() => {});
-      }
-    } catch (err) {
-      if (detailDeadline.canceled()) {
-        return { ok: false, error: requestFailure(err, detailDeadline, opts.timeoutMs, "百度识图") };
-      }
-      // 忽略：same 结果仍然可用
-    } finally {
-      detailDeadline.dispose();
-    }
-  }
-
-  return { ok: true, results: baiduToResults(cards, detail, opts.maxResults), latencyMs: Date.now() - start };
+  const prepared = await prepareBaiduPayload(opts, input, signal);
+  if (!prepared.ok) return prepared.result;
+  return searchBaiduWithPayload(base, opts, prepared.payload, signal, start);
 }

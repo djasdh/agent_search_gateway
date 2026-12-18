@@ -24,7 +24,6 @@ import type {
   SetupDownloadOptions,
   SetupExtractOptions,
   SetupFetchOptions,
-  SetupFileContent,
   SetupHostInfo,
   SetupMkdirOptions,
   SetupPluginInfo,
@@ -235,54 +234,54 @@ function createLineSplitter(onLine?: (line: string) => void): {
   };
 }
 
-/** 杀掉命令自身的进程组；Windows 用 taskkill /T /F 覆盖整棵进程树。 */
-function killProcessTree(child: ChildProcess, force: boolean): void {
-  const pid = child.pid;
-  if (!pid) {
-    try {
-      child.kill(force ? "SIGKILL" : "SIGTERM");
-    } catch {
-      // 进程可能已退出
-    }
-    return;
+function killDirectChild(child: ChildProcess, force: boolean): void {
+  try {
+    child.kill(force ? "SIGKILL" : "SIGTERM");
+  } catch {
+    // 进程可能已退出
   }
+}
 
-  if (process.platform === "win32") {
-    try {
-      const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-        // 父进程正在退出时，taskkill 也要能继续完成。
-        detached: true,
-      });
-      killer.unref();
-      killer.once("error", () => {
-        try {
-          child.kill(force ? "SIGKILL" : "SIGTERM");
-        } catch {
-          // 已退出
-        }
-      });
-    } catch {
-      try {
-        child.kill(force ? "SIGKILL" : "SIGTERM");
-      } catch {
-        // 已退出
-      }
-    }
-    return;
+function killWindowsProcessTree(pid: number, child: ChildProcess, force: boolean): void {
+  try {
+    const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+      // 父进程正在退出时，taskkill 也要能继续完成。
+      detached: true,
+    });
+    killer.unref();
+    killer.once("error", () => {
+      killDirectChild(child, force);
+    });
+  } catch {
+    killDirectChild(child, force);
   }
+}
 
+function killPosixProcessTree(pid: number, child: ChildProcess, force: boolean): void {
   try {
     // 非 Windows：spawn 时 detached:true 让子进程成为新进程组组长。
     process.kill(-pid, force ? "SIGKILL" : "SIGTERM");
   } catch {
-    try {
-      child.kill(force ? "SIGKILL" : "SIGTERM");
-    } catch {
-      // 已退出
-    }
+    killDirectChild(child, force);
   }
+}
+
+/** 杀掉命令自身的进程组；Windows 用 taskkill /T /F 覆盖整棵进程树。 */
+function killProcessTree(child: ChildProcess, force: boolean): void {
+  const pid = child.pid;
+  if (!pid) {
+    killDirectChild(child, force);
+    return;
+  }
+
+  if (process.platform === "win32") {
+    killWindowsProcessTree(pid, child, force);
+    return;
+  }
+
+  killPosixProcessTree(pid, child, force);
 }
 
 function spawnCapture(
@@ -523,46 +522,70 @@ function parseExtractOptions(value: unknown): SetupExtractOptions {
   return { stripComponents: raw.stripComponents as number };
 }
 
+function parseRunCwd(value: unknown): string | undefined {
+  return value === undefined ? undefined : requireString(value, "run 的 options.cwd");
+}
+
+function parseRunTimeout(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isInteger(value) || (value as number) < 0) {
+    throw new Error("run 的 options.timeoutMs 必须是非负整数");
+  }
+  return value as number;
+}
+
+function parseRunShell(value: unknown): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw new Error("run 的 options.shell 必须是布尔值");
+  }
+  return value;
+}
+
+function applyRunEnvEntry(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  item: unknown,
+): void {
+  if (item === undefined) {
+    delete env[key];
+    return;
+  }
+  if (typeof item !== "string") {
+    throw new Error(`run 的 options.env.${key} 必须是字符串`);
+  }
+  env[key] = item;
+}
+
+function parseRunEnvOption(value: unknown): {
+  env: NodeJS.ProcessEnv;
+  option: Record<string, unknown>;
+} | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw new Error("run 的 options.env 必须是对象");
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const [key, item] of Object.entries(value)) {
+    applyRunEnvEntry(env, key, item);
+  }
+  return { env, option: value };
+}
+
 function parseRunOptions(value: unknown): {
   options: SetupRunOptions;
   env?: NodeJS.ProcessEnv;
 } {
   const raw = optionalRecord(value, "run 的 options");
   const options: SetupRunOptions = {};
-  let env: NodeJS.ProcessEnv | undefined;
-
-  if (raw.cwd !== undefined) {
-    options.cwd = requireString(raw.cwd, "run 的 options.cwd");
-  }
-  if (raw.timeoutMs !== undefined) {
-    if (!Number.isInteger(raw.timeoutMs) || (raw.timeoutMs as number) < 0) {
-      throw new Error("run 的 options.timeoutMs 必须是非负整数");
-    }
-    options.timeoutMs = raw.timeoutMs as number;
-  }
-  if (raw.shell !== undefined) {
-    if (typeof raw.shell !== "boolean") {
-      throw new Error("run 的 options.shell 必须是布尔值");
-    }
-    options.shell = raw.shell;
-  }
-  if (raw.env !== undefined) {
-    if (!isRecord(raw.env)) throw new Error("run 的 options.env 必须是对象");
-    env = { ...process.env };
-    for (const [key, item] of Object.entries(raw.env)) {
-      if (item === undefined) {
-        delete env[key];
-        continue;
-      }
-      if (typeof item !== "string") {
-        throw new Error(`run 的 options.env.${key} 必须是字符串`);
-      }
-      env[key] = item;
-    }
-    options.env = { ...raw.env } as Record<string, string | undefined>;
-  }
-
-  return { options, ...(env ? { env } : {}) };
+  const cwd = parseRunCwd(raw.cwd);
+  const timeoutMs = parseRunTimeout(raw.timeoutMs);
+  const shell = parseRunShell(raw.shell);
+  const envOption = parseRunEnvOption(raw.env);
+  if (cwd !== undefined) options.cwd = cwd;
+  if (timeoutMs !== undefined) options.timeoutMs = timeoutMs;
+  if (shell !== undefined) options.shell = shell;
+  if (envOption === undefined) return { options };
+  options.env = { ...envOption.option } as Record<string, string | undefined>;
+  return { options, env: envOption.env };
 }
 
 function deepMerge(base: unknown, patch: unknown): unknown {
@@ -591,6 +614,124 @@ function cloneRecord(value: Record<string, unknown>, label: string): Record<stri
   } catch (error) {
     throw new Error(`${label}必须是可克隆的普通对象：${messageOf(error)}`);
   }
+}
+
+function assertGatewayParsed(doc: Document.Parsed, file: string): void {
+  if (doc.errors.length > 0) {
+    throw new Error(
+      `网关配置文件解析失败：${file}：${doc.errors.map((error) => error.message).join("；")}`,
+    );
+  }
+}
+
+function assertGatewayContentsMapping(doc: Document.Parsed, file: string): void {
+  if (doc.contents !== null && doc.contents !== undefined && !isMap(doc.contents)) {
+    throw new Error(`网关配置文件内容必须是 YAML 对象：${file}`);
+  }
+}
+
+interface ExtractCommand {
+  command: string;
+  args: string[];
+  fallback: { command: string; args: string[] } | undefined;
+}
+
+function resolveExtractCommand(
+  archive: string,
+  dest: string,
+  options: SetupExtractOptions,
+): ExtractCommand {
+  const name = path.basename(archive).toLowerCase();
+  if (name.endsWith(".tar.gz") || name.endsWith(".tgz")) {
+    return {
+      command: "tar",
+      args: [
+        "-xzf",
+        archive,
+        "-C",
+        dest,
+        ...(options.stripComponents
+          ? [`--strip-components=${options.stripComponents}`]
+          : []),
+      ],
+      fallback: undefined,
+    };
+  }
+
+  if (name.endsWith(".zip")) {
+    if (options.stripComponents) {
+      throw new Error("extract 的 stripComponents 只支持 tar 压缩包，zip 不支持");
+    }
+    return {
+      command: "unzip",
+      args: ["-o", archive, "-d", dest],
+      // Windows / 精简容器里可能没有 unzip；bsdtar 通常能解 zip。
+      fallback: { command: "tar", args: ["-xf", archive, "-C", dest] },
+    };
+  }
+
+  throw new Error(`不支持的压缩格式：${archive}（只支持 .tar.gz / .tgz / .zip）`);
+}
+
+function fallbackFailureDetail(result: SpawnCaptureResult): string {
+  const detail =
+    result.spawnError ?? result.stderr.trim() ?? `退出码 ${String(result.code)}`;
+  return detail || "未知错误";
+}
+
+function singleExtractFailureMessage(
+  command: string,
+  archive: string,
+  result: SpawnCaptureResult,
+): string {
+  const detail = result.spawnError ?? result.stderr.trim();
+  return `解压失败（${command}）：${archive}${
+    detail ? `：${detail}` : `：退出码 ${String(result.code)}`
+  }`;
+}
+
+function fallbackExtractFailureMessage(
+  archive: string,
+  primary: { command: string; result: SpawnCaptureResult },
+  fallback: { command: string; result: SpawnCaptureResult },
+): string {
+  const firstDetail = fallbackFailureDetail(primary.result);
+  const secondDetail = fallbackFailureDetail(fallback.result);
+  return `解压失败：${archive}\n  ${primary.command}: ${firstDetail}\n  ${fallback.command}: ${secondDetail}`;
+}
+
+function parseRunArgs(value: unknown): string[] {
+  const hasArgs = value !== undefined && value !== null;
+  if (
+    hasArgs &&
+    (!Array.isArray(value) || value.some((item) => typeof item !== "string"))
+  ) {
+    throw new Error("run 的 args 必须是字符串数组");
+  }
+  return hasArgs ? (value as string[]) : [];
+}
+
+async function resolveRunCwd(
+  dataDir: string,
+  cwdOption: string | undefined,
+): Promise<string | undefined> {
+  if (cwdOption === undefined) return undefined;
+  const cwd = path.resolve(dataDir, cwdOption);
+  const stat = await fsp.stat(cwd).catch(() => null);
+  if (!stat || !stat.isDirectory()) {
+    throw new Error(`run 的 cwd 不存在或不是目录：${cwd}`);
+  }
+  return cwd;
+}
+
+function formatRunResult(result: SpawnCaptureResult): SetupRunResult {
+  return {
+    code: result.code,
+    signal: result.signal,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    ...(result.timedOut ? { timedOut: true } : {}),
+  };
 }
 
 export class SetupHost {
@@ -624,6 +765,20 @@ export class SetupHost {
   /** runner 收到 worker 的 call 后走这里；参数在具体方法内做运行时校验。 */
   async dispatch(method: SetupRpcMethod, args: readonly unknown[]): Promise<unknown> {
     const list = [...args];
+    const handler =
+      this.dispatchFsBasic(method, list) ??
+      this.dispatchFsContent(method, list) ??
+      this.dispatchNetProc(method, list) ??
+      this.dispatchConfigOps(method, list) ??
+      this.dispatchStateOps(method, list);
+    if (handler) return handler;
+    throw new Error(`未知的 setup RPC 方法：${String(method)}`);
+  }
+
+  private dispatchFsBasic(
+    method: SetupRpcMethod,
+    list: readonly unknown[],
+  ): Promise<unknown> | null {
     switch (method) {
       case "fs.exists":
         return this.fsExists(list[0]);
@@ -635,6 +790,16 @@ export class SetupHost {
         return this.fsRename(list[0], list[1]);
       case "fs.copy":
         return this.fsCopy(list[0], list[1]);
+      default:
+        return null;
+    }
+  }
+
+  private dispatchFsContent(
+    method: SetupRpcMethod,
+    list: readonly unknown[],
+  ): Promise<unknown> | null {
+    switch (method) {
       case "fs.readFile":
         return this.fsReadFile(list[0], list[1]);
       case "fs.writeFile":
@@ -643,6 +808,16 @@ export class SetupHost {
         return this.fsSha256(list[0]);
       case "fs.extract":
         return this.fsExtract(list[0], list[1], list[2]);
+      default:
+        return null;
+    }
+  }
+
+  private dispatchNetProc(
+    method: SetupRpcMethod,
+    list: readonly unknown[],
+  ): Promise<unknown> | null {
+    switch (method) {
       case "net.download":
         return this.netDownload(list[0], list[1], list[2]);
       case "net.fetchText":
@@ -651,6 +826,16 @@ export class SetupHost {
         return this.netFetchJson(list[0], list[1]);
       case "proc.run":
         return this.procRun(list[0], list[1], list[2]);
+      default:
+        return null;
+    }
+  }
+
+  private dispatchConfigOps(
+    method: SetupRpcMethod,
+    list: readonly unknown[],
+  ): Promise<unknown> | null {
+    switch (method) {
       case "config.get":
         return this.configGet();
       case "config.patch":
@@ -659,6 +844,16 @@ export class SetupHost {
         return this.configReplace(list[0]);
       case "config.unset":
         return this.configUnset(list[0]);
+      default:
+        return null;
+    }
+  }
+
+  private dispatchStateOps(
+    method: SetupRpcMethod,
+    list: readonly unknown[],
+  ): Promise<unknown> | null {
+    switch (method) {
       case "state.read":
         return this.stateRead();
       case "state.write":
@@ -670,7 +865,7 @@ export class SetupHost {
       case "backendState.clear":
         return this.backendStateClear(list[0]);
       default:
-        throw new Error(`未知的 setup RPC 方法：${String(method)}`);
+        return null;
     }
   }
 
@@ -832,60 +1027,34 @@ export class SetupHost {
     const archive = this.resolveTarget(archiveValue, "extract 的压缩包");
     const dest = await this.resolveForWrite(destValue, "extract 的目标目录");
     const options = parseExtractOptions(rawOptions);
-    const name = path.basename(archive).toLowerCase();
-
-    let command: string;
-    let args: string[];
-    let fallback: { command: string; args: string[] } | undefined;
-
-    if (name.endsWith(".tar.gz") || name.endsWith(".tgz")) {
-      command = "tar";
-      args = [
-        "-xzf",
-        archive,
-        "-C",
-        dest,
-        ...(options.stripComponents ? [`--strip-components=${options.stripComponents}`] : []),
-      ];
-    } else if (name.endsWith(".zip")) {
-      if (options.stripComponents) {
-        throw new Error("extract 的 stripComponents 只支持 tar 压缩包，zip 不支持");
-      }
-      command = "unzip";
-      args = ["-o", archive, "-d", dest];
-      // Windows / 精简容器里可能没有 unzip；bsdtar 通常能解 zip。
-      fallback = { command: "tar", args: ["-xf", archive, "-C", dest] };
-    } else {
-      throw new Error(`不支持的压缩格式：${archive}（只支持 .tar.gz / .tgz / .zip）`);
-    }
+    const extract = resolveExtractCommand(archive, dest, options);
 
     await fsp.mkdir(dest, { recursive: true });
     this.log(`解压 ${path.basename(archive)} → ${dest}`);
 
-    const first = await spawnCapture(command, args, {
+    const first = await spawnCapture(extract.command, extract.args, {
       timeoutMs: 600_000,
       shell: false,
     });
     if (first.code === 0) return;
 
+    const fallback = extract.fallback;
     if (fallback) {
       const second = await spawnCapture(fallback.command, fallback.args, {
         timeoutMs: 600_000,
         shell: false,
       });
       if (second.code === 0) return;
-      const firstDetail = first.spawnError ?? first.stderr.trim() ?? `退出码 ${String(first.code)}`;
-      const secondDetail =
-        second.spawnError ?? second.stderr.trim() ?? `退出码 ${String(second.code)}`;
       throw new Error(
-        `解压失败：${archive}\n  ${command}: ${firstDetail || "未知错误"}\n  ${fallback.command}: ${secondDetail || "未知错误"}`,
+        fallbackExtractFailureMessage(
+          archive,
+          { command: extract.command, result: first },
+          { command: fallback.command, result: second },
+        ),
       );
     }
 
-    const detail = first.spawnError ?? first.stderr.trim();
-    throw new Error(
-      `解压失败（${command}）：${archive}${detail ? `：${detail}` : `：退出码 ${String(first.code)}`}`,
-    );
+    throw new Error(singleExtractFailureMessage(extract.command, archive, first));
   }
 
   // ---------------------------------------------------------------------------
@@ -979,30 +1148,24 @@ export class SetupHost {
   // 进程
   // ---------------------------------------------------------------------------
 
+  private trackActiveChild(child: ChildProcess): void {
+    this.activeChildren.add(child);
+    const cleanup = (): void => {
+      this.activeChildren.delete(child);
+    };
+    child.once("exit", cleanup);
+    child.once("error", cleanup);
+  }
+
   private async procRun(
     commandValue: unknown,
     argsValue: unknown,
     rawOptions: unknown,
   ): Promise<SetupRunResult> {
     const command = requireString(commandValue, "run 的命令");
-    const hasArgs = argsValue !== undefined && argsValue !== null;
-    if (
-      hasArgs &&
-      (!Array.isArray(argsValue) || argsValue.some((item) => typeof item !== "string"))
-    ) {
-      throw new Error("run 的 args 必须是字符串数组");
-    }
-    const args = hasArgs ? (argsValue as string[]) : [];
+    const args = parseRunArgs(argsValue);
     const { options, env } = parseRunOptions(rawOptions);
-
-    let cwd: string | undefined;
-    if (options.cwd !== undefined) {
-      cwd = path.resolve(this.paths.dataDir, options.cwd);
-      const stat = await fsp.stat(cwd).catch(() => null);
-      if (!stat || !stat.isDirectory()) {
-        throw new Error(`run 的 cwd 不存在或不是目录：${cwd}`);
-      }
-    }
+    const cwd = await resolveRunCwd(this.paths.dataDir, options.cwd);
 
     let spawned: ChildProcess | undefined;
     const result = await spawnCapture(command, args, {
@@ -1014,23 +1177,12 @@ export class SetupHost {
       onStderrLine: (line) => this.log(`[stderr] ${line}`),
       onSpawn: (child) => {
         spawned = child;
-        this.activeChildren.add(child);
-        const cleanup = (): void => {
-          this.activeChildren.delete(child);
-        };
-        child.once("exit", cleanup);
-        child.once("error", cleanup);
+        this.trackActiveChild(child);
       },
     });
     if (spawned) this.activeChildren.delete(spawned);
 
-    return {
-      code: result.code,
-      signal: result.signal,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      ...(result.timedOut ? { timedOut: true } : {}),
-    };
+    return formatRunResult(result);
   }
 
   // ---------------------------------------------------------------------------
@@ -1041,37 +1193,36 @@ export class SetupHost {
     return ["extensions", this.plugin.id, "config"];
   }
 
-  /** 读取 gateway.yaml；文件缺失/解析失败都给明确的中文错误。 */
-  private loadGatewayDocument(): Document.Parsed {
-    const file = this.paths.config;
+  private readGatewayText(file: string): string {
     if (!fs.existsSync(file)) {
       throw new Error(
         `未找到网关配置文件：${file}。setup 的 config 操作需要 gateway.yaml 已存在。`,
       );
     }
-
-    let text: string;
     try {
-      text = fs.readFileSync(file, "utf8");
+      return fs.readFileSync(file, "utf8");
     } catch (error) {
       throw new Error(`无法读取网关配置文件：${file}：${messageOf(error)}`);
     }
+  }
 
+  private parseGatewayDocument(text: string, file: string): Document.Parsed {
     let doc: Document.Parsed;
     try {
       doc = parseDocument(text) as Document.Parsed;
     } catch (error) {
       throw new Error(`网关配置文件解析失败：${file}：${messageOf(error)}`);
     }
-    if (doc.errors.length > 0) {
-      throw new Error(
-        `网关配置文件解析失败：${file}：${doc.errors.map((error) => error.message).join("；")}`,
-      );
-    }
-    if (doc.contents !== null && doc.contents !== undefined && !isMap(doc.contents)) {
-      throw new Error(`网关配置文件内容必须是 YAML 对象：${file}`);
-    }
+    assertGatewayParsed(doc, file);
+    assertGatewayContentsMapping(doc, file);
     return doc;
+  }
+
+  /** 读取 gateway.yaml；文件缺失/解析失败都给明确的中文错误。 */
+  private loadGatewayDocument(): Document.Parsed {
+    const file = this.paths.config;
+    const text = this.readGatewayText(file);
+    return this.parseGatewayDocument(text, file);
   }
 
   private configValue(doc: Document.Parsed): Record<string, unknown> {

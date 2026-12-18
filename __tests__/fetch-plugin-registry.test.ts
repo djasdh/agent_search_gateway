@@ -147,11 +147,13 @@ describe("directFetch provider 回退", () => {
     }
   });
 
-  it("插件只拿到自身上下文，不接收宿主 settings/secrets/getSecret/logger", async () => {
+  it("插件只拿到运行期请求信号，不接收宿主 settings/secrets/getSecret/logger", async () => {
     let seenKeys: string[] = [];
+    let seenSignal: unknown;
     const provider = fakeProvider("probe", () => true, {
       async fetch(_url, ctx) {
         seenKeys = Object.keys(ctx as unknown as Record<string, unknown>).sort();
+        seenSignal = ctx.signal;
         return { ok: true, status: 200, contentType: "text/plain", bytes: Buffer.from("ok") };
       },
     });
@@ -162,7 +164,8 @@ describe("directFetch provider 回退", () => {
     const result = await directFetch(deps, "https://example.com/probe");
     expect(result.ok).toBe(true);
     expect(result.plugin).toBe("probe");
-    expect(seenKeys).toEqual([]);
+    expect(seenKeys).toEqual(["signal"]);
+    expect(seenSignal).toBeInstanceOf(AbortSignal);
   });
 
   it("插件错误（403/405/429 或自定义码）不回退通用抓取", async () => {

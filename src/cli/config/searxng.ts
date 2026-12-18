@@ -81,6 +81,33 @@ export function hasSearxngApiKey(
   return engine.apiKey !== undefined && resolveSearxngApiKey(engine.apiKey, env).trim().length > 0;
 }
 
+function apiKeyFromItem(item: YAMLMap): string | undefined {
+  if (!item.has("api_key")) return undefined;
+  const raw = item.get("api_key");
+  if (typeof raw === "string") return raw;
+  return raw === undefined || raw === null ? "" : String(raw);
+}
+
+function requireApiKeyFromItem(item: YAMLMap): boolean | undefined {
+  const about = item.get("about", true);
+  if (!isMap(about)) return undefined;
+  const flag = about.get("require_api_key");
+  return typeof flag === "boolean" ? flag : undefined;
+}
+
+function toSearxngEngine(item: YAMLMap): SearxngEngineState | undefined {
+  const name = item.get("name");
+  if (typeof name !== "string" || !name) return undefined;
+  const apiKey = apiKeyFromItem(item);
+  const requireApiKey = requireApiKeyFromItem(item);
+  return {
+    name,
+    enabled: item.get("disabled") !== true,
+    ...(apiKey === undefined ? {} : { apiKey }),
+    ...(requireApiKey === undefined ? {} : { requireApiKey }),
+  };
+}
+
 /** 读取本地 settings.yml 中的引擎（文件缺失 → 空数组）。 */
 export function readSearxngEngines(file: string): SearxngEngineState[] {
   const { doc } = readYamlDocument(file);
@@ -90,29 +117,8 @@ export function readSearxngEngines(file: string): SearxngEngineState[] {
   const engines: SearxngEngineState[] = [];
   for (const item of seq.items) {
     if (!isMap(item)) continue;
-    const name = item.get("name");
-    if (typeof name !== "string" || !name) continue;
-
-    let apiKey: string | undefined;
-    if (item.has("api_key")) {
-      const raw = item.get("api_key");
-      apiKey =
-        typeof raw === "string" ? raw : raw === undefined || raw === null ? "" : String(raw);
-    }
-
-    let requireApiKey: boolean | undefined;
-    const about = item.get("about", true);
-    if (isMap(about)) {
-      const flag = about.get("require_api_key");
-      if (typeof flag === "boolean") requireApiKey = flag;
-    }
-
-    engines.push({
-      name,
-      enabled: item.get("disabled") !== true,
-      ...(apiKey === undefined ? {} : { apiKey }),
-      ...(requireApiKey === undefined ? {} : { requireApiKey }),
-    });
+    const engine = toSearxngEngine(item);
+    if (engine) engines.push(engine);
   }
   return engines;
 }

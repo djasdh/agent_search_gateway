@@ -441,6 +441,29 @@ describe("文本源：多源/混合融合、去重与数量", () => {
     });
   }
 
+  it("关闭重排仍按名次归一化融合分稳定排序，但不应用已设置的 engine_boost", async () => {
+    const snapshot = await runCase({
+      sources: [
+        sourceSpec("builtin", "alpha", A_RESULTS),
+        sourceSpec("builtin", "bravo", B_RESULTS),
+      ],
+      query: "multi disabled boost",
+      rerank: { enabled: false, engine_boost: MULTI_BOOST },
+    });
+
+    expect(snapshot.outcome.ok).toBe(true);
+    // 两名第一（A Low 与 B Top）融合分同为 1，按计划顺序 alpha 在前；若应用 bravo boost，B Top 会被抬高到最前。
+    expect(snapshot.results.map((item) => item.title)).toEqual([
+      "A Low First",
+      "B Top First",
+      "A Mid Second",
+      "A Boost Third",
+    ]);
+    expect(snapshot.results.map((item) => item.score)).toEqual([1, 1, 0.67, 0.33]);
+    expect(snapshot.header).toMatchObject({ count: 4, skipped: 2 });
+    expect(snapshot.metrics?.finalCount).toBe(4);
+  });
+
   it("多源融合后 numResults 截断，计数基于去重/过滤后的候选", async () => {
     const snapshot = await runCase({
       sources: [
@@ -501,6 +524,44 @@ describe("文本源：只一源成功时与对应单源结果一致", () => {
     },
   ];
 
+  function otherSourceSpec(item: (typeof cases)[number]): RerankSourceSpec {
+    return item.otherOutcome === "empty"
+      ? sourceSpec(item.other, "bravo", [])
+      : sourceSpec(item.other, "bravo", [], { failure: SILENT_FAILURE });
+  }
+
+  function expectCombinedMetrics(
+    combined: SearchSnapshot,
+    otherOutcome: "failure" | "empty",
+  ): void {
+    expect(combined.metrics?.finalCount).toBe(3);
+    const alphaMetric = combined.metrics?.sourceMetrics?.find(
+      (metric) => metric.sourceId === "gateway.search:alpha",
+    );
+    const otherMetric = combined.metrics?.sourceMetrics?.find(
+      (metric) => metric.sourceId === "gateway.search:bravo",
+    );
+    expect(alphaMetric).toMatchObject({
+      called: true,
+      status: "success",
+      rawCount: 5,
+      cleanedCount: 3,
+    });
+    if (otherOutcome === "empty") {
+      expect(otherMetric).toMatchObject({
+        called: true,
+        status: "empty",
+        rawCount: 0,
+        cleanedCount: 0,
+      });
+      expect(combined.text).not.toContain("搜索失败");
+      return;
+    }
+    expect(otherMetric).toMatchObject({ called: true, status: "failed", rawCount: 0 });
+    expect(combined.text).toContain("搜索失败");
+    expect(combined.text).toContain("以下结果不含");
+  }
+
   for (const item of cases) {
     it(`${item.label}：结果与单源 A 一致，且其他源状态可解释`, async () => {
       const query = `only one success ${item.label}`;
@@ -509,12 +570,8 @@ describe("文本源：只一源成功时与对应单源结果一致", () => {
         query,
         rerank: { enabled: true, engine_boost: SINGLE_BOOST },
       });
-      const others =
-        item.otherOutcome === "empty"
-          ? sourceSpec(item.other, "bravo", [])
-          : sourceSpec(item.other, "bravo", [], { failure: SILENT_FAILURE });
       const combined = await runCase({
-        sources: [sourceSpec(item.viaA, "alpha", A_RESULTS), others],
+        sources: [sourceSpec(item.viaA, "alpha", A_RESULTS), otherSourceSpec(item)],
         query,
         rerank: { enabled: true, engine_boost: SINGLE_BOOST },
       });
@@ -525,33 +582,7 @@ describe("文本源：只一源成功时与对应单源结果一致", () => {
       expect(combined.results.map((found) => found.title)).toEqual(singleExpectedTitles);
       expect(resultShape(combined.results)).toEqual(resultShape(single.results));
       expect(combined.header).toMatchObject({ count: 3, skipped: 1 });
-      expect(combined.metrics?.finalCount).toBe(3);
-
-      const alphaMetric = combined.metrics?.sourceMetrics?.find(
-        (metric) => metric.sourceId === "gateway.search:alpha",
-      );
-      const otherMetric = combined.metrics?.sourceMetrics?.find(
-        (metric) => metric.sourceId === "gateway.search:bravo",
-      );
-      expect(alphaMetric).toMatchObject({
-        called: true,
-        status: "success",
-        rawCount: 5,
-        cleanedCount: 3,
-      });
-      if (item.otherOutcome === "empty") {
-        expect(otherMetric).toMatchObject({
-          called: true,
-          status: "empty",
-          rawCount: 0,
-          cleanedCount: 0,
-        });
-        expect(combined.text).not.toContain("搜索失败");
-      } else {
-        expect(otherMetric).toMatchObject({ called: true, status: "failed", rawCount: 0 });
-        expect(combined.text).toContain("搜索失败");
-        expect(combined.text).toContain("以下结果不含");
-      }
+      expectCombinedMetrics(combined, item.otherOutcome);
     });
   }
 });

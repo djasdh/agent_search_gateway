@@ -1,4 +1,4 @@
-/** embedding 与语料库的共享类型。 */
+/** embedding 共享类型。 */
 
 /** 向量。约定：落库前已做 L2 归一化（见 utils/vector.ts）。 */
 export type Vector = Float32Array;
@@ -16,16 +16,3 @@ export interface EmbedError {
 export type EmbedResult =
   | { ok: true; vectors: Vector[]; dim: number; /** 实际发出的批次请求数（供耗时打点）。 */ batches?: number }
   | { ok: false; error: EmbedError };
-
-/** 语料库条目：以规范化 URL 为主键。 */
-export interface CorpusEntry {
-  url: string;
-  title: string;
-  content: string;
-  fetchedAt: number;
-}
-
-export interface CorpusHit {
-  entry: CorpusEntry;
-  similarity: number;
-}

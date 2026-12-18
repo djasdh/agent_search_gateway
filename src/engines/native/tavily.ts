@@ -13,6 +13,7 @@ import {
   parseRetryAfter,
   requestJson,
   sanitizeDetail,
+  type NativeSearchError,
   type NativeSearchFailure,
   type NativeSearchOptions,
   type NativeSearchResult,
@@ -22,22 +23,90 @@ const LABEL = "Tavily";
 const ENDPOINT = "https://api.tavily.com/search";
 export const TAVILY_MAX_RESULTS = 20;
 
+type TavilyFailureFields = Pick<NativeSearchError, "kind" | "message" | "retryable"> & {
+  quotaExhausted?: boolean;
+};
+
+type TavilyResultsResult =
+  | { ok: true; results: unknown[] }
+  | { ok: false; failure: NativeSearchFailure };
+
+function joinDetailMessages(detail: unknown[]): string | undefined {
+  const messages = detail
+    .map((item) => (isRecord(item) ? optionalString(item.msg) : optionalString(item)))
+    .filter((item): item is string => item !== undefined);
+  return messages.length > 0 ? messages.join("; ") : undefined;
+}
+
+function detailFromParsed(detail: unknown): string | undefined {
+  if (isRecord(detail)) {
+    return optionalString(detail.error) ?? optionalString(detail.message);
+  }
+  if (Array.isArray(detail)) return joinDetailMessages(detail);
+  if (typeof detail === "string" && detail.trim().length > 0) return detail;
+  return undefined;
+}
+
 function tavilyDetail(text: string): string | undefined {
   const parsed = parseJsonObject(text);
   if (!parsed) return optionalString(text);
-  const detail = parsed.detail;
-  if (isRecord(detail)) {
-    const msg = optionalString(detail.error) ?? optionalString(detail.message);
-    if (msg) return msg;
+  return (
+    detailFromParsed(parsed.detail) ??
+    optionalString(parsed.error) ??
+    optionalString(parsed.message)
+  );
+}
+
+function isTavilyTimeoutStatus(status: number): boolean {
+  return status === 408 || status === 504;
+}
+
+function isTavilyQuotaStatus(status: number): boolean {
+  return status === 402 || status === 432 || status === 433;
+}
+
+function tavilyStatusFields(status: number, suffix: string): TavilyFailureFields {
+  if (status === 401 || status === 403) {
+    return {
+      kind: "auth",
+      message: `${LABEL} 鉴权失败（HTTP ${status}）${suffix}`,
+      retryable: false,
+    };
   }
-  if (Array.isArray(detail)) {
-    const messages = detail
-      .map((item) => (isRecord(item) ? optionalString(item.msg) : optionalString(item)))
-      .filter((item): item is string => item !== undefined);
-    if (messages.length > 0) return messages.join("; ");
+  if (isTavilyQuotaStatus(status)) {
+    return {
+      kind: "api",
+      message: `${LABEL} 额度受限（HTTP ${status}）${suffix}`,
+      retryable: false,
+      quotaExhausted: true,
+    };
   }
-  if (typeof detail === "string" && detail.trim().length > 0) return detail;
-  return optionalString(parsed.error) ?? optionalString(parsed.message);
+  if (status === 429) {
+    return {
+      kind: "api",
+      message: `${LABEL} 请求限流（HTTP 429）${suffix}`,
+      retryable: true,
+    };
+  }
+  if (status === 434) {
+    return {
+      kind: "api",
+      message: `${LABEL} 服务容量受限（HTTP 434）${suffix}`,
+      retryable: true,
+    };
+  }
+  if (isTavilyTimeoutStatus(status)) {
+    return {
+      kind: "timeout",
+      message: `${LABEL} 请求超时（HTTP ${status}）${suffix}`,
+      retryable: true,
+    };
+  }
+  return {
+    kind: "api",
+    message: `${LABEL} HTTP ${status}${suffix}`,
+    retryable: status >= 500,
+  };
 }
 
 function tavilyFailure(
@@ -50,55 +119,97 @@ function tavilyFailure(
   const detail = tavilyDetail(text);
   const suffix = detail ? `：${sanitizeDetail(detail, apiKey)}` : "";
   const retryAfterMs = parseRetryAfter(headers);
-  const base = { status, retryAfterMs };
-
-  if (status === 401 || status === 403) {
-    return failure("tavily", started, {
-      ...base,
-      kind: "auth",
-      message: `${LABEL} 鉴权失败（HTTP ${status}）${suffix}`,
-      retryable: false,
-    });
-  }
-  if (status === 402 || status === 432 || status === 433) {
-    return failure("tavily", started, {
-      ...base,
-      kind: "api",
-      message: `${LABEL} 额度受限（HTTP ${status}）${suffix}`,
-      retryable: false,
-      quotaExhausted: true,
-    });
-  }
-  if (status === 429) {
-    return failure("tavily", started, {
-      ...base,
-      kind: "api",
-      message: `${LABEL} 请求限流（HTTP 429）${suffix}`,
-      retryable: true,
-    });
-  }
-  if (status === 434) {
-    return failure("tavily", started, {
-      ...base,
-      kind: "api",
-      message: `${LABEL} 服务容量受限（HTTP 434）${suffix}`,
-      retryable: true,
-    });
-  }
-  if (status === 408 || status === 504) {
-    return failure("tavily", started, {
-      ...base,
-      kind: "timeout",
-      message: `${LABEL} 请求超时（HTTP ${status}）${suffix}`,
-      retryable: true,
-    });
-  }
   return failure("tavily", started, {
-    ...base,
-    kind: "api",
-    message: `${LABEL} HTTP ${status}${suffix}`,
-    retryable: status >= 500,
+    status,
+    retryAfterMs,
+    ...tavilyStatusFields(status, suffix),
   });
+}
+
+function tavilyTitle(raw: Record<string, unknown>, url: string): string {
+  return optionalString(raw.title) ?? hostnameOf(url) ?? url;
+}
+
+function tavilyContent(raw: Record<string, unknown>): string {
+  return optionalString(raw.content) ?? optionalString(raw.raw_content) ?? "";
+}
+
+function applyTavilyScore(hit: WebHit, value: unknown): void {
+  if (typeof value !== "number" || !Number.isFinite(value)) return;
+  hit.score = Math.min(1, Math.max(0, value));
+}
+
+function tavilyHit(raw: unknown): WebHit | undefined {
+  if (!isRecord(raw)) return undefined;
+  const url = optionalString(raw.url);
+  if (!url) return undefined;
+
+  const hit: WebHit = {
+    url,
+    title: tavilyTitle(raw, url),
+    content: tavilyContent(raw),
+    engine: "tavily",
+  };
+  applyTavilyScore(hit, raw.score);
+  const publishedDate = optionalString(raw.published_date);
+  if (publishedDate) hit.publishedDate = publishedDate;
+  return hit;
+}
+
+function buildTavilyBody(
+  query: string,
+  options: NativeSearchOptions,
+  category: string,
+  maxResults: number,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    query,
+    topic: category,
+    max_results: maxResults,
+    search_depth: "basic",
+    include_answer: false,
+    include_raw_content: false,
+  };
+  const language = normalizeLanguage(options.language);
+  if (language !== undefined) body.language = language;
+  const safeSearch = normalizeSafeSearch(options.safeSearch);
+  if (safeSearch !== undefined) body.safe_search = safeSearch !== "0";
+  return body;
+}
+
+function tavilyResults(data: unknown, status: number, started: number): TavilyResultsResult {
+  if (!isRecord(data)) {
+    return {
+      ok: false,
+      failure: failure("tavily", started, {
+        kind: "invalid",
+        message: `${LABEL} 返回格式异常`,
+        status,
+        retryable: false,
+      }),
+    };
+  }
+  if (!Array.isArray(data.results)) {
+    return {
+      ok: false,
+      failure: failure("tavily", started, {
+        kind: "invalid",
+        message: `${LABEL} 返回格式异常：results 不是数组`,
+        status,
+        retryable: false,
+      }),
+    };
+  }
+  return { ok: true, results: data.results };
+}
+
+function collectTavilyHits(rawResults: unknown[]): WebHit[] {
+  const hits: WebHit[] = [];
+  for (const raw of rawResults) {
+    const hit = tavilyHit(raw);
+    if (hit) hits.push(hit);
+  }
+  return hits;
 }
 
 export async function searchTavily(
@@ -109,19 +220,7 @@ export async function searchTavily(
 ): Promise<NativeSearchResult> {
   const category = options.category.trim().toLowerCase();
   const maxResults = clampLimit(options.limit, 1, TAVILY_MAX_RESULTS);
-  const body: Record<string, unknown> = {
-    query,
-    topic: category,
-    max_results: maxResults,
-    search_depth: "basic",
-    include_answer: false,
-    include_raw_content: false,
-  };
-
-  const language = normalizeLanguage(options.language);
-  if (language !== undefined) body.language = language;
-  const safeSearch = normalizeSafeSearch(options.safeSearch);
-  if (safeSearch !== undefined) body.safe_search = safeSearch !== "0";
+  const body = buildTavilyBody(query, options, category, maxResults);
 
   const outcome = await requestJson({
     source: "tavily",
@@ -145,40 +244,8 @@ export async function searchTavily(
     return tavilyFailure(outcome.status, outcome.headers, outcome.text, options.apiKey, started);
   }
 
-  const data = outcome.data;
-  if (!isRecord(data)) {
-    return failure("tavily", started, {
-      kind: "invalid",
-      message: `${LABEL} 返回格式异常`,
-      status: outcome.status,
-      retryable: false,
-    });
-  }
-  if (!Array.isArray(data.results)) {
-    return failure("tavily", started, {
-      kind: "invalid",
-      message: `${LABEL} 返回格式异常：results 不是数组`,
-      status: outcome.status,
-      retryable: false,
-    });
-  }
-
-  const hits: WebHit[] = [];
-  for (const raw of data.results) {
-    if (!isRecord(raw)) continue;
-    const url = optionalString(raw.url);
-    if (!url) continue;
-
-    const title = optionalString(raw.title) ?? hostnameOf(url) ?? url;
-    const content = optionalString(raw.content) ?? optionalString(raw.raw_content) ?? "";
-    const hit: WebHit = { url, title, content, engine: "tavily" };
-    if (typeof raw.score === "number" && Number.isFinite(raw.score)) {
-      hit.score = Math.min(1, Math.max(0, raw.score));
-    }
-    const publishedDate = optionalString(raw.published_date);
-    if (publishedDate) hit.publishedDate = publishedDate;
-    hits.push(hit);
-  }
-
+  const parsed = tavilyResults(outcome.data, outcome.status, started);
+  if (!parsed.ok) return parsed.failure;
+  const hits = collectTavilyHits(parsed.results);
   return webSearchResult(hits.slice(0, maxResults), Math.max(0, Date.now() - started));
 }

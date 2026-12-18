@@ -109,23 +109,34 @@ async function applyExtensions(root: string, reporter: Reporter): Promise<void> 
   }
 }
 
+function renderRoutingCell(routing: readonly string[]): string {
+  return routing.length > 0 ? routing.join(",") : "-";
+}
+
+function renderRequiresCell(engine: EngineRecord): string {
+  const requires = engine.requires ?? [];
+  return requires.length > 0 ? requires.join(",") : "-";
+}
+
+function renderEngineRow(engine: EngineRecord, withSource: boolean): string[] {
+  const row = [
+    engine.id,
+    engine.kind,
+    engine.enabled ? "yes" : "no",
+    engine.available ? "yes" : "no",
+    renderRoutingCell(engine.routing),
+  ];
+  if (withSource) row.push(engine.source ?? "-");
+  row.push(renderRequiresCell(engine));
+  return row;
+}
+
 function renderTable(engines: EngineRecord[], withSource: boolean): string {
   const header = withSource
     ? ["ID", "KIND", "ENABLED", "AVAILABLE", "ROUTING", "SOURCE", "REQUIRES"]
     : ["ID", "KIND", "ENABLED", "AVAILABLE", "ROUTING", "REQUIRES"];
 
-  const rows = engines.map((engine) => {
-    const base = [
-      engine.id,
-      engine.kind,
-      engine.enabled ? "yes" : "no",
-      engine.available ? "yes" : "no",
-      engine.routing.length > 0 ? engine.routing.join(",") : "-",
-    ];
-    if (withSource) base.push(engine.source ?? "-");
-    base.push(engine.requires && engine.requires.length > 0 ? engine.requires.join(",") : "-");
-    return base;
-  });
+  const rows = engines.map((engine) => renderEngineRow(engine, withSource));
 
   const widths = header.map((title, index) =>
     Math.max(title.length, ...rows.map((row) => row[index]!.length)),
@@ -150,65 +161,107 @@ async function runList(root: string, reporter: Reporter, args: string[]): Promis
   };
 }
 
+function validateToggleArgs(action: "enable" | "disable", args: string[]): void {
+  const usageText = `用法: asg engines ${action} <name|group:name...>`;
+  if (args.some((arg) => arg.startsWith("-"))) {
+    throw new CliError("UNEXPECTED", EXIT.USAGE, `${usageText}（不接受选项）`);
+  }
+  if (args.length === 0) {
+    throw new CliError("UNEXPECTED", EXIT.USAGE, usageText);
+  }
+}
+
+function remoteToggleTarget(
+  raw: string,
+  localIds: ReadonlySet<string>,
+  localNames: ReadonlySet<string>,
+): { raw: string; name: string } | undefined {
+  const ref = parseEngineRef(raw);
+  if (!ref.name) return undefined;
+  if (ref.group && ref.group !== "searxng") return undefined;
+  const localHit = ref.group ? localIds.has(`${ref.group}:${ref.name}`) : localNames.has(ref.name);
+  return localHit ? undefined : { raw, name: ref.name };
+}
+
+// 只有 searxng 组（含裸名）可能落在远端默认列表；gateway 组不做远端兜底。
+function collectRemoteToggleTargets(
+  args: string[],
+  localIds: ReadonlySet<string>,
+  localNames: ReadonlySet<string>,
+): Array<{ raw: string; name: string }> {
+  const needsRemote: Array<{ raw: string; name: string }> = [];
+  for (const raw of args) {
+    const target = remoteToggleTarget(raw, localIds, localNames);
+    if (target) needsRemote.push(target);
+  }
+  return needsRemote;
+}
+
+function mapToggleRemoteError(
+  error: unknown,
+  needsRemote: Array<{ raw: string; name: string }>,
+): unknown {
+  if (!(error instanceof CliError) || error.code !== "BACKEND_DOWN") return error;
+  const names = needsRemote.map((item) => item.raw);
+  return new CliError(
+    "ENGINE_NOT_FOUND",
+    EXIT.INVALID,
+    `未知引擎：${names.join(", ")}（searxng 未运行，无法确认默认引擎）`,
+    { engines: names },
+  );
+}
+
+async function listAllEnginesForToggle(
+  root: string,
+  needsRemote: Array<{ raw: string; name: string }>,
+): Promise<EngineRecord[]> {
+  try {
+    // 本地没有的名字可能是 searxng 默认引擎：在线时用 /config 全量列表校验。
+    return await listEngines(root, { all: true });
+  } catch (error) {
+    throw mapToggleRemoteError(error, needsRemote);
+  }
+}
+
+function assertRemoteEnginesKnown(
+  all: EngineRecord[],
+  needsRemote: Array<{ raw: string; name: string }>,
+): string[] {
+  const known = new Set(
+    all.filter((engine) => engine.kind === "searxng").map((engine) => engine.name),
+  );
+  const missing = needsRemote.filter((item) => !known.has(item.name));
+  if (missing.length > 0) {
+    const names = missing.map((item) => item.raw);
+    throw new CliError("ENGINE_NOT_FOUND", EXIT.INVALID, `未知引擎：${names.join(", ")}`, {
+      engines: names,
+    });
+  }
+  return needsRemote.map((item) => item.name);
+}
+
+async function resolveKnownSearxng(
+  root: string,
+  needsRemote: Array<{ raw: string; name: string }>,
+): Promise<string[]> {
+  if (needsRemote.length === 0) return [];
+  const all = await listAllEnginesForToggle(root, needsRemote);
+  return assertRemoteEnginesKnown(all, needsRemote);
+}
+
 async function runToggle(
   root: string,
   reporter: Reporter,
   action: "enable" | "disable",
   args: string[],
 ): Promise<CommandResult> {
-  const usage = `用法: asg engines ${action} <name|group:name...>`;
-  if (args.some((arg) => arg.startsWith("-"))) {
-    throw new CliError("UNEXPECTED", EXIT.USAGE, `${usage}（不接受选项）`);
-  }
-  if (args.length === 0) {
-    throw new CliError("UNEXPECTED", EXIT.USAGE, usage);
-  }
-
+  validateToggleArgs(action, args);
   await applyExtensions(root, reporter);
   const local = readLocalEngines(root);
   const localIds = new Set(local.map((engine) => engine.id));
   const localNames = new Set(local.map((engine) => engine.name));
-
-  // 只有 searxng 组（含裸名）可能落在远端默认列表；gateway 组不做远端兜底。
-  const needsRemote: Array<{ raw: string; name: string }> = [];
-  for (const raw of args) {
-    const ref = parseEngineRef(raw);
-    if (!ref.name) continue;
-    if (ref.group && ref.group !== "searxng") continue;
-    const localHit = ref.group ? localIds.has(`${ref.group}:${ref.name}`) : localNames.has(ref.name);
-    if (!localHit) needsRemote.push({ raw, name: ref.name });
-  }
-
-  let knownSearxng: string[] = [];
-  if (needsRemote.length > 0) {
-    // 本地没有的名字可能是 searxng 默认引擎：在线时用 /config 全量列表校验。
-    let all: EngineRecord[];
-    try {
-      all = await listEngines(root, { all: true });
-    } catch (error) {
-      if (error instanceof CliError && error.code === "BACKEND_DOWN") {
-        const names = needsRemote.map((item) => item.raw);
-        throw new CliError(
-          "ENGINE_NOT_FOUND",
-          EXIT.INVALID,
-          `未知引擎：${names.join(", ")}（searxng 未运行，无法确认默认引擎）`,
-          { engines: names },
-        );
-      }
-      throw error;
-    }
-    const known = new Set(
-      all.filter((engine) => engine.kind === "searxng").map((engine) => engine.name),
-    );
-    const missing = needsRemote.filter((item) => !known.has(item.name));
-    if (missing.length > 0) {
-      const names = missing.map((item) => item.raw);
-      throw new CliError("ENGINE_NOT_FOUND", EXIT.INVALID, `未知引擎：${names.join(", ")}`, {
-        engines: names,
-      });
-    }
-    knownSearxng = needsRemote.map((item) => item.name);
-  }
+  const needsRemote = collectRemoteToggleTargets(args, localIds, localNames);
+  const knownSearxng = await resolveKnownSearxng(root, needsRemote);
 
   const { changed } = setEngines(root, args, action === "enable", { knownSearxng });
   await restart(root, reporter);
@@ -270,6 +323,33 @@ function writeConfigText(ctx: EngineContext, reporter: Reporter, text: string): 
   writeConfigFile(ctx.paths.config, text);
 }
 
+function clearGatewaySearchRoute(
+  ctx: EngineContext,
+  base: string[],
+  changed: string[],
+): { changed: string[]; routing: string[]; text?: string } {
+  if (deleteYamlPath(ctx.config.doc, base)) changed.push(base.join("."));
+  return {
+    changed,
+    routing: [],
+    text: changed.length > 0 ? documentToText(ctx.config.doc) : undefined,
+  };
+}
+
+function setGatewaySearchRouteField(
+  ctx: EngineContext,
+  base: string[],
+  field: string,
+  value: string | undefined,
+  current: Record<string, unknown>,
+  changed: string[],
+): void {
+  if (value === undefined || current[field] === value) return;
+  const path = [...base, field];
+  setYamlPath(ctx.config.doc, path, value);
+  changed.push(path.join("."));
+}
+
 function planGatewaySearchRoute(
   ctx: EngineContext,
   record: EngineRecord,
@@ -280,29 +360,175 @@ function planGatewaySearchRoute(
   const base = ["extensions", record.id, "routing"];
   const changed: string[] = [];
 
-  if (clear) {
-    if (deleteYamlPath(ctx.config.doc, base)) changed.push(base.join("."));
-    return {
-      changed,
-      routing: [],
-      text: changed.length > 0 ? documentToText(ctx.config.doc) : undefined,
-    };
-  }
+  if (clear) return clearGatewaySearchRoute(ctx, base, changed);
 
   const current = asObject(getYamlPath(ctx.config.doc, base));
-  if (category !== undefined && current.category !== category) {
-    setYamlPath(ctx.config.doc, [...base, "category"], category);
-    changed.push([...base, "category"].join("."));
-  }
-  if (hotCategory !== undefined && current.hot_category !== hotCategory) {
-    setYamlPath(ctx.config.doc, [...base, "hot_category"], hotCategory);
-    changed.push([...base, "hot_category"].join("."));
-  }
+  setGatewaySearchRouteField(ctx, base, "category", category, current, changed);
+  setGatewaySearchRouteField(ctx, base, "hot_category", hotCategory, current, changed);
 
   return {
     changed,
     routing: routingFrom(getYamlPath(ctx.config.doc, base)),
     text: changed.length > 0 ? documentToText(ctx.config.doc) : undefined,
+  };
+}
+
+function throwSearxngRouteError(record: EngineRecord): never {
+  if (isRetiredCommercialSearxngEngine(record.name)) {
+    throw new CliError(
+      "CONFIG_INVALID",
+      EXIT.INVALID,
+      `SearXNG 商业源 ${record.id} 已退出，不再支持路由；请改用网关原生源`,
+      { engine: record.id },
+    );
+  }
+  throw new CliError(
+    "ENGINE_NO_ROUTING",
+    EXIT.INVALID,
+    `${record.id} 请使用 asg categories route ${record.id} --category <类别> <resident|rotating|fallback|exclude> 配置类别策略`,
+    { engine: record.id },
+  );
+}
+
+const NATIVE_ROUTE_ROLES = ["resident", "rotating", "fallback", "exclude"];
+const NATIVE_ROLE_USAGE =
+  "用法: asg engines route <engine> --category <类别> resident|rotating|fallback|exclude";
+const NATIVE_CLEAR_USAGE = "用法: asg engines route <engine> --category <类别> --clear";
+
+function requireNativeClearCategory(
+  category: string | undefined,
+  role: string | undefined,
+): string {
+  if (role !== undefined) usage("--clear 不能与角色同时使用");
+  if (category === undefined) usage(NATIVE_CLEAR_USAGE);
+  return category;
+}
+
+function requireNativeRole(
+  category: string | undefined,
+  role: string | undefined,
+): { category: string; role: string } {
+  if (
+    category === undefined ||
+    role === undefined ||
+    !NATIVE_ROUTE_ROLES.includes(role)
+  ) {
+    usage(NATIVE_ROLE_USAGE);
+  }
+  return { category, role };
+}
+
+function validateNativeRouteArgs(
+  recordId: string,
+  rest: string[],
+  category: string | undefined,
+  hotCategory: string | undefined,
+  clear: boolean,
+): { category: string; role: string | undefined } {
+  const role = rest.length === 1 ? rest[0] : undefined;
+  if (hotCategory !== undefined) usage(`${recordId} 不支持 --hot-category`);
+  if (rest.length > 1) usage(clear ? "--clear 不能与角色同时使用" : NATIVE_ROLE_USAGE);
+  if (clear) return { category: requireNativeClearCategory(category, role), role: undefined };
+  return requireNativeRole(category, role);
+}
+
+async function runNativeCategoryRoute(
+  root: string,
+  reporter: Reporter,
+  record: EngineRecord,
+  rest: string[],
+  category: string | undefined,
+  hotCategory: string | undefined,
+  clear: boolean,
+): Promise<CommandResult> {
+  // 内置原生搜索源与通用上游共用类别角色策略（--category <类别> <角色> / --clear）。
+  const parsed = validateNativeRouteArgs(record.id, rest, category, hotCategory, clear);
+  if (clear) {
+    return applyCategoryRoute(root, reporter, record.id, parsed.category, undefined, true, restart);
+  }
+  return applyCategoryRoute(root, reporter, record.id, parsed.category, parsed.role, false, restart);
+}
+
+function isNativeCategoryRouteRecord(record: EngineRecord): boolean {
+  return record.group === "gateway.upstream" || (record.group === "gateway.search" && !record.pluginId);
+}
+
+function assertPluginRoutePositional(rest: string[]): void {
+  if (rest.length > 0) usage("gateway.search 路由只接受 --category / --hot-category / --clear");
+}
+
+function assertPluginRouteClearConflicts(
+  clear: boolean,
+  category: string | undefined,
+  hotCategory: string | undefined,
+): void {
+  if (clear && (category !== undefined || hotCategory !== undefined)) {
+    usage("--clear 不能与 --category / --hot-category 同时使用");
+  }
+}
+
+function assertPluginRouteNeedsTarget(
+  clear: boolean,
+  category: string | undefined,
+  hotCategory: string | undefined,
+): void {
+  if (!clear && category === undefined && hotCategory === undefined) {
+    usage("gateway.search 路由至少需要一个类别或 --clear");
+  }
+}
+
+function validatePluginSearchRouteArgs(
+  rest: string[],
+  category: string | undefined,
+  hotCategory: string | undefined,
+  clear: boolean,
+): void {
+  assertPluginRoutePositional(rest);
+  assertPluginRouteClearConflicts(clear, category, hotCategory);
+  assertPluginRouteNeedsTarget(clear, category, hotCategory);
+}
+
+function renderGatewaySearchRouteSummary(
+  id: string,
+  planned: { changed: string[]; routing: string[] },
+  clear: boolean,
+): string {
+  if (planned.changed.length > 0) {
+    return clear
+      ? `已清除路由: ${id}（回退插件默认）`
+      : `已设置路由: ${id} → ${renderRouting(planned.routing)}`;
+  }
+  return clear
+    ? `路由已是默认值: ${id}`
+    : `路由未变化: ${id} → ${renderRouting(planned.routing)}`;
+}
+
+async function applyPluginSearchRoute(
+  root: string,
+  reporter: Reporter,
+  ctx: EngineContext,
+  record: EngineRecord,
+  rest: string[],
+  category: string | undefined,
+  hotCategory: string | undefined,
+  clear: boolean,
+): Promise<CommandResult> {
+  validatePluginSearchRouteArgs(rest, category, hotCategory, clear);
+
+  const planned = planGatewaySearchRoute(ctx, record, category, hotCategory, clear);
+  if (planned.text) writeConfigText(ctx, reporter, planned.text);
+  await restart(root, reporter);
+
+  const summary = renderGatewaySearchRouteSummary(record.id, planned, clear);
+  return {
+    data: {
+      engine: record.id,
+      routing: planned.routing,
+      changed: planned.changed,
+      restart: "all",
+      restarted: true,
+    },
+    human: [summary, "服务已整栈重启并通过健康检查。", RESTART_NOTICE].join("\n"),
   };
 }
 
@@ -322,78 +548,21 @@ async function runRoute(
 
   const { ctx, record } = await resolveTarget(root, reporter, engine);
 
-  if (record.group === "searxng") {
-    if (isRetiredCommercialSearxngEngine(record.name)) {
-      throw new CliError(
-        "CONFIG_INVALID",
-        EXIT.INVALID,
-        `SearXNG 商业源 ${record.id} 已退出，不再支持路由；请改用网关原生源`,
-        { engine: record.id },
-      );
-    }
-    throw new CliError(
-      "ENGINE_NO_ROUTING",
-      EXIT.INVALID,
-      `${record.id} 请使用 asg categories route ${record.id} --category <类别> <resident|rotating|fallback|exclude> 配置类别策略`,
-      { engine: record.id },
-    );
+  if (record.group === "searxng") throwSearxngRouteError(record);
+  if (isNativeCategoryRouteRecord(record)) {
+    return runNativeCategoryRoute(root, reporter, record, rest, category, hotCategory, clear);
   }
-
-  if (record.group === "gateway.upstream" || (record.group === "gateway.search" && !record.pluginId)) {
-    // 内置原生搜索源与通用上游共用类别角色策略（--category <类别> <角色> / --clear）。
-    const roleUsage =
-      "用法: asg engines route <engine> --category <类别> resident|rotating|fallback|exclude";
-    const clearUsage = "用法: asg engines route <engine> --category <类别> --clear";
-    if (hotCategory !== undefined) usage(`${record.id} 不支持 --hot-category`);
-    if (rest.length > 1) usage(clear ? "--clear 不能与角色同时使用" : roleUsage);
-    const role = rest.length === 1 ? rest[0] : undefined;
-    if (clear) {
-      if (role !== undefined) usage("--clear 不能与角色同时使用");
-      if (category === undefined) usage(clearUsage);
-      return applyCategoryRoute(root, reporter, record.id, category, undefined, true, restart);
-    }
-    if (
-      category === undefined ||
-      role === undefined ||
-      !["resident", "rotating", "fallback", "exclude"].includes(role)
-    ) {
-      usage(roleUsage);
-    }
-    return applyCategoryRoute(root, reporter, record.id, category, role, false, restart);
-  }
-
   if (record.group === "gateway.search") {
-    if (rest.length > 0) usage("gateway.search 路由只接受 --category / --hot-category / --clear");
-    if (clear && (category !== undefined || hotCategory !== undefined)) {
-      usage("--clear 不能与 --category / --hot-category 同时使用");
-    }
-    if (!clear && category === undefined && hotCategory === undefined) {
-      usage("gateway.search 路由至少需要一个类别或 --clear");
-    }
-
-    const planned = planGatewaySearchRoute(ctx, record, category, hotCategory, clear);
-    if (planned.text) writeConfigText(ctx, reporter, planned.text);
-    await restart(root, reporter);
-
-    const summary =
-      planned.changed.length === 0
-        ? clear
-          ? `路由已是默认值: ${record.id}`
-          : `路由未变化: ${record.id} → ${renderRouting(planned.routing)}`
-        : clear
-          ? `已清除路由: ${record.id}（回退插件默认）`
-          : `已设置路由: ${record.id} → ${renderRouting(planned.routing)}`;
-
-    return {
-      data: {
-        engine: record.id,
-        routing: planned.routing,
-        changed: planned.changed,
-        restart: "all",
-        restarted: true,
-      },
-      human: [summary, "服务已整栈重启并通过健康检查。", RESTART_NOTICE].join("\n"),
-    };
+    return applyPluginSearchRoute(
+      root,
+      reporter,
+      ctx,
+      record,
+      rest,
+      category,
+      hotCategory,
+      clear,
+    );
   }
 
   throw new CliError(
@@ -415,39 +584,48 @@ interface SecretDependency {
 
 const EXTENSION_SECRET_NAME = /^[a-z][a-z0-9_-]*$/;
 
+function parseSecretDependency(
+  record: EngineRecord,
+  requirement: string,
+): SecretDependency | undefined {
+  if (requirement.startsWith("secrets.")) {
+    const path = requirement.slice("secrets.".length).split(".");
+    return { raw: requirement, kind: "builtin", path };
+  }
+  if (requirement.startsWith("secret:")) {
+    const name = requirement.slice("secret:".length);
+    // 插件私有凭据只按 manifest id 寻址。
+    if (!record.pluginId) return undefined;
+    return {
+      raw: requirement,
+      kind: "extension",
+      path: ["extensions", record.pluginId, name],
+      name,
+    };
+  }
+  const engineName = parseSearxngSecretRequirement(requirement);
+  if (engineName === undefined) return undefined;
+  return { raw: requirement, kind: "searxng", path: [], name: engineName };
+}
+
+function addSecretDependency(
+  deps: SecretDependency[],
+  seen: Set<string>,
+  dep: SecretDependency | undefined,
+): void {
+  if (!dep || dep.path.some((segment) => segment.length === 0)) return;
+  const key = dep.kind === "searxng" ? dep.raw : dep.path.join(".");
+  if (seen.has(key)) return;
+  seen.add(key);
+  deps.push(dep);
+}
+
 function secretDependencies(record: EngineRecord): SecretDependency[] {
   const deps: SecretDependency[] = [];
   const seen = new Set<string>();
-
   for (const requirement of record.requires ?? []) {
-    let dep: SecretDependency | undefined;
-    if (requirement.startsWith("secrets.")) {
-      const path = requirement.slice("secrets.".length).split(".");
-      dep = { raw: requirement, kind: "builtin", path };
-    } else if (requirement.startsWith("secret:")) {
-      const name = requirement.slice("secret:".length);
-      // 插件私有凭据只按 manifest id 寻址。
-      if (record.pluginId) {
-        dep = {
-          raw: requirement,
-          kind: "extension",
-          path: ["extensions", record.pluginId, name],
-          name,
-        };
-      }
-    } else {
-      const engineName = parseSearxngSecretRequirement(requirement);
-      if (engineName !== undefined) {
-        dep = { raw: requirement, kind: "searxng", path: [], name: engineName };
-      }
-    }
-    if (!dep || dep.path.some((segment) => segment.length === 0)) continue;
-    const key = dep.kind === "searxng" ? dep.raw : dep.path.join(".");
-    if (seen.has(key)) continue;
-    seen.add(key);
-    deps.push(dep);
+    addSecretDependency(deps, seen, parseSecretDependency(record, requirement));
   }
-
   return deps;
 }
 
@@ -505,90 +683,146 @@ function selectSecretDependency(
   return matches[0]!;
 }
 
+interface EngineSecretArgs {
+  engine: string;
+  clear: boolean;
+  name: string | undefined;
+}
+
+function validateEngineSecretFlags(
+  stdin: boolean,
+  clear: boolean,
+  rest: string[],
+  usageText: string,
+): void {
+  if (stdin && clear) usage("--stdin 与 --clear 只能二选一");
+  if (!stdin && !clear) usage("需要 --stdin（从标准输入读取密钥）或 --clear");
+  if (rest.length > 0) usage(usageText);
+}
+
+function parseEngineSecretArgs(args: string[]): EngineSecretArgs {
+  const usageText =
+    "用法: asg engines secret <engine> [--name <name>] --stdin | --clear";
+  const [engineRaw, ...rest] = args;
+  const engine = requireSingleEngine(engineRaw, usageText);
+  const stdin = takeFlag(rest, "--stdin");
+  const clear = takeFlag(rest, "--clear");
+  const name = takeValue(rest, "--name");
+  validateEngineSecretFlags(stdin, clear, rest, usageText);
+  return { engine, clear, name };
+}
+
+function assertValidExtensionSecretName(dep: SecretDependency): void {
+  if (dep.kind !== "extension" || !dep.name || EXTENSION_SECRET_NAME.test(dep.name)) return;
+  usage(`密钥名不合法：${dep.name}（要求 [a-z][a-z0-9_-]*）`);
+}
+
+function assertSearxngSecretWritable(
+  record: EngineRecord,
+  dep: SecretDependency,
+  isSearxng: boolean,
+  clear: boolean,
+): void {
+  if (!isSearxng || clear) return;
+  if (!isRetiredCommercialSearxngEngine(dep.name ?? "")) return;
+  throw new CliError(
+    "CONFIG_INVALID",
+    EXIT.INVALID,
+    `SearXNG 商业源 searxng:${dep.name} 已退出，不再支持设置密钥；仅可用 --clear 清理`,
+    { engine: record.id },
+  );
+}
+
+async function readEngineSecretValue(clear: boolean): Promise<string | undefined> {
+  if (clear) return undefined;
+  const value = (await stdinReader()).replace(/\r?\n$/, "");
+  if (value.trim().length === 0) {
+    usage("密钥不能为空；如需删除请使用 --clear");
+  }
+  return value;
+}
+
+function writeSearxngEngineSecret(
+  ctx: EngineContext,
+  dep: SecretDependency,
+  value: string | undefined,
+  clear: boolean,
+): boolean {
+  // searxng 的密钥只能写在 settings.yml；清空时保留 api_key 字段，依赖声明不消失。
+  const rendered = renderSearxngEngineApiKey(
+    ctx.paths.searxngSettings,
+    dep.name!,
+    clear ? "" : value!,
+  );
+  if (rendered.text === undefined) return false;
+  writeFileAtomic(ctx.paths.searxngSettings, rendered.text);
+  return true;
+}
+
+function applyEngineSecretDocumentChange(
+  secretsDoc: ReturnType<typeof readYamlDocument>,
+  secretPath: string[],
+  value: string | undefined,
+  clear: boolean,
+): string | undefined {
+  if (clear) {
+    if (!deleteYamlPath(secretsDoc.doc, secretPath)) return undefined;
+    return documentToText(secretsDoc.doc);
+  }
+  setYamlPath(secretsDoc.doc, secretPath, value!);
+  return documentToText(secretsDoc.doc);
+}
+
+function writeEngineSecretFile(
+  ctx: EngineContext,
+  reporter: Reporter,
+  dep: SecretDependency,
+  value: string | undefined,
+  clear: boolean,
+): boolean {
+  const secretsDoc = readYamlDocument(ctx.paths.secrets);
+  const text = applyEngineSecretDocumentChange(secretsDoc, dep.path, value, clear);
+  if (text === undefined) return false;
+  // 先校验再写：secrets.yaml 用 0600，避免密钥对 group/other 可读。
+  const { warnings } = validateConfigTexts({ configText: ctx.config.text, secretsText: text });
+  for (const warning of warnings) reporter.info(`警告: ${warning}`);
+  writeConfigFile(ctx.paths.secrets, text, 0o600);
+  return true;
+}
+
+function engineSecretSummaryLine(
+  display: string,
+  isSearxng: boolean,
+  clear: boolean,
+  changed: boolean,
+): string {
+  if (!changed) return `密钥已是未设置状态: ${display}`;
+  if (!clear) return `已更新密钥: ${display}`;
+  return `${isSearxng ? "已清空" : "已删除"}密钥: ${display}`;
+}
+
 async function runSecret(
   root: string,
   reporter: Reporter,
   args: string[],
 ): Promise<CommandResult> {
-  const usageText =
-    "用法: asg engines secret <engine> [--name <name>] --stdin | --clear";
-  const [engineRaw, ...rest] = args;
-  const engine = requireSingleEngine(engineRaw, usageText);
-
-  const stdin = takeFlag(rest, "--stdin");
-  const clear = takeFlag(rest, "--clear");
-  const name = takeValue(rest, "--name");
-
-  if (stdin && clear) usage("--stdin 与 --clear 只能二选一");
-  if (!stdin && !clear) usage("需要 --stdin（从标准输入读取密钥）或 --clear");
-  if (rest.length > 0) usage(usageText);
+  const { engine, clear, name } = parseEngineSecretArgs(args);
 
   const { ctx, record } = await resolveTarget(root, reporter, engine);
   const deps = secretDependencies(record);
   const dep = selectSecretDependency(record, deps, name);
-  if (dep.kind === "extension" && dep.name && !EXTENSION_SECRET_NAME.test(dep.name)) {
-    usage(`密钥名不合法：${dep.name}（要求 [a-z][a-z0-9_-]*）`);
-  }
+  assertValidExtensionSecretName(dep);
 
   const isSearxng = dep.kind === "searxng";
   const display = isSearxng ? dep.raw : `secrets.${dep.path.join(".")}`;
-  if (isSearxng && !clear && isRetiredCommercialSearxngEngine(dep.name ?? "")) {
-    throw new CliError(
-      "CONFIG_INVALID",
-      EXIT.INVALID,
-      `SearXNG 商业源 searxng:${dep.name} 已退出，不再支持设置密钥；仅可用 --clear 清理`,
-      { engine: record.id },
-    );
-  }
+  assertSearxngSecretWritable(record, dep, isSearxng, clear);
 
-  let value: string | undefined;
-  if (!clear) {
-    value = (await stdinReader()).replace(/\r?\n$/, "");
-    if (value.trim().length === 0) {
-      usage("密钥不能为空；如需删除请使用 --clear");
-    }
-  }
-
-  let changed = false;
-  if (isSearxng) {
-    // searxng 的密钥只能写在 settings.yml；清空时保留 api_key 字段，依赖声明不消失。
-    const rendered = renderSearxngEngineApiKey(
-      ctx.paths.searxngSettings,
-      dep.name!,
-      clear ? "" : value!,
-    );
-    if (rendered.text !== undefined) {
-      writeFileAtomic(ctx.paths.searxngSettings, rendered.text);
-      changed = true;
-    }
-  } else {
-    const secretsDoc = readYamlDocument(ctx.paths.secrets);
-
-    let text: string | undefined;
-    if (clear) {
-      if (deleteYamlPath(secretsDoc.doc, dep.path)) {
-        text = documentToText(secretsDoc.doc);
-      }
-    } else {
-      setYamlPath(secretsDoc.doc, dep.path, value!);
-      text = documentToText(secretsDoc.doc);
-    }
-
-    if (text !== undefined) {
-      // 先校验再写：secrets.yaml 用 0600，避免密钥对 group/other 可读。
-      const { warnings } = validateConfigTexts({ configText: ctx.config.text, secretsText: text });
-      for (const warning of warnings) reporter.info(`警告: ${warning}`);
-      writeConfigFile(ctx.paths.secrets, text, 0o600);
-      changed = true;
-    }
-  }
+  const value = await readEngineSecretValue(clear);
+  const changed = isSearxng
+    ? writeSearxngEngineSecret(ctx, dep, value, clear)
+    : writeEngineSecretFile(ctx, reporter, dep, value, clear);
 
   await restart(root, reporter);
-
-  const unchangedMessage = `密钥已是未设置状态: ${display}`;
-  const changedMessage = clear
-    ? `${isSearxng ? "已清空" : "已删除"}密钥: ${display}`
-    : `已更新密钥: ${display}`;
 
   return {
     data: {
@@ -599,7 +833,7 @@ async function runSecret(
       restarted: true,
     },
     human: [
-      changed ? changedMessage : unchangedMessage,
+      engineSecretSummaryLine(display, isSearxng, clear, changed),
       "服务已整栈重启并通过健康检查。",
       RESTART_NOTICE,
     ].join("\n"),

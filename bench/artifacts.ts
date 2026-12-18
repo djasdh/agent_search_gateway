@@ -27,26 +27,49 @@ export function runFilePath(runDir: string, file: keyof typeof RUN_FILES): strin
   return join(runDir, RUN_FILES[file]);
 }
 
-export function detectCodeVersion(cwd = process.cwd()): RunManifest["codeVersion"] {
-  let packageVersion = "unknown";
+function readPackageVersion(cwd: string): string {
   try {
     const pkg = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")) as { version?: unknown };
-    if (typeof pkg.version === "string") packageVersion = pkg.version;
+    return typeof pkg.version === "string" ? pkg.version : "unknown";
   } catch {
-    /* ignore */
+    return "unknown";
   }
-  let gitCommit: string | null = null;
-  let gitBranch: string | null = null;
-  let gitDirty: boolean | null = null;
+}
+
+function gitOutput(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" });
+}
+
+function readGitState(cwd: string): {
+  gitCommit: string | null;
+  gitBranch: string | null;
+  gitDirty: boolean | null;
+} {
+  const state: {
+    gitCommit: string | null;
+    gitBranch: string | null;
+    gitDirty: boolean | null;
+  } = { gitCommit: null, gitBranch: null, gitDirty: null };
   try {
-    gitCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }).trim() || null;
-    gitBranch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8" }).trim() || null;
-    const porcelain = execFileSync("git", ["status", "--porcelain"], { cwd, encoding: "utf8" });
-    gitDirty = porcelain.trim().length > 0;
+    state.gitCommit = gitOutput(cwd, ["rev-parse", "HEAD"]).trim() || null;
+    state.gitBranch = gitOutput(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]).trim() || null;
+    state.gitDirty = gitOutput(cwd, ["status", "--porcelain"]).trim().length > 0;
   } catch {
     /* 非 git 环境允许缺省 */
   }
-  return { packageVersion, gatewayVersion: GATEWAY_VERSION, gitCommit, ...(gitBranch ? { gitBranch } : {}), gitDirty };
+  return state;
+}
+
+export function detectCodeVersion(cwd = process.cwd()): RunManifest["codeVersion"] {
+  const packageVersion = readPackageVersion(cwd);
+  const { gitCommit, gitBranch, gitDirty } = readGitState(cwd);
+  return {
+    packageVersion,
+    gatewayVersion: GATEWAY_VERSION,
+    gitCommit,
+    ...(gitBranch ? { gitBranch } : {}),
+    gitDirty,
+  };
 }
 
 export interface ManifestInput {
@@ -186,13 +209,37 @@ export interface ReadRecordsResult {
   needsSeparator: boolean;
 }
 
+function emptyReadRecordsResult(): ReadRecordsResult {
+  return { records: [], malformedLines: 0, truncatedTail: false, needsSeparator: false };
+}
+
+function parseRecordLine(line: string): RequestRecord {
+  const value = JSON.parse(line) as RequestRecord;
+  if (!value || typeof value !== "object" || typeof value.requestId !== "string") {
+    throw new Error("记录缺少 requestId");
+  }
+  return value;
+}
+
+function mergeParsedRecord(
+  records: RequestRecord[],
+  seen: Map<string, number>,
+  value: RequestRecord,
+): void {
+  const existingIndex = seen.get(value.requestId);
+  if (existingIndex !== undefined) {
+    records[existingIndex] = value;
+    return;
+  }
+  seen.set(value.requestId, records.length);
+  records.push(value);
+}
+
 export function readRecords(runDir: string): ReadRecordsResult {
   const path = runFilePath(runDir, "records");
-  if (!existsSync(path)) {
-    return { records: [], malformedLines: 0, truncatedTail: false, needsSeparator: false };
-  }
+  if (!existsSync(path)) return emptyReadRecordsResult();
   const raw = readFileSync(path, "utf8");
-  if (raw.length === 0) return { records: [], malformedLines: 0, truncatedTail: false, needsSeparator: false };
+  if (raw.length === 0) return emptyReadRecordsResult();
   const lines = raw.split("\n");
   const needsSeparator = !raw.endsWith("\n");
   const records: RequestRecord[] = [];
@@ -203,16 +250,7 @@ export function readRecords(runDir: string): ReadRecordsResult {
     const line = lines[index]!.trim();
     if (line.length === 0) continue;
     try {
-      const value = JSON.parse(line) as RequestRecord;
-      if (!value || typeof value !== "object" || typeof value.requestId !== "string") {
-        throw new Error("记录缺少 requestId");
-      }
-      if (seen.has(value.requestId)) {
-        records[seen.get(value.requestId)!] = value;
-      } else {
-        seen.set(value.requestId, records.length);
-        records.push(value);
-      }
+      mergeParsedRecord(records, seen, parseRecordLine(line));
     } catch {
       malformedLines += 1;
       if (index === lines.length - 1) truncatedTail = true;

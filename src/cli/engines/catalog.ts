@@ -103,6 +103,61 @@ function notFound(names: readonly string[]): CliError {
   });
 }
 
+function matchRecords(
+  ref: { group?: EngineGroup; name: string },
+  local: readonly EngineRecord[],
+): EngineRecord[] {
+  return ref.group
+    ? local.filter((record) => record.id === `${ref.group}:${ref.name}`)
+    : local.filter((record) => record.name === ref.name);
+}
+
+function ambiguousEngine(raw: string, matches: readonly EngineRecord[]): CliError {
+  const ids = matches.map((record) => record.id);
+  return new CliError(
+    "ENGINE_AMBIGUOUS",
+    EXIT.INVALID,
+    `引擎名冲突：${raw}（${ids.join(", ")}），请使用 group:name 限定`,
+    { engines: ids },
+  );
+}
+
+function resolveMissingRecord(
+  ref: { group?: EngineGroup; name: string },
+  raw: string,
+  knownSearxng: ReadonlySet<string>,
+  resolved: EngineRecord[],
+  unknown: string[],
+): void {
+  if ((!ref.group || ref.group === "searxng") && knownSearxng.has(ref.name)) {
+    resolved.push(syntheticSearxng(ref.name));
+    return;
+  }
+  unknown.push(raw);
+}
+
+function resolveOneRecord(
+  raw: string,
+  local: readonly EngineRecord[],
+  knownSearxng: ReadonlySet<string>,
+  resolved: EngineRecord[],
+  unknown: string[],
+): void {
+  const ref = parseEngineRef(raw);
+  if (!ref.name) {
+    unknown.push(raw);
+    return;
+  }
+
+  const matches = matchRecords(ref, local);
+  if (matches.length === 0) {
+    resolveMissingRecord(ref, raw, knownSearxng, resolved, unknown);
+    return;
+  }
+  if (matches.length > 1) throw ambiguousEngine(raw, matches);
+  resolved.push(matches[0]!);
+}
+
 function resolveRecords(
   requested: readonly string[],
   local: readonly EngineRecord[],
@@ -112,36 +167,7 @@ function resolveRecords(
   const unknown: string[] = [];
 
   for (const raw of requested) {
-    const ref = parseEngineRef(raw);
-    if (!ref.name) {
-      unknown.push(raw);
-      continue;
-    }
-
-    const matches = ref.group
-      ? local.filter((record) => record.id === `${ref.group}:${ref.name}`)
-      : local.filter((record) => record.name === ref.name);
-
-    if (matches.length === 0) {
-      if ((!ref.group || ref.group === "searxng") && knownSearxng.has(ref.name)) {
-        resolved.push(syntheticSearxng(ref.name));
-      } else {
-        unknown.push(raw);
-      }
-      continue;
-    }
-
-    if (matches.length > 1) {
-      const ids = matches.map((record) => record.id);
-      throw new CliError(
-        "ENGINE_AMBIGUOUS",
-        EXIT.INVALID,
-        `引擎名冲突：${raw}（${ids.join(", ")}），请使用 group:name 限定`,
-        { engines: ids },
-      );
-    }
-
-    resolved.push(matches[0]!);
+    resolveOneRecord(raw, local, knownSearxng, resolved, unknown);
   }
 
   if (unknown.length > 0) throw notFound(unknown);
@@ -177,54 +203,88 @@ function pluginConfigRequirementPath(
   return ["extensions", pluginId, "config", ...segments];
 }
 
+function resolvedSecretPresent(
+  value: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  // secrets.yaml 支持 env:NAME；判断“是否配置”必须看解析后的值。
+  return typeof value === "string" && resolveSecretValue(value, env).trim().length > 0;
+}
+
+function pluginConfigSatisfied(
+  requirement: string,
+  ctx: EngineContext,
+  pluginId: string,
+): boolean {
+  const path = pluginConfigRequirementPath(requirement, pluginId);
+  return path !== undefined && dependencyPresent(dig(ctx.configPlain, path));
+}
+
+function pluginSecretSatisfied(
+  requirement: string,
+  ctx: EngineContext,
+  pluginId: string,
+): boolean {
+  const name = requirement.slice("secret:".length);
+  if (!name) return false;
+  const value = dig(ctx.secrets, ["extensions", pluginId, name]);
+  return resolvedSecretPresent(value);
+}
+
+function pluginRequirementSatisfied(
+  requirement: string,
+  ctx: EngineContext,
+  pluginId: string,
+): boolean {
+  // 外部插件的依赖边界与 loader 一致：只认自己的私有密钥和私有配置。
+  if (requirement.startsWith("secret:")) {
+    return pluginSecretSatisfied(requirement, ctx, pluginId);
+  }
+  if (requirement.startsWith("config:")) {
+    return pluginConfigSatisfied(requirement, ctx, pluginId);
+  }
+  return false;
+}
+
+function builtinSecretsSatisfied(requirement: string, ctx: EngineContext): boolean {
+  const path = requirement.split(".").slice(1);
+  const value = dig(ctx.secrets, path);
+  if (resolvedSecretPresent(value)) return true;
+  // 密钥只放在环境变量里（未写入 secrets.yaml）时也要允许 enable。
+  const envName = secretEnvNameForPath(path);
+  return envName !== undefined && (process.env[envName] ?? "").trim().length > 0;
+}
+
+function searxngKeySatisfied(
+  requirement: string,
+  ctx: EngineContext,
+): boolean | undefined {
+  const searxngEngine = parseSearxngSecretRequirement(requirement);
+  if (searxngEngine === undefined) return undefined;
+  const engine = ctx.searxng.find((item) => item.name === searxngEngine);
+  return (
+    engine !== undefined &&
+    engine.apiKey !== undefined &&
+    resolveSearxngApiKey(engine.apiKey).trim().length > 0
+  );
+}
+
+function builtinConfigSatisfied(requirement: string, ctx: EngineContext): boolean {
+  const value = dig(ctx.configPlain, requirement.slice("config:".length).split("."));
+  return dependencyPresent(value);
+}
+
 function requirementSatisfied(
   requirement: string,
   ctx: EngineContext,
   pluginId?: string,
 ): boolean {
-  // 外部插件的依赖边界与 loader 一致：只认自己的私有密钥和私有配置。
-  if (pluginId) {
-    if (requirement.startsWith("secret:")) {
-      const name = requirement.slice("secret:".length);
-      if (!name) return false;
-      const value = dig(ctx.secrets, ["extensions", pluginId, name]);
-      // secrets.yaml 支持 env:NAME；判断“是否配置”必须看解析后的值。
-      return typeof value === "string" && resolveSecretValue(value, process.env).trim().length > 0;
-    }
-    if (requirement.startsWith("config:")) {
-      const path = pluginConfigRequirementPath(requirement, pluginId);
-      return path !== undefined && dependencyPresent(dig(ctx.configPlain, path));
-    }
-    return false;
-  }
-
-  if (requirement.startsWith("secrets.")) {
-    const path = requirement.split(".").slice(1);
-    const value = dig(ctx.secrets, path);
-    // secrets.yaml 支持 env:NAME；判断“是否配置”必须看解析后的值。
-    if (typeof value === "string" && resolveSecretValue(value, process.env).trim().length > 0) {
-      return true;
-    }
-    // 密钥只放在环境变量里（未写入 secrets.yaml）时也要允许 enable。
-    const envName = secretEnvNameForPath(path);
-    return envName !== undefined && (process.env[envName] ?? "").trim().length > 0;
-  }
-  if (requirement.startsWith("secret:")) {
-    return false;
-  }
-  const searxngEngine = parseSearxngSecretRequirement(requirement);
-  if (searxngEngine !== undefined) {
-    const engine = ctx.searxng.find((item) => item.name === searxngEngine);
-    return (
-      engine !== undefined &&
-      engine.apiKey !== undefined &&
-      resolveSearxngApiKey(engine.apiKey).trim().length > 0
-    );
-  }
-  if (requirement.startsWith("config:")) {
-    const value = dig(ctx.configPlain, requirement.slice("config:".length).split("."));
-    return dependencyPresent(value);
-  }
+  if (pluginId) return pluginRequirementSatisfied(requirement, ctx, pluginId);
+  if (requirement.startsWith("secrets.")) return builtinSecretsSatisfied(requirement, ctx);
+  if (requirement.startsWith("secret:")) return false;
+  const searxng = searxngKeySatisfied(requirement, ctx);
+  if (searxng !== undefined) return searxng;
+  if (requirement.startsWith("config:")) return builtinConfigSatisfied(requirement, ctx);
   return false;
 }
 
@@ -252,49 +312,33 @@ function pathRank(file: string, ctx: EngineContext): number {
   return 2;
 }
 
-/**
- * 批量启用/禁用：先解析、校验依赖并生成全部写入计划，任一步失败不写任何文件；
- * 通过后按 searxng settings.yml → gateway.yaml 顺序落盘，任一步写失败恢复已写文件。
- * 调用方负责整栈重启一次。
- */
-export function setEngines(
-  root: string,
-  names: readonly string[],
-  enabled: boolean,
-  options: { knownSearxng?: Iterable<string> } = {},
-): { changed: string[] } {
+function normalizeEngineNames(names: readonly string[]): string[] {
   const requested = [...new Set(names.map((name) => name.trim()).filter((name) => name.length > 0))];
   if (requested.length === 0) {
     throw new CliError("UNEXPECTED", EXIT.USAGE, "engines enable/disable 至少需要一个引擎名");
   }
+  return requested;
+}
 
-  const ctx = loadEngineContext(root);
-  const local = localRecords(ctx);
-  const knownSearxng = new Set(options.knownSearxng ?? []);
-  const records = resolveRecords(requested, local, knownSearxng);
-
-  if (enabled) {
-    const retired = records.find(
-      (record) =>
-        record.group === "searxng" && isRetiredCommercialSearxngEngine(record.name),
+function assertCanEnable(records: readonly EngineRecord[], ctx: EngineContext): void {
+  const retired = records.find(
+    (record) => record.group === "searxng" && isRetiredCommercialSearxngEngine(record.name),
+  );
+  if (retired) {
+    throw new CliError(
+      "CONFIG_INVALID",
+      EXIT.INVALID,
+      `SearXNG 商业源 ${retired.id} 已退出，不再支持启用；请改用网关原生源`,
+      { engine: retired.id },
     );
-    if (retired) {
-      throw new CliError(
-        "CONFIG_INVALID",
-        EXIT.INVALID,
-        `SearXNG 商业源 ${retired.id} 已退出，不再支持启用；请改用网关原生源`,
-        { engine: retired.id },
-      );
-    }
-    checkRequirements(records, ctx);
   }
+  checkRequirements(records, ctx);
+}
 
-  const changes: EngineChange[] = records.map((record) => ({
-    group: record.group,
-    name: record.name,
-    enabled,
-  }));
-
+function planEngineWrites(
+  changes: readonly EngineChange[],
+  ctx: EngineContext,
+): EngineWrite[] {
   const writes: EngineWrite[] = [];
   const seenPaths = new Set<string>();
   for (const store of STORES) {
@@ -308,38 +352,78 @@ export function setEngines(
       writes.push(write);
     }
   }
+  return writes;
+}
 
+function validateEngineWrites(writes: readonly EngineWrite[], ctx: EngineContext): void {
   const configWrite = writes.find((write) => write.path === ctx.paths.config);
-  if (configWrite) {
-    validateConfigTexts({ configText: configWrite.text, secretsText: readTextIfExists(ctx.paths.secrets) });
-  }
+  if (!configWrite) return;
+  validateConfigTexts({
+    configText: configWrite.text,
+    secretsText: readTextIfExists(ctx.paths.secrets),
+  });
+}
 
-  const ordered = [...writes].sort((a, b) => pathRank(a.path, ctx) - pathRank(b.path, ctx));
+function restoreWrittenFile(
+  file: string,
+  originals: ReadonlyMap<string, string | undefined>,
+): void {
+  try {
+    const original = originals.get(file);
+    if (original === undefined) fs.unlinkSync(file);
+    else writeFileAtomic(file, original);
+  } catch {
+    // 恢复失败不覆盖原始写入错误
+  }
+}
+
+function writeEngineWrites(ordered: readonly EngineWrite[], ctx: EngineContext): void {
   const originals = new Map<string, string | undefined>();
   for (const write of ordered) originals.set(write.path, readTextIfExists(write.path));
 
   const written: string[] = [];
   try {
     for (const write of ordered) {
-      if (write.path === ctx.paths.config) {
-        writeConfigFile(write.path, write.text);
-      } else {
-        writeFileAtomic(write.path, write.text);
-      }
+      if (write.path === ctx.paths.config) writeConfigFile(write.path, write.text);
+      else writeFileAtomic(write.path, write.text);
       written.push(write.path);
     }
   } catch (error) {
-    for (const file of written.reverse()) {
-      try {
-        const original = originals.get(file);
-        if (original === undefined) fs.unlinkSync(file);
-        else writeFileAtomic(file, original);
-      } catch {
-        // 恢复失败不覆盖原始写入错误
-      }
-    }
+    for (const file of written.reverse()) restoreWrittenFile(file, originals);
     throw error;
   }
+}
+
+/**
+ * 批量启用/禁用：先解析、校验依赖并生成全部写入计划，任一步失败不写任何文件；
+ * 通过后按 searxng settings.yml → gateway.yaml 顺序落盘，任一步写失败恢复已写文件。
+ * 调用方负责整栈重启一次。
+ */
+export function setEngines(
+  root: string,
+  names: readonly string[],
+  enabled: boolean,
+  options: { knownSearxng?: Iterable<string> } = {},
+): { changed: string[] } {
+  const requested = normalizeEngineNames(names);
+
+  const ctx = loadEngineContext(root);
+  const knownSearxng = new Set(options.knownSearxng ?? []);
+  const records = resolveRecords(requested, localRecords(ctx), knownSearxng);
+
+  if (enabled) assertCanEnable(records, ctx);
+
+  const changes: EngineChange[] = records.map((record) => ({
+    group: record.group,
+    name: record.name,
+    enabled,
+  }));
+
+  const writes = planEngineWrites(changes, ctx);
+  validateEngineWrites(writes, ctx);
+
+  const ordered = [...writes].sort((a, b) => pathRank(a.path, ctx) - pathRank(b.path, ctx));
+  writeEngineWrites(ordered, ctx);
 
   return { changed: requested };
 }

@@ -50,20 +50,60 @@ export function buildEntries(lines: string[], service: string): LogEntry[] {
   return entries;
 }
 
+function entryTime(entry: LogEntry): number | null {
+  if (!entry.at) return null;
+  const parsed = Date.parse(entry.at);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+function compareTime(a: number | null, b: number | null): number {
+  if (a === b) return 0;
+  if (a === null) return -1;
+  if (b === null) return 1;
+  return a - b;
+}
+
 /** 稳定排序：有时间的按时间，无时间戳的条目排在最前。 */
 export function mergeEntries(entries: LogEntry[]): LogEntry[] {
   const decorated = entries.map((entry, index) => ({ entry, index }));
   decorated.sort((a, b) => {
-    const ta = a.entry.at ? Date.parse(a.entry.at) : Number.NaN;
-    const tb = b.entry.at ? Date.parse(b.entry.at) : Number.NaN;
-    const va = Number.isNaN(ta) ? null : ta;
-    const vb = Number.isNaN(tb) ? null : tb;
-    if (va !== null && vb !== null && va !== vb) return va - vb;
-    if (va === null && vb !== null) return -1;
-    if (va !== null && vb === null) return 1;
-    return a.index - b.index;
+    const byTime = compareTime(entryTime(a.entry), entryTime(b.entry));
+    return byTime !== 0 ? byTime : a.index - b.index;
   });
   return decorated.map((item) => item.entry);
+}
+
+function trimPartialFirstLine(fd: number, position: number, lines: string[]): string[] {
+  // 块从行中间开始时丢弃被截断的首行片段；恰好落在行首时保留。
+  const one = Buffer.alloc(1);
+  fs.readSync(fd, one, 0, 1, position - 1);
+  return one[0] !== 0x0a ? lines.slice(1) : lines;
+}
+
+function readChunkLines(fd: number, position: number, size: number): string[] {
+  const buffer = Buffer.alloc(size - position);
+  fs.readSync(fd, buffer, 0, buffer.length, position);
+
+  const lines = buffer.toString("utf8").split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  if (position > 0) return trimPartialFirstLine(fd, position, lines);
+  return lines;
+}
+
+function readTailFromFd(fd: number, count: number): string[] {
+  const size = fs.fstatSync(fd).size;
+  if (size === 0) return [];
+
+  let length = Math.min(size, Math.max(64 * 1024, count * 128));
+  for (;;) {
+    const position = Math.max(0, size - length);
+    const lines = readChunkLines(fd, position, size);
+    if (position === 0 || lines.length > count) {
+      return lines.slice(-count);
+    }
+    if (length >= size) return lines.slice(-count);
+    length = Math.min(size, length * 2);
+  }
 }
 
 /** 读取文件末尾 count 行；文件不存在返回空数组。 */
@@ -78,30 +118,7 @@ export function readTailLines(file: string, count: number): string[] {
   }
 
   try {
-    const size = fs.fstatSync(fd).size;
-    if (size === 0) return [];
-
-    let length = Math.min(size, Math.max(64 * 1024, count * 128));
-    for (;;) {
-      const position = Math.max(0, size - length);
-      const buffer = Buffer.alloc(size - position);
-      fs.readSync(fd, buffer, 0, buffer.length, position);
-
-      let lines = buffer.toString("utf8").split("\n");
-      if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-      if (position > 0) {
-        // 块从行中间开始时丢弃被截断的首行片段；恰好落在行首时保留。
-        const one = Buffer.alloc(1);
-        fs.readSync(fd, one, 0, 1, position - 1);
-        if (one[0] !== 0x0a) lines = lines.slice(1);
-      }
-
-      if (position === 0 || lines.length > count) {
-        return lines.slice(-count);
-      }
-      if (length >= size) return lines.slice(-count);
-      length = Math.min(size, length * 2);
-    }
+    return readTailFromFd(fd, count);
   } finally {
     fs.closeSync(fd);
   }
@@ -197,6 +214,57 @@ function entriesFromChunk(
   return entries;
 }
 
+function initFollowStates(dir: string, services: string[]): Map<string, FollowState> {
+  const states = new Map<string, FollowState>();
+  for (const service of services) {
+    states.set(service, {
+      offset: fileSize(path.join(dir, `${service}.log`)),
+      partial: "",
+    });
+  }
+  return states;
+}
+
+function readFollowBatch(dir: string, states: Map<string, FollowState>): LogEntry[] {
+  const batch: LogEntry[] = [];
+  for (const [service, state] of states) {
+    const file = path.join(dir, `${service}.log`);
+    const text = readIncrement(file, state);
+    batch.push(...entriesFromChunk(text, service, state));
+  }
+  return batch;
+}
+
+function emitEntries(entries: LogEntry[], onEntry: (entry: LogEntry) => void): void {
+  for (const entry of entries) onEntry(entry);
+}
+
+async function followLoop(
+  dir: string,
+  states: Map<string, FollowState>,
+  options: FollowLogsOptions,
+  pollMs: number,
+  windowMs: number,
+  isStopped: () => boolean,
+): Promise<void> {
+  while (!isStopped()) {
+    await sleep(pollMs);
+    if (isStopped()) break;
+
+    const batch = readFollowBatch(dir, states);
+    if (batch.length === 0) continue;
+
+    // 给同一时间窗内到达的行一个排序机会。
+    await sleep(windowMs);
+    if (isStopped()) {
+      emitEntries(mergeEntries(batch), options.onEntry);
+      break;
+    }
+    batch.push(...readFollowBatch(dir, states));
+    emitEntries(mergeEntries(batch), options.onEntry);
+  }
+}
+
 /**
  * 从当前 EOF 开始跟随新增行；先按 500ms 轮询读取，再等 200ms 小窗统一排序输出。
  * 不会输出启动前的历史行。
@@ -205,14 +273,7 @@ export async function followLogs(options: FollowLogsOptions): Promise<void> {
   const dir = rootPaths(options.root).logsDir;
   const pollMs = options.pollMs ?? 500;
   const windowMs = options.windowMs ?? 200;
-  const states = new Map<string, FollowState>();
-
-  for (const service of options.services) {
-    states.set(service, {
-      offset: fileSize(path.join(dir, `${service}.log`)),
-      partial: "",
-    });
-  }
+  const states = initFollowStates(dir, options.services);
 
   let stopped = false;
   const onAbort = (): void => {
@@ -220,34 +281,8 @@ export async function followLogs(options: FollowLogsOptions): Promise<void> {
   };
   options.signal?.addEventListener("abort", onAbort);
 
-  const readBatch = (): LogEntry[] => {
-    const batch: LogEntry[] = [];
-    for (const [service, state] of states) {
-      const file = path.join(dir, `${service}.log`);
-      const text = readIncrement(file, state);
-      batch.push(...entriesFromChunk(text, service, state));
-    }
-    return batch;
-  };
-
   try {
-    while (!stopped) {
-      await sleep(pollMs);
-      if (stopped) break;
-
-      let batch = readBatch();
-      if (batch.length === 0) continue;
-
-      // 给同一时间窗内到达的行一个排序机会。
-      await sleep(windowMs);
-      if (stopped) {
-        batch = mergeEntries(batch);
-        for (const entry of batch) options.onEntry(entry);
-        break;
-      }
-      batch.push(...readBatch());
-      for (const entry of mergeEntries(batch)) options.onEntry(entry);
-    }
+    await followLoop(dir, states, options, pollMs, windowMs, () => stopped);
   } finally {
     options.signal?.removeEventListener("abort", onAbort);
   }

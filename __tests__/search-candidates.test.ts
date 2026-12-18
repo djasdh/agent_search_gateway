@@ -5,13 +5,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resetExternalEngineProvidersForTests, setExternalEngineProviders } from "../src/engines/registry.js";
 import type { EngineProvider, EngineRuntime, GatewaySearchResult, SearchPage } from "../src/engines/provider.js";
 import type { EmbeddingProvider } from "../src/search/embedding/provider.js";
-import { webSearchResult } from "../src/engines/web.js";
 import { createFetchService } from "../src/fetch/service.js";
 import { extensionsDir, loadExtensions } from "../src/extensions/loader.js";
 import { Logger } from "../src/logger.js";
 import type { SourceDescriptor } from "../src/engines/source-catalog.js";
+import { parseRef } from "../src/engines/ref.js";
 import { validateResult } from "../src/search/candidate.js";
-import { createSearchService } from "../src/search/service.js";
+import { createSearchService, type SearchMetrics, type SearchOutcome } from "../src/search/service.js";
 import { FakeEmbeddingProvider } from "./helpers/fakes.js";
 import { fetchServiceDeps, makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
 
@@ -41,6 +41,68 @@ function sourceDescriptor(id = "gateway.search:test"): SourceDescriptor {
     enabled: true,
     available: true,
   };
+}
+
+function provider(
+  name: string,
+  search: EngineRuntime["search"],
+  categories: string[] = ["general"],
+): EngineProvider {
+  return {
+    id: `gateway.search:${name}`,
+    group: "gateway.search",
+    name,
+    kind: "gateway",
+    displayName: name,
+    capabilities: () => categories.map((category) => ({ category, requiresQuery: true })),
+    available: () => true,
+    enabled: () => true,
+    runtime: { kind: "search", search },
+  };
+}
+
+type CleanedSearchResult = NonNullable<SearchOutcome["results"]>[number];
+
+function candidatePage(results: SearchPage["results"], titles: string[]): GatewaySearchResult {
+  return {
+    ok: true,
+    latencyMs: 1,
+    results,
+    display: { items: titles.map((title) => ({ title, content: "", engines: ["display-only"] })) },
+  };
+}
+
+function findByOrigin(results: readonly CleanedSearchResult[], ref: string): CleanedSearchResult | undefined {
+  return results.find((item) => item.origins.some((origin) => origin.ref === ref));
+}
+
+function expectSharedCandidateMerged(results: readonly CleanedSearchResult[]): void {
+  const shared = findByOrigin(results, "obj@item/3");
+  expect(shared?.origins).toEqual([
+    { sourceId: "gateway.search:alpha", rank: 5, ref: "obj@item/3", score: 0.4, engines: ["alpha"] },
+    { sourceId: "gateway.search:beta", rank: 1, ref: "obj@other/3", score: 0.7, engines: ["beta"] },
+  ]);
+  expect(shared?.version).toBe("v1");
+  expect(shared?.text).toBe("from alpha");
+  expect(shared?.origins.map((origin) => origin.engines)).toEqual([["alpha"], ["beta"]]);
+}
+
+function expectIndependentObjectsKept(results: readonly CleanedSearchResult[]): void {
+  const sameRef = findByOrigin(results, "obj@item/2");
+  expect(sameRef?.origins.map((origin) => origin.ref)).toEqual(["obj@item/2", "obj@item/2"]);
+  const separateText = findByOrigin(results, "obj@item/4");
+  expect(separateText?.origins).toHaveLength(1);
+  const otherVersion = findByOrigin(results, "obj@other/5");
+  expect(otherVersion?.origins).toHaveLength(1);
+}
+
+function expectVersionedSegmentsKept(results: readonly CleanedSearchResult[]): void {
+  const versions = results.filter((item) => item.ref === "obj@item/1");
+  expect(versions.map((item) => [item.version, item.range, item.text])).toEqual(expect.arrayContaining([
+    ["v1", [0, 0], "alpha first"],
+    ["v1", [1, 1], "alpha second"],
+    ["v2", [0, 0], "new version"],
+  ]));
 }
 
 describe("搜索源结果契约校验", () => {
@@ -98,9 +160,23 @@ describe("搜索源结果契约校验", () => {
     expect(result).not.toHaveProperty("extra");
   });
 
+  it("按首个 @ 分隔并保留私有地址原样；第三方 NUL 拒绝而 web/file 保留特例", () => {
+    expect(parseRef("example@video.comment.s0b9=123?page=1@q")).toEqual({
+      pluginId: "example",
+      address: "video.comment.s0b9=123?page=1@q",
+    });
+    expect(parseRef("example@bad\0address")).toBeUndefined();
+    expect(parseRef("web@https://example.com/a\0b")).toEqual({
+      pluginId: "web",
+      address: "https://example.com/a\0b",
+    });
+    expect(parseRef("file@a\0b")).toEqual({ pluginId: "file", address: "a\0b" });
+  });
+
   it.each([
     ["缺少 ref", { ref: "bad", text: "x" }, "ref"],
     ["缺少地址", { ref: "example@", text: "x" }, "ref"],
+    ["第三方地址含 NUL", { ref: "example@bad\0address", text: "x" }, "NUL"],
     ["非网页 web@", { ref: "web@javascript:alert(1)", text: "x" }, "http/https"],
     ["带凭据 web@", { ref: "web@https://u:p@example.com/a", text: "x" }, "http/https"],
     ["非法 file@", { ref: "file@abc123", text: "x" }, "文件地址"],
@@ -150,24 +226,6 @@ describe("搜索源结果契约校验", () => {
 });
 
 describe("搜索候选的跨源合并与追溯", () => {
-  function provider(
-    name: string,
-    search: EngineRuntime["search"],
-    categories: string[] = ["general"],
-  ): EngineProvider {
-    return {
-      id: `gateway.search:${name}`,
-      group: "gateway.search",
-      name,
-      kind: "gateway",
-      displayName: name,
-      capabilities: () => categories.map((category) => ({ category, requiresQuery: true })),
-      available: () => true,
-      enabled: () => true,
-      runtime: { kind: "search", search },
-    };
-  }
-
   it("缺失 score 不按 0 参与加权排序：无分候选保留原位，有分候选稳定重排", async () => {
     const mixed = provider("mixed", async () => ({
       ok: true,
@@ -382,13 +440,7 @@ describe("搜索候选的跨源合并与追溯", () => {
   });
 
   it("共享业务键合并且保留各源原始引用和分数，不同版本或分段独立保留", async () => {
-    const page = (results: SearchPage["results"], titles: string[]): GatewaySearchResult => ({
-      ok: true,
-      latencyMs: 1,
-      results,
-      display: { items: titles.map((title) => ({ title, content: "", engines: ["display-only"] })) },
-    });
-    const alpha = provider("alpha", async () => page([
+    const alpha = provider("alpha", async () => candidatePage([
       { ref: "obj@item/1", key: "item:1", version: "v1", text: "alpha first", range: [0, 0], score: 0.2 },
       { ref: "obj@item/1", key: "item:1", version: "v1", text: "alpha second", range: [1, 1], score: 0.5 },
       { ref: "obj@item/1", key: "item:1", version: "v2", text: "new version", range: [0, 0], score: 0.9 },
@@ -396,7 +448,7 @@ describe("搜索候选的跨源合并与追溯", () => {
       { ref: "obj@item/3", key: "shared-key", version: "v1", text: "from alpha", range: [0, 0], score: 0.4 },
       { ref: "obj@item/4", text: "identical text", range: [0, 0], score: 0.1 },
     ], ["Alpha First", "Alpha Second", "Alpha V2", "Alpha Item2", "Alpha Shared", "Alpha Item4"]));
-    const beta = provider("beta", async () => page([
+    const beta = provider("beta", async () => candidatePage([
       { ref: "obj@other/3", key: "shared-key", version: "v1", text: "from beta", range: [0, 0], score: 0.7 },
       { ref: "obj@item/2", text: "beta same object", range: [0, 0], score: 0.8 },
       { ref: "obj@other/5", key: "shared-key", version: "v2", text: "other version", range: [0, 0], score: 0.6 },
@@ -429,30 +481,173 @@ describe("搜索候选的跨源合并与追溯", () => {
     expect(outcome.ok, outcome.text).toBe(true);
     const results = outcome.results ?? [];
     expect(results).toHaveLength(7);
-
-    const shared = results.find((item) => item.origins.some((o) => o.ref === "obj@item/3"));
-    expect(shared?.origins).toEqual([
-      { sourceId: "gateway.search:alpha", rank: 5, ref: "obj@item/3", score: 0.4, engines: ["alpha"] },
-      { sourceId: "gateway.search:beta", rank: 1, ref: "obj@other/3", score: 0.7, engines: ["beta"] },
-    ]);
-    expect(shared?.version).toBe("v1");
-    expect(shared?.text).toBe("from alpha");
-
-    const noKeyMerged = results.find((item) => item.origins.some((o) => o.ref === "obj@item/2"));
-    expect(noKeyMerged?.origins.map((o) => o.ref)).toEqual(["obj@item/2", "obj@item/2"]);
-    const separate = results.find((item) => item.origins.some((o) => o.ref === "obj@item/4"));
-    expect(separate?.origins).toHaveLength(1);
-
-    const versions = results.filter((item) => item.ref === "obj@item/1");
-    expect(versions.map((item) => [item.version, item.range, item.text])).toEqual(expect.arrayContaining([
-      ["v1", [0, 0], "alpha first"],
-      ["v1", [1, 1], "alpha second"],
-      ["v2", [0, 0], "new version"],
-    ]));
-    expect(results.find((item) => item.origins.some((o) => o.ref === "obj@other/5"))?.origins).toHaveLength(1);
-    // 来源展示标签不改变归属，融合与输出均能看到两个原始来源。
-    expect(shared?.origins.map((o) => o.engines)).toEqual([["alpha"], ["beta"]]);
+    // 共享业务键合并保留双方原始引用/分数；不同对象、版本或分段独立保留。
+    expectSharedCandidateMerged(results);
+    expectIndependentObjectsKept(results);
+    expectVersionedSegmentsKept(results);
     expect(outcome.text).toContain("`obj@item/3`");
+  });
+
+  it.each([
+    ["第三方地址含 NUL", { ref: "obj@bad\0address", text: "bad" }, "NUL"],
+    ["重叠范围", { ref: "obj@item=1", text: "a\nb", ranges: [[0, 1], [1, 1]] }, "乱序"],
+  ] as const)("真实 search/single 链路拒绝非法候选（%s）且不计入交付", async (_label, candidate, message) => {
+    let calls = 0;
+    const invalid = provider("invalid_candidate", async () => {
+      calls += 1;
+      return {
+        ok: true,
+        latencyMs: 1,
+        results: [
+          candidate,
+          { ref: "web@https://ok.example/valid", text: "有效候选" },
+        ],
+      };
+    });
+    setExternalEngineProviders([invalid]);
+    const settings = makeSettings({
+      search: {
+        routing: {
+          categories: {
+            general: { mode: "auto", resident: ["gateway.search:invalid_candidate"], exclude: ["searxng"] },
+          },
+        },
+      },
+      rerank: { enabled: false, engine_boost: {} },
+      embedding: { enabled: false },
+    });
+    const metrics: SearchMetrics[] = [];
+    const service = createSearchService(
+      searchServiceDeps(settings, makeSecrets()),
+      { enabled: false, blocked: new Set(), allowlist: new Set(), count: 0 },
+      logger,
+      {
+        objectPlugins: new Map([["obj", {}]]),
+        metricsSink: (metric) => metrics.push(metric),
+      },
+    );
+    const outcome = await service.search({ query: "invalid candidate", categories: "general" });
+    expect(outcome.ok).toBe(false);
+    expect(outcome.code).toBe("SEARCH_INVALID");
+    expect(outcome.results).toBeUndefined();
+    expect(outcome.text).toContain("[SEARCH_INVALID]");
+    expect(outcome.text).toContain(message);
+    expect(outcome.text).not.toContain("有效候选");
+    expect(outcome.text).not.toContain("请稍后重试");
+    expect(metrics.at(-1)).toMatchObject({
+      outcome: "invalid",
+      errorCode: "SEARCH_INVALID",
+      finalCount: 0,
+      resultSources: [],
+    });
+
+    const single = await service.single({
+      sourceId: "gateway.search:invalid_candidate",
+      query: "invalid candidate",
+      categories: "general",
+      numResults: 10,
+    });
+    expect(single.ok).toBe(false);
+    expect(single.code).toBe("SEARCH_INVALID");
+    expect(single.finalCount).toBeUndefined();
+    expect(single.metric).toMatchObject({ called: true, rawCount: 0, cleanedCount: 0, status: "failed" });
+    expect(calls).toBe(2);
+  });
+});
+
+describe("普通 search 与 single 统一失败码映射", () => {
+  function mappingDeps(sourceId: string) {
+    return searchServiceDeps(
+      makeSettings({
+        search: {
+          routing: {
+            categories: {
+              general: { mode: "explicit", rotating: [sourceId], exclude: ["searxng"], fanout: 1 },
+            },
+          },
+        },
+        rerank: { enabled: false, engine_boost: {} },
+        embedding: { enabled: false },
+      }),
+      makeSecrets(),
+    );
+  }
+
+  function sourceErrorProvider(name: string, error: {
+    kind: "auth" | "timeout" | "network" | "api" | "invalid";
+    status?: number;
+    message: string;
+  }) {
+    return provider(name, async () => ({ ok: false, latencyMs: 1, error }));
+  }
+
+  it.each([
+    ["auth", { kind: "auth", message: "需要登录" }, "SEARCH_AUTH_REQUIRED", "auth_required", "failed"],
+    ["HTTP 401", { kind: "api", status: 401, message: "unauthorized" }, "SEARCH_AUTH_REQUIRED", "auth_required", "failed"],
+    ["HTTP 403", { kind: "api", status: 403, message: "forbidden" }, "SEARCH_AUTH_REQUIRED", "auth_required", "failed"],
+    ["invalid", { kind: "invalid", message: "源拒绝该请求" }, "SEARCH_INVALID", "invalid", "failed"],
+    ["timeout", { kind: "timeout", message: "slow" }, "SEARCH_TIMEOUT", "timeout", "timeout"],
+    ["network", { kind: "network", message: "down" }, "SEARCH_UPSTREAM", "upstream_error", "failed"],
+    ["api", { kind: "api", message: "bad gateway" }, "SEARCH_UPSTREAM", "upstream_error", "failed"],
+  ] as const)(
+    "%s 单失败源 search/single 同码且指标正确",
+    async (_label, error, code, outcomeName, metricStatus) => {
+      setExternalEngineProviders([sourceErrorProvider("failing", error)]);
+      const metrics: SearchMetrics[] = [];
+      const service = createSearchService(
+        mappingDeps("gateway.search:failing"),
+        { enabled: false, blocked: new Set(), allowlist: new Set(), count: 0 },
+        logger,
+        { metricsSink: (metric) => metrics.push(metric) },
+      );
+      const outcome = await service.search({ query: "mapping", categories: "general" });
+      expect(outcome.ok).toBe(false);
+      expect(outcome.code).toBe(code);
+      expect(outcome.text).toContain(`[${code}]`);
+      expect(metrics.at(-1)).toMatchObject({
+        outcome: outcomeName,
+        errorCode: code,
+        finalCount: 0,
+        resultSources: [],
+      });
+      const single = await service.single({
+        sourceId: "gateway.search:failing",
+        query: "mapping",
+        categories: "general",
+      });
+      expect(single.ok).toBe(false);
+      expect(single.code).toBe(code);
+      expect(single.metric).toMatchObject({ called: true, status: metricStatus });
+    },
+  );
+
+  it("auth/invalid 不附固定稍后重试建议且保留鉴权提示", async () => {
+    const auth = {
+      ...sourceErrorProvider("auth_hint", { kind: "api", status: 403, message: "denied" }),
+      authHint: "请更新 API 凭据。",
+    };
+    setExternalEngineProviders([auth]);
+    const service = createSearchService(
+      mappingDeps("gateway.search:auth_hint"),
+      { enabled: false, blocked: new Set(), allowlist: new Set(), count: 0 },
+      logger,
+    );
+    const denied = await service.search({ query: "auth", categories: "general" });
+    expect(denied.code).toBe("SEARCH_AUTH_REQUIRED");
+    expect(denied.text).toContain("处理：请更新 API 凭据。");
+    expect(denied.text).not.toContain("请稍后重试");
+
+    setExternalEngineProviders([
+      sourceErrorProvider("invalid_hint", { kind: "invalid", message: "请求内容不合法" }),
+    ]);
+    const invalid = await createSearchService(
+      mappingDeps("gateway.search:invalid_hint"),
+      { enabled: false, blocked: new Set(), allowlist: new Set(), count: 0 },
+      logger,
+    ).search({ query: "invalid", categories: "general" });
+    expect(invalid.code).toBe("SEARCH_INVALID");
+    expect(invalid.text).toContain("请求内容不合法");
+    expect(invalid.text).not.toContain("请稍后重试");
   });
 });
 
@@ -535,7 +730,15 @@ describe("V2 插件对象发现、读取与搜索引用贯通", () => {
       ["video-example@video.comment.s0b9=123?page=1@q", "v7", [3, 3], "第三条"],
     ]);
     expect(outcome.results?.[0]?.display).toMatchObject({ title: "视频评论", content: "query=comments" });
-    expect(outcome.text).toContain("`video-example@video.comment.s0b9=123?page=1@q`");
+    const locator = "`video-example@video.comment.s0b9=123?page=1@q`";
+    expect(outcome.text).toContain(locator);
+    expect(outcome.text.split(locator)).toHaveLength(4);
+    expect(outcome.text).toContain(`${locator} · 0–0 · v7`);
+    expect(outcome.text).toContain(`${locator} · 1–2 · v7`);
+    expect(outcome.text).toContain(`${locator} · 3–3 · v7`);
+    expect(outcome.text).toContain("第一条");
+    expect(outcome.text).toContain("第二条上半段\r\n第二条下半段");
+    expect(outcome.text).toContain("第三条");
 
     const fetchDeps = fetchServiceDeps(makeSettings({ ad_filter: { enabled: false } }));
     fetchDeps.plugins.objects = loaded.objects;

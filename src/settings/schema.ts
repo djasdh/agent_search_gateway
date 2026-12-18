@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { storageAccountSchema } from "../extensions/config.js";
+import { EXTENSION_ID_RE } from "../extensions/manifest.js";
 import { GATEWAY_SOURCES } from "./gateway-sources.js";
 
 /**
@@ -269,6 +271,22 @@ export const fetchSchema = z
   })
   .strict();
 
+/** 第三方插件持久缓存库的全局配额；数据库固定为 data/plugin-cache.sqlite。 */
+export const pluginCacheSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    max_bytes: z.int().positive().default(67108864),
+    max_entries: z.int().positive().default(10000),
+  })
+  .strict();
+
+/** 第三方插件向量索引的独立总开关；数据库固定为 data/plugin-index.sqlite。 */
+export const pluginIndexSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+  })
+  .strict();
+
 const screenshotSchema = z
   .object({
     enabled: z.boolean().default(true),
@@ -310,10 +328,10 @@ export const embeddingSchema = z
   .strict();
 
 /**
- * 第三方扩展的网关配置（按完整 engineId 索引）。
+ * 第三方扩展的网关配置（routing 按完整 engineId 索引；config/storage_account 按 manifest id 索引）。
  *
- * 承载路由覆盖与插件私有配置：插件自身有默认类别，用户在这里按引擎改写；
- * config 段由插件 manifest 的 config_schema 校验，网关这里只要求它是对象。
+ * config 段由插件 manifest 的 config_schema 校验，网关这里只要求它是对象；
+ * storage_account 用于插件缓存、向量索引与文件授权的账户作用域隔离，不进入 config/secret/routing。
  */
 const extensionRoutingSchema = z
   .object({
@@ -326,10 +344,24 @@ const extensionSchema = z
   .object({
     routing: extensionRoutingSchema.default(() => extensionRoutingSchema.parse({})),
     config: z.record(z.string(), z.unknown()).default(() => ({})),
+    storage_account: storageAccountSchema.optional(),
   })
   .strict();
 
-export const extensionsSchema = z.record(z.string(), extensionSchema).default({});
+export const extensionsSchema = z
+  .record(z.string(), extensionSchema)
+  .superRefine((entries, ctx) => {
+    for (const [key, entry] of Object.entries(entries)) {
+      if (entry.storage_account === undefined || EXTENSION_ID_RE.test(key)) continue;
+      ctx.addIssue({
+        code: "custom",
+        path: [key, "storage_account"],
+        message:
+          "storage_account 只能写在 extensions.<manifest id> 项上，不能放在 engineId 项上",
+      });
+    }
+  })
+  .default({});
 
 export const settingsSchema = z
   .object({
@@ -343,6 +375,8 @@ export const settingsSchema = z
     fetch: fetchSchema.default(() => fetchSchema.parse({})),
     browser: browserSchema.default(() => browserSchema.parse({})),
     embedding: embeddingSchema.default(() => embeddingSchema.parse({})),
+    plugin_cache: pluginCacheSchema.default(() => pluginCacheSchema.parse({})),
+    plugin_index: pluginIndexSchema.default(() => pluginIndexSchema.parse({})),
     extensions: extensionsSchema,
   })
   .strict();

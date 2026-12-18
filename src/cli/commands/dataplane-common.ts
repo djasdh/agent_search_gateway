@@ -14,11 +14,48 @@ export function usage(message: string): never {
   throw new CliError("UNEXPECTED", EXIT.USAGE, message);
 }
 
-/**
- * 顺序解析 `--name value` / `--name=value`，支持 `--` 结束选项。
- *
- * search/fetch 是面向人的命令，未知选项直接报错，避免把拼错的 flag 当成查询。
- */
+function splitLongOption(arg: string): { name: string; inline: string | undefined } {
+  const eq = arg.indexOf("=");
+  const name = eq === -1 ? arg : arg.slice(0, eq);
+  const inline = eq === -1 ? undefined : arg.slice(eq + 1);
+  return { name, inline };
+}
+
+function validateNewOption(name: string, allowed: Set<string>, values: Record<string, string>): void {
+  if (!allowed.has(name)) usage(`未知选项：${name}`);
+  // 重复指定同一选项时不要静默“后者覆盖”，直接报用法错误（`--name=a --name=b` 与 `--name a --name b` 一致）。
+  if (values[name] !== undefined) usage(`${name} 只能指定一次`);
+}
+
+function readOptionValue(rest: string[], index: number, name: string): string {
+  const value = rest[index + 1];
+  // 下一个 token 是另一个选项时视为缺值，避免把它吞成当前选项的值。
+  if (value === undefined || (value.startsWith("--") && value !== "--")) usage(`${name} 需要一个值`);
+  return value;
+}
+
+/** 解析一个长选项 token，返回额外消耗的 token 数。 */
+function parseLongOption(
+  rest: string[],
+  index: number,
+  allowed: Set<string>,
+  values: Record<string, string>,
+): number {
+  const { name, inline } = splitLongOption(rest[index]!);
+  validateNewOption(name, allowed, values);
+  if (inline !== undefined) {
+    values[name] = inline;
+    return 0;
+  }
+  values[name] = readOptionValue(rest, index, name);
+  return 1;
+}
+
+function isUnknownShortOption(arg: string): boolean {
+  return arg.startsWith("-") && arg.length > 1;
+}
+
+/** 顺序解析 `--name value` / `--name=value`，支持 `--` 结束选项，未知选项直接报错。 */
 export function parseOptions(rest: string[], valueFlags: readonly string[]): ParsedOptions {
   const allowed = new Set(valueFlags);
   const values: Record<string, string> = {};
@@ -27,35 +64,19 @@ export function parseOptions(rest: string[], valueFlags: readonly string[]): Par
 
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i]!;
-    if (!endOfOptions && arg === "--") {
-      endOfOptions = true;
-      continue;
-    }
-
-    if (!endOfOptions && arg.startsWith("--")) {
-      const eq = arg.indexOf("=");
-      const name = eq === -1 ? arg : arg.slice(0, eq);
-      if (!allowed.has(name)) usage(`未知选项：${name}`);
-      // 重复指定同一选项时不要静默“后者覆盖”，直接报用法错误（`--name=a --name=b` 与 `--name a --name b` 一致）。
-      if (values[name] !== undefined) usage(`${name} 只能指定一次`);
-      const inline = eq === -1 ? undefined : arg.slice(eq + 1);
-      if (inline !== undefined) {
-        values[name] = inline;
+    if (!endOfOptions) {
+      if (arg === "--") {
+        endOfOptions = true;
         continue;
       }
-      const value = rest[i + 1];
-      // 下一个 token 是另一个选项时视为缺值，避免把它吞成当前选项的值。
-      if (value === undefined || (value.startsWith("--") && value !== "--")) {
-        usage(`${name} 需要一个值`);
+      if (arg.startsWith("--")) {
+        i += parseLongOption(rest, i, allowed, values);
+        continue;
       }
-      values[name] = value;
-      i += 1;
-      continue;
-    }
-
-    // 单横线短选项（如 -x）没有定义，一律当拼错报错；纯 `-` 是 stdin 约定，保留为位置参数。
-    if (!endOfOptions && arg.startsWith("-") && arg.length > 1) {
-      usage(`未知选项：${arg}`);
+      // 单横线短选项（如 -x）没有定义，一律当拼错报错；纯 `-` 是 stdin 约定，保留为位置参数。
+      if (isUnknownShortOption(arg)) {
+        usage(`未知选项：${arg}`);
+      }
     }
 
     positionals.push(arg);

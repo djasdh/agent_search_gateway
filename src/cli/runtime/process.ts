@@ -96,6 +96,29 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
+function killWindowsProcessTree(pid: number, force: boolean): void {
+  // 非 force 先用不带 /f 的 taskkill 结束进程树，宽限期后仍存活再 /f。
+  const args = ["/pid", String(pid), "/t", ...(force ? ["/f"] : [])];
+  runSync("taskkill", args, { timeoutMs: 10_000 });
+}
+
+function killProcessGroup(pid: number, signal: NodeJS.Signals): boolean {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function killSingleProcess(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // 进程可能已经退出。
+  }
+}
+
 /**
  * 结束进程树。
  * Unix 优先对进程组发信号（supervisor 以 detached 启动，子进程在同一组）；
@@ -105,27 +128,12 @@ export function killProcessTree(pid: number, signal: NodeJS.Signals = "SIGTERM",
   if (!Number.isInteger(pid) || pid <= 0) return;
 
   if (process.platform === "win32") {
-    // 非 force 先用不带 /f 的 taskkill 结束进程树，宽限期后仍存活再 /f。
-    const args = ["/pid", String(pid), "/t", ...(force ? ["/f"] : [])];
-    runSync("taskkill", args, { timeoutMs: 10_000 });
+    killWindowsProcessTree(pid, force);
     return;
   }
 
-  try {
-    process.kill(-pid, signal);
-    return;
-  } catch (error) {
-    const code = error && typeof error === "object" ? (error as NodeJS.ErrnoException).code : undefined;
-    if (code === "ESRCH" && !force) {
-      // 进程组不存在时再尝试单个 pid。
-    }
-  }
-
-  try {
-    process.kill(pid, signal);
-  } catch {
-    // 进程可能已经退出。
-  }
+  if (killProcessGroup(pid, signal)) return;
+  killSingleProcess(pid, signal);
 }
 
 /** 轮询等待进程退出；返回是否在超时内退出。 */

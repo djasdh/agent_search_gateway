@@ -12,6 +12,28 @@ export interface ParsedDataImage {
 
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 
+function parseDataMeta(meta: string): { contentType: string; isBase64: boolean } | undefined {
+  const parts = meta.split(";");
+  const contentType = (parts[0] ?? "").trim().toLowerCase();
+  if (!contentType.startsWith("image/")) return undefined;
+  const isBase64 = parts.slice(1).some((part) => part.trim().toLowerCase() === "base64");
+  return { contentType, isBase64 };
+}
+
+function decodeBase64Payload(payload: string): Buffer | undefined {
+  const compact = payload.replace(/\s+/g, "");
+  if (compact.length === 0 || !BASE64_RE.test(compact)) return undefined;
+  return Buffer.from(compact, "base64");
+}
+
+function decodePercentPayload(payload: string): Buffer | undefined {
+  try {
+    return Buffer.from(decodeURIComponent(payload), "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * 解析 `data:image/png;base64,...` / `data:image/svg+xml,%3Csvg...`。
  * 非图片、空数据、非法 base64 一律返回 undefined。
@@ -22,26 +44,13 @@ export function parseDataImage(src: string): ParsedDataImage | undefined {
   const comma = src.indexOf(",");
   if (comma === -1) return undefined;
 
-  const meta = src.slice("data:".length, comma);
+  const meta = parseDataMeta(src.slice("data:".length, comma));
+  if (!meta) return undefined;
+
   const payload = src.slice(comma + 1);
-  const parts = meta.split(";");
-  const contentType = (parts[0] ?? "").trim().toLowerCase();
-  if (!contentType.startsWith("image/")) return undefined;
-
-  const isBase64 = parts.slice(1).some((part) => part.trim().toLowerCase() === "base64");
-  let bytes: Buffer;
-  if (isBase64) {
-    const compact = payload.replace(/\s+/g, "");
-    if (compact.length === 0 || !BASE64_RE.test(compact)) return undefined;
-    bytes = Buffer.from(compact, "base64");
-  } else {
-    try {
-      bytes = Buffer.from(decodeURIComponent(payload), "utf8");
-    } catch {
-      return undefined;
-    }
-  }
-
-  if (bytes.length === 0) return undefined;
-  return { contentType, bytes };
+  const bytes = meta.isBase64
+    ? decodeBase64Payload(payload)
+    : decodePercentPayload(payload);
+  if (!bytes || bytes.length === 0) return undefined;
+  return { contentType: meta.contentType, bytes };
 }

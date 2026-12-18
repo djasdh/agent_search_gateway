@@ -9,6 +9,34 @@ import type { CliResult, CliRunOptions } from "./types.js";
 
 const DEFAULT_MAX_BUFFER = 4 * 1024 * 1024;
 
+type CliExecError = NodeJS.ErrnoException & { killed?: boolean };
+
+function exitCodeOf(error: CliExecError | null): number | null {
+  if (!error) return null;
+  return typeof error.code === "number" ? error.code : null;
+}
+
+function spawnErrorOf(error: CliExecError | null): string | undefined {
+  if (!error) return undefined;
+  return typeof error.code === "string" ? error.code : undefined;
+}
+
+function toCliResult(
+  err: Error | null,
+  stdout: string | null,
+  stderr: string | null,
+): CliResult {
+  const error = err as CliExecError | null;
+  return {
+    failed: Boolean(err),
+    exitCode: exitCodeOf(error),
+    timedOut: Boolean(error?.killed),
+    spawnError: spawnErrorOf(error),
+    stdout: stdout ?? "",
+    stderr: stderr ?? "",
+  };
+}
+
 export function runCliProcess(
   command: string,
   args: readonly string[],
@@ -27,15 +55,7 @@ export function runCliProcess(
         cwd: opts.cwd,
       },
       (err, stdout, stderr) => {
-        const e = err as (NodeJS.ErrnoException & { killed?: boolean }) | null;
-        resolve({
-          failed: Boolean(err),
-          exitCode: e && typeof e.code === "number" ? e.code : null,
-          timedOut: Boolean(e?.killed),
-          spawnError: e && typeof e.code === "string" ? e.code : undefined,
-          stdout: stdout ?? "",
-          stderr: stderr ?? "",
-        });
+        resolve(toCliResult(err, stdout, stderr));
       },
     );
   });

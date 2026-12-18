@@ -20,67 +20,89 @@ interface RemoteEngine {
   enabled: boolean;
 }
 
-async function fetchSearxngEngines(url: string): Promise<RemoteEngine[]> {
-  const timeout = startTimeout(3000);
-  let payload: unknown;
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function connectionError(url: string, error: unknown, timedOut: boolean): CliError {
+  if (timedOut || isAbortLikeError(error)) {
+    return new CliError(
+      "BACKEND_DOWN",
+      EXIT.FAIL,
+      `无法连接 searxng（${url}/config）：请求超时 (>3000ms)`,
+    );
+  }
+  return new CliError(
+    "BACKEND_DOWN",
+    EXIT.FAIL,
+    `无法连接 searxng（${url}/config）：${errorMessage(error)}`,
+  );
+}
+
+async function fetchConfigText(
+  url: string,
+  signal: AbortSignal,
+  timedOut: () => boolean,
+): Promise<string> {
+  let res: Response;
   try {
-    let res: Response;
-    try {
-      res = await fetch(`${url}/config`, { signal: timeout.signal });
-    } catch (error) {
-      if (timeout.timedOut() || isAbortLikeError(error)) {
-        throw new CliError("BACKEND_DOWN", EXIT.FAIL, `无法连接 searxng（${url}/config）：请求超时 (>3000ms)`);
-      }
-      throw new CliError(
-        "BACKEND_DOWN",
-        EXIT.FAIL,
-        `无法连接 searxng（${url}/config）：${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      throw new CliError("BACKEND_DOWN", EXIT.FAIL, `searxng /config 返回 HTTP ${res.status}`);
-    }
-
-    let text: string;
-    try {
-      text = await res.text();
-    } catch (error) {
-      if (timeout.timedOut() || isAbortLikeError(error)) {
-        throw new CliError("BACKEND_DOWN", EXIT.FAIL, `无法连接 searxng（${url}/config）：请求超时 (>3000ms)`);
-      }
-      throw new CliError(
-        "BACKEND_DOWN",
-        EXIT.FAIL,
-        `无法连接 searxng（${url}/config）：${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-
-    try {
-      payload = JSON.parse(text) as unknown;
-    } catch (error) {
-      throw new CliError(
-        "BACKEND_DOWN",
-        EXIT.FAIL,
-        `searxng /config 不是合法 JSON：${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  } finally {
-    timeout.dispose();
+    res = await fetch(`${url}/config`, { signal });
+  } catch (error) {
+    throw connectionError(url, error, timedOut());
   }
 
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new CliError("BACKEND_DOWN", EXIT.FAIL, `searxng /config 返回 HTTP ${res.status}`);
+  }
+
+  try {
+    return await res.text();
+  } catch (error) {
+    throw connectionError(url, error, timedOut());
+  }
+}
+
+function parseConfigPayload(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch (error) {
+    throw new CliError(
+      "BACKEND_DOWN",
+      EXIT.FAIL,
+      `searxng /config 不是合法 JSON：${errorMessage(error)}`,
+    );
+  }
+}
+
+function parseRemoteEngine(item: unknown): RemoteEngine | undefined {
+  if (!item || typeof item !== "object") return undefined;
+  const record = item as Record<string, unknown>;
+  if (typeof record.name !== "string" || !record.name) return undefined;
+  return { name: record.name, enabled: record.enabled !== false };
+}
+
+function parseRemoteEngines(payload: unknown): RemoteEngine[] {
   const engines = (payload as { engines?: unknown })?.engines;
   if (!Array.isArray(engines)) return [];
 
   const result: RemoteEngine[] = [];
   for (const item of engines) {
-    if (!item || typeof item !== "object") continue;
-    const record = item as Record<string, unknown>;
-    if (typeof record.name !== "string" || !record.name) continue;
-    result.push({ name: record.name, enabled: record.enabled !== false });
+    const engine = parseRemoteEngine(item);
+    if (engine) result.push(engine);
   }
   return result;
+}
+
+async function fetchSearxngEngines(url: string): Promise<RemoteEngine[]> {
+  const timeout = startTimeout(3000);
+  try {
+    const text = await fetchConfigText(url, timeout.signal, timeout.timedOut);
+    const payload = parseConfigPayload(text);
+    return parseRemoteEngines(payload);
+  } finally {
+    timeout.dispose();
+  }
 }
 
 function searxngRecord(engine: SearxngEngineState, ctx: EngineContext): EngineRecord {

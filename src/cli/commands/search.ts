@@ -37,7 +37,21 @@ const VALUE_FLAGS = [
   "--timeout",
 ] as const;
 
-export const run: CommandFn = async ({ root, rest }) => {
+function validateSafesearch(safesearch: string | undefined): void {
+  if (safesearch !== undefined && !["0", "1", "2"].includes(safesearch)) {
+    usage(`--safesearch 只支持 0 / 1 / 2（当前：${safesearch}）`);
+  }
+}
+
+function compactArgs(entries: Array<[string, unknown]>): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  for (const [key, value] of entries) {
+    if (value !== undefined) args[key] = value;
+  }
+  return args;
+}
+
+function parseSearchRequest(rest: string[]): { args: Record<string, unknown>; timeoutSeconds: number } {
   const { values, positionals } = parseOptions(rest, VALUE_FLAGS);
   if (positionals.length > 1) usage(`search 只接受一个 query（含空格请加引号）\n${USAGE}`);
 
@@ -54,24 +68,28 @@ export const run: CommandFn = async ({ root, rest }) => {
   const imagePathRaw = optionString(values, "--image-path");
   const imagePath = imagePathRaw === undefined ? undefined : resolve(imagePathRaw);
 
-  if (safesearch !== undefined && !["0", "1", "2"].includes(safesearch)) {
-    usage(`--safesearch 只支持 0 / 1 / 2（当前：${safesearch}）`);
-  }
+  validateSafesearch(safesearch);
   if (!query && imagePath === undefined && categories === undefined) {
     usage(`search 需要 query，或 --image-path / --categories\n${USAGE}`);
   }
 
-  const args: Record<string, unknown> = { query };
-  if (categories !== undefined) args.categories = categories;
-  if (engines !== undefined) args.engines = engines;
-  if (language !== undefined) args.language = language;
-  if (safesearch !== undefined) args.safesearch = safesearch;
-  if (numResults !== undefined) args.num_results = numResults;
-  if (recallLimit !== undefined) args.recall_limit = recallLimit;
-  if (fanout !== undefined) args.fanout = fanout;
-  if (minScore !== undefined) args.min_score = minScore;
-  if (imagePath !== undefined) args.image_path = imagePath;
+  const args = compactArgs([
+    ["query", query],
+    ["categories", categories],
+    ["engines", engines],
+    ["language", language],
+    ["safesearch", safesearch],
+    ["num_results", numResults],
+    ["recall_limit", recallLimit],
+    ["fanout", fanout],
+    ["min_score", minScore],
+    ["image_path", imagePath],
+  ]);
+  return { args, timeoutSeconds };
+}
 
+export const run: CommandFn = async ({ root, rest }) => {
+  const { args, timeoutSeconds } = parseSearchRequest(rest);
   const result = await callGatewayTool(root, "search", args, timeoutSeconds * 1000);
   return result.isError ? toolFailure(result, "SEARCH_FAILED") : toolSuccess(result);
 };

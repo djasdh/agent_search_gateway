@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Logger } from "../src/logger.js";
+import { createSilentLogger } from "./helpers/logger.js";
 import { closeGatewayRuntime, createServer } from "../src/server.js";
 import type { Settings } from "../src/settings/index.js";
 import { deepMerge, makeSecrets, makeSettings, type DeepPartial } from "./helpers/settings.js";
@@ -12,13 +12,7 @@ const DIR = mkdtempSync(join(tmpdir(), "gw-runtime-"));
 const HOSTS = join(DIR, "hosts");
 writeFileSync(HOSTS, "0.0.0.0 ads.example.com\n");
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = createSilentLogger();
 
 function makeConfig(overrides: DeepPartial<Settings> = {}): Settings {
   const base: DeepPartial<Settings> = {

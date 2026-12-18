@@ -93,53 +93,68 @@ export interface RoutePlanMetric {
   issues: Array<{ path: string; reason: string; message: string }>;
 }
 
-/** 计算并行区间并集跨度、累计工作量与并发峰值（T-04）。 */
-export function computeCriticalPath(
-  wallMs: number,
-  globalQueueMs: number,
-  sources: readonly SourceExecutionMetric[],
-  stages: Record<string, number>,
-  routeMs: number,
-): CriticalPathMetric {
-  const intervals = sources
-    .filter(
-      (source) =>
-        source.called &&
-        typeof source.startedAtMs === "number" &&
-        typeof source.endedAtMs === "number" &&
-        source.endedAtMs >= source.startedAtMs,
-    )
-    .map((source) => ({
-      sourceId: source.sourceId,
-      startMs: source.startedAtMs!,
-      endMs: source.endedAtMs!,
-    }));
-  const upstreamWorkMs = sources.reduce((sum, source) => sum + (source.called ? source.callMs ?? 0 : 0), 0);
-  let upstreamSpanMs = 0;
-  let concurrencyPeak = 0;
-  if (intervals.length > 0) {
-    const events: Array<[number, number]> = [];
-    for (const interval of intervals) {
-      events.push([interval.startMs, 1]);
-      events.push([interval.endMs, -1]);
-    }
-    // 同一时刻先处理结束再处理开始，峰值不会把首尾相接误算为重叠。
-    events.sort((a, b) => (a[0] === b[0] ? a[1] - b[1] : a[0] - b[0]));
-    let active = 0;
-    let span = 0;
-    let lastStart: number | undefined;
-    for (const [time, delta] of events) {
-      if (active === 0 && delta > 0) lastStart = time;
-      active += delta;
-      concurrencyPeak = Math.max(concurrencyPeak, active);
-      if (active === 0 && lastStart !== undefined) {
-        span += Math.max(0, time - lastStart);
-        lastStart = undefined;
-      }
-    }
-    upstreamSpanMs = span;
-  }
+type TimedSource = SourceExecutionMetric & { startedAtMs: number; endedAtMs: number };
 
+function hasTimeline(source: SourceExecutionMetric): source is TimedSource {
+  if (!source.called) return false;
+  if (typeof source.startedAtMs !== "number") return false;
+  if (typeof source.endedAtMs !== "number") return false;
+  return source.endedAtMs >= source.startedAtMs;
+}
+
+function buildSourceIntervals(
+  sources: readonly SourceExecutionMetric[],
+): CriticalPathMetric["sourceIntervals"] {
+  return sources.filter(hasTimeline).map((source) => ({
+    sourceId: source.sourceId,
+    startMs: source.startedAtMs,
+    endMs: source.endedAtMs,
+  }));
+}
+
+function compareIntervalEvents(a: [number, number], b: [number, number]): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  return a[1] - b[1];
+}
+
+function intervalEvents(intervals: CriticalPathMetric["sourceIntervals"]): Array<[number, number]> {
+  const events: Array<[number, number]> = [];
+  for (const interval of intervals) {
+    if (interval.endMs <= interval.startMs) continue;
+    events.push([interval.startMs, 1], [interval.endMs, -1]);
+  }
+  return events;
+}
+
+function computeIntervalStats(intervals: CriticalPathMetric["sourceIntervals"]): {
+  span: number;
+  peak: number;
+} {
+  const events = intervalEvents(intervals);
+  // 同一时刻先处理结束再处理开始，峰值不会把首尾相接误算为重叠。
+  events.sort(compareIntervalEvents);
+  let active = 0;
+  let span = 0;
+  let peak = 0;
+  let segmentStart: number | undefined;
+  for (const [time, delta] of events) {
+    if (active === 0 && delta > 0) segmentStart = time;
+    active += delta;
+    peak = Math.max(peak, active);
+    if (active === 0 && segmentStart !== undefined) {
+      span += Math.max(0, time - segmentStart);
+      segmentStart = undefined;
+    }
+  }
+  const observedPeak = intervals.length > 0 ? Math.max(1, peak) : 0;
+  return { span, peak: observedPeak };
+}
+
+function resolveBlockingStage(
+  routeMs: number,
+  globalQueueMs: number,
+  stages: Record<string, number>,
+): string {
   let blockingStage = "route";
   let blockingValue = routeMs;
   for (const [stage, value] of Object.entries(stages)) {
@@ -148,23 +163,49 @@ export function computeCriticalPath(
       blockingStage = stage;
     }
   }
+  if ((stages.upstream ?? 0) >= blockingValue) return "upstream";
+  if (globalQueueMs >= blockingValue) return "global_queue";
+  return blockingStage;
+}
+
+function findBlockingSource(sources: readonly SourceExecutionMetric[]): string | undefined {
   let blockingSource: string | undefined;
   let latestEnd = -1;
   for (const source of sources) {
-    if (source.called && (source.callMs ?? 0) > 0 && (source.endedAtMs ?? -1) > latestEnd) {
-      latestEnd = source.endedAtMs ?? -1;
+    if (!source.called) continue;
+    if (!((source.callMs ?? 0) > 0)) continue;
+    const endedAtMs = source.endedAtMs ?? -1;
+    if (endedAtMs > latestEnd) {
+      latestEnd = endedAtMs;
       blockingSource = source.sourceId;
     }
   }
-  if ((stages.upstream ?? 0) >= blockingValue) blockingStage = "upstream";
-  else if (globalQueueMs >= blockingValue) blockingStage = "global_queue";
+  return blockingSource;
+}
+
+/** 计算并行区间并集跨度、累计工作量与并发峰值（T-04）。 */
+export function computeCriticalPath(
+  wallMs: number,
+  globalQueueMs: number,
+  sources: readonly SourceExecutionMetric[],
+  stages: Record<string, number>,
+  routeMs: number,
+): CriticalPathMetric {
+  const intervals = buildSourceIntervals(sources);
+  const { span, peak } = computeIntervalStats(intervals);
+  const upstreamWorkMs = sources.reduce(
+    (sum, source) => sum + (source.called ? source.callMs ?? 0 : 0),
+    0,
+  );
+  const blockingStage = resolveBlockingStage(routeMs, globalQueueMs, stages);
+  const blockingSource = findBlockingSource(sources);
 
   return {
     wallMs,
     upstreamWorkMs,
-    upstreamSpanMs,
+    upstreamSpanMs: span,
     globalQueueMs,
-    concurrencyPeak,
+    concurrencyPeak: peak,
     blockingStage,
     ...(blockingSource ? { blockingSource } : {}),
     stages,

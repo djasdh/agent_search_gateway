@@ -25,19 +25,26 @@ export function dot(a: Float32Array, b: Float32Array): number {
   return s;
 }
 
-/** 转为 sqlite-vec 可绑定的 JSON 文本（`[1,0,0,0]`）。 */
-export function toVectorJson(vec: Float32Array): string {
-  return `[${Array.from(vec).join(",")}]`;
+/**
+ * 转为 sqlite-vec 可绑定的小端 float32 字节；返回独立的 Uint8Array（byteOffset 为 0），
+ * 避免把带偏移视图或原生缓冲边界暴露给驱动。
+ */
+export function toVectorBytes(vec: Float32Array): Uint8Array {
+  const bytes = new Uint8Array(vec.length * 4);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < vec.length; i++) view.setFloat32(i * 4, vec[i], true);
+  return bytes;
 }
 
-/**
- * 还原 vec0 读出的向量：`embedding` 列类型为 Uint8Array（float32 小端）。
- * 先复制一份，保证 byteOffset 对齐且不依赖外部 buffer 生命周期。
- */
+/** 还原 vec0 读出的小端 float32 字节；支持带任意 byteOffset 的未对齐视图。 */
 export function fromVectorBytes(bytes: Uint8Array): Float32Array {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return new Float32Array(copy.buffer);
+  if (bytes.byteLength % 4 !== 0) {
+    throw new RangeError(`向量字节长度必须为 4 的倍数：${bytes.byteLength}`);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const vec = new Float32Array(bytes.byteLength / 4);
+  for (let i = 0; i < vec.length; i++) vec[i] = view.getFloat32(i * 4, true);
+  return vec;
 }
 
 /** vec0 cosine 距离 → 相似度（越大越相似）。 */

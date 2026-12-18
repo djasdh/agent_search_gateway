@@ -6,7 +6,12 @@
 > 现行契约只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）；运行期类型统一为
 > `FetchProvider`。第三方插件的身份来自 manifest，配置、密钥与后端只读
 > `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends`，不注入宿主
-> `settings` / `secrets` / `getSecret` / `logger`。
+> `settings` / `secrets` / `getSecret` / `logger`。第三方 `fetch` 实际调用总能获得只读请求级
+> `ctx.signal`（调用方取消与顶层 `fetch.timeout_ms` 整次总期限合并）；`enabled` / `available` 等元数据钩子只拿私有上下文，
+> 与 `setup` 一样不注入 `signal` 或任何服务，`match(url)` 不接收上下文。
+> 六种基础设施服务（`cache` / `index` / `http` / `fetch` / `browser` / `files`）仅在 manifest `services`
+> 声明且可用时于 `runtime.search` / `fetch` / `resolve` 实际调用注入；API、可用性、超时/取消、安全边界及共享 loader
+> 生命周期见 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8。
 
 ## 平台与通道由扩展声明
 
@@ -74,8 +79,9 @@ interface FetchProvider {
   channels?: readonly FetchChannel[];
 
   match(url: URL): boolean;
-  enabled?(ctx: FetchProviderContext): boolean;
-  available?(ctx: FetchProviderContext): boolean;
+  // enabled / available 只拿私有上下文（pluginConfig / pluginSecrets / pluginBackends），无 signal 或服务。
+  enabled?(ctx: PluginPrivateContext): boolean;
+  available?(ctx: PluginPrivateContext): boolean;
   fetch(url: URL, ctx: FetchProviderContext): Promise<FetchProviderResult>;
 }
 ```
@@ -95,19 +101,20 @@ Loader 统一从 V2 manifest 派生外部 provider 的身份：`id` / `name` 取
 注册表 `find` 的顺序固定为：`enabled` → `match`，任一抛错都视为不接管，
 不会影响后续插件，也不会影响通用抓取路径。
 
-插件**已接管**后，其失败结果（包括 `fetch` 抛错、返回 `ok: false`，或 HTTP 403 / 429 等）直接返回，
+插件**已接管**后，其自身失败结果（包括 `fetch` 抛错、返回 `ok: false`，或 HTTP 403 / 429 等）直接返回，
 不再回退通用抓取，也不会升级 FlareSolverr / 浏览器渲染；只有未匹配或 `enabled(ctx)` 返回 false 时
 才走通用抓取链路。插件匹配发生在通用缓存之前，插件结果不写入通用抓取缓存。
 
-```ts
-const provider = fetchProviderRegistry.find(url, ctx);
-if (provider) return await fetchViaProvider(provider, url, ctx);
-// 否则继续 SSRF 校验 + 通用抓取
-```
+顶层 `fetch.timeout_ms` 限制一次抓取的总耗时（默认 15000 ms）。DNS、重定向、浏览器回退、插件请求与正文处理都不重置期限。
+调用方取消或总期限到达时，网关中止 `ctx.signal` 并结束等待，沿用 `FETCH_TIMEOUT`，文本区分取消与超时。
+插件自行抛错或中止仍按插件失败处理。通过声明的服务发起请求时，`timeoutMs` 只能缩短、不能超过宿主 `fetch.timeout_ms`，
+并遵循契约 3.8 的协议/凭据/SSRF/跨域重定向/有界读取约束（含一次性 `ReadableStream` 请求体在需保留请求体的重定向处不可重放，返回 `FETCH_NETWORK`）；`ctx.fetch.page` 始终走通用抓取、不再次进入 fetch 插件分发。
 
 ### 对象命名空间保留
 
 网关保留 `web@` / `file@` 对象命名空间：`web@` 走通用抓取（跳过 URL 插件接管、不提供版本），`file@` 只读取文件存储。第三方扩展不能声明 `manifest.id` 为 `web` / `file` 的 `objects`；对象读取通过入口 `resolve`，规则见 [扩展](extensions.md) 与 [V2 接口契约](extension-v2-contract.md)，不经 `FetchProvider` 分发。
+
+对象读取与 URL 抓取共用顶层 `fetch.timeout_ms` 整次总期限：`web@` 超时返回 `FETCH_TIMEOUT`，第三方对象宿主超时返回 `OBJECT_TIMEOUT`；对象 `resolve` 仅在真正调用方取消时返回 `OBJECT_ABORTED`，插件自身抛错仍按原契约透传错误码或 `OBJECT_RESOLVE_FAILED`。
 
 ### 上下文
 
@@ -116,12 +123,30 @@ interface FetchProviderContext {
   pluginConfig?: Readonly<Record<string, unknown>>; // 外部插件私有配置
   pluginSecrets?: Record<string, string>;           // 外部插件密钥
   pluginBackends?: PluginBackends;                  // V2 声明 backends 时注入
+  readonly signal?: AbortSignal;                    // 实际 fetch 调用总会注入的只读取消信号；元数据钩子不提供
+  cache?: PluginCache;                              // 以下服务仅声明且可用时于 fetch 实际调用注入
+  index?: PluginIndex;
+  http?: PluginHttp;
+  fetch?: PluginFetch;                              // 通用 page / extract，不递归分发插件
+  browser?: PluginBrowser;
+  files?: PluginFiles;
 }
 ```
 
 - 外部插件只读 `ctx.pluginConfig` / `ctx.pluginSecrets`；声明了 `backends` 时还可以读
-  `ctx.pluginBackends`。loader 总是隔离开关与调用上下文，不注入宿主
+  `ctx.pluginBackends`。loader 总是隔离上下文，不注入宿主
   `settings` / `secrets` / `getSecret` / `logger`。
+- 第三方 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消与 `fetch.timeout_ms` 整次总期限合并），
+  插件应让自有 HTTP / CLI 请求与它协作取消；`enabled` / `available` 等元数据钩子只收到私有上下文，
+  不注入 `signal` 或任何服务，`setup` 也没有这些字段；`match(url)` 直接使用 URL 参数，不读上下文。
+- `ctx.cache` / `ctx.index` / `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files` 仅在 manifest 声明对应
+  `services` 且可用时于 `fetch` 实际调用注入；未声明或可用性不满足时字段缺省，其它服务与功能照常。
+  各服务互相独立，例如 `plugin_cache` 关闭不影响 `ctx.http` / `ctx.fetch` / `ctx.files`；`ctx.index` 还需
+  `plugin_index.enabled=true`（默认关闭）、embedding 探针成功与 `sqlite-vec`；`ctx.browser` 还需 `browser.enabled` 开启（已装配浏览器池；启用后的启动/渲染失败是调用错误，不会使字段缺省）。
+  `ctx.files` 私有读写仅限自身作用域；`fetch.files_route` 开启时返回的 `url` 是公开 `/files/<sha256>` 链接，不按账号鉴权，关闭时无 `url`。
+  句柄仅当次 `fetch` 调用有效，不得跨调用保存；在 `cache.remember` 共享 loader 内调用各服务默认跟随共享任务
+  生命周期，`remember` 的共享加载仍须使用传入的 `sharedSignal`。完整 API（`IndexHit` 可直接作候选，按需将 `similarity` 显式转为 `score`）、
+  作用域、取消与关闭语义见 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8。
 - `pluginConfig` 来自 `gateway.yaml → extensions.<manifest id>.config`，由 manifest 的
   `config_schema` 校验并补齐默认值，递归冻结。声明了 schema 时即使没有用户配置也会注入。
 - `pluginSecrets` 来自 `secrets.yaml → extensions.<manifest id>.<name>`；`env:NAME` 已解析，
@@ -139,10 +164,13 @@ export const exampleProvider: FetchProvider = {
   // ...
   enabled: (ctx) => ctx.pluginConfig?.enabled !== false,
   async fetch(url, ctx) {
-    const timeoutMs = typeof ctx.pluginConfig?.timeout_ms === "number"
-      ? ctx.pluginConfig.timeout_ms
-      : 15000;
-    // ...
+    // ctx.signal 总是存在且只读；已合并调用方取消与宿主 fetch.timeout_ms 整次总期限。
+    const res = await globalThis.fetch(url, { signal: ctx.signal });
+    if (!res.ok) {
+      await res.body?.cancel();
+      return errorResult("EXAMPLE_HTTP", `HTTP ${res.status}`);
+    }
+    return htmlResult(await res.text(), res.url || url.toString());
   },
 };
 ```
@@ -207,6 +235,9 @@ errorResult(code, message, { status?, finalUrl?, hint? });
 3. `match` 只做纯 URL 判断；开关与参数读 `ctx.pluginConfig`（如
    `enabled: (ctx) => ctx.pluginConfig?.enabled !== false`）；维护面信息写到
    `available(ctx)` 与 `requires`；在 `channels` 里声明该平台实际使用的通道。
+   `fetch` 内使用只读 `ctx.signal` 协作取消自有请求，不要把插件私有超时当作宿主总期限。
+   需要基础设施时在 manifest `services` 声明并在实际 `fetch` 调用使用 `ctx.cache` / `ctx.index` / `ctx.http` /
+   `ctx.fetch` / `ctx.browser` / `ctx.files`（未声明或不可用时判空，句柄不跨调用保存）。
 4. 在 `asg-extension.json` 的 `config_schema` 里声明私有配置；用户用
    `asg extensions config <id> --set key=value` 修改，密钥用
    `asg extensions secret <id> --name <name> --stdin` 写入。不需要改核心
@@ -214,7 +245,7 @@ errorResult(code, message, { status?, finalUrl?, hint? });
 5. 插件入口导出命名 `fetch`，由 `asg extensions install` 安装到
    `data/extensions/<id>/`；网关启动时自动加载。声明 `backends` 时，运行时用
    `ctx.pluginBackends.dir(id)` 取后端目录。
-6. 补测试：URL 匹配、`enabled` 禁用后 `find` 回退、配置默认值、结果字段与错误码。
+6. 补测试：URL 匹配、`enabled` 禁用后 `find` 回退、配置默认值、协作取消/超时、结果字段与错误码。
 
 注册表会在构造时检查重复 `id`，重复直接 `throw`，避免静默覆盖。
 
@@ -223,6 +254,7 @@ errorResult(code, message, { status?, finalUrl?, hint? });
 `FetchProvider` 与 `src/fetch/channels/` 是稳定契约。运行时加载由
 `src/extensions/loader.ts` 负责：扫描 `data/extensions/<id>/asg-extension.json`，按 V2
 manifest 的 `provides` 读取命名导出 `fetch` / `engine`，再注入 fetch 注册表与 gateway
-engine overlay。安装、校验与发布流程见 `docs/extensions.md`。
+engine overlay。加载器为实际 `fetch` 调用注入私有上下文、只读 `signal` 与按声明可用的服务句柄；
+元数据钩子、`match` 与 `setup` 不注入 `signal` 或任何服务。安装、校验与发布流程见 `docs/extensions.md`。
 
 插件与网关同进程运行，没有沙箱；只安装可信来源。

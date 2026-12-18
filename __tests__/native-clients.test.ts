@@ -66,6 +66,121 @@ function authHeader(call: FetchCall): string | undefined {
   return headersOf(call).authorization;
 }
 
+type SearchSuccess = Extract<GatewaySearchResult, { ok: true }>;
+
+function displayItem(res: SearchSuccess, index: number) {
+  return res.display?.items?.[index];
+}
+
+function expectExaParsedResults(res: SearchSuccess): void {
+  expect(res.results).toHaveLength(2);
+  expect(res.results[0]).toMatchObject({
+    ref: "web@https://a.example/one",
+    text: "One 片段一 片段二",
+  });
+  expect(res.results[1]).toMatchObject({
+    ref: "web@https://b.example/two",
+    text: "b.example 仅摘要",
+  });
+}
+
+function expectExaDisplayItems(res: SearchSuccess): void {
+  expect(displayItem(res, 0)).toMatchObject({
+    title: "One",
+    engines: ["exa"],
+    publishedDate: "2026-01-02T03:04:05.000Z",
+  });
+  expect(displayItem(res, 0)?.content).toContain("片段一");
+  expect(displayItem(res, 0)?.content).toContain("片段二");
+  expect(displayItem(res, 0)).not.toHaveProperty("url");
+  expect(displayItem(res, 1)).toMatchObject({
+    title: "b.example",
+    content: "仅摘要",
+    engines: ["exa"],
+  });
+}
+
+function expectTavilyParsedResults(res: SearchSuccess): void {
+  expect(res.results).toHaveLength(2);
+  expect(res.results[0]).toMatchObject({
+    ref: "web@https://t.example/1",
+    text: "T1 content 1",
+    score: 0.81,
+  });
+  expect(res.results[1]).toMatchObject({
+    ref: "web@https://t.example/2",
+    text: "t.example raw fallback",
+  });
+  expect(res.results[1]).not.toHaveProperty("score");
+  expect(displayItem(res, 0)).toMatchObject({
+    title: "T1",
+    content: "content 1",
+    engines: ["tavily"],
+    publishedDate: "Tue, 11 Mar 2025 17:00:00 GMT",
+  });
+  expect(displayItem(res, 0)).not.toHaveProperty("url");
+  expect(displayItem(res, 1)).toMatchObject({
+    title: "t.example",
+    content: "raw fallback",
+    engines: ["tavily"],
+  });
+}
+
+function expectFirecrawlWebResults(res: SearchSuccess): void {
+  expect(res.results).toHaveLength(2);
+  expect(res.results[0]).toMatchObject({
+    ref: "web@https://w.example/1",
+    text: "Web 1 web desc",
+  });
+  expect(res.results[1]).toMatchObject({
+    ref: "web@https://w.example/2",
+    text: "w.example # fallback markdown",
+  });
+  expect(displayItem(res, 0)).toMatchObject({
+    title: "Web 1",
+    content: "web desc",
+    engines: ["firecrawl"],
+  });
+  expect(displayItem(res, 1)).toMatchObject({
+    title: "w.example",
+    content: "# fallback markdown",
+  });
+}
+
+function expectFirecrawlNewsResults(res: SearchSuccess): void {
+  expect(res.results[0]).toMatchObject({
+    ref: "web@https://n.example/1",
+    text: "News 1 news snippet",
+  });
+  expect(displayItem(res, 0)).toMatchObject({
+    title: "News 1",
+    content: "news snippet",
+    publishedDate: "3 months ago",
+    engines: ["firecrawl"],
+  });
+  expect(displayItem(res, 0)).not.toHaveProperty("url");
+}
+
+function expectZhihuParsedResults(res: SearchSuccess): void {
+  expect(res.results).toHaveLength(2);
+  expect(res.results[0]).toMatchObject({
+    ref: "web@https://www.zhihu.com/question/1/answer/2?x=1",
+    text: "标题 & 说明 正文 内容",
+  });
+  expect(res.results[1].ref).toBe("web@https://www.zhihu.com/question/3");
+  expect(displayItem(res, 0)).toMatchObject({
+    title: "标题 & 说明",
+    content: "正文 内容",
+    engines: ["zhihu"],
+    publishedDate: "2026-01-02T03:04:05.000Z",
+  });
+  expect(displayItem(res, 0)).not.toHaveProperty("url");
+  expect(displayItem(res, 1)?.title).toBe("https://www.zhihu.com/question/3");
+  expect(displayItem(res, 1)?.content).toHaveLength(501);
+  expect(displayItem(res, 1)?.content?.endsWith("…")).toBe(true);
+  expect(displayItem(res, 1)).not.toHaveProperty("publishedDate");
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -138,28 +253,8 @@ describe("Exa 官方协议契约", () => {
     );
 
     const res = expectSuccess(await nativeSearch("exa", "q", options({ category: "news", limit: 2 })));
-    expect(res.results).toHaveLength(2);
-    expect(res.results[0]).toMatchObject({
-      ref: "web@https://a.example/one",
-      text: "One 片段一 片段二",
-    });
-    expect(res.results[1]).toMatchObject({
-      ref: "web@https://b.example/two",
-      text: "b.example 仅摘要",
-    });
-    expect(res.display?.items?.[0]).toMatchObject({
-      title: "One",
-      engines: ["exa"],
-      publishedDate: "2026-01-02T03:04:05.000Z",
-    });
-    expect(res.display?.items?.[0]?.content).toContain("片段一");
-    expect(res.display?.items?.[0]?.content).toContain("片段二");
-    expect(res.display?.items?.[0]).not.toHaveProperty("url");
-    expect(res.display?.items?.[1]).toMatchObject({
-      title: "b.example",
-      content: "仅摘要",
-      engines: ["exa"],
-    });
+    expectExaParsedResults(res);
+    expectExaDisplayItems(res);
   });
 
   it("空 results 成功；非 JSON 与畸形结构为 invalid", async () => {
@@ -243,29 +338,7 @@ describe("Tavily 官方协议契约", () => {
       }),
     );
     const res = expectSuccess(await nativeSearch("tavily", "q", options({ category: "news" })));
-    expect(res.results).toHaveLength(2);
-    expect(res.results[0]).toMatchObject({
-      ref: "web@https://t.example/1",
-      text: "T1 content 1",
-      score: 0.81,
-    });
-    expect(res.results[1]).toMatchObject({
-      ref: "web@https://t.example/2",
-      text: "t.example raw fallback",
-    });
-    expect(res.results[1]).not.toHaveProperty("score");
-    expect(res.display?.items?.[0]).toMatchObject({
-      title: "T1",
-      content: "content 1",
-      engines: ["tavily"],
-      publishedDate: "Tue, 11 Mar 2025 17:00:00 GMT",
-    });
-    expect(res.display?.items?.[0]).not.toHaveProperty("url");
-    expect(res.display?.items?.[1]).toMatchObject({
-      title: "t.example",
-      content: "raw fallback",
-      engines: ["tavily"],
-    });
+    expectTavilyParsedResults(res);
 
     installFetchStub(() => jsonResponse({ results: [] }));
     const empty = expectSuccess(await nativeSearch("tavily", "q", options()));
@@ -347,24 +420,7 @@ describe("Firecrawl 官方协议契约", () => {
       }),
     );
     const web = expectSuccess(await nativeSearch("firecrawl", "q", options({ category: "general" })));
-    expect(web.results).toHaveLength(2);
-    expect(web.results[0]).toMatchObject({
-      ref: "web@https://w.example/1",
-      text: "Web 1 web desc",
-    });
-    expect(web.results[1]).toMatchObject({
-      ref: "web@https://w.example/2",
-      text: "w.example # fallback markdown",
-    });
-    expect(web.display?.items?.[0]).toMatchObject({
-      title: "Web 1",
-      content: "web desc",
-      engines: ["firecrawl"],
-    });
-    expect(web.display?.items?.[1]).toMatchObject({
-      title: "w.example",
-      content: "# fallback markdown",
-    });
+    expectFirecrawlWebResults(web);
 
     installFetchStub(() =>
       jsonResponse({
@@ -383,17 +439,7 @@ describe("Firecrawl 官方协议契约", () => {
       }),
     );
     const news = expectSuccess(await nativeSearch("firecrawl", "q", options({ category: "news" })));
-    expect(news.results[0]).toMatchObject({
-      ref: "web@https://n.example/1",
-      text: "News 1 news snippet",
-    });
-    expect(news.display?.items?.[0]).toMatchObject({
-      title: "News 1",
-      content: "news snippet",
-      publishedDate: "3 months ago",
-      engines: ["firecrawl"],
-    });
-    expect(news.display?.items?.[0]).not.toHaveProperty("url");
+    expectFirecrawlNewsResults(news);
   });
 
   it("success=false 与 HTTP 错误、非 JSON 结构", async () => {
@@ -494,23 +540,7 @@ describe("知乎站内与全网官方协议契约", () => {
       }),
     );
     const res = expectSuccess(await nativeSearch("zhihu", "q", options()));
-    expect(res.results).toHaveLength(2);
-    expect(res.results[0]).toMatchObject({
-      ref: "web@https://www.zhihu.com/question/1/answer/2?x=1",
-      text: "标题 & 说明 正文 内容",
-    });
-    expect(res.results[1].ref).toBe("web@https://www.zhihu.com/question/3");
-    expect(res.display?.items?.[0]).toMatchObject({
-      title: "标题 & 说明",
-      content: "正文 内容",
-      engines: ["zhihu"],
-      publishedDate: "2026-01-02T03:04:05.000Z",
-    });
-    expect(res.display?.items?.[0]).not.toHaveProperty("url");
-    expect(res.display?.items?.[1]?.title).toBe("https://www.zhihu.com/question/3");
-    expect(res.display?.items?.[1]?.content).toHaveLength(501);
-    expect(res.display?.items?.[1]?.content?.endsWith("…")).toBe(true);
-    expect(res.display?.items?.[1]).not.toHaveProperty("publishedDate");
+    expectZhihuParsedResults(res);
 
     installFetchStub(() => jsonResponse({ Code: 0, Data: { Items: [] } }));
     expect(expectSuccess(await nativeSearch("zhihu-web", "q", options())).results).toEqual([]);
@@ -546,6 +576,30 @@ describe("知乎站内与全网官方协议契约", () => {
       upstreamCode: "10001",
       retryable: false,
     });
+  });
+
+  it("知乎未知异常 Code 不被对象原型属性误判", async () => {
+    for (const code of ["toString", "constructor", "__proto__", "hasOwnProperty"]) {
+      installFetchStub(() => jsonResponse({ Code: code, Message: "unexpected code" }, 200));
+      const bodyFailure = expectFailure(await nativeSearch("zhihu", "q", options()));
+      expect(bodyFailure).toMatchObject({
+        kind: "api",
+        status: 200,
+        upstreamCode: code,
+        retryable: false,
+      });
+      expect(bodyFailure.message).toContain(`返回错误（Code ${code}）`);
+
+      installFetchStub(() => jsonResponse({ Code: code }, 400));
+      const httpFailure = expectFailure(await nativeSearch("zhihu", "q", options()));
+      expect(httpFailure).toMatchObject({
+        kind: "api",
+        status: 400,
+        upstreamCode: code,
+        retryable: false,
+      });
+      expect(httpFailure.message).toContain(`返回错误（Code ${code}）`);
+    }
   });
 });
 

@@ -75,13 +75,24 @@ async function readYamlIfPresent(file) {
   return doc.toJS() ?? undefined;
 }
 
-/**
- * 安装/升级切换前的守卫：旧版 gateway.yaml / secrets.yaml（旧平台段、旧搜索路由字段）
- * 在新版本启动时会被拒绝加载，因此安装器在重写配置/切换 current 前先 fail fast。
- *
- * 文件不存在或为空时直接通过；YAML 无法解析时抛出明确错误（不静默放过旧段）。
- */
-export async function assertNoLegacyConfig(installRoot) {
+function collectGatewayHits(gatewayConfig) {
+  const searchHits = [];
+  const secretHits = [];
+  if (gatewayConfig === undefined) return { searchHits, secretHits };
+  for (const segments of LEGACY_SEARCH_CONFIG_PATHS) {
+    if (hasPathOwn(gatewayConfig, segments)) {
+      searchHits.push(`gateway.yaml 的 ${segments.join('.')}`);
+    }
+  }
+  for (const { path: segments, hint } of LEGACY_SECRET_PATHS) {
+    if (hasPathOwn(gatewayConfig, segments)) {
+      secretHits.push(`gateway.yaml 的 ${segments.join('.')}（请改用 ${hint}）`);
+    }
+  }
+  return { searchHits, secretHits };
+}
+
+async function collectLegacyHits(installRoot) {
   const cache = new Map();
   const load = async (file) => {
     if (!cache.has(file)) {
@@ -98,22 +109,11 @@ export async function assertNoLegacyConfig(installRoot) {
     }
   }
 
-  const searchHits = [];
-  const secretHits = [];
   const gatewayConfig = await load('gateway.yaml');
-  if (gatewayConfig !== undefined) {
-    for (const segments of LEGACY_SEARCH_CONFIG_PATHS) {
-      if (hasPathOwn(gatewayConfig, segments)) {
-        searchHits.push(`gateway.yaml 的 ${segments.join('.')}`);
-      }
-    }
-    for (const { path: segments, hint } of LEGACY_SECRET_PATHS) {
-      if (hasPathOwn(gatewayConfig, segments)) {
-        secretHits.push(`gateway.yaml 的 ${segments.join('.')}（请改用 ${hint}）`);
-      }
-    }
-  }
+  return { gatewayConfig, platformHits, ...collectGatewayHits(gatewayConfig) };
+}
 
+function buildLegacyErrors({ gatewayConfig, platformHits, searchHits, secretHits }) {
   const errors = [];
   const storageHits = RETIRED_STORAGE_PATHS.filter((segments) => hasPathOwn(gatewayConfig, segments));
   if (storageHits.length > 0) {
@@ -134,6 +134,18 @@ export async function assertNoLegacyConfig(installRoot) {
       `检测到旧版密钥字段（含空值）：${secretHits.join('；')}。gateway.yaml 不再接受密钥，请改用 secrets.yaml。`,
     );
   }
+  return errors;
+}
+
+/**
+ * 安装/升级切换前的守卫：旧版 gateway.yaml / secrets.yaml（旧平台段、旧搜索路由字段）
+ * 在新版本启动时会被拒绝加载，因此安装器在重写配置/切换 current 前先 fail fast。
+ *
+ * 文件不存在或为空时直接通过；YAML 无法解析时抛出明确错误（不静默放过旧段）。
+ */
+export async function assertNoLegacyConfig(installRoot) {
+  const hits = await collectLegacyHits(installRoot);
+  const errors = buildLegacyErrors(hits);
   if (errors.length > 0) throw new Error(errors.join('\n'));
 }
 
@@ -165,6 +177,18 @@ export function generateToken() {
   return crypto.randomBytes(24).toString('hex');
 }
 
+function parseGatewayPort(value) {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    return Number.parseInt(value.trim(), 10);
+  }
+  return Number.NaN;
+}
+
+function isValidPort(port) {
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 /** 读取 gateway.yaml 的 gateway.port；文件缺失、键缺失或值非法时回退 fallbackPort。 */
 export async function readGatewayPort(installRoot, fallbackPort = 3000) {
   const configPath = path.join(installRoot, 'gateway.yaml');
@@ -176,13 +200,21 @@ export async function readGatewayPort(installRoot, fallbackPort = 3000) {
     return fallbackPort;
   }
 
-  const port =
-    typeof value === 'number'
-      ? value
-      : typeof value === 'string' && /^\d+$/.test(value.trim())
-        ? Number.parseInt(value.trim(), 10)
-        : Number.NaN;
-  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : fallbackPort;
+  const port = parseGatewayPort(value);
+  return isValidPort(port) ? port : fallbackPort;
+}
+
+function applyConfigDefaults(configDoc, defaults, overwrite) {
+  for (const [keyPath, value] of defaults) {
+    if (overwrite || configDoc.getIn(keyPath) === undefined) {
+      configDoc.setIn(keyPath, value);
+    }
+  }
+}
+
+function resolveSecretToken(currentToken) {
+  if (typeof currentToken === 'string' && currentToken.trim()) return currentToken.trim();
+  return generateToken();
 }
 
 export async function prepareConfig({
@@ -223,17 +255,12 @@ export async function prepareConfig({
     [['flaresolverr', 'url'], flaresolverrUrl],
     [['flaresolverr', 'enabled'], Boolean(flaresolverrEnabled)],
   ];
-  for (const [keyPath, value] of defaults) {
-    if (configCreated || configDoc.getIn(keyPath) === undefined) {
-      configDoc.setIn(keyPath, value);
-    }
-  }
+  applyConfigDefaults(configDoc, defaults, configCreated);
   await writeAtomic(configPath, String(configDoc));
 
   const secretsDoc = parseDocument(await fs.readFile(secretsPath, 'utf8'));
   const currentToken = secretsDoc.getIn(['gateway', 'token']);
-  const token =
-    typeof currentToken === 'string' && currentToken.trim() ? currentToken.trim() : generateToken();
+  const token = resolveSecretToken(currentToken);
   secretsDoc.setIn(['gateway', 'token'], token);
   await writeAtomic(secretsPath, String(secretsDoc));
   await fs.chmod(secretsPath, 0o600).catch(() => {});

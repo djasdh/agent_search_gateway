@@ -10,7 +10,12 @@ import process from "node:process";
 import { CliError, EXIT } from "../errors.js";
 import type { Reporter } from "../output.js";
 import { exists, nodePath, releaseDir } from "../root.js";
-import { forwardChildLine, spawnStream, type StreamRunner } from "./stream.js";
+import {
+  forwardChildLine,
+  spawnStream,
+  streamFailureDetail,
+  type StreamRunner,
+} from "./stream.js";
 
 export interface BrowserStatus {
   headless_shell: boolean;
@@ -24,16 +29,19 @@ export interface BrowserEnv {
   env?: NodeJS.ProcessEnv;
 }
 
+function windowsCacheDir(home: string, env: NodeJS.ProcessEnv): string {
+  const localAppData = env.LOCALAPPDATA;
+  const base =
+    localAppData && localAppData.trim() ? localAppData : path.join(home, "AppData", "Local");
+  return path.join(base, "ms-playwright");
+}
+
 /** Playwright 默认缓存目录（与 Playwright 自身规则一致）。 */
 export function playwrightCacheDir(options: BrowserEnv = {}): string {
   const platform = options.platform ?? process.platform;
   const home = options.home ?? os.homedir();
 
-  if (platform === "win32") {
-    const localAppData = (options.env ?? process.env).LOCALAPPDATA;
-    const base = localAppData && localAppData.trim() ? localAppData : path.join(home, "AppData", "Local");
-    return path.join(base, "ms-playwright");
-  }
+  if (platform === "win32") return windowsCacheDir(home, options.env ?? process.env);
   if (platform === "darwin") {
     return path.join(home, "Library", "Caches", "ms-playwright");
   }
@@ -92,15 +100,10 @@ export async function installBrowser(options: BrowserInstallOptions): Promise<Br
   });
 
   if (result.error || result.code !== 0) {
-    const detail = result.error
-      ? result.error
-      : result.code === null
-        ? `信号 ${result.signal ?? "unknown"}`
-        : `退出码 ${result.code}`;
     throw new CliError(
       "BROWSER_NOT_INSTALLED",
       EXIT.FAIL,
-      `Playwright chromium 安装失败（${detail}）`,
+      `Playwright chromium 安装失败（${streamFailureDetail(result)}）`,
     );
   }
 

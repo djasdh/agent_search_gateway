@@ -97,6 +97,34 @@ function searxngIsNative(root: string): boolean {
   return exists(path.join(root, "data", "deps", "searxng", "venv"));
 }
 
+interface PythonCandidateProbe {
+  version: string;
+  ok: boolean;
+}
+
+function probePythonCandidate(candidate: string): PythonCandidateProbe | null {
+  const result = spawnSync(
+    candidate,
+    ["-c", "import sys; print('%d.%d.%d' % sys.version_info[:3])"],
+    { encoding: "utf8", windowsHide: true, timeout: 10_000 },
+  );
+  if (result.error) return null;
+  const version = (result.stdout || "").trim();
+  if (!version) return null;
+  return { version, ok: result.status === 0 };
+}
+
+function pythonMissingResult(foundVersion: string | null): PythonProbe {
+  if (!foundVersion) {
+    return { ok: false, message: `未找到 Python ${MIN_PYTHON.join(".")}+` };
+  }
+  return {
+    ok: false,
+    version: foundVersion,
+    message: `Python ${foundVersion} 低于 ${MIN_PYTHON.join(".")}`,
+  };
+}
+
 function defaultPythonProbe(): PythonProbe {
   const candidates = [process.env.PYTHON, "python3", "python"].filter(
     (value): value is string => Boolean(value && value.trim()),
@@ -107,27 +135,15 @@ function defaultPythonProbe(): PythonProbe {
   for (const candidate of candidates) {
     if (seen.has(candidate)) continue;
     seen.add(candidate);
-    const result = spawnSync(
-      candidate,
-      ["-c", "import sys; print('%d.%d.%d' % sys.version_info[:3])"],
-      { encoding: "utf8", windowsHide: true, timeout: 10_000 },
-    );
-    if (result.error) continue;
-    const version = (result.stdout || "").trim();
-    if (!version) continue;
-    if (!foundVersion) foundVersion = version;
-    if (result.status === 0 && versionAtLeast(version, MIN_PYTHON.join("."))) {
-      return { ok: true, version };
+    const probed = probePythonCandidate(candidate);
+    if (!probed) continue;
+    if (!foundVersion) foundVersion = probed.version;
+    if (probed.ok && versionAtLeast(probed.version, MIN_PYTHON.join("."))) {
+      return { ok: true, version: probed.version };
     }
   }
 
-  return {
-    ok: false,
-    ...(foundVersion ? { version: foundVersion } : {}),
-    message: foundVersion
-      ? `Python ${foundVersion} 低于 ${MIN_PYTHON.join(".")}`
-      : `未找到 Python ${MIN_PYTHON.join(".")}+`,
-  };
+  return pythonMissingResult(foundVersion);
 }
 
 function tcpOpen(port: number, timeoutMs = 500): Promise<boolean> {
@@ -385,13 +401,21 @@ function defaultFindXvfb(env: NodeJS.ProcessEnv): string | null {
   return null;
 }
 
+function xvfbSkipMessage(platform: NodeJS.Platform, flaresolverrEnabled: boolean): string | null {
+  if (platform === "win32" || platform === "darwin") return "当前平台不依赖 Xvfb";
+  if (!flaresolverrEnabled) return "FlareSolverr 未启用，跳过";
+  return null;
+}
+
+const XVFB_MISSING_MESSAGE =
+  "未找到 Xvfb（FlareSolverr 依赖）：Debian/Ubuntu `sudo apt install xvfb`；" +
+  "Arch `sudo pacman -S xorg-server-xvfb`；Fedora `sudo dnf install xorg-x11-server-Xvfb`";
+
 function checkXvfb(flaresolverrEnabled: boolean, deps: DoctorDeps): DoctorCheck {
   const platform = deps.platform ?? process.platform;
-  if (platform === "win32" || platform === "darwin") {
-    return { name: "xvfb", ok: true, level: "warn", message: "当前平台不依赖 Xvfb" };
-  }
-  if (!flaresolverrEnabled) {
-    return { name: "xvfb", ok: true, level: "warn", message: "FlareSolverr 未启用，跳过" };
+  const skipMessage = xvfbSkipMessage(platform, flaresolverrEnabled);
+  if (skipMessage) {
+    return { name: "xvfb", ok: true, level: "warn", message: skipMessage };
   }
   const find = deps.findXvfb ?? (() => defaultFindXvfb(deps.env ?? process.env));
   try {
@@ -402,9 +426,7 @@ function checkXvfb(flaresolverrEnabled: boolean, deps: DoctorDeps): DoctorCheck 
       ok: false,
       level: "warn",
       code: "XVFB_MISSING",
-      message:
-        "未找到 Xvfb（FlareSolverr 依赖）：Debian/Ubuntu `sudo apt install xvfb`；" +
-        "Arch `sudo pacman -S xorg-server-xvfb`；Fedora `sudo dnf install xorg-x11-server-Xvfb`",
+      message: XVFB_MISSING_MESSAGE,
     };
   } catch (error) {
     return {

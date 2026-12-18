@@ -25,6 +25,13 @@ export type StreamRunner = (
   options?: StreamOptions,
 ) => Promise<StreamResult>;
 
+/** 子进程失败原因的统一展示文案。 */
+export function streamFailureDetail(result: StreamResult): string {
+  if (result.error) return result.error;
+  if (result.code === null) return `信号 ${result.signal ?? "unknown"}`;
+  return `退出码 ${result.code}`;
+}
+
 /** 流式子进程：逐行回调 stdout/stderr，不做 shell 解析。 */
 export const spawnStream: StreamRunner = (command, args, options = {}) =>
   new Promise((resolve) => {

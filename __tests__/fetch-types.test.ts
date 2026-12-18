@@ -10,16 +10,10 @@ import type { FetchServiceDeps } from "../src/fetch/service.js";
 import { deepMerge, fetchServiceDeps, makeSettings, type DeepPartial } from "./helpers/settings.js";
 import type { Settings } from "../src/settings/index.js";
 import { FetchStore } from "../src/fetch/store.js";
-import type { Logger } from "../src/logger.js";
+import { createSilentLogger } from "./helpers/logger.js";
 import { makeMinimalPdf } from "./helpers/pdf-fixture.js";
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = createSilentLogger();
 
 function makeConfig(overrides: DeepPartial<Settings> = {}): FetchServiceDeps {
   const base: DeepPartial<Settings> = {
@@ -46,56 +40,79 @@ function tmpStore(): FetchStore {
   return new FetchStore(dir, 604800000, 4294967296);
 }
 
+interface MockRouteReply {
+  status: number;
+  contentType?: string;
+  body: () => string | Buffer;
+}
+
+const typeReplies: Record<string, MockRouteReply> = {
+  "/html": {
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    body: () => "<html><head><title>页面标题</title></head><body><article><h1>正文</h1><p>网页内容</p></article></body></html>",
+  },
+  "/plain": {
+    status: 200,
+    contentType: "text/plain; charset=utf-8",
+    body: () => "hello 纯文本\n第二行",
+  },
+  "/no-type": {
+    // 服务端不声明 Content-Type：应靠兜底嗅探按文本处理
+    status: 200,
+    body: () => "no content type, but plain text",
+  },
+  "/json": {
+    status: 200,
+    contentType: "application/json",
+    body: () => JSON.stringify({ b: 1, a: [1, 2] }),
+  },
+  "/json-precision": {
+    status: 200,
+    contentType: "application/json",
+    body: () => '{"id":12345678901234567890,"big":1.234567890123456789,"dup":1,"dup":2}',
+  },
+  "/csv": {
+    status: 200,
+    contentType: "text/csv; charset=utf-8",
+    body: () => "name,score\nalice,90\nbob,85\n",
+  },
+  "/xml": {
+    status: 200,
+    contentType: "application/xml",
+    body: () => "<root><a>x</a></root>",
+  },
+  "/pdf": {
+    status: 200,
+    contentType: "application/pdf",
+    body: () => makeMinimalPdf("Hello PDF Gateway"),
+  },
+  "/png": {
+    status: 200,
+    contentType: "image/png",
+    body: () => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]),
+  },
+  "/big": {
+    status: 200,
+    contentType: "application/octet-stream",
+    body: () => Buffer.alloc(4096, 7),
+  },
+};
+
+const notFoundTypeReply: MockRouteReply = {
+  status: 404,
+  contentType: "text/html",
+  body: () => "<html><body>not found</body></html>",
+};
+
 beforeAll(async () => {
   server = createHttpServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     lastAccept = req.headers.accept ?? "";
-    switch (url.pathname) {
-      case "/html":
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end("<html><head><title>页面标题</title></head><body><article><h1>正文</h1><p>网页内容</p></article></body></html>");
-        return;
-      case "/plain":
-        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end("hello 纯文本\n第二行");
-        return;
-      case "/no-type":
-        // 服务端不声明 Content-Type：应靠兜底嗅探按文本处理
-        res.writeHead(200);
-        res.end("no content type, but plain text");
-        return;
-      case "/json":
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ b: 1, a: [1, 2] }));
-        return;
-      case "/json-precision":
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end('{"id":12345678901234567890,"big":1.234567890123456789,"dup":1,"dup":2}');
-        return;
-      case "/csv":
-        res.writeHead(200, { "Content-Type": "text/csv; charset=utf-8" });
-        res.end("name,score\nalice,90\nbob,85\n");
-        return;
-      case "/xml":
-        res.writeHead(200, { "Content-Type": "application/xml" });
-        res.end("<root><a>x</a></root>");
-        return;
-      case "/pdf":
-        res.writeHead(200, { "Content-Type": "application/pdf" });
-        res.end(makeMinimalPdf("Hello PDF Gateway"));
-        return;
-      case "/png":
-        res.writeHead(200, { "Content-Type": "image/png" });
-        res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]));
-        return;
-      case "/big":
-        res.writeHead(200, { "Content-Type": "application/octet-stream" });
-        res.end(Buffer.alloc(4096, 7));
-        return;
-      default:
-        res.writeHead(404, { "Content-Type": "text/html" });
-        res.end("<html><body>not found</body></html>");
-    }
+    const reply = typeReplies[url.pathname] ?? notFoundTypeReply;
+    if (reply.contentType) res.writeHead(reply.status, { "Content-Type": reply.contentType });
+    else res.writeHead(reply.status);
+    res.end(reply.body());
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

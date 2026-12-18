@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { extensionsDir, loadExtensions } from "../../src/extensions/loader.js";
 
 const tempDirs: string[] = [];
@@ -242,12 +242,22 @@ describe("加载对象插件", () => {
       });
       expect(calls()).toBe(0);
 
+      const sameTurn = new AbortController();
+      const sameTurnPending = plugin.resolve("any", { signal: sameTurn.signal });
+      sameTurn.abort();
+      await expect(sameTurnPending).rejects.toMatchObject({ name: "AbortError" });
+      expect(calls()).toBe(0);
+
+      vi.useFakeTimers();
       const controller = new AbortController();
       const pending = plugin.resolve("hang", { signal: controller.signal });
-      setTimeout(() => controller.abort(), 10);
-      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      await vi.advanceTimersByTimeAsync(0);
       expect(calls()).toBe(1);
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
+      vi.useRealTimers();
       delete (globalThis as Record<string, unknown>)[counterKey];
     }
   });

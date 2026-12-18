@@ -19,21 +19,35 @@ import type {
   EngineProvider,
   EngineProviderContext,
   EngineRuntime,
+  GatewaySearchResult,
   SourceCapability,
 } from "../engines/provider.js";
-import type { FetchProvider, FetchProviderContext } from "../fetch/plugins/types.js";
+import type { FetchProvider } from "../fetch/plugins/types.js";
 import type { Logger } from "../logger.js";
 import { resolveSecretValue } from "../settings/secret-ref.js";
-import { deepFreeze, resolvePluginConfig, type PluginConfig } from "./config.js";
+import { abortError } from "../utils/timeout.js";
+import { deepFreeze, resolvePluginConfig } from "./config.js";
+import {
+  pluginLogger,
+  pluginSecretValues,
+  redactFetchFailure,
+  redactPluginError,
+  redactSearchFailure,
+} from "./diagnostics.js";
 import { extensionsDir } from "./install.js";
 import { V2_MANIFEST_FILE, parseManifest, type ExtensionManifest } from "./manifest.js";
 import {
   createObjectPlugin,
   type ObjectPlugin,
-  type ObjectPluginContext,
   type ObjectResolveFunction,
 } from "./objects.js";
 import { createPluginBackends, type PluginBackends } from "./paths.js";
+import {
+  createPluginInvoker,
+  type ExtensionServices,
+  type PluginInvoker,
+  type PluginPrivateContext,
+} from "./services.js";
 
 export { extensionsDir };
 
@@ -62,6 +76,8 @@ export interface LoadExtensionsOptions {
   extensionSecrets?: Record<string, unknown>;
   /** 解析 `env:NAME` 用的环境变量，默认 process.env。 */
   env?: NodeJS.ProcessEnv;
+  /** 宿主提供的可选扩展服务；按每插件声明与账户在真实运行时绑定。 */
+  services?: ExtensionServices;
 }
 
 const DEFAULT_IMPORT: ExtensionModuleImporter = (url) => import(url);
@@ -138,6 +154,41 @@ function stringList(value: unknown, field: string): string[] | undefined {
 /** 扩展私有密钥名与 CLI 写入约束保持一致。 */
 const EXTENSION_SECRET_NAME_RE = /^[a-z][a-z0-9_-]*$/;
 
+function assertSecretRequirement(requirement: string): void {
+  const name = requirement.slice("secret:".length);
+  if (!EXTENSION_SECRET_NAME_RE.test(name)) {
+    throw new Error(`engine.requiresV2 的密钥依赖不合法：${requirement}（只允许私有 secret:<name>）`);
+  }
+}
+
+function assertConfigRequirement(manifestId: string, requirement: string): void {
+  const ownConfigPrefix = `extensions.${manifestId}.config.`;
+  const configRequirementPrefix = `config:${ownConfigPrefix}`;
+  if (!requirement.startsWith(configRequirementPrefix)) {
+    throw new Error(
+      `engine.requiresV2 只能指向自己的私有配置：${requirement}（需要 config:${ownConfigPrefix}<path>）`,
+    );
+  }
+  const segments = requirement.slice(configRequirementPrefix.length).split(".");
+  if (segments.some((segment) => segment.length === 0)) {
+    throw new Error(`engine.requiresV2 的配置路径不合法：${requirement}`);
+  }
+}
+
+function validateRequirementV2(manifestId: string, requirement: string): void {
+  if (requirement.startsWith("secret:")) {
+    assertSecretRequirement(requirement);
+    return;
+  }
+  if (requirement.startsWith("config:")) {
+    assertConfigRequirement(manifestId, requirement);
+    return;
+  }
+  throw new Error(
+    `engine.requiresV2 不支持该依赖：${requirement}（只允许 secret:<name> 或 config:extensions.${manifestId}.config.<path>）`,
+  );
+}
+
 /**
  * 外部 requiresV2 只能指向自己的资源：
  * - `secret:<name>`：secrets.yaml → extensions.<manifest id>.<name>；
@@ -147,43 +198,27 @@ const EXTENSION_SECRET_NAME_RE = /^[a-z][a-z0-9_-]*$/;
 function normalizeRequiresV2(manifestId: string, value: unknown): string[] | undefined {
   const list = stringList(value, "requiresV2");
   if (list === undefined) return undefined;
-  const ownConfigPrefix = `extensions.${manifestId}.config.`;
-  const configRequirementPrefix = `config:${ownConfigPrefix}`;
-  for (const requirement of list) {
-    if (requirement.startsWith("secret:")) {
-      const name = requirement.slice("secret:".length);
-      if (!EXTENSION_SECRET_NAME_RE.test(name)) {
-        throw new Error(`engine.requiresV2 的密钥依赖不合法：${requirement}（只允许私有 secret:<name>）`);
-      }
-      continue;
-    }
-    if (requirement.startsWith("config:")) {
-      if (!requirement.startsWith(configRequirementPrefix)) {
-        throw new Error(
-          `engine.requiresV2 只能指向自己的私有配置：${requirement}（需要 config:${ownConfigPrefix}<path>）`,
-        );
-      }
-      const segments = requirement.slice(configRequirementPrefix.length).split(".");
-      if (segments.some((segment) => segment.length === 0)) {
-        throw new Error(`engine.requiresV2 的配置路径不合法：${requirement}`);
-      }
-      continue;
-    }
-    throw new Error(
-      `engine.requiresV2 不支持该依赖：${requirement}（只允许 secret:<name> 或 config:${ownConfigPrefix}<path>）`,
-    );
-  }
+  for (const requirement of list) validateRequirementV2(manifestId, requirement);
   return list;
 }
 
-/** 校验 search 插件的最小契约，并把 V2 元数据归一化为内部字段。 */
-function toEngineProvider(manifest: ExtensionManifest, raw: Record<string, unknown>): EngineProvider {
-  for (const key of ["id", "group", "name"] as const) {
+const ENGINE_REQUIRED_FIELDS = ["id", "group", "name"] as const;
+
+function isEngineGroup(value: unknown): value is "gateway.search" | "gateway.reverse_image" {
+  return value === "gateway.search" || value === "gateway.reverse_image";
+}
+
+function isEngineRuntimeKind(value: unknown): value is "search" | "reverse_image" {
+  return value === "search" || value === "reverse_image";
+}
+
+function validateEngineIdentity(raw: Record<string, unknown>): void {
+  for (const key of ENGINE_REQUIRED_FIELDS) {
     if (!nonEmptyString(raw[key])) {
       throw new Error(`provides 含 search，但入口导出的 engine 缺少 ${key}`);
     }
   }
-  if (raw.group !== "gateway.reverse_image" && raw.group !== "gateway.search") {
+  if (!isEngineGroup(raw.group)) {
     throw new Error(`provides 含 search，但 engine.group 不合法：${String(raw.group)}`);
   }
   const expectedId = `${raw.group}:${String(raw.name)}`;
@@ -192,46 +227,86 @@ function toEngineProvider(manifest: ExtensionManifest, raw: Record<string, unkno
       `provides 含 search，但 engine.id 必须等于 group:name（${expectedId}）：${String(raw.id)}`,
     );
   }
+}
+
+function validateEngineRuntime(raw: Record<string, unknown>): void {
   if (!isRecord(raw.runtime) || typeof raw.runtime.search !== "function") {
     throw new Error("provides 含 search，但入口导出的 engine 缺少 runtime.search");
   }
   if (typeof raw.capabilities !== "function") {
     throw new Error("provides 含 search，但入口导出的 engine 缺少 capabilities");
   }
+  if (!isEngineRuntimeKind(raw.runtime.kind)) {
+    throw new Error("engine.runtime.kind 必须是 search 或 reverse_image");
+  }
+}
+
+function normalizeEnabledPathV2(manifestId: string, value: unknown): string[] | undefined {
+  const enabledPath = stringList(value, "enabledPathV2");
+  if (!enabledPath) return undefined;
+  const expected = ["extensions", manifestId, "config"];
+  const valid = enabledPath.length >= 4 && expected.every((part, index) => enabledPath[index] === part);
+  if (!valid) {
+    throw new Error(`engine.enabledPathV2 只能指向 extensions.${manifestId}.config 下的开关`);
+  }
+  return enabledPath;
+}
+
+function engineDisplayName(
+  raw: Record<string, unknown>,
+  declaredEngine: { name?: string } | undefined,
+  manifest: ExtensionManifest,
+): string {
+  const own = nonEmptyString(raw.displayName) ? raw.displayName : undefined;
+  return own ?? declaredEngine?.name ?? manifest.name;
+}
+
+function bindEngineAvailable(raw: Record<string, unknown>): EngineProvider["available"] {
+  if (typeof raw.available !== "function") return () => true;
+  return (raw.available as EngineProvider["available"]).bind(raw);
+}
+
+function bindEngineEnabled(raw: Record<string, unknown>): EngineProvider["enabled"] {
+  if (typeof raw.enabled !== "function") return undefined;
+  return (raw.enabled as NonNullable<EngineProvider["enabled"]>).bind(raw);
+}
+
+function bindEngineTimeoutMs(raw: Record<string, unknown>): EngineProvider["timeoutMs"] {
+  if (typeof raw.timeoutMs !== "function") return undefined;
+  return (raw.timeoutMs as NonNullable<EngineProvider["timeoutMs"]>).bind(raw);
+}
+
+/** 校验 search 插件的最小契约，并把 V2 元数据归一化为内部字段。 */
+function toEngineProvider(manifest: ExtensionManifest, raw: Record<string, unknown>): EngineProvider {
+  validateEngineIdentity(raw);
+  validateEngineRuntime(raw);
 
   // manifest 的 search_engines 只补展示名；入口 engine 仍是运行时事实。
   const declaredEngine = manifest.search_engines?.find((item) => item.id === raw.id);
   const requires = normalizeRequiresV2(manifest.id, raw.requiresV2);
-  const enabledPath = stringList(raw.enabledPathV2, "enabledPathV2");
-  if (enabledPath && (enabledPath.length < 4 || enabledPath[0] !== "extensions" ||
-      enabledPath[1] !== manifest.id || enabledPath[2] !== "config")) {
-    throw new Error(`engine.enabledPathV2 只能指向 extensions.${manifest.id}.config 下的开关`);
-  }
-  const runtime = raw.runtime;
-  if (runtime.kind !== "search" && runtime.kind !== "reverse_image") {
-    throw new Error("engine.runtime.kind 必须是 search 或 reverse_image");
-  }
+  const enabledPath = normalizeEnabledPathV2(manifest.id, raw.enabledPathV2);
+  const runtime = raw.runtime as {
+    kind: "search" | "reverse_image";
+    search: EngineRuntime["search"];
+  };
 
   return {
     id: raw.id as string,
     name: raw.name as string,
-    group: raw.group,
+    group: raw.group as EngineProvider["group"],
     pluginId: manifest.id,
     kind: "gateway",
-    displayName:
-      (nonEmptyString(raw.displayName) ? raw.displayName : undefined) ??
-      declaredEngine?.name ??
-      manifest.name,
-    capabilities: raw.capabilities.bind(raw) as EngineProvider["capabilities"],
-    available: typeof raw.available === "function" ? raw.available.bind(raw) : () => true,
-    enabled: typeof raw.enabled === "function" ? raw.enabled.bind(raw) : undefined,
-    timeoutMs: typeof raw.timeoutMs === "function" ? raw.timeoutMs.bind(raw) : undefined,
+    displayName: engineDisplayName(raw, declaredEngine, manifest),
+    capabilities: (raw.capabilities as EngineProvider["capabilities"]).bind(raw),
+    available: bindEngineAvailable(raw),
+    enabled: bindEngineEnabled(raw),
+    timeoutMs: bindEngineTimeoutMs(raw),
     account: trimmedString(raw.account),
     aliases: stringList(raw.aliases, "aliases"),
     authHint: trimmedString(raw.authHint),
     requires,
     enabledPath,
-    runtime: { kind: runtime.kind, search: (runtime.search as EngineRuntime["search"]).bind(runtime) },
+    runtime: { kind: runtime.kind, search: runtime.search.bind(runtime) },
   };
 }
 
@@ -242,7 +317,7 @@ interface ExtensionRouting {
 
 /** 按 key 取 `extensions` 段里的条目；非对象一律忽略（CLI 可能传未校验值）。 */
 function extensionEntry(value: unknown, key: string): Record<string, unknown> | undefined {
-  if (!isRecord(value)) return undefined;
+  if (!isRecord(value) || !Object.hasOwn(value, key)) return undefined;
   const entry = value[key];
   return isRecord(entry) ? entry : undefined;
 }
@@ -275,23 +350,70 @@ function pluginSecretsOf(
   return out;
 }
 
+/** 仅反图 file@ 输入借用本次计划授予的读取权；URL 输入不建立额外文件授权。 */
+function inputFileReader(
+  provider: EngineProvider,
+  query: string,
+  { files }: EngineProviderContext,
+) {
+  if (provider.group !== "gateway.reverse_image" || !query.startsWith("file@")) return undefined;
+  if (!files) {
+    return { get: () => undefined, openReadStream: () => undefined };
+  }
+  return {
+    get: (ref: string) => ref === query ? files.get(ref) : undefined,
+    openReadStream: (ref: string) => ref === query ? files.openReadStream(ref) : undefined,
+  };
+}
+
+async function invokeSearchCall(
+  invoke: PluginInvoker,
+  signal: AbortSignal,
+  secretValues: readonly string[],
+  run: Parameters<PluginInvoker>[1],
+  files: Parameters<PluginInvoker>[2],
+): Promise<GatewaySearchResult> {
+  try {
+    const result = await invoke(signal, run, files);
+    return redactSearchFailure(result as GatewaySearchResult, secretValues);
+  } catch (error) {
+    throw redactPluginError(error, secretValues);
+  }
+}
+
+/** 元数据钩子是同步调用：保留接收者与返回值，仅把插件抛错脱敏后重抛。 */
+function withSyncErrorRedaction<This, Args extends unknown[], Result>(
+  fn: (this: This, ...args: Args) => Result,
+  secretValues: readonly string[],
+): (this: This, ...args: Args) => Result {
+  return function (this: This, ...args: Args): Result {
+    try {
+      return fn.apply(this, args);
+    } catch (error) {
+      throw redactPluginError(error, secretValues);
+    }
+  };
+}
+
 /**
  * 用 gateway.yaml / secrets.yaml 的 `extensions` 段包装插件 provider。
  *
  * 外部插件始终收到清洗后的上下文：不暴露宿主 config / secrets 整树，
- * 只注入自身 pluginConfig / pluginSecrets / pluginBackends，并透传 files / logger。
+ * 只注入自身私有上下文与 logger；授权服务和反图文件仅在真实调用时绑定。
+ * routing 覆盖按完整 engineId 读取，只对文本搜索源生效。
  */
 function withExtensionOptions(
   provider: EngineProvider,
-  pluginSecrets: Record<string, string>,
-  routing: ExtensionRouting,
-  pluginConfig: PluginConfig,
-  hasConfig: boolean,
-  pluginBackends: PluginBackends | undefined,
+  options: LoadExtensionsOptions,
+  privateContext: PluginPrivateContext,
+  invoke: PluginInvoker,
 ): EngineProvider {
+  const secretValues = pluginSecretValues(privateContext);
+  const routing =
+    provider.group === "gateway.search"
+      ? routingOf(extensionEntry(options.extensionConfig, provider.id))
+      : {};
   const hasRouting = routing.category !== undefined || routing.hotCategory !== undefined;
-  const hasSecrets = Object.keys(pluginSecrets).length > 0;
-  const hasBackends = pluginBackends !== undefined;
   const requiredSecrets = (provider.requires ?? []).filter((item) =>
     item.startsWith("secret:"),
   );
@@ -299,11 +421,8 @@ function withExtensionOptions(
   const augment = (ctx: EngineProviderContext): EngineProviderContext => ({
     config: {},
     secrets: {},
-    ...(ctx.logger ? { logger: ctx.logger } : {}),
-    ...(ctx.files ? { files: ctx.files } : {}),
-    ...(hasConfig ? { pluginConfig } : {}),
-    ...(hasSecrets ? { pluginSecrets } : {}),
-    ...(hasBackends ? { pluginBackends } : {}),
+    ...(ctx.logger ? { logger: pluginLogger(ctx.logger, secretValues) } : {}),
+    ...privateContext,
   });
 
   const categoryKey = (name: string): string => name.trim().toLowerCase();
@@ -354,10 +473,14 @@ function withExtensionOptions(
   });
 
   const runtime = provider.runtime!;
+  const rawCapabilities = withSyncErrorRedaction(
+    (ctx: EngineProviderContext) => provider.capabilities(augment(ctx)),
+    secretValues,
+  );
   return {
     ...provider,
-    capabilities(ctx) {
-      const declared = provider.capabilities(augment(ctx));
+    capabilities: withSyncErrorRedaction((ctx: EngineProviderContext) => {
+      const declared = rawCapabilities(ctx);
       if (!hasRouting || !Array.isArray(declared)) return declared;
       return routingBindings(declared).map(({ category, role, matched }) => ({
         ...matched,
@@ -365,90 +488,413 @@ function withExtensionOptions(
         own: undefined,
         requiresQuery: role === "normal",
       }));
-    },
-    available: (ctx) => {
+    }, secretValues),
+    available: withSyncErrorRedaction((ctx: EngineProviderContext) => {
       if (!provider.available(augment(ctx))) return false;
       return requiredSecrets.every((item) => {
         const name = item.slice("secret:".length);
-        return (pluginSecrets[name] ?? "").trim().length > 0;
+        return (privateContext.pluginSecrets?.[name] ?? "").trim().length > 0;
       });
-    },
+    }, secretValues),
     ...(provider.enabled
-      ? { enabled: (ctx: EngineProviderContext) => provider.enabled!(augment(ctx)) }
+      ? {
+          enabled: withSyncErrorRedaction(
+            (ctx: EngineProviderContext) => provider.enabled!(augment(ctx)),
+            secretValues,
+          ),
+        }
       : {}),
-    timeoutMs: provider.timeoutMs ? (ctx) => provider.timeoutMs!(augment(ctx)) : undefined,
+    timeoutMs: provider.timeoutMs
+      ? withSyncErrorRedaction(
+          (ctx: EngineProviderContext) => provider.timeoutMs!(augment(ctx)),
+          secretValues,
+        )
+      : undefined,
     runtime: {
       kind: runtime.kind,
       search: async (query, options, ctx) => {
-        const pluginCtx = augment(ctx);
-        if (!hasRouting) return runtime.search(query, options, pluginCtx);
-        const declared = provider.capabilities(pluginCtx);
-        if (!Array.isArray(declared)) return invalid("类别覆盖无法映射：capabilities 未返回有效声明");
-        const bindings = routingBindings(declared);
-        if (bindings.length === 0) return invalid("类别覆盖无法映射：未找到对应的声明类别");
-        const categories = categoriesForPlugin(bindings, options.categories);
-        if (!categories) return invalid(`类别覆盖无法唯一映射：${options.categories.join(", ")}`);
-        const unchanged =
-          categories.length === options.categories.length &&
-          categories.every((category, index) => category === options.categories[index]);
-        return runtime.search(query, unchanged ? options : { ...options, categories }, pluginCtx);
+        let mappedOptions = options;
+        if (hasRouting) {
+          const declared = rawCapabilities(ctx);
+          if (!Array.isArray(declared)) return invalid("类别覆盖无法映射：capabilities 未返回有效声明");
+          const bindings = routingBindings(declared);
+          if (bindings.length === 0) return invalid("类别覆盖无法映射：未找到对应的声明类别");
+          const categories = categoriesForPlugin(bindings, options.categories);
+          if (!categories) return invalid(`类别覆盖无法唯一映射：${options.categories.join(", ")}`);
+          const unchanged =
+            categories.length === options.categories.length &&
+            categories.every((category, index) => category === options.categories[index]);
+          if (!unchanged) mappedOptions = { ...options, categories };
+        }
+        return invokeSearchCall(
+          invoke,
+          options.signal,
+          secretValues,
+          (services, reader) => runtime.search(query, mappedOptions, {
+            ...augment(ctx), ...(reader && { files: reader }), ...services,
+          }),
+          inputFileReader(provider, query, ctx),
+        );
       },
     },
   };
-}
-
-/** routing 按完整 engineId 读；密钥/私有配置由调用方按 manifest id 解析后注入。 */
-function applyExtensionOptions(
-  provider: EngineProvider,
-  options: LoadExtensionsOptions,
-  pluginConfig: PluginConfig,
-  pluginSecrets: Record<string, string>,
-  hasConfig: boolean,
-  pluginBackends: PluginBackends | undefined,
-): EngineProvider {
-  // routing 仍只认 `extensions.<engineId>.routing`；config 的键是 manifest id（由调用方解析）。
-  const configEntry = extensionEntry(options.extensionConfig, provider.id);
-  const routing = provider.group === "gateway.search" ? routingOf(configEntry) : {};
-  return withExtensionOptions(
-    provider,
-    pluginSecrets,
-    routing,
-    pluginConfig,
-    hasConfig,
-    pluginBackends,
-  );
 }
 
 /**
  * 用 `extensions` 段包装 fetch provider：只增强 `enabled` / `available` / `fetch`。
  *
  * `match(url)` 保持原函数原样（契约要求它只读 URL、不读配置）；
- * 没有 `enabled` / `available` 时不凭空补一个。
+ * 没有 `enabled` / `available` 时不凭空补一个。元数据钩子只拿私有上下文，
+ * 不注入 signal 或基础设施服务；授权服务与只读请求级 signal 只在真实 fetch 调用时绑定，
+ * 不把宿主包装器上下文里的其它字段透传给插件。
  */
 function withFetchOptions(
   provider: FetchProvider,
-  pluginConfig: PluginConfig,
-  pluginSecrets: Record<string, string>,
-  hasConfig: boolean,
-  pluginBackends: PluginBackends | undefined,
+  privateContext: PluginPrivateContext,
+  invoke: PluginInvoker,
 ): FetchProvider {
-  const hasSecrets = Object.keys(pluginSecrets).length > 0;
-  const hasBackends = pluginBackends !== undefined;
-  const augment = (): FetchProviderContext => ({
-    ...(hasConfig ? { pluginConfig } : {}),
-    ...(hasSecrets ? { pluginSecrets } : {}),
-    ...(hasBackends ? { pluginBackends } : {}),
-  });
-
+  const secretValues = pluginSecretValues(privateContext);
   const enabled = provider.enabled;
   const available = provider.available;
 
   return {
     ...provider,
-    ...(enabled ? { enabled: () => enabled(augment()) } : {}),
-    ...(available ? { available: () => available(augment()) } : {}),
-    fetch: (url: URL) => provider.fetch(url, augment()),
+    ...(enabled
+      ? {
+          enabled: withSyncErrorRedaction(function (this: unknown) {
+            return enabled.call(this, { ...privateContext });
+          }, secretValues),
+        }
+      : {}),
+    ...(available
+      ? {
+          available: withSyncErrorRedaction(function (this: unknown) {
+            return available.call(this, { ...privateContext });
+          }, secretValues),
+        }
+      : {}),
+    fetch: async (url, ctx) => {
+      const signal = ctx?.signal ?? new AbortController().signal;
+      if (signal.aborted) throw abortError();
+      try {
+        const result = await invoke(signal, (services) =>
+          provider.fetch(url, { ...privateContext, ...services, signal }),
+        );
+        return redactFetchFailure(result, secretValues);
+      } catch (error) {
+        throw redactPluginError(error, secretValues);
+      }
+    },
   };
+}
+
+interface ExtensionLoadContext {
+  root: string;
+  baseDir: string;
+  opts: LoadExtensionsOptions;
+  importModule: ExtensionModuleImporter;
+  result: LoadedExtensions;
+  objects: Map<string, ObjectPlugin>;
+}
+
+interface PreparedExtension {
+  manifest: ExtensionManifest;
+  mod: Record<string, unknown>;
+  privateContext: PluginPrivateContext;
+  invoke: PluginInvoker;
+}
+
+interface ResolvedExtensionConfig {
+  hasConfig: boolean;
+  pluginConfig: Readonly<Record<string, unknown>>;
+}
+
+async function readExtensionEntries(
+  baseDir: string,
+  result: LoadedExtensions,
+  logger: Logger | undefined,
+): Promise<Dirent[]> {
+  try {
+    return await fs.readdir(baseDir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      fail(result, logger, "extensions", error);
+    }
+    return [];
+  }
+}
+
+function isExtensionDirectory(entry: Dirent): boolean {
+  return entry.isDirectory() && !entry.name.startsWith(".");
+}
+
+function missingManifestMessage(dir: string): string {
+  const onlyLegacy = fsSync.existsSync(path.join(dir, LEGACY_MANIFEST_FILE));
+  return onlyLegacy ? LEGACY_UPGRADE_MESSAGE : `未找到 ${V2_MANIFEST_FILE}`;
+}
+
+async function readExtensionManifest(
+  load: ExtensionLoadContext,
+  dirName: string,
+  dir: string,
+): Promise<ExtensionManifest | undefined> {
+  const manifestPath = path.join(dir, V2_MANIFEST_FILE);
+  if (!fsSync.existsSync(manifestPath)) {
+    fail(load.result, load.opts.logger, dirName, missingManifestMessage(dir));
+    return undefined;
+  }
+  let text: string;
+  try {
+    text = await fs.readFile(manifestPath, "utf8");
+  } catch (error) {
+    fail(load.result, load.opts.logger, dirName, `无法读取 ${V2_MANIFEST_FILE}：${messageOf(error)}`);
+    return undefined;
+  }
+  let manifest: ExtensionManifest;
+  try {
+    manifest = parseManifest(text, V2_MANIFEST_FILE);
+  } catch (error) {
+    fail(load.result, load.opts.logger, dirName, error);
+    return undefined;
+  }
+  if (manifest.id !== dirName) {
+    fail(load.result, load.opts.logger, dirName, `目录名 ${dirName} 与 manifest.id ${manifest.id} 不一致`);
+    return undefined;
+  }
+  return manifest;
+}
+
+function hasExplicitConfig(rawConfig: unknown): boolean {
+  return isRecord(rawConfig) && Object.keys(rawConfig).length > 0;
+}
+
+function resolveExtensionConfig(
+  load: ExtensionLoadContext,
+  manifest: ExtensionManifest,
+  rawConfig: unknown,
+): ResolvedExtensionConfig | undefined {
+  const resolved = resolvePluginConfig(manifest.config_schema, rawConfig);
+  if (!resolved.ok) {
+    fail(load.result, load.opts.logger, manifest.id, `插件配置无效：${resolved.error}`);
+    return undefined;
+  }
+  // settings 经 zod 后 config 默认是 {}；空对象不算“配置”，避免无谓包装与注入。
+  const hasConfig = manifest.config_schema !== undefined || hasExplicitConfig(rawConfig);
+  return { hasConfig, pluginConfig: deepFreeze(resolved.value) };
+}
+
+function extensionBackendsOf(
+  root: string,
+  manifest: ExtensionManifest,
+): PluginBackends | undefined {
+  const backendIds = (manifest.backends ?? []).map((backend) => backend.id);
+  if (backendIds.length === 0) return undefined;
+  return createPluginBackends(root, manifest.id, backendIds);
+}
+
+async function importExtensionModule(
+  load: ExtensionLoadContext,
+  manifest: ExtensionManifest,
+  dir: string,
+): Promise<Record<string, unknown> | undefined> {
+  let mod: unknown;
+  try {
+    mod = await load.importModule(pathToFileURL(path.join(dir, manifest.entry)).href);
+  } catch (error) {
+    fail(load.result, load.opts.logger, manifest.id, `导入 ${manifest.entry} 失败：${messageOf(error)}`);
+    return undefined;
+  }
+  if (!isRecord(mod)) {
+    fail(load.result, load.opts.logger, manifest.id, "入口模块没有可用的命名导出");
+    return undefined;
+  }
+  return mod;
+}
+
+function buildPrivateContext(
+  resolvedConfig: ResolvedExtensionConfig,
+  pluginSecrets: Record<string, string>,
+  pluginBackends: PluginBackends | undefined,
+): PluginPrivateContext {
+  return {
+    ...(resolvedConfig.hasConfig ? { pluginConfig: resolvedConfig.pluginConfig } : {}),
+    ...(Object.keys(pluginSecrets).length > 0 ? { pluginSecrets } : {}),
+    ...(pluginBackends ? { pluginBackends } : {}),
+  };
+}
+
+function createExtensionInvoker(
+  load: ExtensionLoadContext,
+  manifest: ExtensionManifest,
+  privateContext: PluginPrivateContext,
+  storageAccount: unknown,
+): PluginInvoker | undefined {
+  try {
+    return createPluginInvoker({
+      manifest,
+      services: load.opts.services,
+      objectPlugins: load.objects,
+      storageAccount,
+      context: privateContext,
+    });
+  } catch {
+    // CLI 或嵌入方可能传入原始配置；无法确定作用域时不能复用其他账户的数据。
+    fail(
+      load.result,
+      load.opts.logger,
+      manifest.id,
+      "无法绑定插件存储作用域，请检查 storage_account 与私有配置",
+    );
+    return undefined;
+  }
+}
+
+interface PreparedExtensionBase {
+  manifest: ExtensionManifest;
+  storageAccount: unknown;
+  resolvedConfig: ResolvedExtensionConfig;
+}
+
+async function readExtensionManifestConfig(
+  load: ExtensionLoadContext,
+  dirName: string,
+  dir: string,
+): Promise<PreparedExtensionBase | undefined> {
+  const manifest = await readExtensionManifest(load, dirName, dir);
+  if (!manifest) return undefined;
+  // config 的键是 manifest id（不是 engineId）；校验失败时整包跳过。
+  const configEntry = extensionEntry(load.opts.extensionConfig, manifest.id);
+  const resolvedConfig = resolveExtensionConfig(load, manifest, configEntry?.config);
+  if (!resolvedConfig) return undefined;
+  return { manifest, storageAccount: configEntry?.storage_account, resolvedConfig };
+}
+
+function extensionSecretsOf(
+  load: ExtensionLoadContext,
+  manifest: ExtensionManifest,
+): Record<string, string> {
+  // 0.4.0 起密钥只认 `extensions.<manifest id>.<name>`；routing 仍按完整 engineId 读取。
+  const entry = extensionEntry(load.opts.extensionSecrets, manifest.id);
+  return deepFreeze(pluginSecretsOf(entry, load.opts.env ?? process.env));
+}
+
+async function prepareExtension(
+  load: ExtensionLoadContext,
+  dirName: string,
+  dir: string,
+): Promise<PreparedExtension | undefined> {
+  const base = await readExtensionManifestConfig(load, dirName, dir);
+  if (!base) return undefined;
+  const { manifest, resolvedConfig, storageAccount } = base;
+  const pluginBackends = extensionBackendsOf(load.root, manifest);
+  const mod = await importExtensionModule(load, manifest, dir);
+  if (!mod) return undefined;
+  const pluginSecrets = extensionSecretsOf(load, manifest);
+  const privateContext = buildPrivateContext(resolvedConfig, pluginSecrets, pluginBackends);
+  const invoke = createExtensionInvoker(load, manifest, privateContext, storageAccount);
+  if (!invoke) return undefined;
+  return { manifest, mod, privateContext, invoke };
+}
+
+function withSafeObjectErrors(
+  plugin: ObjectPlugin,
+  secretValues: readonly string[],
+): ObjectPlugin {
+  return {
+    pluginId: plugin.pluginId,
+    objects: plugin.objects,
+    resolve: (address, options) =>
+      plugin.resolve(address, options).catch((error: unknown) => {
+        throw redactPluginError(error, secretValues);
+      }),
+  };
+}
+
+function registerObjectExport(load: ExtensionLoadContext, prepared: PreparedExtension): void {
+  const { manifest, mod, privateContext, invoke } = prepared;
+  const definitions = manifest.objects;
+  if (!definitions || definitions.length === 0) return;
+  // 对象读取能力由 manifest.objects 声明，不依赖 search / fetch 导出；provides: [] 也可用。
+  if (typeof mod.resolve !== "function") {
+    fail(load.result, load.opts.logger, manifest.id, "manifest 声明了 objects，但入口未导出 resolve 函数");
+    return;
+  }
+  if (load.objects.has(manifest.id)) {
+    fail(load.result, load.opts.logger, manifest.id, `对象插件 id 重复：${manifest.id}`);
+    return;
+  }
+  try {
+    const rawResolve = (mod.resolve as ObjectResolveFunction).bind(mod);
+    const plugin = createObjectPlugin({
+      pluginId: manifest.id,
+      definitions,
+      resolve: (address, options, ctx) =>
+        invoke(options.signal, (services) =>
+          rawResolve(address, options, { ...ctx, ...services }),
+        ),
+      context: privateContext,
+    });
+    load.objects.set(
+      manifest.id,
+      withSafeObjectErrors(plugin, pluginSecretValues(privateContext)),
+    );
+  } catch (error) {
+    fail(load.result, load.opts.logger, manifest.id, error);
+  }
+}
+
+function registerFetchExport(load: ExtensionLoadContext, prepared: PreparedExtension): void {
+  const { manifest, mod, privateContext, invoke } = prepared;
+  if (!manifest.provides.includes("fetch")) return;
+  if (!isRecord(mod.fetch)) {
+    fail(load.result, load.opts.logger, manifest.id, "入口未导出 fetch 对象");
+    return;
+  }
+  if (load.result.fetch.some((plugin) => plugin.id === manifest.id)) {
+    fail(load.result, load.opts.logger, manifest.id, `fetch 插件 id 重复：${manifest.id}`);
+    return;
+  }
+  try {
+    const plugin = toFetchProvider(manifest, mod.fetch);
+    load.result.fetch.push(withFetchOptions(plugin, privateContext, invoke));
+  } catch (error) {
+    fail(load.result, load.opts.logger, manifest.id, error);
+  }
+}
+
+function registerSearchExport(load: ExtensionLoadContext, prepared: PreparedExtension): void {
+  const { manifest, mod, privateContext, invoke } = prepared;
+  if (!manifest.provides.includes("search")) return;
+  if (!isRecord(mod.engine)) {
+    fail(load.result, load.opts.logger, manifest.id, "入口未导出 engine 对象");
+    return;
+  }
+  try {
+    const provider = withExtensionOptions(
+      toEngineProvider(manifest, mod.engine),
+      load.opts,
+      privateContext,
+      invoke,
+    );
+    if (load.result.engines.some((item) => item.id === provider.id)) {
+      fail(load.result, load.opts.logger, manifest.id, `search 插件 id 重复：${provider.id}`);
+      return;
+    }
+    load.result.engines.push(provider);
+  } catch (error) {
+    fail(load.result, load.opts.logger, manifest.id, error);
+  }
+}
+
+async function loadExtensionEntry(load: ExtensionLoadContext, entry: Dirent): Promise<void> {
+  if (!isExtensionDirectory(entry)) return;
+  const dirName = entry.name;
+  const dir = path.join(load.baseDir, dirName);
+  const prepared = await prepareExtension(load, dirName, dir);
+  if (!prepared) return;
+  registerObjectExport(load, prepared);
+  registerFetchExport(load, prepared);
+  registerSearchExport(load, prepared);
 }
 
 /**
@@ -460,163 +906,22 @@ export async function loadExtensions(
   root: string,
   opts: LoadExtensionsOptions = {},
 ): Promise<LoadedExtensions> {
-  const { logger } = opts;
-  const importModule = opts.importModule ?? DEFAULT_IMPORT;
   const objects = new Map<string, ObjectPlugin>();
   const result: LoadedExtensions = { fetch: [], engines: [], objects, errors: [] };
   const baseDir = extensionsDir(root);
-
-  let entries: Dirent[];
-  try {
-    entries = await fs.readdir(baseDir, { withFileTypes: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return result;
-    fail(result, logger, "extensions", error);
-    return result;
-  }
+  const entries = await readExtensionEntries(baseDir, result, opts.logger);
+  const load: ExtensionLoadContext = {
+    root,
+    baseDir,
+    opts,
+    importModule: opts.importModule ?? DEFAULT_IMPORT,
+    result,
+    objects,
+  };
 
   // 排序保证错误与注册顺序稳定（import 顺序不影响已安装集合）。
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-
-    const dirName = entry.name;
-    const dir = path.join(baseDir, dirName);
-
-    const manifestPath = path.join(dir, V2_MANIFEST_FILE);
-    if (!fsSync.existsSync(manifestPath)) {
-      const onlyLegacy = fsSync.existsSync(path.join(dir, LEGACY_MANIFEST_FILE));
-      fail(
-        result,
-        logger,
-        dirName,
-        onlyLegacy ? LEGACY_UPGRADE_MESSAGE : `未找到 ${V2_MANIFEST_FILE}`,
-      );
-      continue;
-    }
-
-    let text: string;
-    try {
-      text = await fs.readFile(manifestPath, "utf8");
-    } catch (error) {
-      fail(result, logger, dirName, `无法读取 ${V2_MANIFEST_FILE}：${messageOf(error)}`);
-      continue;
-    }
-
-    let manifest: ExtensionManifest;
-    try {
-      manifest = parseManifest(text, V2_MANIFEST_FILE);
-    } catch (error) {
-      fail(result, logger, dirName, error);
-      continue;
-    }
-
-    if (manifest.id !== dirName) {
-      fail(result, logger, dirName, `目录名 ${dirName} 与 manifest.id ${manifest.id} 不一致`);
-      continue;
-    }
-
-    // config 的键是 manifest id（不是 engineId）；校验失败时整包跳过。
-    const rawConfig = extensionEntry(opts.extensionConfig, manifest.id)?.config;
-    const resolved = resolvePluginConfig(manifest.config_schema, rawConfig);
-    if (!resolved.ok) {
-      fail(result, logger, manifest.id, `插件配置无效：${resolved.error}`);
-      continue;
-    }
-    // settings 经 zod 后 config 默认是 {}；空对象不算“配置”，避免无谓包装与注入。
-    const hasConfig =
-      manifest.config_schema !== undefined ||
-      (isRecord(rawConfig) && Object.keys(rawConfig).length > 0);
-    const pluginConfig = deepFreeze(resolved.value);
-    const backendIds = (manifest.backends ?? []).map((backend) => backend.id);
-    const pluginBackends =
-      backendIds.length > 0
-        ? createPluginBackends(root, manifest.id, backendIds)
-        : undefined;
-
-    let mod: unknown;
-    try {
-      mod = await importModule(pathToFileURL(path.join(dir, manifest.entry)).href);
-    } catch (error) {
-      fail(result, logger, manifest.id, `导入 ${manifest.entry} 失败：${messageOf(error)}`);
-      continue;
-    }
-    if (!isRecord(mod)) {
-      fail(result, logger, manifest.id, "入口模块没有可用的命名导出");
-      continue;
-    }
-
-    // 0.4.0 起密钥只认 `extensions.<manifest id>.<name>`；routing 仍按完整 engineId 读取。
-    const pluginSecrets = deepFreeze(
-      pluginSecretsOf(extensionEntry(opts.extensionSecrets, manifest.id), opts.env ?? process.env),
-    );
-
-    // 对象读取能力由 manifest.objects 声明，不依赖 search / fetch 导出；provides: [] 也可用。
-    if (manifest.objects && manifest.objects.length > 0) {
-      if (typeof mod.resolve !== "function") {
-        fail(result, logger, manifest.id, "manifest 声明了 objects，但入口未导出 resolve 函数");
-      } else if (objects.has(manifest.id)) {
-        fail(result, logger, manifest.id, `对象插件 id 重复：${manifest.id}`);
-      } else {
-        try {
-          const context: ObjectPluginContext = {
-            ...(hasConfig ? { pluginConfig } : {}),
-            ...(Object.keys(pluginSecrets).length > 0 ? { pluginSecrets } : {}),
-            ...(pluginBackends ? { pluginBackends } : {}),
-          };
-          const plugin = createObjectPlugin({
-            pluginId: manifest.id,
-            definitions: manifest.objects,
-            resolve: (mod.resolve as ObjectResolveFunction).bind(mod),
-            context,
-          });
-          objects.set(manifest.id, plugin);
-        } catch (error) {
-          fail(result, logger, manifest.id, error);
-        }
-      }
-    }
-
-    if (manifest.provides.includes("fetch")) {
-      if (!isRecord(mod.fetch)) {
-        fail(result, logger, manifest.id, "入口未导出 fetch 对象");
-      } else if (result.fetch.some((plugin) => plugin.id === manifest.id)) {
-        fail(result, logger, manifest.id, `fetch 插件 id 重复：${manifest.id}`);
-      } else {
-        try {
-          const plugin = toFetchProvider(manifest, mod.fetch);
-          result.fetch.push(
-            withFetchOptions(plugin, pluginConfig, pluginSecrets, hasConfig, pluginBackends),
-          );
-        } catch (error) {
-          fail(result, logger, manifest.id, error);
-        }
-      }
-    }
-
-    if (manifest.provides.includes("search")) {
-      if (!isRecord(mod.engine)) {
-        fail(result, logger, manifest.id, "入口未导出 engine 对象");
-      } else {
-        try {
-          const provider = applyExtensionOptions(
-            toEngineProvider(manifest, mod.engine),
-            opts,
-            pluginConfig,
-            pluginSecrets,
-            hasConfig,
-            pluginBackends,
-          );
-          if (result.engines.some((item) => item.id === provider.id)) {
-            fail(result, logger, manifest.id, `search 插件 id 重复：${provider.id}`);
-          } else {
-            result.engines.push(provider);
-          }
-        } catch (error) {
-          fail(result, logger, manifest.id, error);
-        }
-      }
-    }
+    await loadExtensionEntry(load, entry);
   }
-
   return result;
 }

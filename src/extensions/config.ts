@@ -13,6 +13,13 @@ import { z } from "zod";
 
 export type PluginConfig = Record<string, unknown>;
 
+/** 宿主设置的存储账户别名，独立于插件自定义的 config_schema。 */
+export const storageAccountSchema = z
+  .string()
+  .min(1, "storage_account 不能为空")
+  .max(256, "storage_account 最长 256 个字符")
+  .regex(/^[^\s\0]+$/, "storage_account 不能包含空白字符或 NUL");
+
 export interface ConfigFieldInfo {
   /** 顶层字段名。 */
   key: string;
@@ -99,8 +106,7 @@ export function validateConfigSchemaDefinition(
   validateNode(schema, "config_schema", 1, state);
 }
 
-function validateNode(
-  node: Record<string, unknown>,
+function reserveNodeBudget(
   path: string,
   depth: number,
   state: { nodes: number },
@@ -112,45 +118,58 @@ function validateNode(
   if (state.nodes > MAX_NODES) {
     throw new Error(`${path}: 节点总数不能超过 ${MAX_NODES} 个`);
   }
+}
 
+function validateNodeKeywords(node: Record<string, unknown>, path: string): void {
   for (const key of Object.keys(node)) {
     if (!ALLOWED_KEYWORDS.has(key)) {
       throw new Error(`${nodePath(path, key)}: 不支持的 JSON Schema 关键字 "${key}"`);
     }
   }
+}
 
+function validateNodeType(node: Record<string, unknown>, path: string): void {
   const type = node.type;
   if (type !== undefined && (typeof type !== "string" || !ALLOWED_TYPES.has(type))) {
     throw new Error(
       `${nodePath(path, "type")}: 必须是 ${[...ALLOWED_TYPES].join("/")} 之一`,
     );
   }
+}
 
+function validateNodeDescription(node: Record<string, unknown>, path: string): void {
   if (node.description !== undefined && typeof node.description !== "string") {
     throw new Error(`${nodePath(path, "description")}: 必须是字符串`);
   }
+}
 
-  if (node.enum !== undefined) {
-    if (!Array.isArray(node.enum) || node.enum.length === 0) {
-      throw new Error(`${nodePath(path, "enum")}: 必须是非空数组`);
-    }
-    node.enum.forEach((item, index) => {
-      const itemType = typeof item;
-      if (itemType !== "string" && itemType !== "number" && itemType !== "boolean") {
-        throw new Error(
-          `${nodePath(nodePath(path, "enum"), index)}: 只能是字符串、数字或布尔值`,
-        );
-      }
-    });
+function assertEnumItem(item: unknown, path: string, index: number): void {
+  const itemType = typeof item;
+  if (itemType !== "string" && itemType !== "number" && itemType !== "boolean") {
+    throw new Error(
+      `${nodePath(nodePath(path, "enum"), index)}: 只能是字符串、数字或布尔值`,
+    );
   }
+}
 
+function validateNodeEnum(node: Record<string, unknown>, path: string): void {
+  if (node.enum === undefined) return;
+  if (!Array.isArray(node.enum) || node.enum.length === 0) {
+    throw new Error(`${nodePath(path, "enum")}: 必须是非空数组`);
+  }
+  node.enum.forEach((item, index) => assertEnumItem(item, path, index));
+}
+
+function validateNumericKeywords(node: Record<string, unknown>, path: string): void {
   for (const key of ["minimum", "maximum"] as const) {
     const value = node[key];
     if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value))) {
       throw new Error(`${nodePath(path, key)}: 必须是有限数字`);
     }
   }
+}
 
+function validateLengthKeywords(node: Record<string, unknown>, path: string): void {
   for (const key of ["minLength", "maxLength"] as const) {
     const value = node[key];
     if (
@@ -160,70 +179,120 @@ function validateNode(
       throw new Error(`${nodePath(path, key)}: 必须是非负整数`);
     }
   }
+}
 
-  if (node.properties !== undefined) {
-    if (type !== "object") {
+function validateNodeProperties(
+  node: Record<string, unknown>,
+  path: string,
+  depth: number,
+  state: { nodes: number },
+): void {
+  if (node.properties === undefined) return;
+  if (node.type !== "object") {
+    throw new Error(
+      `${nodePath(path, "properties")}: 只有 type 为 object 的节点可以声明 properties`,
+    );
+  }
+  if (!isPlainObject(node.properties)) {
+    throw new Error(`${nodePath(path, "properties")}: 必须是对象`);
+  }
+  const basePath = nodePath(path, "properties");
+  for (const [name, child] of Object.entries(node.properties)) {
+    const childPath = nodePath(basePath, name);
+    if (!isPlainObject(child)) {
+      throw new Error(`${childPath}: 节点必须是对象`);
+    }
+    validateNode(child, childPath, depth + 1, state);
+  }
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function assertRequiredFieldsDeclared(
+  required: string[],
+  path: string,
+  properties: Record<string, unknown>,
+): void {
+  for (const name of required) {
+    if (!Object.hasOwn(properties, name)) {
       throw new Error(
-        `${nodePath(path, "properties")}: 只有 type 为 object 的节点可以声明 properties`,
+        `${nodePath(path, "required")}: 字段 "${name}" 未在 properties 中声明`,
       );
     }
-    if (!isPlainObject(node.properties)) {
-      throw new Error(`${nodePath(path, "properties")}: 必须是对象`);
-    }
-    for (const [name, child] of Object.entries(node.properties)) {
-      if (!isPlainObject(child)) {
-        throw new Error(`${nodePath(nodePath(path, "properties"), name)}: 节点必须是对象`);
-      }
-      validateNode(child, nodePath(nodePath(path, "properties"), name), depth + 1, state);
-    }
   }
+}
 
-  if (node.required !== undefined) {
-    if (type !== "object") {
-      throw new Error(
-        `${nodePath(path, "required")}: 只有 type 为 object 的节点可以声明 required`,
-      );
-    }
-    if (!Array.isArray(node.required) || node.required.some((item) => typeof item !== "string")) {
-      throw new Error(`${nodePath(path, "required")}: 必须是字符串数组`);
-    }
-    const properties = isPlainObject(node.properties) ? node.properties : {};
-    for (const name of node.required) {
-      if (!Object.hasOwn(properties, name)) {
-        throw new Error(
-          `${nodePath(path, "required")}: 字段 "${name}" 未在 properties 中声明`,
-        );
-      }
-    }
+function validateNodeRequired(node: Record<string, unknown>, path: string): void {
+  if (node.required === undefined) return;
+  if (node.type !== "object") {
+    throw new Error(
+      `${nodePath(path, "required")}: 只有 type 为 object 的节点可以声明 required`,
+    );
   }
+  if (!isStringArray(node.required)) {
+    throw new Error(`${nodePath(path, "required")}: 必须是字符串数组`);
+  }
+  const properties = isPlainObject(node.properties) ? node.properties : {};
+  assertRequiredFieldsDeclared(node.required, path, properties);
+}
 
-  if (node.items !== undefined) {
-    if (type !== "array") {
-      throw new Error(
-        `${nodePath(path, "items")}: 只有 type 为 array 的节点可以声明 items`,
-      );
-    }
-    if (!isPlainObject(node.items)) {
-      throw new Error(`${nodePath(path, "items")}: 必须是对象`);
-    }
-    validateNode(node.items, nodePath(path, "items"), depth + 1, state);
+function validateNodeItems(
+  node: Record<string, unknown>,
+  path: string,
+  depth: number,
+  state: { nodes: number },
+): void {
+  if (node.items === undefined) return;
+  if (node.type !== "array") {
+    throw new Error(
+      `${nodePath(path, "items")}: 只有 type 为 array 的节点可以声明 items`,
+    );
   }
+  if (!isPlainObject(node.items)) {
+    throw new Error(`${nodePath(path, "items")}: 必须是对象`);
+  }
+  validateNode(node.items, nodePath(path, "items"), depth + 1, state);
+}
 
-  if (node.additionalProperties !== undefined) {
-    const extra = node.additionalProperties;
-    if (typeof extra === "boolean") {
-      // ok
-    } else if (isPlainObject(extra)) {
-      validateNode(
-        extra,
-        nodePath(path, "additionalProperties"),
-        depth + 1,
-        state,
-      );
-    } else {
-      throw new Error(`${nodePath(path, "additionalProperties")}: 只能是布尔值或子 schema 对象`);
-    }
+function validateNodeAdditionalProperties(
+  node: Record<string, unknown>,
+  path: string,
+  depth: number,
+  state: { nodes: number },
+): void {
+  if (node.additionalProperties === undefined) return;
+  const extra = node.additionalProperties;
+  if (typeof extra === "boolean") return;
+  if (!isPlainObject(extra)) {
+    throw new Error(`${nodePath(path, "additionalProperties")}: 只能是布尔值或子 schema 对象`);
   }
+  validateNode(
+    extra,
+    nodePath(path, "additionalProperties"),
+    depth + 1,
+    state,
+  );
+}
+
+function validateNode(
+  node: Record<string, unknown>,
+  path: string,
+  depth: number,
+  state: { nodes: number },
+): void {
+  reserveNodeBudget(path, depth, state);
+  validateNodeKeywords(node, path);
+  validateNodeType(node, path);
+  validateNodeDescription(node, path);
+  validateNodeEnum(node, path);
+  validateNumericKeywords(node, path);
+  validateLengthKeywords(node, path);
+  validateNodeProperties(node, path, depth, state);
+  validateNodeRequired(node, path);
+  validateNodeItems(node, path, depth, state);
+  validateNodeAdditionalProperties(node, path, depth, state);
 }
 
 /** 深拷贝 schema，并把省略的 additionalProperties 递归补成 false（不修改入参）。 */
@@ -253,31 +322,41 @@ function normalizeSchemaNode(node: Record<string, unknown>): Record<string, unkn
   return copy;
 }
 
-/** 递归校验每个节点上的 default 是否能通过该节点自身的 schema。 */
-function assertDefaultsValid(node: Record<string, unknown>, path: string): void {
-  if (Object.hasOwn(node, "default")) {
-    const probe: Record<string, unknown> = { ...node };
-    delete probe.default;
-    delete probe.description;
-    const result = z.fromJSONSchema(probe).safeParse(node.default);
-    if (!result.success) {
-      throw new Error(`${nodePath(path, "default")}: 默认值不合法：${formatIssues(result.error)}`);
-    }
+function assertNodeDefaultValue(node: Record<string, unknown>, path: string): void {
+  if (!Object.hasOwn(node, "default")) return;
+  const probe: Record<string, unknown> = { ...node };
+  delete probe.default;
+  delete probe.description;
+  const result = z.fromJSONSchema(probe).safeParse(node.default);
+  if (!result.success) {
+    throw new Error(`${nodePath(path, "default")}: 默认值不合法：${formatIssues(result.error)}`);
   }
+}
 
+function forEachChildSchema(
+  node: Record<string, unknown>,
+  path: string,
+  visit: (child: Record<string, unknown>, childPath: string) => void,
+): void {
   if (isPlainObject(node.properties)) {
     for (const [name, child] of Object.entries(node.properties)) {
       if (isPlainObject(child)) {
-        assertDefaultsValid(child, nodePath(nodePath(path, "properties"), name));
+        visit(child, nodePath(nodePath(path, "properties"), name));
       }
     }
   }
   if (isPlainObject(node.items)) {
-    assertDefaultsValid(node.items, nodePath(path, "items"));
+    visit(node.items, nodePath(path, "items"));
   }
   if (isPlainObject(node.additionalProperties)) {
-    assertDefaultsValid(node.additionalProperties, nodePath(path, "additionalProperties"));
+    visit(node.additionalProperties, nodePath(path, "additionalProperties"));
   }
+}
+
+/** 递归校验每个节点上的 default 是否能通过该节点自身的 schema。 */
+function assertDefaultsValid(node: Record<string, unknown>, path: string): void {
+  assertNodeDefaultValue(node, path);
+  forEachChildSchema(node, path, (child, childPath) => assertDefaultsValid(child, childPath));
 }
 
 /** 用 z.fromJSONSchema 编译；默认值由 zod 自动补齐。 */
@@ -287,6 +366,35 @@ export function compilePluginConfigSchema(
   const normalized = normalizeSchemaNode(schema);
   assertDefaultsValid(normalized, "config_schema");
   return z.fromJSONSchema(normalized) as unknown as z.ZodType<PluginConfig>;
+}
+
+function applyPropertyDefault(
+  out: Record<string, unknown>,
+  key: string,
+  child: Record<string, unknown>,
+): void {
+  if (!Object.hasOwn(out, key)) {
+    if (Object.hasOwn(child, "default")) {
+      out[key] = applyDefaults(child, structuredClone(child.default));
+    }
+    return;
+  }
+  out[key] = applyDefaults(child, out[key]);
+}
+
+function applyObjectDefaults(
+  schema: Record<string, unknown>,
+  value: Record<string, unknown>,
+): Record<string, unknown> {
+  const properties = isPlainObject(schema.properties) ? schema.properties : {};
+  const out: Record<string, unknown> = { ...value };
+
+  for (const [key, child] of Object.entries(properties)) {
+    if (!isPlainObject(child)) continue;
+    applyPropertyDefault(out, key, child);
+  }
+
+  return out;
 }
 
 /** 递归补齐「父节点 default 里的空对象」遗漏的子字段默认值。
@@ -302,21 +410,45 @@ function applyDefaults(schema: unknown, value: unknown): unknown {
   }
   if (!isPlainObject(value)) return value;
 
-  const properties = isPlainObject(schema.properties) ? schema.properties : {};
-  const out: Record<string, unknown> = { ...value };
+  return applyObjectDefaults(schema, value);
+}
 
-  for (const [key, child] of Object.entries(properties)) {
-    if (!isPlainObject(child)) continue;
-    if (!Object.hasOwn(out, key)) {
-      if (Object.hasOwn(child, "default")) {
-        out[key] = applyDefaults(child, structuredClone(child.default));
-      }
-      continue;
-    }
-    out[key] = applyDefaults(child, out[key]);
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function resolveWithoutSchema(raw: unknown): ConfigValidation {
+  if (raw === undefined) return { ok: true, value: {} };
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: "(根): 插件配置必须是对象" };
   }
+  return { ok: true, value: structuredClone(raw) };
+}
 
-  return out;
+type CompiledPluginConfig =
+  | { ok: true; compiled: z.ZodType<PluginConfig> }
+  | { ok: false; error: string };
+
+function compileCheckedPluginConfig(schema: Record<string, unknown>): CompiledPluginConfig {
+  try {
+    validateConfigSchemaDefinition(schema);
+    return { ok: true, compiled: compilePluginConfigSchema(schema) };
+  } catch (error) {
+    return { ok: false, error: errorMessage(error) };
+  }
+}
+
+function parseResolvedConfig(
+  compiled: z.ZodType<PluginConfig>,
+  schema: Record<string, unknown>,
+  raw: unknown,
+): ConfigValidation {
+  const result = compiled.safeParse(raw ?? {});
+  if (!result.success) {
+    return { ok: false, error: formatIssues(result.error) };
+  }
+  const value = applyDefaults(schema, result.data);
+  return { ok: true, value: value as PluginConfig };
 }
 
 /**
@@ -329,33 +461,36 @@ export function resolvePluginConfig(
   schema: Record<string, unknown> | undefined,
   raw: unknown,
 ): ConfigValidation {
-  if (schema === undefined) {
-    if (raw === undefined) return { ok: true, value: {} };
-    if (!isPlainObject(raw)) {
-      return { ok: false, error: "(根): 插件配置必须是对象" };
-    }
-    return { ok: true, value: structuredClone(raw) };
-  }
+  if (schema === undefined) return resolveWithoutSchema(raw);
 
   if (raw !== undefined && !isPlainObject(raw)) {
     return { ok: false, error: "(根): 插件配置必须是对象" };
   }
 
-  let compiled: z.ZodType<PluginConfig>;
-  try {
-    validateConfigSchemaDefinition(schema);
-    compiled = compilePluginConfigSchema(schema);
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
+  const compiled = compileCheckedPluginConfig(schema);
+  if (!compiled.ok) return compiled;
 
-  const result = compiled.safeParse(raw ?? {});
-  if (!result.success) {
-    return { ok: false, error: formatIssues(result.error) };
-  }
+  return parseResolvedConfig(compiled.compiled, schema, raw);
+}
 
-  const value = applyDefaults(schema, result.data);
-  return { ok: true, value: value as PluginConfig };
+function collectRequiredFields(value: unknown): Set<string> {
+  if (!Array.isArray(value)) return new Set();
+  return new Set(value.filter((item): item is string => typeof item === "string"));
+}
+
+function describeConfigField(
+  key: string,
+  child: Record<string, unknown>,
+  required: Set<string>,
+): ConfigFieldInfo {
+  const info: ConfigFieldInfo = {
+    key,
+    type: typeof child.type === "string" ? child.type : "any",
+    required: required.has(key),
+  };
+  if (Object.hasOwn(child, "default")) info.default = child.default;
+  if (typeof child.description === "string") info.description = child.description;
+  return info;
 }
 
 /** 顶层字段描述，供 CLI --describe 使用；schema 缺省返回 []。 */
@@ -364,23 +499,11 @@ export function describePluginConfig(
 ): ConfigFieldInfo[] {
   if (!isPlainObject(schema) || !isPlainObject(schema.properties)) return [];
 
-  const required = new Set(
-    Array.isArray(schema.required)
-      ? schema.required.filter((item): item is string => typeof item === "string")
-      : [],
-  );
-
+  const required = collectRequiredFields(schema.required);
   const fields: ConfigFieldInfo[] = [];
   for (const [key, child] of Object.entries(schema.properties)) {
     if (!isPlainObject(child)) continue;
-    const info: ConfigFieldInfo = {
-      key,
-      type: typeof child.type === "string" ? child.type : "any",
-      required: required.has(key),
-    };
-    if (Object.hasOwn(child, "default")) info.default = child.default;
-    if (typeof child.description === "string") info.description = child.description;
-    fields.push(info);
+    fields.push(describeConfigField(key, child, required));
   }
   return fields;
 }

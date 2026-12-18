@@ -48,19 +48,28 @@ function run(command, args, options = {}) {
   });
 }
 
+function stripNonApiAuthorization(headers, isApi) {
+  if (isApi) return;
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === 'authorization') delete headers[key];
+  }
+}
+
+function hasAuthorizationHeader(headers) {
+  return Object.keys(headers).some((key) => key.toLowerCase() === 'authorization');
+}
+
 /** 合并默认 UA、调用方自定义头与 GitHub token；Authorization 只发给 GitHub API。 */
 export function buildHeaders(url, token, extra = {}) {
   const headers = { 'User-Agent': 'agent-search-gateway-installer', ...extra };
   const isApi = new URL(url).hostname === 'api.github.com';
   // Release 资产通常是 github.com / objects.githubusercontent.com 的地址，
   // 不能把 API token 跟着浏览器下载地址发过去。
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() === 'authorization' && !isApi) delete headers[key];
-  }
-  const hasAuthorization = Object.keys(headers).some((key) => key.toLowerCase() === 'authorization');
-  if (token && isApi && !hasAuthorization) {
-    headers.Authorization = `Bearer ${token}`;
-  }
+  stripNonApiAuthorization(headers, isApi);
+  if (!token) return headers;
+  if (!isApi) return headers;
+  if (hasAuthorizationHeader(headers)) return headers;
+  headers.Authorization = `Bearer ${token}`;
   return headers;
 }
 
@@ -103,6 +112,18 @@ async function downloadWithWget(url, dest, headers, logger) {
   return `wget: ${result.stderr.trim() || `退出码 ${result.code}`}`;
 }
 
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function downloadFetchBody(res, url, dest, logger) {
+  if (!res.body) return '响应没有内容';
+  assertHttps(res.url || url);
+  await pipeline(Readable.fromWeb(res.body), createWriteStream(dest));
+  logger?.(`已通过 fetch 下载: ${path.basename(dest)}`);
+  return null;
+}
+
 async function downloadWithFetch(url, dest, headers, logger) {
   const timeout = startTimeout(600_000);
   try {
@@ -111,13 +132,9 @@ async function downloadWithFetch(url, dest, headers, logger) {
       await res.body?.cancel().catch(() => {});
       return `HTTP ${res.status}`;
     }
-    if (!res.body) return '响应没有内容';
-    assertHttps(res.url || url);
-    await pipeline(Readable.fromWeb(res.body), createWriteStream(dest));
-    logger?.(`已通过 fetch 下载: ${path.basename(dest)}`);
-    return null;
+    return await downloadFetchBody(res, url, dest, logger);
   } catch (error) {
-    return `fetch: ${error instanceof Error ? error.message : String(error)}`;
+    return `fetch: ${errorMessage(error)}`;
   } finally {
     timeout.dispose();
   }
@@ -157,6 +174,19 @@ export function formatDownloadFailure(url, reasons, { proxy = null } = {}) {
   return lines.join('\n');
 }
 
+async function tryDownloadAttempt(attempt, url, tmp, dest, requestHeaders, logger) {
+  try {
+    const failure = await attempt(url, tmp, requestHeaders, logger);
+    if (failure) return failure;
+    const stat = await fs.stat(tmp);
+    if (stat.size === 0) throw new Error('下载内容为空');
+    await fs.rename(tmp, dest);
+    return null;
+  } catch (error) {
+    return errorMessage(error);
+  }
+}
+
 /** 下载文件到 dest；失败抛错并清理临时文件。headers 用于 GitHub API 等需要自定义请求头的场景。 */
 export async function download(url, dest, { token = '', logger, headers = {} } = {}) {
   assertHttps(url);
@@ -171,18 +201,9 @@ export async function download(url, dest, { token = '', logger, headers = {} } =
   const reasons = [];
   try {
     for (const attempt of attempts) {
-      try {
-        const failure = await attempt(url, tmp, requestHeaders, logger);
-        if (!failure) {
-          const stat = await fs.stat(tmp);
-          if (stat.size === 0) throw new Error('下载内容为空');
-          await fs.rename(tmp, dest);
-          return dest;
-        }
-        reasons.push(failure);
-      } catch (error) {
-        reasons.push(error instanceof Error ? error.message : String(error));
-      }
+      const failure = await tryDownloadAttempt(attempt, url, tmp, dest, requestHeaders, logger);
+      if (!failure) return dest;
+      reasons.push(failure);
     }
     throw new Error(formatDownloadFailure(url, reasons, { proxy }));
   } finally {

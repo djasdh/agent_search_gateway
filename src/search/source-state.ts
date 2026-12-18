@@ -89,6 +89,35 @@ export class SourceRuntimeState {
   }
 
   /** 记录一次调用结束与结果。 */
+  private finishInFlight(state: AccountState, sourceId: string, now: number): void {
+    state.inFlight = Math.max(0, state.inFlight - 1);
+    this.sourceInFlight.set(sourceId, Math.max(0, (this.sourceInFlight.get(sourceId) ?? 1) - 1));
+    state.updatedAt = now;
+  }
+
+  private applySuccess(state: AccountState, now: number): void {
+    state.consecutiveFailures = 0;
+    state.health = state.quotaExhausted ? "quota_exhausted" : "ok";
+    if (state.cooldownUntil !== undefined && state.cooldownUntil <= now) {
+      state.cooldownUntil = undefined;
+      state.cooldownReason = undefined;
+    }
+  }
+
+  private applyFailure(state: AccountState, err: GatewaySearchError, now: number): void {
+    state.consecutiveFailures += 1;
+    state.lastError = errorRecord(err);
+    if (isQuotaError(err)) {
+      applyQuotaExhausted(state, err.message);
+      return;
+    }
+    if (isRateLimited(err)) {
+      applyRateLimited(state, err, now);
+      return;
+    }
+    state.health = "degraded";
+  }
+
   endCall(
     account: string,
     sourceId: string,
@@ -96,42 +125,10 @@ export class SourceRuntimeState {
     now = Date.now(),
   ): void {
     const state = this.accountState(account);
-    state.inFlight = Math.max(0, state.inFlight - 1);
-    this.sourceInFlight.set(sourceId, Math.max(0, (this.sourceInFlight.get(sourceId) ?? 1) - 1));
-    state.updatedAt = now;
+    this.finishInFlight(state, sourceId, now);
     this.applyBilling(state, result.billing);
-    if (result.ok) {
-      state.consecutiveFailures = 0;
-      state.health = state.quotaExhausted ? "quota_exhausted" : "ok";
-      if (state.cooldownUntil !== undefined && state.cooldownUntil <= now) {
-        state.cooldownUntil = undefined;
-        state.cooldownReason = undefined;
-      }
-      return;
-    }
-    const err = result.error;
-    state.consecutiveFailures += 1;
-    state.lastError = {
-      kind: err.kind,
-      message: err.message,
-      ...(err.status !== undefined ? { status: err.status } : {}),
-      ...(err.upstreamCode ? { upstreamCode: err.upstreamCode } : {}),
-    };
-    // 不得仅凭 HTTP 429 推断月度额度耗尽；额度耗尽需要上游明确标记（或支付必需）。
-    if (err.quotaExhausted === true || err.status === 402) {
-      state.quotaExhausted = true;
-      state.quotaReason = err.message || "上游额度/支付耗尽";
-      state.health = "quota_exhausted";
-      return;
-    }
-    if (isRateLimited(err)) {
-      const wait = err.retryAfterMs !== undefined && err.retryAfterMs >= 0 ? err.retryAfterMs : 60_000;
-      state.cooldownUntil = now + wait;
-      state.cooldownReason = err.message || "上游限流";
-      state.health = "rate_limited";
-      return;
-    }
-    state.health = "degraded";
+    if (result.ok) this.applySuccess(state, now);
+    else this.applyFailure(state, result.error, now);
   }
 
   inFlightFor(sourceId: string): number {
@@ -144,15 +141,52 @@ export class SourceRuntimeState {
 
   private applyBilling(state: AccountState, billing?: GatewayBillingInfo): void {
     if (!billing) return;
-    if (typeof billing.billedCalls === "number" && Number.isFinite(billing.billedCalls)) {
-      state.billedCalls = (state.billedCalls ?? 0) + billing.billedCalls;
-      state.billingKnown = true;
-    }
-    if (typeof billing.estimatedCostUsd === "number" && Number.isFinite(billing.estimatedCostUsd)) {
-      state.estimatedCostUsd = (state.estimatedCostUsd ?? 0) + billing.estimatedCostUsd;
-    }
+    applyBilledCalls(state, billing.billedCalls);
+    applyEstimatedCost(state, billing.estimatedCostUsd);
     if (billing.billingKnown === true) state.billingKnown = true;
   }
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function errorRecord(err: GatewaySearchError): NonNullable<AccountState["lastError"]> {
+  return {
+    kind: err.kind,
+    message: err.message,
+    ...(err.status !== undefined ? { status: err.status } : {}),
+    ...(err.upstreamCode ? { upstreamCode: err.upstreamCode } : {}),
+  };
+}
+
+function isQuotaError(err: GatewaySearchError): boolean {
+  // 不得仅凭 HTTP 429 推断月度额度耗尽；额度耗尽需要上游明确标记（或支付必需）。
+  return err.quotaExhausted === true || err.status === 402;
+}
+
+function applyQuotaExhausted(state: AccountState, message: string): void {
+  state.quotaExhausted = true;
+  state.quotaReason = message || "上游额度/支付耗尽";
+  state.health = "quota_exhausted";
+}
+
+function applyRateLimited(state: AccountState, err: GatewaySearchError, now: number): void {
+  const wait = err.retryAfterMs !== undefined && err.retryAfterMs >= 0 ? err.retryAfterMs : 60_000;
+  state.cooldownUntil = now + wait;
+  state.cooldownReason = err.message || "上游限流";
+  state.health = "rate_limited";
+}
+
+function applyBilledCalls(state: AccountState, billedCalls: number | undefined): void {
+  if (!isFiniteNumber(billedCalls)) return;
+  state.billedCalls = (state.billedCalls ?? 0) + billedCalls;
+  state.billingKnown = true;
+}
+
+function applyEstimatedCost(state: AccountState, estimatedCostUsd: number | undefined): void {
+  if (!isFiniteNumber(estimatedCostUsd)) return;
+  state.estimatedCostUsd = (state.estimatedCostUsd ?? 0) + estimatedCostUsd;
 }
 
 export function isRateLimited(err: GatewaySearchError): boolean {
@@ -160,6 +194,24 @@ export function isRateLimited(err: GatewaySearchError): boolean {
   if (typeof err.retryAfterMs === "number" && err.retryAfterMs >= 0) return true;
   const code = (err.upstreamCode ?? "").toUpperCase();
   return code.includes("RATE_LIMIT") || code.includes("TOO_MANY_REQUESTS");
+}
+
+function billingKnownFor(
+  billing: GatewayBillingInfo | undefined,
+  billed: number | undefined,
+  cost: number | undefined,
+): boolean {
+  return billing?.billingKnown === true || isFiniteNumber(billed) || isFiniteNumber(cost);
+}
+
+function billingAmounts(
+  billed: number | undefined,
+  cost: number | undefined,
+): { billedCalls?: number; estimatedCostUsd?: number } {
+  return {
+    ...(isFiniteNumber(billed) ? { billedCalls: billed } : {}),
+    ...(isFiniteNumber(cost) ? { estimatedCostUsd: cost } : {}),
+  };
 }
 
 /** 从结果提取计费度量（供 SearchMetrics 源级记录）。 */
@@ -173,14 +225,9 @@ export function billingMetric(result: GatewaySearchResult): {
   const billing = result.billing;
   const billed = billing?.billedCalls;
   const cost = billing?.estimatedCostUsd;
-  const known =
-    billing?.billingKnown === true ||
-    (typeof billed === "number" && Number.isFinite(billed)) ||
-    (typeof cost === "number" && Number.isFinite(cost));
   return {
     calls: 1,
-    ...(Number.isFinite(billed) ? { billedCalls: billed } : {}),
-    ...(Number.isFinite(cost) ? { estimatedCostUsd: cost } : {}),
-    billingKnown: known,
+    ...billingAmounts(billed, cost),
+    billingKnown: billingKnownFor(billing, billed, cost),
   };
 }

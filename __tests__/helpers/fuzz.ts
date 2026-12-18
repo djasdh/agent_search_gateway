@@ -17,52 +17,72 @@ export interface FuzzRunConfig {
     seed: number;
     numRuns: number;
     path?: string;
+    endOnFailure?: true;
   };
 }
 
-function parseEnvInt(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (!raw) return fallback;
+function parseEnvInt(name: string, raw: string, min?: number): number {
+  if (!raw || raw.trim() !== raw) {
+    throw new Error(`${name} 不能为空或包含空白，收到：${raw}`);
+  }
   const value = Number(raw);
-  if (!Number.isInteger(value) || value < 0) {
-    throw new Error(`${name} 必须是非负整数，收到：${raw}`);
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`${name} 必须是安全整数，收到：${raw}`);
+  }
+  if (min !== undefined && value < min) {
+    throw new Error(`${name} 必须不小于 ${min}，收到：${raw}`);
   }
   return value;
 }
 
-/**
- * 复用 scripts/fuzz.mjs 的环境变量契约：FUZZ_SEED / FUZZ_RUNS / FUZZ_PATH / FUZZ_REPLAY_PATH。
- * 返回可重放配置，并在属性启用时打印实际 seed（仅设置未启用属性时保持安静）。
- */
-export function loadFuzzConfig(propertyId: string, active = true): FuzzRunConfig {
-  const seed = parseEnvInt("FUZZ_SEED", Math.floor(Math.random() * 0xffffffff));
-  const numRuns = parseEnvInt("FUZZ_RUNS", 50);
-  const path = process.env.FUZZ_PATH;
-  const replayPath = process.env.FUZZ_REPLAY_PATH;
+function randomSeed(): number {
+  return Math.floor(Math.random() * 0x100000000) | 0;
+}
 
-  if (active && path && !process.env.FUZZ_SEED) {
+function readSeed(raw: string | undefined): number {
+  return raw === undefined ? randomSeed() : (parseEnvInt("FUZZ_SEED", raw) | 0);
+}
+
+function readRuns(raw: string | undefined): number {
+  return raw === undefined ? 50 : parseEnvInt("FUZZ_RUNS", raw, 1);
+}
+
+function buildOptions(seed: number, numRuns: number, path?: string): FuzzRunConfig["options"] {
+  if (!path) return { seed, numRuns };
+  return { seed, numRuns, path, endOnFailure: true };
+}
+
+function logConfig(propertyId: string, config: FuzzRunConfig): void {
+  const pathPart = config.path ? ` path=${config.path}` : "";
+  const replayPart = config.replayPath ? ` replayPath=${config.replayPath}` : "";
+  console.log(
+    `[fuzz] property=${propertyId} seed=${config.seed} numRuns=${config.numRuns}${pathPart}${replayPart}`,
+  );
+}
+
+function validateFuzzConfig(rawSeed?: string, path?: string, replayPath?: string): void {
+  if (path && rawSeed === undefined) {
     throw new Error("设置 FUZZ_PATH 重放时必须同时设置 FUZZ_SEED");
   }
-  if (active && replayPath && !path) {
+  if (replayPath && !path) {
     throw new Error("设置 FUZZ_REPLAY_PATH 重放时必须同时设置 FUZZ_PATH 与 FUZZ_SEED");
   }
-  if (active && numRuns <= 0) {
-    throw new Error("FUZZ_RUNS 必须大于 0");
-  }
+}
 
-  const options = {
-    seed,
-    numRuns,
-    ...(path ? { path } : {}),
-  };
-
-  if (active) {
-    console.log(
-      `[fuzz] property=${propertyId} seed=${seed} numRuns=${numRuns}${path ? ` path=${path}` : ""}${replayPath ? ` replayPath=${replayPath}` : ""}`,
-    );
-  }
-
-  return {
+/**
+ * 复用 scripts/fuzz.mjs 的环境变量契约：FUZZ_SEED / FUZZ_RUNS / FUZZ_PATH / FUZZ_REPLAY_PATH。
+ * 返回可重放配置；--path 时附带 endOnFailure: true，从指定反例开始，若仍失败则直接报告，不再收缩。
+ * 在属性启用时打印实际 seed（仅设置未启用属性时保持安静）。
+ */
+export function loadFuzzConfig(propertyId: string, active = true): FuzzRunConfig {
+  const rawSeed = process.env.FUZZ_SEED;
+  const rawRuns = process.env.FUZZ_RUNS;
+  const path = process.env.FUZZ_PATH;
+  const replayPath = process.env.FUZZ_REPLAY_PATH;
+  const seed = readSeed(rawSeed);
+  const numRuns = readRuns(rawRuns);
+  const options = buildOptions(seed, numRuns, path);
+  const config: FuzzRunConfig = {
     propertyId,
     seed,
     numRuns,
@@ -70,4 +90,10 @@ export function loadFuzzConfig(propertyId: string, active = true): FuzzRunConfig
     ...(replayPath ? { replayPath } : {}),
     options,
   };
+
+  if (active) {
+    validateFuzzConfig(rawSeed, path, replayPath);
+    logConfig(propertyId, config);
+  }
+  return config;
 }

@@ -20,6 +20,54 @@ import zlib from 'node:zlib';
 const IMPORT_MARKER = 'except ImportError:  # Windows 没有 pwd 模块';
 const GUARD_MARKER = 'if pwd is not None:';
 
+const IMPORT_PATTERN = /^[ \t]*import pwd[ \t]*$/m;
+const BRANCH_PATTERN =
+  /^([ \t]*)_pw = pwd\.getpwuid\(os\.getuid\(\)\)[ \t]*\r?\n([ \t]*)logger\.exception\("\[%s \(%s\)\] can't connect valkey DB \.\.\.", _pw\.pw_name, _pw\.pw_uid\)[ \t]*$/m;
+
+function hasValkeyDbPatch(text) {
+  return text.includes(IMPORT_MARKER) && text.includes(GUARD_MARKER);
+}
+
+function replacePwdImport(text) {
+  if (!IMPORT_PATTERN.test(text)) {
+    throw new Error('searx/valkeydb.py 结构不符合预期：未找到顶层 `import pwd`');
+  }
+  return text.replace(
+    IMPORT_PATTERN,
+    [
+      'try:',
+      '    import pwd',
+      IMPORT_MARKER,
+      '    pwd = None',
+    ].join('\n'),
+  );
+}
+
+function replacePwdBranch(text) {
+  if (!BRANCH_PATTERN.test(text)) {
+    throw new Error(
+      'searx/valkeydb.py 结构不符合预期：未找到 `pwd.getpwuid(os.getuid())` 日志分支',
+    );
+  }
+  return text.replace(BRANCH_PATTERN, (match, indent, logIndent) =>
+    [
+      `${indent}if pwd is not None:`,
+      `${indent}    _pw = pwd.getpwuid(os.getuid())`,
+      `${indent}    _user, _uid = _pw.pw_name, _pw.pw_uid`,
+      `${indent}else:  # Windows 没有 pwd / getuid`,
+      `${indent}    _user = os.environ.get("USERNAME", "unknown")`,
+      `${indent}    _uid = os.getpid()`,
+      `${logIndent}logger.exception("[%s (%s)] can't connect valkey DB ...", _user, _uid)`,
+    ].join('\n'),
+  );
+}
+
+function assertValkeyDbPatched(text) {
+  if (!text.includes(IMPORT_MARKER) || !text.includes(GUARD_MARKER)) {
+    throw new Error('searx/valkeydb.py 补丁失败：替换结果缺少预期标记');
+  }
+}
+
 /**
  * 给 searx/valkeydb.py 打 Windows 兼容补丁（幂等）。
  *
@@ -36,49 +84,12 @@ export function patchValkeyDb(text) {
     throw new TypeError('patchValkeyDb 需要字符串内容');
   }
   // 幂等：两个标记都在，说明已经打过补丁
-  if (text.includes(IMPORT_MARKER) && text.includes(GUARD_MARKER)) {
+  if (hasValkeyDbPatch(text)) {
     return text;
   }
-
-  if (!/^[ \t]*import pwd[ \t]*$/m.test(text)) {
-    throw new Error('searx/valkeydb.py 结构不符合预期：未找到顶层 `import pwd`');
-  }
-
-  let out = text.replace(
-    /^([ \t]*)import pwd[ \t]*$/m,
-    [
-      'try:',
-      '    import pwd',
-      IMPORT_MARKER,
-      '    pwd = None',
-    ].join('\n'),
-  );
-
-  const branchPattern =
-    /^([ \t]*)_pw = pwd\.getpwuid\(os\.getuid\(\)\)[ \t]*\r?\n([ \t]*)logger\.exception\("\[%s \(%s\)\] can't connect valkey DB \.\.\.", _pw\.pw_name, _pw\.pw_uid\)[ \t]*$/m;
-
-  if (!branchPattern.test(out)) {
-    throw new Error(
-      'searx/valkeydb.py 结构不符合预期：未找到 `pwd.getpwuid(os.getuid())` 日志分支',
-    );
-  }
-
-  out = out.replace(branchPattern, (match, indent, logIndent) =>
-    [
-      `${indent}if pwd is not None:`,
-      `${indent}    _pw = pwd.getpwuid(os.getuid())`,
-      `${indent}    _user, _uid = _pw.pw_name, _pw.pw_uid`,
-      `${indent}else:  # Windows 没有 pwd / getuid`,
-      `${indent}    _user = os.environ.get("USERNAME", "unknown")`,
-      `${indent}    _uid = os.getpid()`,
-      `${logIndent}logger.exception("[%s (%s)] can't connect valkey DB ...", _user, _uid)`,
-    ].join('\n'),
-  );
-
+  const out = replacePwdBranch(replacePwdImport(text));
   // 二次确认：补丁后应能通过标记检测
-  if (!out.includes(IMPORT_MARKER) || !out.includes(GUARD_MARKER)) {
-    throw new Error('searx/valkeydb.py 补丁失败：替换结果缺少预期标记');
-  }
+  assertValkeyDbPatched(out);
   return out;
 }
 
@@ -238,6 +249,59 @@ function resolveEntryPath(destDir, name, stripComponents) {
   return target;
 }
 
+function entrySkipReason(name, unixMode, skipInvalid) {
+  if (skipInvalid && isWindowsInvalidName(name)) return '文件名含 Windows 非法字符';
+  if ((unixMode & 0xf000) === 0xa000) return '符号链接';
+  return null;
+}
+
+async function ensureZipDirectory(destRoot, name, stripComponents) {
+  if (name.split('/').filter(Boolean).length > stripComponents) {
+    const dir = resolveEntryPath(destRoot, name, stripComponents);
+    if (dir) await fs.mkdir(dir, { recursive: true });
+  }
+}
+
+async function chmodZipEntry(target, unixMode) {
+  if (!unixMode) return;
+  if ((unixMode & 0o111) === 0) return;
+  await fs.chmod(target, 0o755).catch(() => {});
+}
+
+async function extractZipEntry(buf, entry, target, unixMode) {
+  const data = readEntryData(buf, entry);
+  if (data.length !== entry.uncompressedSize) {
+    throw new Error(
+      `ZIP 条目大小不符（${entry.name}）：期望 ${entry.uncompressedSize}，实际 ${data.length}`,
+    );
+  }
+  if (crc32(data) !== entry.crc >>> 0) {
+    throw new Error(`ZIP 条目 CRC 校验失败：${entry.name}`);
+  }
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, data);
+  await chmodZipEntry(target, unixMode);
+}
+
+async function processZipEntry({ buf, entry, destRoot, stripComponents, skipInvalid, skipped }) {
+  const name = entry.name.replace(/\\/g, '/');
+  // 跳过符号链接（源码包不需要，且跨平台风险高）
+  const unixMode = (entry.externalAttrs >>> 16) & 0xffff;
+  const reason = entrySkipReason(name, unixMode, skipInvalid);
+  if (reason) {
+    skipped.push({ name: entry.name, reason });
+    return 0;
+  }
+  if (name.endsWith('/')) {
+    await ensureZipDirectory(destRoot, name, stripComponents);
+    return 0;
+  }
+  const target = resolveEntryPath(destRoot, name, stripComponents);
+  if (!target) return 0;
+  await extractZipEntry(buf, entry, target, unixMode);
+  return 1;
+}
+
 /**
  * 解压 ZIP；可选择跳过 Windows 非法文件名。
  *
@@ -259,45 +323,14 @@ export async function unpackZip(zipPath, destDir, options = {}) {
   let extracted = 0;
 
   for (const entry of entries) {
-    const name = entry.name.replace(/\\/g, '/');
-    if (skipInvalid && isWindowsInvalidName(name)) {
-      skipped.push({ name: entry.name, reason: '文件名含 Windows 非法字符' });
-      continue;
-    }
-    // 跳过符号链接（源码包不需要，且跨平台风险高）
-    const unixMode = (entry.externalAttrs >>> 16) & 0xffff;
-    if ((unixMode & 0xf000) === 0xa000) {
-      skipped.push({ name: entry.name, reason: '符号链接' });
-      continue;
-    }
-
-    if (name.endsWith('/')) {
-      if (name.split('/').filter(Boolean).length > stripComponents) {
-        const dir = resolveEntryPath(destRoot, name, stripComponents);
-        if (dir) await fs.mkdir(dir, { recursive: true });
-      }
-      continue;
-    }
-
-    const target = resolveEntryPath(destRoot, name, stripComponents);
-    if (!target) continue;
-
-    const data = readEntryData(buf, entry);
-    if (data.length !== entry.uncompressedSize) {
-      throw new Error(
-        `ZIP 条目大小不符（${entry.name}）：期望 ${entry.uncompressedSize}，实际 ${data.length}`,
-      );
-    }
-    if (crc32(data) !== entry.crc >>> 0) {
-      throw new Error(`ZIP 条目 CRC 校验失败：${entry.name}`);
-    }
-
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    await fs.writeFile(target, data);
-    if (unixMode && (unixMode & 0o111)) {
-      await fs.chmod(target, 0o755).catch(() => {});
-    }
-    extracted += 1;
+    extracted += await processZipEntry({
+      buf,
+      entry,
+      destRoot,
+      stripComponents,
+      skipInvalid,
+      skipped,
+    });
   }
 
   if (skipped.length > 0) {

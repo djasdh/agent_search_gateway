@@ -1,0 +1,6 @@
+{
+  "categories": { "correctness": "off" },
+  "rules": {
+    "complexity": ["error", 7]
+  }
+}

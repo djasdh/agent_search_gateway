@@ -7,8 +7,8 @@ import { createDeadline, type Deadline, withAbortSignal } from "../engines/nativ
  *
  * 触发类别（默认 `search_by_image`）由两边共同满足：searxng 侧由 tineye 引擎
  * 承担（`settings.yml` 给引擎声明该类别即可，网关不点名引擎），网关侧再并发
- * 扇出 trace.moe。两边产出统一成 `WebHit` 后按 URL 去重合并，之后进现有排序尾部
- * —— 网关不新增源级路由，也不做跨源融合打分。
+ * 扇出 trace.moe。两边产出统一成 `WebHit` 后按统一对象身份合并，再进入统一融合排序
+ * （多源按源内名次归一化融合，不直接比较跨源原始分）—— 网关不新增源级路由。
  *
  * 契约：「图就是 query」。searxng 的 `online_url_search` 只在 query 里出现
  * `http(s)://…` 时触发，trace.moe 也从同一处取图片 URL，因此**同一个 query**
@@ -81,7 +81,8 @@ function formatTime(seconds: number): string {
 }
 
 function animeTitle(title: TraceMoeTitle | undefined): string | undefined {
-  for (const t of [title?.chinese, title?.romaji, title?.native, title?.english]) {
+  if (!title) return undefined;
+  for (const t of [title.chinese, title.romaji, title.native, title.english]) {
     if (typeof t === "string" && t.trim().length > 0) return t.trim();
   }
   return undefined;
@@ -94,25 +95,62 @@ function stripExtension(filename: string | undefined): string | undefined {
   return t.length > 0 ? t : undefined;
 }
 
-/** 单条 trace.moe 匹配 → WebHit。 */
-function toWebHit(m: TraceMoeMatch): WebHit {
-  const anime = typeof m.anilist === "object" && m.anilist !== null ? m.anilist : undefined;
-  const animeId = anime?.id ?? (typeof m.anilist === "number" ? m.anilist : undefined);
+function anilistInfo(m: TraceMoeMatch): TraceMoeAnime | undefined {
+  return typeof m.anilist === "object" && m.anilist !== null ? m.anilist : undefined;
+}
 
-  const episode = m.episode === null || m.episode === undefined ? undefined : String(m.episode);
-  const base = animeTitle(anime?.title) ?? stripExtension(m.filename) ?? "动画截图匹配";
+function anilistId(m: TraceMoeMatch, anime: TraceMoeAnime | undefined): number | undefined {
+  if (anime && anime.id != null) return anime.id;
+  return typeof m.anilist === "number" ? m.anilist : undefined;
+}
+
+function episodeLabel(episode: TraceMoeMatch["episode"]): string | undefined {
+  if (episode === null || episode === undefined) return undefined;
+  return String(episode);
+}
+
+function matchTitle(m: TraceMoeMatch, anime: TraceMoeAnime | undefined): string {
+  const title = anime ? animeTitle(anime.title) : undefined;
+  return title ?? stripExtension(m.filename) ?? "动画截图匹配";
+}
+
+function matchUrl(
+  m: TraceMoeMatch,
+  anime: TraceMoeAnime | undefined,
+  animeId: number | undefined,
+): string | undefined {
+  const siteUrl = anime?.siteUrl;
+  if (siteUrl != null) return siteUrl;
+  if (animeId) return `https://anilist.co/anime/${animeId}`;
+  return m.video ?? m.image;
+}
+
+function matchDisplayTitle(base: string, episode: string | undefined): string {
+  return episode ? `${base} · 第 ${episode} 集` : base;
+}
+
+function matchDetail(m: TraceMoeMatch, episode: string | undefined, base: string): string {
   const detail: string[] = [];
   if (typeof m.similarity === "number") detail.push(`相似度 ${(m.similarity * 100).toFixed(1)}%`);
   if (episode) detail.push(`第 ${episode} 集`);
   if (typeof m.at === "number") detail.push(`出现于 ${formatTime(m.at)}`);
   const fallbackName = stripExtension(m.filename);
   if (fallbackName && fallbackName !== base) detail.push(`文件名 ${m.filename}`);
+  return detail.join(" · ");
+}
+
+/** 单条 trace.moe 匹配 → WebHit。 */
+function toWebHit(m: TraceMoeMatch): WebHit {
+  const anime = anilistInfo(m);
+  const animeId = anilistId(m, anime);
+  const episode = episodeLabel(m.episode);
+  const base = matchTitle(m, anime);
 
   return {
     // 来源页：优先 AniList 条目页；无 AniList 信息时退到匹配帧的预览视频。
-    url: anime?.siteUrl ?? (animeId ? `https://anilist.co/anime/${animeId}` : m.video ?? m.image),
-    title: episode ? `${base} · 第 ${episode} 集` : base,
-    content: detail.join(" · "),
+    url: matchUrl(m, anime, animeId),
+    title: matchDisplayTitle(base, episode),
+    content: matchDetail(m, episode, base),
     engine: "tracemoe",
     score: typeof m.similarity === "number" ? m.similarity : undefined,
     imgSrc: m.image,
@@ -124,7 +162,7 @@ function toWebHit(m: TraceMoeMatch): WebHit {
  * trace.moe 响应 → 候选列表：按相似度降序取前 N。
  *
  * 同一帧常被多个压制组各自收录（similarity 相同、AniList id 相同），后续
- * 清洗会按 URL 去重，因此这里只需保证**高分在前**，
+ * 清洗会按统一对象身份去重，因此这里只需保证**高分在前**，
  * 让去重后留下的是最像的那条。
  */
 export function traceMoeToResults(resp: TraceMoeResponse, maxResults: number): WebHit[] {
@@ -137,11 +175,77 @@ export function traceMoeToResults(resp: TraceMoeResponse, maxResults: number): W
     .map(toWebHit);
 }
 
+function traceMoeCanceled(): SourceCall {
+  return { ok: false, error: { kind: "timeout", message: "trace.moe 请求已取消或超时" } };
+}
+
 function traceMoeFailure(err: unknown, deadline: Deadline, timeoutMs: number): SourceError {
   if (!deadline.timedOut() && deadline.canceled()) {
     return { kind: "timeout", message: "trace.moe 请求已取消或超时" };
   }
   return classifyFetchError(err, timeoutMs, "trace.moe", deadline.timedOut());
+}
+
+type TraceMoeStart = { ok: true; deadline: Deadline } | { ok: false; result: SourceCall };
+
+function startTraceMoeDeadline(externalSignal: AbortSignal | undefined, timeoutMs: number): TraceMoeStart {
+  if (externalSignal?.aborted) return { ok: false, result: traceMoeCanceled() };
+  const deadline = createDeadline(externalSignal, timeoutMs);
+  if (deadline.signal.aborted) {
+    deadline.dispose();
+    return { ok: false, result: traceMoeCanceled() };
+  }
+  return { ok: true, deadline };
+}
+
+async function cancelResponseBody(res: Response): Promise<void> {
+  const body = res.body;
+  if (body) await body.cancel().catch(() => {});
+}
+
+async function readTraceMoeText(
+  res: Response,
+  deadline: Deadline,
+): Promise<{ ok: true; text: string } | { ok: false; result: SourceCall }> {
+  if (!res.ok) {
+    await cancelResponseBody(res);
+    return {
+      ok: false,
+      result: { ok: false, error: { kind: "http", status: res.status, message: `trace.moe HTTP ${res.status}` } },
+    };
+  }
+  if (deadline.signal.aborted) {
+    await cancelResponseBody(res);
+    return { ok: false, result: traceMoeCanceled() };
+  }
+  return { ok: true, text: await withAbortSignal(res.text(), deadline.signal) };
+}
+
+function parseTraceMoeJson(text: string): { ok: true; data: TraceMoeResponse } | { ok: false } {
+  try {
+    return { ok: true, data: JSON.parse(text) as TraceMoeResponse };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function traceMoeApiError(data: TraceMoeResponse): SourceError | undefined {
+  if (typeof data.error !== "string" || data.error.length === 0) return undefined;
+  const quotaNote =
+    data.quota && data.quotaUsed !== undefined ? `（配额 ${data.quotaUsed}/${data.quota}）` : "";
+  return { kind: "api", message: `${data.error}${quotaNote}` };
+}
+
+function traceMoeDataResult(data: TraceMoeResponse, maxResults: number, latencyMs: number): SourceCall {
+  const apiError = traceMoeApiError(data);
+  if (apiError) return { ok: false, error: apiError };
+  return {
+    ok: true,
+    results: traceMoeToResults(data, maxResults),
+    latencyMs,
+    quota: data.quota,
+    quotaUsed: data.quotaUsed,
+  };
 }
 
 /** 调 trace.moe 并按统一口径解析。失败不抛裸异常，返回结构化错误。 */
@@ -153,47 +257,22 @@ async function callTraceMoe(
   externalSignal?: AbortSignal,
 ): Promise<SourceCall> {
   const start = Date.now();
-  if (externalSignal?.aborted) {
-    return { ok: false, error: { kind: "timeout", message: "trace.moe 请求已取消或超时" } };
-  }
-  const deadline = createDeadline(externalSignal, timeoutMs);
+  const started = startTraceMoeDeadline(externalSignal, timeoutMs);
+  if (!started.ok) return started.result;
+  const deadline = started.deadline;
   try {
-    if (deadline.signal.aborted) {
-      return { ok: false, error: { kind: "timeout", message: "trace.moe 请求已取消或超时" } };
-    }
     const res = await withAbortSignal(
       fetch(url, { ...init, signal: deadline.signal, redirect: "follow" }),
       deadline.signal,
     );
     const latencyMs = Date.now() - start;
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return { ok: false, error: { kind: "http", status: res.status, message: `trace.moe HTTP ${res.status}` } };
-    }
-    if (deadline.signal.aborted) {
-      await res.body?.cancel().catch(() => {});
-      return { ok: false, error: { kind: "timeout", message: "trace.moe 请求已取消或超时" } };
-    }
-    const text = await withAbortSignal(res.text(), deadline.signal);
-    let data: TraceMoeResponse;
-    try {
-      data = JSON.parse(text) as TraceMoeResponse;
-    } catch {
+    const body = await readTraceMoeText(res, deadline);
+    if (!body.ok) return body.result;
+    const parsed = parseTraceMoeJson(body.text);
+    if (!parsed.ok) {
       return { ok: false, error: { kind: "invalid_json", message: "trace.moe 返回非 JSON" } };
     }
-    // HTTP 200 带 error：图不可取（下载失败/格式不支持/无特征）等业务错误
-    if (typeof data.error === "string" && data.error.length > 0) {
-      const quotaNote =
-        data.quota && data.quotaUsed !== undefined ? `（配额 ${data.quotaUsed}/${data.quota}）` : "";
-      return { ok: false, error: { kind: "api", message: `${data.error}${quotaNote}` } };
-    }
-    return {
-      ok: true,
-      results: traceMoeToResults(data, maxResults),
-      latencyMs,
-      quota: data.quota,
-      quotaUsed: data.quotaUsed,
-    };
+    return traceMoeDataResult(parsed.data, maxResults, latencyMs);
   } catch (err) {
     return { ok: false, error: traceMoeFailure(err, deadline, timeoutMs) };
   } finally {

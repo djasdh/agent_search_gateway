@@ -183,6 +183,37 @@ function readArtifacts(runDir: string): string {
     .join("\n");
 }
 
+type SingleSourceRunRecord = Awaited<ReturnType<typeof runSingleSource>>["record"];
+
+function expectInvalidSingleSourceRecord(record: SingleSourceRunRecord): void {
+  expect(record.ok).toBe(false);
+  expect(record.errorCode).toBe("SEARCH_INVALID");
+  expect(record.outcomeKind).toBe("invalid");
+  expect(record.upstreamInvoked).toBe(false);
+  expect(record.upstreamInvokedReason).toBe("invalid");
+  expect(record.realtimeUpstreamHit).toBe(false);
+  expect(record.sourceMetrics[0]).toMatchObject({
+    called: false,
+    status: "skipped",
+    skipReason: "invalid",
+    error: { kind: "invalid" },
+  });
+}
+
+function expectNoSkippedMetricTiming(record: SingleSourceRunRecord): void {
+  const metric = record.sourceMetrics[0];
+  expect(metric?.callMs).toBeUndefined();
+  expect(metric?.startedAtMs).toBeUndefined();
+  expect(metric?.endedAtMs).toBeUndefined();
+}
+
+function expectZeroSingleCriticalPath(record: SingleSourceRunRecord): void {
+  expect(record.criticalPath?.sourceIntervals).toEqual([]);
+  expect(record.criticalPath?.upstreamWorkMs).toBe(0);
+  expect(record.criticalPath?.upstreamSpanMs).toBe(0);
+  expect(record.criticalPath?.concurrencyPeak).toBe(0);
+}
+
 describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () => {
   it("5×20 对照：单页候选和输出分别受控，不增加搜索请求", async () => {
     vi.useFakeTimers();
@@ -416,25 +447,9 @@ describe("测试运行器（正式配置/启动路径 + 断点 + 脱敏）", () 
         }),
         `single invalid ${index}`,
       );
-      expect(result.record.ok).toBe(false);
-      expect(result.record.errorCode).toBe("SEARCH_INVALID");
-      expect(result.record.outcomeKind).toBe("invalid");
-      expect(result.record.upstreamInvoked).toBe(false);
-      expect(result.record.upstreamInvokedReason).toBe("invalid");
-      expect(result.record.realtimeUpstreamHit).toBe(false);
-      expect(result.record.sourceMetrics[0]).toMatchObject({
-        called: false,
-        status: "skipped",
-        skipReason: "invalid",
-        error: { kind: "invalid" },
-      });
-      expect(result.record.sourceMetrics[0]?.callMs).toBeUndefined();
-      expect(result.record.sourceMetrics[0]?.startedAtMs).toBeUndefined();
-      expect(result.record.sourceMetrics[0]?.endedAtMs).toBeUndefined();
-      expect(result.record.criticalPath?.sourceIntervals).toEqual([]);
-      expect(result.record.criticalPath?.upstreamWorkMs).toBe(0);
-      expect(result.record.criticalPath?.upstreamSpanMs).toBe(0);
-      expect(result.record.criticalPath?.concurrencyPeak).toBe(0);
+      expectInvalidSingleSourceRecord(result.record);
+      expectNoSkippedMetricTiming(result.record);
+      expectZeroSingleCriticalPath(result.record);
     }
     expect(stub.calls).toHaveLength(0);
   });

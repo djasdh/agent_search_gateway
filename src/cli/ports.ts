@@ -17,32 +17,38 @@ const DEFAULTS = {
   flaresolverrUrl: "http://127.0.0.1:8192",
 };
 
-export function readEndpoints(root: string): Endpoints {
-  const warnings: string[] = [];
-  const file = rootPaths(root).config;
-  let raw: unknown;
+function parseConfigDoc(file: string, warnings: string[]): Record<string, unknown> | null {
   try {
-    raw = YAML.parse(fs.readFileSync(file, "utf8"));
+    const raw: unknown = YAML.parse(fs.readFileSync(file, "utf8"));
+    return (raw ?? {}) as Record<string, unknown>;
   } catch (error) {
     warnings.push(`读取 gateway.yaml 失败，使用默认值：${error instanceof Error ? error.message : String(error)}`);
-    return { ...DEFAULTS, warnings };
+    return null;
   }
+}
 
-  const doc = (raw ?? {}) as Record<string, unknown>;
-  const gateway = (doc.gateway ?? {}) as Record<string, unknown>;
-  const searxng = (doc.searxng ?? {}) as Record<string, unknown>;
-  const flaresolverr = (doc.flaresolverr ?? {}) as Record<string, unknown>;
+function section(doc: Record<string, unknown>, key: string): Record<string, unknown> {
+  return (doc[key] ?? {}) as Record<string, unknown>;
+}
 
-  const gatewayPort =
-    typeof gateway.port === "number" && Number.isInteger(gateway.port) && gateway.port > 0
-      ? gateway.port
-      : DEFAULTS.gatewayPort;
-  const searxngUrl =
-    typeof searxng.url === "string" && searxng.url.trim() ? searxng.url.replace(/\/+$/, "") : DEFAULTS.searxngUrl;
-  const flaresolverrUrl =
-    typeof flaresolverr.url === "string" && flaresolverr.url.trim()
-      ? flaresolverr.url.replace(/\/+$/, "")
-      : DEFAULTS.flaresolverrUrl;
+function readPort(value: unknown): number {
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
+  return DEFAULTS.gatewayPort;
+}
+
+function readUrl(value: unknown, fallback: string): string {
+  if (typeof value === "string" && value.trim()) return value.replace(/\/+$/, "");
+  return fallback;
+}
+
+export function readEndpoints(root: string): Endpoints {
+  const warnings: string[] = [];
+  const doc = parseConfigDoc(rootPaths(root).config, warnings);
+  if (!doc) return { ...DEFAULTS, warnings };
+
+  const gatewayPort = readPort(section(doc, "gateway").port);
+  const searxngUrl = readUrl(section(doc, "searxng").url, DEFAULTS.searxngUrl);
+  const flaresolverrUrl = readUrl(section(doc, "flaresolverr").url, DEFAULTS.flaresolverrUrl);
 
   return { gatewayPort, searxngUrl, flaresolverrUrl, warnings };
 }

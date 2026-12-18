@@ -66,64 +66,106 @@ let fsServer: ReturnType<typeof createHttpServer>;
 let fsBase = "";
 let fsCalled = 0;
 
+interface MockRouteReply {
+  status: number;
+  contentType?: string;
+  headers?: Record<string, string>;
+  body: () => string | Buffer | undefined;
+}
+
+const targetReplies: Record<string, MockRouteReply> = {
+  "/normal": {
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    body: () => "<html><head><title>普通页</title></head><body><article><h1>正文</h1><p>正常内容</p></article></body></html>",
+  },
+  "/blocked403": {
+    status: 403,
+    contentType: "text/html",
+    headers: { "cf-ray": "test123" },
+    body: () => "<html><body>Access denied by Cloudflare</body></html>",
+  },
+  "/shell": {
+    // 空壳 SPA
+    status: 200,
+    contentType: "text/html",
+    body: () => "<html><head><title>SPA</title></head><body><div id='app'></div><script src='/bundle.js'></script></body></html>",
+  },
+  "/spa-big": {
+    // 大体积 SPA 空壳：旧版按 HTML < 2000 字节判断会漏掉
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    body: () =>
+      "<html><head><title>大壳 SPA</title></head><body><div id='app'></div><script src='/bundle.js'></script>" +
+      "<script>void 0;</script>".repeat(600) +
+      "</body></html>",
+  },
+  "/short-static": {
+    // 短静态页：正文短但有正文节点，不应升级
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    body: () => "<html><head><title>短页</title></head><body><p>一句正文</p><script src='/a.js'></script></body></html>",
+  },
+  "/image-shell": {
+    // 只有图片 + script：正文为 0，但 markdown 里有可用图片，不应被当成完全空
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    body: () => "<html><head><title>图页</title></head><body><img src='https://example.com/pic.png'><script src='/a.js'></script></body></html>",
+  },
+  "/data-image": {
+    // data: URI 图片应落盘并换成 /files/<id> 链接
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    body: () =>
+      "<html><head><title>内嵌图</title></head><body><p>正文内容足够长，不触发渲染。</p>" +
+      "<img alt='chart' src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='></body></html>",
+  },
+  "/missing404": {
+    status: 404,
+    contentType: "text/html",
+    body: () => "<html><body>not found</body></html>",
+  },
+  "/status500": {
+    status: 500,
+    contentType: "text/html",
+    body: () => "<html><body>server error</body></html>",
+  },
+  "/status304": {
+    status: 304,
+    body: () => undefined,
+  },
+  "/empty204": {
+    status: 204,
+    body: () => undefined,
+  },
+  "/pdf": {
+    status: 200,
+    contentType: "application/pdf",
+    body: () => makeMinimalPdf("Hello PDF Gateway"),
+  },
+  "/binary": {
+    status: 200,
+    contentType: "image/png",
+    body: () => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  },
+};
+
+const defaultTargetReply: MockRouteReply = {
+  status: 200,
+  contentType: "text/html",
+  body: () => "<html><body>ok</body></html>",
+};
+
 beforeAll(async () => {
   targetServer = createHttpServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
-    if (url.pathname === "/normal") {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end("<html><head><title>普通页</title></head><body><article><h1>正文</h1><p>正常内容</p></article></body></html>");
-    } else if (url.pathname === "/blocked403") {
-      res.writeHead(403, { "Content-Type": "text/html", "cf-ray": "test123" });
-      res.end("<html><body>Access denied by Cloudflare</body></html>");
-    } else if (url.pathname === "/shell") {
-      // 空壳 SPA
-      res.writeHead(200, { "Content-Type": "text/html" });
-      res.end("<html><head><title>SPA</title></head><body><div id='app'></div><script src='/bundle.js'></script></body></html>");
-    } else if (url.pathname === "/spa-big") {
-      // 大体积 SPA 空壳：旧版按 HTML < 2000 字节判断会漏掉
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(
-        "<html><head><title>大壳 SPA</title></head><body><div id='app'></div><script src='/bundle.js'></script>" +
-          "<script>void 0;</script>".repeat(600) +
-          "</body></html>",
-      );
-    } else if (url.pathname === "/short-static") {
-      // 短静态页：正文短但有正文节点，不应升级
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end("<html><head><title>短页</title></head><body><p>一句正文</p><script src='/a.js'></script></body></html>");
-    } else if (url.pathname === "/image-shell") {
-      // 只有图片 + script：正文为 0，但 markdown 里有可用图片，不应被当成完全空
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end("<html><head><title>图页</title></head><body><img src='https://example.com/pic.png'><script src='/a.js'></script></body></html>");
-    } else if (url.pathname === "/data-image") {
-      // data: URI 图片应落盘并换成 /files/<id> 链接
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(
-        "<html><head><title>内嵌图</title></head><body><p>正文内容足够长，不触发渲染。</p>" +
-          "<img alt='chart' src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='></body></html>",
-      );
-    } else if (url.pathname === "/missing404") {
-      res.writeHead(404, { "Content-Type": "text/html" });
-      res.end("<html><body>not found</body></html>");
-    } else if (url.pathname === "/status500") {
-      res.writeHead(500, { "Content-Type": "text/html" });
-      res.end("<html><body>server error</body></html>");
-    } else if (url.pathname === "/status304") {
-      res.writeHead(304);
-      res.end();
-    } else if (url.pathname === "/empty204") {
-      res.writeHead(204);
-      res.end();
-    } else if (url.pathname === "/pdf") {
-      res.writeHead(200, { "Content-Type": "application/pdf" });
-      res.end(makeMinimalPdf("Hello PDF Gateway"));
-    } else if (url.pathname === "/binary") {
-      res.writeHead(200, { "Content-Type": "image/png" });
-      res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    const reply = targetReplies[url.pathname] ?? defaultTargetReply;
+    if (reply.contentType) {
+      res.writeHead(reply.status, { "Content-Type": reply.contentType, ...reply.headers });
     } else {
-      res.writeHead(200, { "Content-Type": "text/html" });
-      res.end("<html><body>ok</body></html>");
+      res.writeHead(reply.status);
     }
+    res.end(reply.body());
   });
   await new Promise<void>((r) => targetServer.listen(0, "127.0.0.1", r));
   targetBase = `http://127.0.0.1:${(targetServer.address() as AddressInfo).port}`;
@@ -562,6 +604,113 @@ describe("fetch JS 渲染判定（render 参数）", () => {
   });
 });
 
+describe("fetch.files_route=false 产物引用", () => {
+  it("通用抓取二进制保留元数据、SHA256 与本地路径，改给 file@ 引用且不输出 /files 链接", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fetch-no-route-binary-"));
+    try {
+      const store = new FetchStore(dir, 60_000, 10 * 1024 * 1024);
+      const svc = createFetchService(
+        makeConfig({ fetch: { files_route: false } }),
+        silentLogger,
+        undefined,
+        store,
+      );
+      const r = await svc.fetch({ url: `${targetBase}/binary` });
+      expect(r.ok).toBe(true);
+      if (!r.ok) return;
+      const id = /sha256：([0-9a-f]{64})/.exec(r.text)?.[1];
+      expect(id).toBeTruthy();
+      expect(r.text).toContain("- 类型：image/png");
+      expect(r.text).toContain("- 大小：8 字节");
+      expect(r.text).toContain(`- 本地路径：${store.get(id!)!.path}`);
+      expect(r.text).toContain(`file@${id!}`);
+      expect(r.text).not.toContain("/files/");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("插件二进制返回同样改给 file@ 引用", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fetch-no-route-plugin-"));
+    try {
+      const store = new FetchStore(dir, 60_000, 10 * 1024 * 1024);
+      const cfg = makeConfig({ fetch: { files_route: false } });
+      const provider: FetchProvider = {
+        id: "binary-plugin",
+        platform: "binary",
+        name: "binary-plugin",
+        displayName: "Binary Plugin",
+        capabilities: ["binary"],
+        match: () => true,
+        fetch: async () => ({
+          ok: true,
+          status: 200,
+          contentType: "application/octet-stream",
+          bytes: Buffer.from("plugin-binary"),
+        }),
+      };
+      cfg.plugins.registry = createFetchProviderRegistry([provider]);
+      const svc = createFetchService(cfg, silentLogger, undefined, store);
+      const r = await svc.fetch({ url: "https://plugin.example/binary" });
+      expect(r.ok).toBe(true);
+      if (!r.ok) return;
+      const id = /sha256：([0-9a-f]{64})/.exec(r.text)?.[1];
+      expect(id).toBeTruthy();
+      expect(r.text).toContain("- 类型：application/octet-stream");
+      expect(r.text).toContain(`file@${id!}`);
+      expect(r.text).not.toContain("/files/");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("web@ 二进制隐藏本地路径，仍给 file@ 引用且不输出 /files 链接", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fetch-no-route-web-"));
+    try {
+      const store = new FetchStore(dir, 60_000, 10 * 1024 * 1024);
+      const svc = createFetchService(
+        makeConfig({ fetch: { files_route: false } }),
+        silentLogger,
+        undefined,
+        store,
+      );
+      const r = await svc.resolve(`web@${targetBase}/binary`);
+      expect(r.ok).toBe(true);
+      const data = String(r.data);
+      const id = /sha256：([0-9a-f]{64})/.exec(data)?.[1];
+      expect(id).toBeTruthy();
+      expect(data).toContain(`file@${id!}`);
+      expect(data).not.toContain("/files/");
+      expect(data).not.toContain("本地路径");
+      expect(data).not.toContain(dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("关闭路由时 data: 内联图片不落盘也不回显 data: 正文", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fetch-no-route-inline-"));
+    try {
+      const store = new FetchStore(dir, 60_000, 10 * 1024 * 1024);
+      const svc = createFetchService(
+        makeConfig({ fetch: { files_route: false } }),
+        silentLogger,
+        undefined,
+        store,
+      );
+      const r = await svc.fetch({ url: `${targetBase}/data-image` });
+      expect(r.ok).toBe(true);
+      if (!r.ok) return;
+      expect(r.text).toContain("正文内容足够长");
+      expect(r.text).not.toContain("/files/");
+      expect(r.text).not.toContain("data:");
+      expect(store.stats().files).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("URL 凭据脱敏", () => {
   const CRED_URL = "https://user:sekret@example.com/";
 
@@ -880,14 +1029,19 @@ describe("对象读取 resolve", () => {
         ((globalThis as Record<string, unknown>)[counterKey] as number | undefined) ?? 0,
       ).toBe(beforeCalls);
 
+      vi.useFakeTimers();
       const controller = new AbortController();
       const pending = svc.resolve("demo-objects@hang", { signal: controller.signal });
-      setTimeout(() => controller.abort(), 10);
+      await vi.advanceTimersByTimeAsync(0);
+      expect((globalThis as Record<string, unknown>)[counterKey]).toBe(beforeCalls + 1);
+      controller.abort();
       const canceled = await pending;
       expect(canceled.ok).toBe(false);
       expect(canceled.code).toBe("OBJECT_ABORTED");
       expect(canceled.text).toContain("取消");
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
+      vi.useRealTimers();
       delete (globalThis as Record<string, unknown>)[counterKey];
       rmSync(root, { recursive: true, force: true });
     }

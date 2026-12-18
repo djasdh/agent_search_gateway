@@ -150,11 +150,15 @@ async function runOrThrow(command, args, options = {}) {
   return result;
 }
 
+function isMergeObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 function deepMerge(base, override) {
-  if (!override || typeof override !== 'object' || Array.isArray(override)) return override;
-  const target = base && typeof base === 'object' && !Array.isArray(base) ? { ...base } : {};
+  if (!isMergeObject(override)) return override;
+  const target = isMergeObject(base) ? { ...base } : {};
   for (const [key, value] of Object.entries(override)) {
-    if (value && typeof value === 'object' && !Array.isArray(value)) {
+    if (isMergeObject(value)) {
       target[key] = deepMerge(target[key], value);
     } else {
       target[key] = value;
@@ -210,21 +214,23 @@ function isRetiredQuotaPlugin(key) {
   return /(?:^|[./_-])quota(?:[./_-]|$)|QuotaPlugin/i.test(String(key));
 }
 
-function forceExaapiRemoval(useDefaultSettings) {
-  if (useDefaultSettings === false) return false;
-  const settings =
-    useDefaultSettings && typeof useDefaultSettings === 'object' && !Array.isArray(useDefaultSettings)
-      ? { ...useDefaultSettings }
-      : {};
-  const engines =
-    settings.engines && typeof settings.engines === 'object' && !Array.isArray(settings.engines)
-      ? { ...settings.engines }
-      : {};
-  const remove = Array.isArray(engines.remove) ? [...engines.remove] : [];
+function copyObjectOrEmpty(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {};
+}
+
+function appendExaapiRemoval(removeValue) {
+  const remove = Array.isArray(removeValue) ? [...removeValue] : [];
   if (!remove.some((name) => String(name).trim().toLowerCase() === 'exaapi')) {
     remove.push('exaapi');
   }
-  engines.remove = remove;
+  return remove;
+}
+
+function forceExaapiRemoval(useDefaultSettings) {
+  if (useDefaultSettings === false) return false;
+  const settings = copyObjectOrEmpty(useDefaultSettings);
+  const engines = copyObjectOrEmpty(settings.engines);
+  engines.remove = appendExaapiRemoval(engines.remove);
   settings.engines = engines;
   return settings;
 }
@@ -288,27 +294,23 @@ export async function removeLegacyCommercialFiles(sourceDir, logger = makeLogger
   return removed;
 }
 
+function validExistingSecret(secret) {
+  if (typeof secret !== 'string' || !secret.trim() || secret.includes('${')) return null;
+  return secret.trim();
+}
+
 async function readExistingSecret(settingsPath) {
   if (!(await exists(settingsPath))) return null;
   try {
     const doc = parseYaml(await fs.readFile(settingsPath, 'utf8'));
-    const secret = doc?.server?.secret_key;
-    if (typeof secret === 'string' && secret.trim() && !secret.includes('${')) {
-      return secret.trim();
-    }
+    return validExistingSecret(doc?.server?.secret_key);
   } catch {
     /* 损坏的旧配置忽略，重新生成 */
   }
   return null;
 }
 
-/**
- * 生成 settings.yml：
- *   - 基础项（use_default_settings / server / limiter / formats / valkey）由安装器控制；
- *   - engines / plugins / outgoing / ui 等从项目模板合并；
- *   - 始终移除上游 exaapi 与历史商业引擎/配额插件，且不从环境变量注入密钥。
- */
-export async function buildSettings({ root, templateText, port, bindAddress, secretKey, logger }) {
+function parseSettingsTemplate(templateText) {
   let template;
   try {
     template = parseYaml(templateText) || {};
@@ -318,7 +320,50 @@ export async function buildSettings({ root, templateText, port, bindAddress, sec
   if (typeof template !== 'object' || Array.isArray(template)) {
     throw new Error('settings 模板内容格式异常');
   }
+  return template;
+}
 
+function settingsObjectSpread(value) {
+  return value && typeof value === 'object' ? { ...value } : {};
+}
+
+function applyServerSettings(doc, { port, bindAddress, secretKey }) {
+  doc.server = {
+    ...settingsObjectSpread(doc.server),
+    port,
+    bind_address: bindAddress,
+    secret_key: secretKey,
+    limiter: false,
+    public_instance: false,
+    image_proxy: false,
+    method: 'POST',
+  };
+}
+
+function applySearchSettings(doc) {
+  doc.search = {
+    ...settingsObjectSpread(doc.search),
+    formats: ['html', 'json'],
+  };
+}
+
+function sanitizeSettingsDocument(doc) {
+  if (Array.isArray(doc.engines)) {
+    doc.engines = doc.engines.filter((engine) => !isRetiredCommercialEngine(engine));
+  }
+  if ('plugins' in doc) {
+    doc.plugins = sanitizePlugins(doc.plugins);
+  }
+}
+
+/**
+ * 生成 settings.yml：
+ *   - 基础项（use_default_settings / server / limiter / formats / valkey）由安装器控制；
+ *   - engines / plugins / outgoing / ui 等从项目模板合并；
+ *   - 始终移除上游 exaapi 与历史商业引擎/配额插件，且不从环境变量注入密钥。
+ */
+export async function buildSettings({ root, templateText, port, bindAddress, secretKey, logger }) {
+  const template = parseSettingsTemplate(templateText);
   const doc = deepMerge(
     {
       use_default_settings: true,
@@ -330,28 +375,11 @@ export async function buildSettings({ root, templateText, port, bindAddress, sec
     template,
   );
 
-  doc.server = {
-    ...(doc.server && typeof doc.server === 'object' ? doc.server : {}),
-    port,
-    bind_address: bindAddress,
-    secret_key: secretKey,
-    limiter: false,
-    public_instance: false,
-    image_proxy: false,
-    method: 'POST',
-  };
-  doc.search = {
-    ...(doc.search && typeof doc.search === 'object' ? doc.search : {}),
-    formats: ['html', 'json'],
-  };
+  applyServerSettings(doc, { port, bindAddress, secretKey });
+  applySearchSettings(doc);
   doc.valkey = { url: false };
   doc.use_default_settings = forceExaapiRemoval(doc.use_default_settings);
-  if (Array.isArray(doc.engines)) {
-    doc.engines = doc.engines.filter((engine) => !isRetiredCommercialEngine(engine));
-  }
-  if ('plugins' in doc) {
-    doc.plugins = sanitizePlugins(doc.plugins);
-  }
+  sanitizeSettingsDocument(doc);
 
   return stringifyYaml(clearEnvPlaceholders(doc), { lineWidth: 0 });
 }
@@ -424,59 +452,54 @@ async function probePython(command, args, version) {
   return { command, args, version: normalized, ok: true };
 }
 
-async function detectPython({ platform, options, logger, allowWindowsInstall }) {
-  const isWin = platform.startsWith('win32');
-  const explicit = options.pythonPath && String(options.pythonPath).trim();
-  const candidates = [];
+function unixPythonCandidates() {
+  return ['python3.13', 'python3.12', 'python3.11', 'python3', 'python'].map((name) => ({
+    command: name,
+    args: [],
+  }));
+}
 
-  if (explicit) {
-    candidates.push({ command: explicit, args: [] });
-  } else {
-    if (process.env.PYTHON) candidates.push({ command: process.env.PYTHON, args: [] });
-    if (isWin) {
-      for (const version of ['3.12', '3.11', '3']) {
-        candidates.push({ command: 'py', args: [`-${version}`] });
-      }
-      candidates.push({ command: 'python', args: [] });
-      candidates.push({ command: 'python3', args: [] });
-      for (const candidate of windowsPythonCandidates()) {
-        if (existsSync(candidate)) candidates.push({ command: candidate, args: [] });
-      }
-    } else {
-      for (const name of ['python3.13', 'python3.12', 'python3.11', 'python3', 'python']) {
-        candidates.push({ command: name, args: [] });
-      }
-    }
+function windowsPythonCommands() {
+  const candidates = ['3.12', '3.11', '3'].map((version) => ({
+    command: 'py',
+    args: [`-${version}`],
+  }));
+  candidates.push({ command: 'python', args: [] });
+  candidates.push({ command: 'python3', args: [] });
+  for (const candidate of windowsPythonCandidates()) {
+    if (existsSync(candidate)) candidates.push({ command: candidate, args: [] });
   }
+  return candidates;
+}
 
+function buildPythonCandidates({ explicit, isWin }) {
+  if (explicit) return [{ command: explicit, args: [] }];
+  const candidates = [];
+  if (process.env.PYTHON) candidates.push({ command: process.env.PYTHON, args: [] });
+  candidates.push(...(isWin ? windowsPythonCommands() : unixPythonCandidates()));
+  return candidates;
+}
+
+function formatPythonProbe(probed) {
+  const suffix = probed.args.length ? ` ${probed.args.join(' ')}` : '';
+  return `使用 Python ${probed.version}（${probed.command}${suffix}）`;
+}
+
+async function selectPythonCandidate(candidates, logger) {
   let tooOld = null;
   for (const candidate of candidates) {
     const probed = await probePython(candidate.command, candidate.args, null);
     if (!probed) continue;
     if (probed.ok) {
-      logger(`使用 Python ${probed.version}（${probed.command}${probed.args.length ? ` ${probed.args.join(' ')}` : ''}）`);
-      return probed;
+      logger(formatPythonProbe(probed));
+      return { selected: probed, tooOld };
     }
-    tooOld = tooOld || probed;
+    if (!tooOld) tooOld = probed;
   }
+  return { selected: null, tooOld };
+}
 
-  if (explicit) {
-    throw new Error(
-      `指定的 Python 不可用或版本过低：${explicit}（需要 Python ${MIN_PYTHON.join('.')}+）`,
-    );
-  }
-
-  if (isWin && allowWindowsInstall) {
-    await installWindowsPython({ root: options.root, logger });
-    const probed = await detectPython({
-      platform,
-      options: { ...options, pythonPath: '' },
-      logger,
-      allowWindowsInstall: false,
-    });
-    return probed;
-  }
-
+function throwMissingPythonError(isWin, tooOld) {
   const link = 'https://www.python.org/downloads/';
   if (isWin) {
     throw new Error(
@@ -488,6 +511,41 @@ async function detectPython({ platform, options, logger, allowWindowsInstall }) 
     `未找到 Python ${MIN_PYTHON.join('.')}+${tooOld ? `（检测到 ${tooOld.version}）` : ''}。` +
       `请先安装 Python ${MIN_PYTHON.join('.')}+：${link}`,
   );
+}
+
+async function handleMissingPython({
+  platform,
+  isWin,
+  options,
+  logger,
+  allowWindowsInstall,
+  tooOld,
+}) {
+  if (isWin && allowWindowsInstall) {
+    await installWindowsPython({ root: options.root, logger });
+    return detectPython({
+      platform,
+      options: { ...options, pythonPath: '' },
+      logger,
+      allowWindowsInstall: false,
+    });
+  }
+  throwMissingPythonError(isWin, tooOld);
+}
+
+async function detectPython({ platform, options, logger, allowWindowsInstall }) {
+  const isWin = platform.startsWith('win32');
+  const explicit = options.pythonPath && String(options.pythonPath).trim();
+  const candidates = buildPythonCandidates({ explicit, isWin });
+
+  const { selected, tooOld } = await selectPythonCandidate(candidates, logger);
+  if (selected) return selected;
+  if (explicit) {
+    throw new Error(
+      `指定的 Python 不可用或版本过低：${explicit}（需要 Python ${MIN_PYTHON.join('.')}+）`,
+    );
+  }
+  return handleMissingPython({ platform, isWin, options, logger, allowWindowsInstall, tooOld });
 }
 
 async function installWindowsPython({ root, logger }) {
@@ -599,13 +657,29 @@ async function ensureSource({ root, platform, pins, depsDir, archivePath, logger
   return srcDir;
 }
 
+async function probeExistingVenv(venvPython) {
+  const probe = await run(venvPython, ['-c', 'import sys; print(sys.version)'], { timeout: 20000 });
+  return probe.code === 0;
+}
+
+async function hasUsableVenv(venvPython, logger) {
+  if (!(await exists(venvPython))) return false;
+  if (await probeExistingVenv(venvPython)) return true;
+  logger('现有 venv 不可用，重新创建 ...');
+  return false;
+}
+
+function assertVenvCreated(python, result, detail) {
+  if (!result.error && result.code === 0) return;
+  throw new Error(
+    `创建 venv 失败（Python ${python.version}）：${detail || result.error?.message || `退出码 ${result.code}`}\n` +
+      'Linux 请安装 python3-venv（Debian/Ubuntu: sudo apt install python3-venv）。',
+  );
+}
+
 async function ensureVenv({ platform, python, venvDir, logger }) {
   const venvPython = venvPythonPath(venvDir, platform);
-  if (await exists(venvPython)) {
-    const probe = await run(venvPython, ['-c', 'import sys; print(sys.version)'], { timeout: 20000 });
-    if (probe.code === 0) return venvPython;
-    logger('现有 venv 不可用，重新创建 ...');
-  }
+  if (await hasUsableVenv(venvPython, logger)) return venvPython;
 
   await fs.rm(venvDir, { recursive: true, force: true });
   logger(`创建 Python 虚拟环境：${venvDir}`);
@@ -614,26 +688,30 @@ async function ensureVenv({ platform, python, venvDir, logger }) {
     timeout: 300000,
   });
   const detail = `${result.stdout || ''}${result.stderr || ''}`.trim();
-  if (result.error || result.code !== 0) {
-    throw new Error(
-      `创建 venv 失败（Python ${python.version}）：${detail || result.error?.message || `退出码 ${result.code}`}\n` +
-        'Linux 请安装 python3-venv（Debian/Ubuntu: sudo apt install python3-venv）。',
-    );
-  }
+  assertVenvCreated(python, result, detail);
   if (!(await exists(venvPython))) {
     throw new Error(`venv 创建后未找到 ${venvPython}`);
   }
   return venvPython;
 }
 
-async function ensureRequirements({ venvPython, srcDir, venvDir, commit, logger }) {
-  const requirements = path.join(srcDir, 'requirements.txt');
-  const serverRequirements = path.join(srcDir, 'requirements-server.txt');
-  for (const file of [requirements, serverRequirements]) {
+async function ensureRequirementFiles(files) {
+  for (const file of files) {
     if (!(await exists(file))) {
       throw new Error(`searxng 源码缺少依赖清单：${file}`);
     }
   }
+}
+
+async function hasCurrentRequirementsStamp(stampFile, stamp) {
+  if (!(await exists(stampFile))) return false;
+  return (await fs.readFile(stampFile, 'utf8')) === stamp;
+}
+
+async function ensureRequirements({ venvPython, srcDir, venvDir, commit, logger }) {
+  const requirements = path.join(srcDir, 'requirements.txt');
+  const serverRequirements = path.join(srcDir, 'requirements-server.txt');
+  await ensureRequirementFiles([requirements, serverRequirements]);
 
   const stamp =
     sha256Text(
@@ -644,7 +722,7 @@ async function ensureRequirements({ venvPython, srcDir, venvDir, commit, logger 
       ].join('\n'),
     ) + '\n';
   const stampFile = path.join(venvDir, '.searxng-requirements');
-  if ((await exists(stampFile)) && (await fs.readFile(stampFile, 'utf8')) === stamp) {
+  if (await hasCurrentRequirementsStamp(stampFile, stamp)) {
     logger('Python 依赖已安装（与 pinned 版本一致），跳过 pip install');
     return;
   }
@@ -673,9 +751,55 @@ async function ensureRequirements({ venvPython, srcDir, venvDir, commit, logger 
   await writeAtomic(stampFile, stamp);
 }
 
+function isCopyableEngineFile(name) {
+  if (!name.endsWith('.py') || name.startsWith('__')) return false;
+  return !RETIRED_COMMERCIAL_ENGINE_FILES.includes(name);
+}
+
+async function copyFreeExtensionEngines(extDir, sourceDir, logger) {
+  // 免费扩展引擎（仅复制 searxng-ext 中的免费引擎，跳过旧版商业适配器）
+  const engineDest = path.join(sourceDir, 'searx', 'engines');
+  const enginesSrc = path.join(extDir, 'searx', 'engines');
+  const copiedEngines = [];
+  for (const name of await fs.readdir(enginesSrc)) {
+    if (!isCopyableEngineFile(name)) continue;
+    await fs.copyFile(path.join(enginesSrc, name), path.join(engineDest, name));
+    copiedEngines.push(name);
+  }
+  await removeLegacyCommercialFiles(sourceDir, logger);
+  logger(`已复制免费扩展引擎: ${copiedEngines.join(', ') || '无'}`);
+  return copiedEngines;
+}
+
+async function applyPlatformSourcePatches(platform, sourceDir, logger) {
+  // Windows：pwd 补丁
+  if (platform.startsWith('win32')) {
+    await patchValkeyDbFile(path.join(sourceDir, 'searx', 'valkeydb.py'), logger);
+  }
+}
+
+function buildNativeLaunch({ venvPython, sourceDir, port, settingsPath }) {
+  const url = `http://127.0.0.1:${port}`;
+  const launch = {
+    command: [venvPython, '-m', 'granian', 'searx.webapp:app'],
+    cwd: sourceDir,
+    env: {
+      GRANIAN_INTERFACE: 'wsgi',
+      GRANIAN_HOST: '127.0.0.1',
+      GRANIAN_PORT: String(port),
+      GRANIAN_WEBSOCKETS: 'false',
+      GRANIAN_PROCESS_NAME: 'searxng',
+      GRANIAN_BLOCKING_THREADS: '4',
+      SEARXNG_SETTINGS_PATH: settingsPath,
+      PYTHONUNBUFFERED: '1',
+    },
+    health: `${url}${HEALTH_PATH}`,
+  };
+  return { url, launch };
+}
+
 async function installNative({ root, platform, pins, options, depsDir, logger }) {
   const port = options.port || 8888;
-  const srcDir = path.join(depsDir, 'src');
   const venvDir = path.join(depsDir, 'venv');
   const settingsPath = path.join(depsDir, 'settings.yml');
 
@@ -691,23 +815,8 @@ async function installNative({ root, platform, pins, options, depsDir, logger })
   const archivePath = await ensureArchive({ root, pins, depsDir, logger });
   const sourceDir = await ensureSource({ root, platform, pins, depsDir, archivePath, logger });
 
-  // 免费扩展引擎（仅复制 searxng-ext 中的免费引擎，跳过旧版商业适配器）
-  const engineDest = path.join(sourceDir, 'searx', 'engines');
-  const enginesSrc = path.join(extDir, 'searx', 'engines');
-  const copiedEngines = [];
-  for (const name of await fs.readdir(enginesSrc)) {
-    if (!name.endsWith('.py') || name.startsWith('__')) continue;
-    if (RETIRED_COMMERCIAL_ENGINE_FILES.includes(name)) continue;
-    await fs.copyFile(path.join(enginesSrc, name), path.join(engineDest, name));
-    copiedEngines.push(name);
-  }
-  await removeLegacyCommercialFiles(sourceDir, logger);
-  logger(`已复制免费扩展引擎: ${copiedEngines.join(', ') || '无'}`);
-
-  // Windows：pwd 补丁
-  if (platform.startsWith('win32')) {
-    await patchValkeyDbFile(path.join(sourceDir, 'searx', 'valkeydb.py'), logger);
-  }
+  await copyFreeExtensionEngines(extDir, sourceDir, logger);
+  await applyPlatformSourcePatches(platform, sourceDir, logger);
 
   // 配置
   await writeSettings({
@@ -731,22 +840,7 @@ async function installNative({ root, platform, pins, options, depsDir, logger })
   });
 
   // 不写入/删除 ~/.config/agent-search 下的用户历史台账与自定义配置。
-  const url = `http://127.0.0.1:${port}`;
-  const launch = {
-    command: [venvPython, '-m', 'granian', 'searx.webapp:app'],
-    cwd: sourceDir,
-    env: {
-      GRANIAN_INTERFACE: 'wsgi',
-      GRANIAN_HOST: '127.0.0.1',
-      GRANIAN_PORT: String(port),
-      GRANIAN_WEBSOCKETS: 'false',
-      GRANIAN_PROCESS_NAME: 'searxng',
-      GRANIAN_BLOCKING_THREADS: '4',
-      SEARXNG_SETTINGS_PATH: settingsPath,
-      PYTHONUNBUFFERED: '1',
-    },
-    health: `${url}${HEALTH_PATH}`,
-  };
+  const { url, launch } = buildNativeLaunch({ venvPython, sourceDir, port, settingsPath });
 
   const version = pins.searxng.commit;
   await writeJson(path.join(depsDir, 'install.json'), {
@@ -775,34 +869,81 @@ async function installNative({ root, platform, pins, options, depsDir, logger })
  * @param {{ root: string, platform: string, pins: object, options?: object, logger?: Function }} params
  * @returns {Promise<{ mode: 'native'|'external', url: string, version: string, launch: object|null }>}
  */
-export async function installSearxng({ root, platform, pins, options = {}, logger } = {}) {
-  const log = makeLogger(logger);
+const SEARXNG_PINS_ERROR = 'runtime/pins.json 缺少 searxng.commit / archive / sha256';
+
+function getSearxngPins(pins) {
+  if (!pins) return null;
+  return pins.searxng;
+}
+
+function assertSearxngPins(pins) {
+  const searxng = getSearxngPins(pins);
+  if (!searxng) throw new Error(SEARXNG_PINS_ERROR);
+  if (!searxng.commit) throw new Error(SEARXNG_PINS_ERROR);
+  if (!searxng.archive) throw new Error(SEARXNG_PINS_ERROR);
+  if (!searxng.sha256) throw new Error(SEARXNG_PINS_ERROR);
+}
+
+function assertSearxngInstallParams({ root, platform, pins }) {
   if (!root) throw new Error('installSearxng 缺少 root 参数');
   if (!platform) throw new Error('installSearxng 缺少 platform 参数');
-  if (!pins?.searxng?.commit || !pins?.searxng?.archive || !pins?.searxng?.sha256) {
-    throw new Error('runtime/pins.json 缺少 searxng.commit / archive / sha256');
-  }
+  assertSearxngPins(pins);
+}
 
-  const mode = options.mode || 'auto';
+function isValidSearxngPort(port) {
+  if (!Number.isInteger(port)) return false;
+  if (port < 1) return false;
+  if (port > 65535) return false;
+  return true;
+}
+
+function parseSearxngPort(options) {
   const port = Number(options.port || 8888);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  if (!isValidSearxngPort(port)) {
     throw new Error(`searxng 端口不合法：${options.port}`);
   }
+  return port;
+}
+
+function externalSearxngResult(options, log) {
+  if (!options.url) {
+    throw new Error('external 模式需要提供 searxng URL（options.url）');
+  }
+  const trimmed = String(options.url).trim();
+  if (!trimmed) {
+    throw new Error('external 模式需要提供 searxng URL（options.url）');
+  }
+  const url = trimmed.replace(/\/+$/, '');
+  log(`使用已有 searxng: ${url}`);
+  return { mode: 'external', url, version: 'external', launch: null };
+}
+
+function assertNativeSearxngMode(mode) {
+  if (mode === 'auto') return;
+  if (mode === 'native') return;
+  throw new Error(
+    `未知的 searxng 安装模式：${mode}（0.3.4 起不再支持 Docker 部署，可选 auto | native | external）`,
+  );
+}
+
+/**
+ * 安装 searxng。
+ *
+ * @param {{ root: string, platform: string, pins: object, options?: object, logger?: Function }} params
+ * @returns {Promise<{ mode: 'native'|'external', url: string, version: string, launch: object|null }>}
+ */
+export async function installSearxng({ root, platform, pins, options = {}, logger } = {}) {
+  const log = makeLogger(logger);
+  assertSearxngInstallParams({ root, platform, pins });
+
+  const mode = options.mode || 'auto';
+  parseSearxngPort(options);
   const depsDir = path.join(root, DEPS_REL);
 
   if (mode === 'external') {
-    if (!options.url || !String(options.url).trim()) {
-      throw new Error('external 模式需要提供 searxng URL（options.url）');
-    }
-    const url = String(options.url).trim().replace(/\/+$/, '');
-    log(`使用已有 searxng: ${url}`);
-    return { mode: 'external', url, version: 'external', launch: null };
+    return externalSearxngResult(options, log);
   }
-  if (!['auto', 'native'].includes(mode)) {
-    throw new Error(
-      `未知的 searxng 安装模式：${mode}（0.3.4 起不再支持 Docker 部署，可选 auto | native | external）`,
-    );
-  }
+  assertNativeSearxngMode(mode);
 
   await fs.mkdir(depsDir, { recursive: true });
 
@@ -832,66 +973,115 @@ export async function uninstallSearxng({ root, platform, options = {}, logger } 
 /**
  * 查询安装状态：模式、版本、URL 与 /healthz 健康状态。
  */
+function fallbackChain(...values) {
+  for (let i = 0; i < values.length - 1; i += 1) {
+    if (values[i]) return values[i];
+  }
+  return values[values.length - 1];
+}
+
+function pinnedSearxngVersion(pins) {
+  const searxng = getSearxngPins(pins);
+  if (!searxng) return null;
+  if (searxng.commit) return searxng.commit;
+  return null;
+}
+
+function missingSearxngStatus(depsDir) {
+  return {
+    installed: false,
+    mode: null,
+    version: null,
+    url: null,
+    healthy: false,
+    health: { ok: false, error: '未安装' },
+    dir: depsDir,
+  };
+}
+
+async function readSearxngMarker(markerFile) {
+  try {
+    return await readJson(markerFile);
+  } catch (error) {
+    throw new Error(`安装记录损坏（${markerFile}）：${error.message}`);
+  }
+}
+
+function searxngMarkerUrl(marker) {
+  if (marker.url) return marker.url;
+  if (!marker.port) return null;
+  return `http://127.0.0.1:${marker.port}`;
+}
+
+async function cancelResponseBody(res) {
+  await res.body?.cancel().catch(() => {});
+}
+
+function searxngHealthError(error) {
+  return error?.message || String(error);
+}
+
+async function probeSearxngHealth(url) {
+  const timeout = startTimeout(3000);
+  try {
+    const res = await fetch(`${url}${HEALTH_PATH}`, { signal: timeout.signal });
+    const ok = res.ok;
+    const status = res.status;
+    await cancelResponseBody(res);
+    if (ok) return { ok: true, status };
+    return { ok: false, status, error: `HTTP ${status}` };
+  } catch (error) {
+    return { ok: false, error: searxngHealthError(error) };
+  } finally {
+    timeout.dispose();
+  }
+}
+
+async function resolveSearxngHealth(url) {
+  if (!url) return { ok: false, error: '缺少 URL' };
+  return probeSearxngHealth(url);
+}
+
+function logSearxngHealthFailure(health, log) {
+  if (health.ok) return;
+  log(`searxng 健康检查失败：${health.error || `HTTP ${health.status}`}`);
+}
+
+function installedSearxngStatus({ marker, url, health, depsDir, platform, version }) {
+  return {
+    installed: true,
+    mode: fallbackChain(marker.mode, null),
+    version: fallbackChain(marker.version, version),
+    url,
+    port: fallbackChain(marker.port, null),
+    healthy: Boolean(health.ok),
+    health,
+    dir: depsDir,
+    platform: fallbackChain(marker.platform, platform, null),
+    python: fallbackChain(marker.python, null),
+    installed_at: fallbackChain(marker.installed_at, null),
+  };
+}
+
+/**
+ * 查询安装状态：模式、版本、URL 与 /healthz 健康状态。
+ */
 export async function searxngStatus({ root, platform, pins, logger } = {}) {
   const log = makeLogger(logger);
   const depsDir = path.join(root, DEPS_REL);
   const markerFile = path.join(depsDir, 'install.json');
-  const version = pins?.searxng?.commit || null;
+  const version = pinnedSearxngVersion(pins);
 
   if (!(await exists(markerFile))) {
-    return {
-      installed: false,
-      mode: null,
-      version: null,
-      url: null,
-      healthy: false,
-      health: { ok: false, error: '未安装' },
-      dir: depsDir,
-    };
+    return missingSearxngStatus(depsDir);
   }
 
-  let marker;
-  try {
-    marker = await readJson(markerFile);
-  } catch (error) {
-    throw new Error(`安装记录损坏（${markerFile}）：${error.message}`);
-  }
+  const marker = await readSearxngMarker(markerFile);
+  const url = searxngMarkerUrl(marker);
+  const health = await resolveSearxngHealth(url);
+  logSearxngHealthFailure(health, log);
 
-  const url = marker.url || (marker.port ? `http://127.0.0.1:${marker.port}` : null);
-  let health = { ok: false, error: '缺少 URL' };
-  if (url) {
-    const timeout = startTimeout(3000);
-    try {
-      const res = await fetch(`${url}${HEALTH_PATH}`, { signal: timeout.signal });
-      const ok = res.ok;
-      const status = res.status;
-      await res.body?.cancel().catch(() => {});
-      health = ok
-        ? { ok: true, status }
-        : { ok: false, status, error: `HTTP ${status}` };
-    } catch (error) {
-      health = { ok: false, error: error?.message || String(error) };
-    } finally {
-      timeout.dispose();
-    }
-  }
-  if (!health.ok) {
-    log(`searxng 健康检查失败：${health.error || `HTTP ${health.status}`}`);
-  }
-
-  return {
-    installed: true,
-    mode: marker.mode || null,
-    version: marker.version || version,
-    url,
-    port: marker.port || null,
-    healthy: Boolean(health.ok),
-    health,
-    dir: depsDir,
-    platform: marker.platform || platform || null,
-    python: marker.python || null,
-    installed_at: marker.installed_at || null,
-  };
+  return installedSearxngStatus({ marker, url, health, depsDir, platform, version });
 }
 
 export { patchValkeyDb } from './windows-patch.mjs';

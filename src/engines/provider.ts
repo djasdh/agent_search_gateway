@@ -5,27 +5,18 @@
  * CLI 的 `asg engines` 与运行期搜索分发都会自动看到它。
  */
 
-import type { Readable } from "node:stream";
-import type { PluginBackends } from "../extensions/paths.js";
+import type { PluginFileReader, PluginFiles } from "../extensions/files.js";
+import type { PluginContext } from "../extensions/services.js";
 import type { Logger } from "../logger.js";
 import type { EngineGroup, EngineKind } from "./types.js";
 
-export interface EngineProviderContext {
+export interface EngineProviderContext extends Omit<PluginContext, "files"> {
   /** 与 gateway.yaml 同形的配置切片。CLI 传原始 configPlain；运行期只传内置引擎需要的切片。 */
   config: Record<string, unknown>;
   /** 与 secrets.yaml 同形的密钥切片。 */
   secrets: Record<string, unknown>;
-  /** 第三方 search 插件的私有配置（extensions.<manifest id>.config，已补默认值）。 */
-  pluginConfig?: Readonly<Record<string, unknown>>;
-  /** 第三方 search 插件密钥（extensions.<id>.<name>，已解析，空值不注入）。 */
-  pluginSecrets?: Record<string, string>;
-  /** 第三方 search 插件自己安装的后端；V2 manifest 声明 backends 时注入。 */
-  pluginBackends?: PluginBackends;
-  /** 本次请求授权的文件，按引用读取，不暴露宿主路径。 */
-  files?: {
-    get(ref: string): { ref: string; name: string; contentType: string; size: number } | undefined;
-    openReadStream(ref: string): Readable | undefined;
-  };
+  /** 反图请求带只读视图；声明并获授权的 files 服务另提供 put / download。 */
+  files?: PluginFileReader & Partial<PluginFiles>;
   logger?: Logger;
 }
 

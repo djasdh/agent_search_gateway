@@ -11,7 +11,9 @@
 import type {
   EngineProvider,
   EngineProviderContext,
+  GatewaySearchResult,
   RecallCapability,
+  SourceSearchOptions,
 } from "../provider.js";
 import { asObject, dig, nonEmptyString, numberOr } from "../values.js";
 import { DEEPSEEK_MAX_LIMIT, searchDeepSeekHarness, searchDeepSeekRaw } from "../../search/deepseek.js";
@@ -44,6 +46,52 @@ function secret(ctx: EngineProviderContext): string {
   if (resolved.length > 0) return resolved;
   const envName = secretEnvNameForPath(["search", "deepseek", "api_key"]);
   return envName === undefined ? "" : (process.env[envName] ?? "").trim();
+}
+
+function resolveSearchLimit(ctx: EngineProviderContext, recallLimit: number | undefined): number {
+  const maxLimit = configuredLimit(ctx);
+  return clampLimit(recallLimit ?? maxLimit, 1, maxLimit);
+}
+
+function runHarnessSearch(
+  query: string,
+  options: SourceSearchOptions,
+  config: Record<string, unknown>,
+  apiKey: string,
+  limit: number,
+): Promise<GatewaySearchResult> {
+  const harness = asObject(config.harness);
+  const configuredTimeout = numberOr(harness.timeout_ms, 60_000);
+  return searchDeepSeekHarness(query, {
+    baseUrl: nonEmptyString(harness.base_url) ?? DEFAULT_HARNESS_BASE_URL,
+    apiKey,
+    timeoutMs: configuredTimeout,
+    limit,
+    model: nonEmptyString(harness.model) ?? "deepseek-flash",
+    maxTokens: numberOr(harness.max_tokens, 4096),
+    apiVersion: nonEmptyString(harness.api_version) ?? "2023-06-01",
+    signal: options.signal,
+  });
+}
+
+function runRawSearch(
+  query: string,
+  options: SourceSearchOptions,
+  config: Record<string, unknown>,
+  apiKey: string,
+  limit: number,
+): Promise<GatewaySearchResult> {
+  const api = asObject(config.api);
+  const configuredTimeout = numberOr(api.timeout_ms, 20_000);
+  return searchDeepSeekRaw(query, {
+    baseUrl: nonEmptyString(api.base_url) ?? DEFAULT_RAW_BASE_URL,
+    apiKey,
+    timeoutMs: configuredTimeout,
+    limit,
+    needContent: api.need_content === true,
+    localization: nonEmptyString(api.localization) ?? "",
+    signal: options.signal,
+  });
 }
 
 export const deepseekProvider: EngineProvider = {
@@ -88,35 +136,13 @@ export const deepseekProvider: EngineProvider = {
       }
 
       // 配置里的 limit 是单源默认量与保护上限；调度器传入的召回目标可显式调低。
-      const maxLimit = configuredLimit(ctx);
-      const limit = clampLimit(options.recallLimit ?? maxLimit, 1, maxLimit);
+      const limit = resolveSearchLimit(ctx, options.recallLimit);
 
       if (config.mode === "harness") {
-        const harness = asObject(config.harness);
-        const configuredTimeout = numberOr(harness.timeout_ms, 60_000);
-        return searchDeepSeekHarness(query, {
-          baseUrl: nonEmptyString(harness.base_url) ?? DEFAULT_HARNESS_BASE_URL,
-          apiKey,
-          timeoutMs: configuredTimeout,
-          limit,
-          model: nonEmptyString(harness.model) ?? "deepseek-flash",
-          maxTokens: numberOr(harness.max_tokens, 4096),
-          apiVersion: nonEmptyString(harness.api_version) ?? "2023-06-01",
-          signal: options.signal,
-        });
+        return runHarnessSearch(query, options, config, apiKey, limit);
       }
 
-      const api = asObject(config.api);
-      const configuredTimeout = numberOr(api.timeout_ms, 20_000);
-      return searchDeepSeekRaw(query, {
-        baseUrl: nonEmptyString(api.base_url) ?? DEFAULT_RAW_BASE_URL,
-        apiKey,
-        timeoutMs: configuredTimeout,
-        limit,
-        needContent: api.need_content === true,
-        localization: nonEmptyString(api.localization) ?? "",
-        signal: options.signal,
-      });
+      return runRawSearch(query, options, config, apiKey, limit);
     },
   },
 };

@@ -84,21 +84,67 @@ export interface BlackboxGatewayOptions {
   extraConfigLines?: string[];
 }
 
-export async function startBlackboxGateway(options: BlackboxGatewayOptions = {}): Promise<BlackboxEnv> {
-  const searxngRequests: SearxngObservation[] = [];
-  let searxngConfigCalls = 0;
+async function observeSearxngRequest(req: IncomingMessage, url: URL): Promise<SearxngObservation> {
+  const obs: SearxngObservation = { method: req.method ?? "GET", path: url.pathname };
+  for (const key of ["q", "categories", "engines", "pageno"] as const) {
+    const value = url.searchParams.get(key);
+    if (value !== null) obs[key] = value;
+  }
+  if (req.method === "POST") await readBody(req).catch(() => "");
+  return obs;
+}
+
+function mockImageSearchResults(query: string) {
+  return [
+    {
+      url: `https://searx.example/image/${encodeURIComponent(query)}`,
+      title: "Baseline Image",
+      content: "",
+      engine: "mock-images",
+      score: 0.8,
+      img_src: "https://img.example/one.jpg",
+      thumbnail_src: "https://img.example/one-thumb.jpg",
+      resolution: "800 x 600",
+      img_format: "jpg",
+      source: "example",
+    },
+  ];
+}
+
+function mockGeneralSearchResults(query: string, categories: string, engines: string) {
+  return [
+    {
+      url: `https://searx.example/${encodeURIComponent(query)}`,
+      title: `Baseline General Hit: ${query}`,
+      content: `searx category=${categories} engines=${engines} q=${query}`,
+      engine: "mock",
+      score: 0.9,
+    },
+  ];
+}
+
+function isMockImageRequest(engines: string, categories: string): boolean {
+  const requestedEngines = engines.split(",").map((name) => name.trim());
+  return requestedEngines.includes("mock-images") || (engines === "" && categories === "images");
+}
+
+function buildSearxngSearchResponse(url: URL) {
+  const q = url.searchParams.get("q") ?? "";
+  const engines = url.searchParams.get("engines") ?? "";
+  const categories = url.searchParams.get("categories") ?? "";
+  const results = isMockImageRequest(engines, categories)
+    ? mockImageSearchResults(q)
+    : mockGeneralSearchResults(q, categories, engines);
+  return { query: q, results };
+}
+
+async function startMockSearxngServer(
+  searxngRequests: SearxngObservation[],
+): Promise<{ server: ReturnType<typeof createServer>; url: string }> {
   const searxngServer = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    const obs: SearxngObservation = { method: req.method ?? "GET", path: url.pathname };
-    for (const key of ["q", "categories", "engines", "pageno"] as const) {
-      const value = url.searchParams.get(key);
-      if (value !== null) obs[key] = value;
-    }
-    if (req.method === "POST") await readBody(req).catch(() => "");
-    searxngRequests.push(obs);
-
+    searxngRequests.push(await observeSearxngRequest(req, url));
     if (url.pathname === "/config") {
-      searxngConfigCalls += 1;
       sendJson(res, {
         engines: [
           { name: "mock", enabled: true, categories: ["general", "images"] },
@@ -109,146 +155,165 @@ export async function startBlackboxGateway(options: BlackboxGatewayOptions = {})
       return;
     }
     if (url.pathname === "/search") {
-      const q = url.searchParams.get("q") ?? "";
-      const engines = url.searchParams.get("engines") ?? "";
-      const categories = url.searchParams.get("categories") ?? "";
-      const imageRequested =
-        engines.split(",").map((name) => name.trim()).includes("mock-images") ||
-        (engines === "" && categories === "images");
-      const results = imageRequested
-        ? [
-            {
-              url: `https://searx.example/image/${encodeURIComponent(q)}`,
-              title: "Baseline Image",
-              content: "",
-              engine: "mock-images",
-              score: 0.8,
-              img_src: "https://img.example/one.jpg",
-              thumbnail_src: "https://img.example/one-thumb.jpg",
-              resolution: "800 x 600",
-              img_format: "jpg",
-              source: "example",
-            },
-          ]
-        : [
-            {
-              url: `https://searx.example/${encodeURIComponent(q)}`,
-              title: `Baseline General Hit: ${q}`,
-              content: `searx category=${categories} engines=${engines} q=${q}`,
-              engine: "mock",
-              score: 0.9,
-            },
-          ];
-      sendJson(res, { query: q, results });
+      sendJson(res, buildSearxngSearchResponse(url));
       return;
     }
     res.statusCode = 404;
     res.end("not found");
   });
   await new Promise<void>((resolve) => searxngServer.listen(0, "127.0.0.1", resolve));
-  const searxngPort = (searxngServer.address() as AddressInfo).port;
-  const searxngUrl = `http://127.0.0.1:${searxngPort}`;
+  const port = (searxngServer.address() as AddressInfo).port;
+  return { server: searxngServer, url: `http://127.0.0.1:${port}` };
+}
 
+function writeGatewayConfig(
+  root: string,
+  port: number,
+  searxngUrl: string,
+  options: BlackboxGatewayOptions,
+): void {
+  writeFileSync(
+    path.join(root, "gateway.yaml"),
+    [
+      "gateway:",
+      "  host: 127.0.0.1",
+      `  port: ${port}`,
+      "logging:",
+      "  level: error",
+      "  file: \"\"",
+      "searxng:",
+      `  url: ${searxngUrl}`,
+      "  timeout_ms: 3000",
+      "flaresolverr:",
+      "  enabled: false",
+      "search:",
+      "  max_results: 5",
+      ...(options.extraSearchYaml ?? []),
+      "  reverse_image:",
+      "    enabled: false",
+      "    sources: []",
+      "rerank:",
+      "  enabled: false",
+      "ad_filter:",
+      "  enabled: false",
+      "  level: off",
+      "browser:",
+      "  enabled: false",
+      "embedding:",
+      "  enabled: false",
+      "extensions:",
+      "  bb-search:",
+      "    config:",
+      "      enabled: true",
+      "      prefix: \"cfg\"",
+      ...(options.extraConfigLines ?? []),
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+}
+
+function writeSecretsConfig(root: string): void {
+  writeFileSync(
+    path.join(root, "secrets.yaml"),
+    ["extensions:", "  bb-search:", "    token: \"blackbox-fixture-token\"", ""].join("\n"),
+    { encoding: "utf8", mode: 0o600 },
+  );
+}
+
+function prepareBlackboxWorkspace(): string {
   const root = mkdtempSync(path.join(tmpdir(), "asg-blackbox-"));
   const extensionDir = path.join(root, "data", "extensions", "bb-search");
   mkdirSync(path.dirname(extensionDir), { recursive: true });
   cpSync(FIXTURE_DIR, extensionDir, { recursive: true });
+  writeSecretsConfig(root);
+  return root;
+}
 
-  const writeConfig = (port: number): void => {
-    writeFileSync(
-      path.join(root, "gateway.yaml"),
-      [
-        "gateway:",
-        "  host: 127.0.0.1",
-        `  port: ${port}`,
-        "logging:",
-        "  level: error",
-        "  file: \"\"",
-        "searxng:",
-        `  url: ${searxngUrl}`,
-        "  timeout_ms: 3000",
-        "flaresolverr:",
-        "  enabled: false",
-        "search:",
-        "  max_results: 5",
-        ...(options.extraSearchYaml ?? []),
-        "  reverse_image:",
-        "    enabled: false",
-        "    sources: []",
-        "rerank:",
-        "  enabled: false",
-        "ad_filter:",
-        "  enabled: false",
-        "  level: off",
-        "browser:",
-        "  enabled: false",
-        "embedding:",
-        "  enabled: false",
-        "extensions:",
-        "  bb-search:",
-        "    config:",
-        "      enabled: true",
-        "      prefix: \"cfg\"",
-        ...(options.extraConfigLines ?? []),
-        "",
-      ].join("\n"),
-      "utf8",
-    );
+interface OutputBuffer {
+  read: () => string;
+  reset: () => void;
+  append: (chunk: unknown) => void;
+}
+
+function createOutputBuffer(): OutputBuffer {
+  let text = "";
+  return {
+    read: () => text,
+    reset: () => {
+      text = "";
+    },
+    append: (chunk) => {
+      text += String(chunk);
+    },
   };
-  writeFileSync(
-    path.join(root, "secrets.yaml"),
-    [
-      "extensions:",
-      "  bb-search:",
-      "    token: \"blackbox-fixture-token\"",
-      "",
-    ].join("\n"),
-    { encoding: "utf8", mode: 0o600 },
-  );
+}
 
-  let port = 0;
-  let child: ChildProcess | undefined;
-  let output = "";
-  let baseUrl = "";
+function attachProcessOutput(child: ChildProcess, buffer: OutputBuffer): void {
+  child.stdout?.on("data", (chunk) => buffer.append(chunk));
+  child.stderr?.on("data", (chunk) => buffer.append(chunk));
+}
+
+function spawnGatewayProcess(root: string): ChildProcess {
+  return spawn(process.execPath, [TSX_CLI, SERVER_ENTRY], {
+    cwd: root,
+    env: {
+      ...process.env,
+      GATEWAY_CONFIG_FILE: path.join(root, "gateway.yaml"),
+      GATEWAY_SECRETS_FILE: path.join(root, "secrets.yaml"),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+interface StartedGateway {
+  child: ChildProcess;
+  port: number;
+  baseUrl: string;
+  output: () => string;
+}
+
+async function startGatewayWithRetry(
+  root: string,
+  writeConfig: (port: number) => void,
+): Promise<StartedGateway> {
+  const output = createOutputBuffer();
   let lastError: unknown;
   // 并行运行的多个黑盒文件可能同时选中同一空闲端口；遇到 EADDRINUSE 有限重试。
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    port = await freePort();
+    const port = await freePort();
     writeConfig(port);
-    output = "";
-    const candidate = spawn(process.execPath, [TSX_CLI, SERVER_ENTRY], {
-      cwd: root,
-      env: {
-        ...process.env,
-        GATEWAY_CONFIG_FILE: path.join(root, "gateway.yaml"),
-        GATEWAY_SECRETS_FILE: path.join(root, "secrets.yaml"),
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    candidate.stdout?.on("data", (chunk) => {
-      output += String(chunk);
-    });
-    candidate.stderr?.on("data", (chunk) => {
-      output += String(chunk);
-    });
-    baseUrl = `http://127.0.0.1:${port}`;
+    output.reset();
+    const candidate = spawnGatewayProcess(root);
+    attachProcessOutput(candidate, output);
+    const baseUrl = `http://127.0.0.1:${port}`;
     try {
-      await waitForGateway(baseUrl, candidate, () => output);
-      child = candidate;
-      lastError = undefined;
-      break;
+      await waitForGateway(baseUrl, candidate, output.read);
+      return { child: candidate, port, baseUrl, output: output.read };
     } catch (err) {
       lastError = err;
       candidate.kill("SIGKILL");
-      if (!/EADDRINUSE/.test(output)) break;
+      if (!/EADDRINUSE/.test(output.read())) break;
     }
   }
-  if (!child) {
+  throw lastError ?? new Error("gateway failed to start");
+}
+
+export async function startBlackboxGateway(options: BlackboxGatewayOptions = {}): Promise<BlackboxEnv> {
+  const searxngRequests: SearxngObservation[] = [];
+  const { server: searxngServer, url: searxngUrl } = await startMockSearxngServer(searxngRequests);
+  const root = prepareBlackboxWorkspace();
+  const writeConfig = (port: number): void => writeGatewayConfig(root, port, searxngUrl, options);
+
+  let started: StartedGateway;
+  try {
+    started = await startGatewayWithRetry(root, writeConfig);
+  } catch (err) {
     searxngServer.close();
     rmSync(root, { recursive: true, force: true });
-    throw lastError ?? new Error("gateway failed to start");
+    throw err;
   }
-  const childRef = child;
+  const { child, port, baseUrl, output } = started;
 
   return {
     root,
@@ -256,16 +321,16 @@ export async function startBlackboxGateway(options: BlackboxGatewayOptions = {})
     port,
     searxngUrl,
     searxngRequests,
-    childOutput: () => output,
+    childOutput: output,
     close: async () => {
-      if (childRef.exitCode === null) {
-        childRef.kill("SIGTERM");
+      if (child.exitCode === null) {
+        child.kill("SIGTERM");
         await new Promise<void>((resolve) => {
           const timer = setTimeout(() => {
-            childRef.kill("SIGKILL");
+            child.kill("SIGKILL");
             resolve();
           }, 3000);
-          childRef.once("exit", () => {
+          child.once("exit", () => {
             clearTimeout(timer);
             resolve();
           });
@@ -289,36 +354,49 @@ function parseMcpMessage(text: string): any {
   return JSON.parse(line ? line.slice("data: ".length) : text);
 }
 
+function mcpRequestHeaders(session?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+  };
+  if (session) headers["Mcp-Session-Id"] = session;
+  return headers;
+}
+
+async function initializeMcpSession(baseUrl: string, headers: Record<string, string>): Promise<string> {
+  const init = await fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "blackbox", version: "1" },
+      },
+    }),
+  });
+  const sessionId = init.headers.get("mcp-session-id") ?? "";
+  await init.text();
+  return sessionId;
+}
+
+function extractMcpText(message: any): string {
+  const content = message?.result?.content;
+  if (!Array.isArray(content)) return "";
+  return content.map((item: { text?: string }) => item.text ?? "").join("\n");
+}
+
 export async function mcpCall(
   baseUrl: string,
   tool: string,
   args: Record<string, unknown>,
   session?: string,
 ): Promise<McpToolResult> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    Accept: "application/json, text/event-stream",
-  };
-  if (session) headers["Mcp-Session-Id"] = session;
-  let sessionId = session;
-  if (!sessionId) {
-    const init = await fetch(`${baseUrl}/mcp`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-06-18",
-          capabilities: {},
-          clientInfo: { name: "blackbox", version: "1" },
-        },
-      }),
-    });
-    sessionId = init.headers.get("mcp-session-id") ?? "";
-    await init.text();
-  }
+  const headers = mcpRequestHeaders(session);
+  const sessionId = session ? session : await initializeMcpSession(baseUrl, headers);
   const res = await fetch(`${baseUrl}/mcp`, {
     method: "POST",
     headers: { ...headers, "Mcp-Session-Id": sessionId },
@@ -329,13 +407,13 @@ export async function mcpCall(
       params: { name: tool, arguments: args },
     }),
   });
-  const raw = await res.text();
-  const message = parseMcpMessage(raw);
-  const content = message?.result?.content;
-  const text = Array.isArray(content)
-    ? content.map((item: { text?: string }) => item.text ?? "").join("\n")
-    : "";
-  return { status: res.status, isError: Boolean(message?.result?.isError), text, sessionId };
+  const message = parseMcpMessage(await res.text());
+  return {
+    status: res.status,
+    isError: Boolean(message?.result?.isError),
+    text: extractMcpText(message),
+    sessionId,
+  };
 }
 
 export function runCli(root: string, args: string[], env: NodeJS.ProcessEnv = process.env) {

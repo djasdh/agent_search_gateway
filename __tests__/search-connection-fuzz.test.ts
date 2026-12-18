@@ -72,23 +72,19 @@ interface SearxngEval {
   kind?: "http" | "timeout" | "network" | "invalid_json";
 }
 
+const SEARXNG_EVAL_BY_MODE: Record<SearxngMode, () => SearxngEval> = {
+  ok: () => ({ ok: true, hasResults: true }),
+  empty: () => ({ ok: true, hasResults: false }),
+  http500: () => ({ ok: false, kind: "http" }),
+  timeout: () => ({ ok: false, kind: "timeout" }),
+  body_hang: () => ({ ok: false, kind: "timeout" }),
+  cancelled: () => ({ ok: false, kind: "timeout" }),
+  network: () => ({ ok: false, kind: "network" }),
+  invalid_json: () => ({ ok: false, kind: "invalid_json" }),
+};
+
 function evalSearxng(mode: SearxngMode): SearxngEval {
-  switch (mode) {
-    case "ok":
-      return { ok: true, hasResults: true };
-    case "empty":
-      return { ok: true, hasResults: false };
-    case "http500":
-      return { ok: false, kind: "http" };
-    case "timeout":
-    case "body_hang":
-    case "cancelled":
-      return { ok: false, kind: "timeout" };
-    case "network":
-      return { ok: false, kind: "network" };
-    case "invalid_json":
-      return { ok: false, kind: "invalid_json" };
-  }
+  return SEARXNG_EVAL_BY_MODE[mode]();
 }
 
 interface DeepseekEval {
@@ -97,25 +93,20 @@ interface DeepseekEval {
   kind?: "api" | "auth" | "timeout" | "network" | "invalid";
 }
 
+const DEEPSEEK_EVAL_BY_MODE: Record<DeepseekMode, () => DeepseekEval> = {
+  ok: () => ({ ok: true, hasResults: true }),
+  empty: () => ({ ok: true, hasResults: false }),
+  api: () => ({ ok: false, kind: "api" }),
+  auth: () => ({ ok: false, kind: "auth" }),
+  timeout: () => ({ ok: false, kind: "timeout" }),
+  body_hang: () => ({ ok: false, kind: "timeout" }),
+  cancelled: () => ({ ok: false, kind: "timeout" }),
+  network: () => ({ ok: false, kind: "network" }),
+  invalid: () => ({ ok: false, kind: "invalid" }),
+};
+
 function evalDeepseek(mode: DeepseekMode): DeepseekEval {
-  switch (mode) {
-    case "ok":
-      return { ok: true, hasResults: true };
-    case "empty":
-      return { ok: true, hasResults: false };
-    case "api":
-      return { ok: false, kind: "api" };
-    case "auth":
-      return { ok: false, kind: "auth" };
-    case "timeout":
-    case "body_hang":
-    case "cancelled":
-      return { ok: false, kind: "timeout" };
-    case "network":
-      return { ok: false, kind: "network" };
-    case "invalid":
-      return { ok: false, kind: "invalid" };
-  }
+  return DEEPSEEK_EVAL_BY_MODE[mode]();
 }
 
 interface ExpectedOutcome {
@@ -142,22 +133,21 @@ function expectedErrorCode(
   }
 }
 
-function expectedOutcome(searxngMode: SearxngMode, deepseekMode: DeepseekMode): ExpectedOutcome {
-  const searxng = evalSearxng(searxngMode);
-  const deepseek = evalDeepseek(deepseekMode);
-  const lastData = searxng.ok;
-  const upstreamProvided = Boolean(deepseek.ok && deepseek.hasResults);
+function failedExpectedOutcome(searxng: SearxngEval, deepseek: DeepseekEval): ExpectedOutcome {
+  return {
+    ok: false,
+    code: expectedErrorCode(searxng.kind, deepseek.ok ? undefined : deepseek.kind),
+    searxngResult: false,
+    deepseekResult: false,
+    searxngFallbackNote: false,
+  };
+}
 
-  if (!lastData && !upstreamProvided) {
-    return {
-      ok: false,
-      code: expectedErrorCode(searxng.kind, deepseek.ok ? undefined : deepseek.kind),
-      searxngResult: false,
-      deepseekResult: false,
-      searxngFallbackNote: false,
-    };
-  }
-
+function successfulExpectedOutcome(
+  searxng: SearxngEval,
+  deepseek: DeepseekEval,
+  upstreamProvided: boolean,
+): ExpectedOutcome {
   return {
     ok: true,
     searxngResult: Boolean(searxng.ok && searxng.hasResults),
@@ -165,6 +155,17 @@ function expectedOutcome(searxngMode: SearxngMode, deepseekMode: DeepseekMode): 
     deepseekFailureKind: deepseek.ok ? undefined : deepseek.kind,
     searxngFallbackNote: !searxng.ok && upstreamProvided,
   };
+}
+
+function expectedOutcome(searxngMode: SearxngMode, deepseekMode: DeepseekMode): ExpectedOutcome {
+  const searxng = evalSearxng(searxngMode);
+  const deepseek = evalDeepseek(deepseekMode);
+  const upstreamProvided = Boolean(deepseek.ok && deepseek.hasResults);
+
+  if (!searxng.ok && !upstreamProvided) {
+    return failedExpectedOutcome(searxng, deepseek);
+  }
+  return successfulExpectedOutcome(searxng, deepseek, upstreamProvided);
 }
 
 interface ModelRequest {
@@ -283,9 +284,7 @@ function assertOutcome(result: SearchOutcome, expected: ExpectedOutcome, query: 
   ).toBe(expected.searxngFallbackNote);
 }
 
-function assertWorldMatchesModel(model: ConnectionModel, world: ConnectionWorld): void {
-  const now = Date.now();
-  expect(now, "虚拟时钟同步").toBe(model.now);
+function assertWorldCounters(model: ConnectionModel, world: ConnectionWorld): ModelRequest[] {
   const active = activeRequests(model);
   const queued = queuedRequests(model);
   expect(active.length, "模型活跃请求数不得超过并发上限").toBeLessThanOrEqual(MAX_CONCURRENT);
@@ -297,58 +296,81 @@ function assertWorldMatchesModel(model: ConnectionModel, world: ConnectionWorld)
   const startedRequests = model.requests.filter((request) => request.status !== "queued");
   expect(world.calls.searxng, "SearXNG 调用数应等于已启动请求数").toBe(startedRequests.length);
   expect(world.calls.deepseek, "DeepSeek 调用数应等于已启动请求数").toBe(startedRequests.length);
+  return active;
+}
 
-  for (const mreq of model.requests) {
-    const rec = world.records.get(mreq.id);
-    expect(rec, `缺少请求记录 #${mreq.id}`).toBeDefined();
-    expect(rec!.query).toBe(mreq.query);
-    expect(rec!.searxngStarted, `SearXNG 启动状态 #${mreq.id}`).toBe(mreq.status !== "queued");
-    expect(rec!.deepseekStarted, `DeepSeek 启动状态 #${mreq.id}`).toBe(mreq.status !== "queued");
-    expect(rec!.settled, `请求结束状态 #${mreq.id}`).toBe(mreq.status === "done");
+function assertRequestBasics(mreq: ModelRequest, rec: RealRequestRecord): void {
+  expect(rec.query).toBe(mreq.query);
+  expect(rec.searxngStarted, `SearXNG 启动状态 #${mreq.id}`).toBe(mreq.status !== "queued");
+  expect(rec.deepseekStarted, `DeepSeek 启动状态 #${mreq.id}`).toBe(mreq.status !== "queued");
+  expect(rec.settled, `请求结束状态 #${mreq.id}`).toBe(mreq.status === "done");
+}
 
-    if (mreq.status !== "queued") {
-      expect(rec!.searxngModeAtStart, `SearXNG 启动模式 #${mreq.id}`).toBe(mreq.searxngModeAtStart);
-      expect(rec!.deepseekModeAtStart, `DeepSeek 启动模式 #${mreq.id}`).toBe(
-        mreq.deepseekModeAtStart,
-      );
-      expect(rec!.searxngStartedAt, `SearXNG 启动时刻 #${mreq.id}`).toBe(mreq.startTime);
-      expect(rec!.deepseekStartedAt, `DeepSeek 启动时刻 #${mreq.id}`).toBe(mreq.startTime);
-      expect(rec!.deepseekCount, `排队后仍保留请求自己的召回量 #${mreq.id}`).toBe(mreq.id % 2 ? 7 : 10);
-    }
+function assertStartedRequest(mreq: ModelRequest, rec: RealRequestRecord): void {
+  expect(rec.searxngModeAtStart, `SearXNG 启动模式 #${mreq.id}`).toBe(mreq.searxngModeAtStart);
+  expect(rec.deepseekModeAtStart, `DeepSeek 启动模式 #${mreq.id}`).toBe(
+    mreq.deepseekModeAtStart,
+  );
+  expect(rec.searxngStartedAt, `SearXNG 启动时刻 #${mreq.id}`).toBe(mreq.startTime);
+  expect(rec.deepseekStartedAt, `DeepSeek 启动时刻 #${mreq.id}`).toBe(mreq.startTime);
+  expect(rec.deepseekCount, `排队后仍保留请求自己的召回量 #${mreq.id}`).toBe(mreq.id % 2 ? 7 : 10);
+}
 
-    if (mreq.status === "done") {
-      expect(rec!.error, `请求 #${mreq.id} 不应抛出裸异常`).toBeUndefined();
-      expect(rec!.outcome, `请求 #${mreq.id} 应有结果`).toBeDefined();
-      assertOutcome(rec!.outcome!, mreq.expected!, mreq.query);
+function assertDoneRequest(mreq: ModelRequest, rec: RealRequestRecord): void {
+  expect(rec.error, `请求 #${mreq.id} 不应抛出裸异常`).toBeUndefined();
+  expect(rec.outcome, `请求 #${mreq.id} 应有结果`).toBeDefined();
+  assertOutcome(rec.outcome!, mreq.expected!, mreq.query);
 
-      const searxngMode = mreq.searxngModeAtStart!;
-      const deepseekMode = mreq.deepseekModeAtStart!;
-      const searxngShouldAbort = searxngMode === "timeout" || searxngMode === "body_hang";
-      const deepseekShouldAbort = deepseekMode === "timeout" || deepseekMode === "body_hang";
-      expect(
-        Boolean(rec!.searxngSignal?.aborted),
-        `SearXNG 超时信号中止状态 #${mreq.id}`,
-      ).toBe(searxngShouldAbort);
-      expect(
-        Boolean(rec!.deepseekSignal?.aborted),
-        `DeepSeek 超时信号中止状态 #${mreq.id}`,
-      ).toBe(deepseekShouldAbort);
-      expect(
-        rec!.searxngBodyCancelled,
-        `SearXNG HTTP 错误响应体取消状态 #${mreq.id} mode=${searxngMode}`,
-      ).toBe(searxngMode === "http500");
-    } else {
-      if (mreq.status === "queued" || mreq.searxngModeAtStart !== "http500") {
-        expect(rec!.searxngBodyCancelled).toBe(false);
-      }
-    }
+  const searxngMode = mreq.searxngModeAtStart!;
+  const deepseekMode = mreq.deepseekModeAtStart!;
+  const searxngShouldAbort = searxngMode === "timeout" || searxngMode === "body_hang";
+  const deepseekShouldAbort = deepseekMode === "timeout" || deepseekMode === "body_hang";
+  expect(Boolean(rec.searxngSignal?.aborted), `SearXNG 超时信号中止状态 #${mreq.id}`).toBe(
+    searxngShouldAbort,
+  );
+  expect(Boolean(rec.deepseekSignal?.aborted), `DeepSeek 超时信号中止状态 #${mreq.id}`).toBe(
+    deepseekShouldAbort,
+  );
+  expect(
+    rec.searxngBodyCancelled,
+    `SearXNG HTTP 错误响应体取消状态 #${mreq.id} mode=${searxngMode}`,
+  ).toBe(searxngMode === "http500");
+}
+
+function assertNotDoneRequest(mreq: ModelRequest, rec: RealRequestRecord): void {
+  if (mreq.status === "queued" || mreq.searxngModeAtStart !== "http500") {
+    expect(rec.searxngBodyCancelled).toBe(false);
   }
+}
 
+function assertIdleTimers(active: ModelRequest[]): void {
   if (active.length === 0) {
     expect(vi.getTimerCount(), "空闲时不得遗留计时器").toBe(0);
   } else {
     expect(vi.getTimerCount(), "活跃请求应持有虚拟超时/延迟计时器").toBeGreaterThan(0);
   }
+}
+
+function assertWorldMatchesModel(model: ConnectionModel, world: ConnectionWorld): void {
+  const now = Date.now();
+  expect(now, "虚拟时钟同步").toBe(model.now);
+  const active = assertWorldCounters(model, world);
+
+  for (const mreq of model.requests) {
+    const rec = world.records.get(mreq.id);
+    expect(rec, `缺少请求记录 #${mreq.id}`).toBeDefined();
+    assertRequestBasics(mreq, rec!);
+    if (mreq.status !== "queued") {
+      assertStartedRequest(mreq, rec!);
+    }
+    if (mreq.status === "done") {
+      assertDoneRequest(mreq, rec!);
+    } else {
+      assertNotDoneRequest(mreq, rec!);
+    }
+  }
+
+  assertIdleTimers(active);
 }
 
 function parseQueryId(query: string): number {
@@ -366,6 +388,72 @@ function recordFor(world: ConnectionWorld, query: string): RealRequestRecord {
   return rec;
 }
 
+function configWorldResponse(world: ConnectionWorld): Response {
+  world.calls.config += 1;
+  return new Response(
+    JSON.stringify({ engines: [{ name: "mock", enabled: true }], categories: ["general"] }),
+    { status: 200, headers: JSON_HEADERS },
+  );
+}
+
+function searxngWorldResponse(
+  world: ConnectionWorld,
+  url: string,
+  signal: AbortSignal | null,
+): Response | Promise<Response> {
+  world.calls.searxng += 1;
+  const query = new URL(url).searchParams.get("q") ?? "";
+  const rec = recordFor(world, query);
+  if (rec.searxngStarted) throw new Error(`SearXNG 请求重复发起：${query}`);
+  const mode = world.state.searxng;
+  rec.searxngStarted = true;
+  rec.searxngStartedAt = Date.now();
+  rec.searxngModeAtStart = mode;
+  rec.searxngSignal = signal;
+  return buildSearxngFaultResponse(mode, query, signal, {
+    onBodyCancel: () => {
+      rec.searxngBodyCancelled = true;
+    },
+  });
+}
+
+function deepseekWorldResponse(
+  world: ConnectionWorld,
+  init: RequestInit,
+  signal: AbortSignal | null,
+): Response | Promise<Response> {
+  world.calls.deepseek += 1;
+  const body = JSON.parse(String(init.body ?? "{}")) as { query?: string; count?: number };
+  const query = String(body.query ?? "");
+  const rec = recordFor(world, query);
+  if (rec.deepseekStarted) throw new Error(`DeepSeek 请求重复发起：${query}`);
+  const mode = world.state.deepseek;
+  rec.deepseekStarted = true;
+  rec.deepseekCount = body.count;
+  rec.deepseekStartedAt = Date.now();
+  rec.deepseekModeAtStart = mode;
+  rec.deepseekSignal = signal;
+  return buildDeepseekFaultResponse(mode, query, signal);
+}
+
+function routeWorldFetch(
+  world: ConnectionWorld,
+  url: string,
+  init: RequestInit,
+  signal: AbortSignal | null,
+): Response | Promise<Response> {
+  if (url.startsWith(`${SEARXNG_URL}/config`)) return configWorldResponse(world);
+  if (url.startsWith(`${SEARXNG_URL}/search`)) return searxngWorldResponse(world, url, signal);
+  if (url.startsWith(`${DEEPSEEK_URL}/search`)) return deepseekWorldResponse(world, init, signal);
+  throw new Error(`意外网络请求：${url}`);
+}
+
+function finishWorldFetch<T>(world: ConnectionWorld, promise: Promise<T>): Promise<T> {
+  return promise.finally(() => {
+    world.inflight -= 1;
+  });
+}
+
 function createWorld(): ConnectionWorld {
   vi.useFakeTimers();
   vi.setSystemTime(BASE_TIME_MS);
@@ -381,57 +469,8 @@ function createWorld(): ConnectionWorld {
   const stub = makeFetchStub((url, init) => {
     const signal = init.signal ?? null;
     world.inflight += 1;
-    const done = <T>(promise: Promise<T>): Promise<T> =>
-      promise.finally(() => {
-        world.inflight -= 1;
-      });
     try {
-      if (url.startsWith(`${SEARXNG_URL}/config`)) {
-        world.calls.config += 1;
-        return done(
-          Promise.resolve(
-            new Response(
-              JSON.stringify({ engines: [{ name: "mock", enabled: true }], categories: ["general"] }),
-              { status: 200, headers: JSON_HEADERS },
-            ),
-          ),
-        );
-      }
-      if (url.startsWith(`${SEARXNG_URL}/search`)) {
-        world.calls.searxng += 1;
-        const query = new URL(url).searchParams.get("q") ?? "";
-        const rec = recordFor(world, query);
-        if (rec.searxngStarted) throw new Error(`SearXNG 请求重复发起：${query}`);
-        rec.searxngStarted = true;
-        rec.searxngStartedAt = Date.now();
-        rec.searxngModeAtStart = world.state.searxng;
-        rec.searxngSignal = signal;
-        return done(
-          Promise.resolve(
-            buildSearxngFaultResponse(rec.searxngModeAtStart, query, signal, {
-              onBodyCancel: () => {
-                rec.searxngBodyCancelled = true;
-              },
-            }),
-          ),
-        );
-      }
-      if (url.startsWith(`${DEEPSEEK_URL}/search`)) {
-        world.calls.deepseek += 1;
-        const body = JSON.parse(String(init.body ?? "{}")) as { query?: string; count?: number };
-        const query = String(body.query ?? "");
-        const rec = recordFor(world, query);
-        if (rec.deepseekStarted) throw new Error(`DeepSeek 请求重复发起：${query}`);
-        rec.deepseekStarted = true;
-        rec.deepseekCount = body.count;
-        rec.deepseekStartedAt = Date.now();
-        rec.deepseekModeAtStart = world.state.deepseek;
-        rec.deepseekSignal = signal;
-        return done(
-          Promise.resolve(buildDeepseekFaultResponse(rec.deepseekModeAtStart, query, signal)),
-        );
-      }
-      throw new Error(`意外网络请求：${url}`);
+      return finishWorldFetch(world, Promise.resolve(routeWorldFetch(world, url, init, signal)));
     } catch (err) {
       world.inflight -= 1;
       return Promise.reject(err);

@@ -70,6 +70,21 @@ export interface PluginBackendState {
   path?: string;
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function withBackendStatePaths(
+  state: PluginBackendState,
+  raw: Record<string, unknown>,
+): PluginBackendState {
+  const version = nonEmptyString(raw.version);
+  const installPath = nonEmptyString(raw.path);
+  if (version) state.version = version;
+  if (installPath) state.path = installPath;
+  return state;
+}
+
 /** 把状态文件里任意形状的单条记录归一化；缺失/非法值按未安装处理。 */
 export function normalizeBackendState(raw: unknown): PluginBackendState {
   if (raw === undefined || raw === null) return { installed: false, enabled: false };
@@ -77,10 +92,7 @@ export function normalizeBackendState(raw: unknown): PluginBackendState {
 
   const installed = typeof raw.installed === "boolean" ? raw.installed : true;
   const enabled = typeof raw.enabled === "boolean" ? raw.enabled : installed;
-  const state: PluginBackendState = { installed, enabled };
-  if (typeof raw.version === "string" && raw.version.length > 0) state.version = raw.version;
-  if (typeof raw.path === "string" && raw.path.length > 0) state.path = raw.path;
-  return state;
+  return withBackendStatePaths({ installed, enabled }, raw);
 }
 
 /** 运行时插件可见的后端集合：manifest 声明的 id、安装目录与状态。 */
@@ -93,6 +105,36 @@ export interface PluginBackends {
 
   /** `backends.json` 的记录；缺失且目录不存在时返回 undefined。 */
   state(id: string): PluginBackendState | undefined;
+}
+
+function resolveInstalledPath(
+  info: PluginBackendState,
+  dir: string,
+  dirInstalled: boolean,
+): string | undefined {
+  if (info.path) return info.path;
+  if (!dirInstalled) return undefined;
+  return dir;
+}
+
+function resolveBackendState(
+  states: Record<string, unknown>,
+  root: string,
+  extensionId: string,
+  id: string,
+): PluginBackendState | undefined {
+  const raw = states[id];
+  const info = normalizeBackendState(raw);
+  const dir = backendInstallDir(root, extensionId, id);
+  const dirInstalled = fs.existsSync(dir);
+  if (raw === undefined && !dirInstalled) return undefined;
+
+  const installed = info.installed || dirInstalled;
+  const installedPath = resolveInstalledPath(info, dir, dirInstalled);
+  const value: PluginBackendState = { installed, enabled: info.enabled };
+  if (info.version) value.version = info.version;
+  if (installedPath) value.path = installedPath;
+  return value;
 }
 
 export function createPluginBackends(
@@ -112,23 +154,7 @@ export function createPluginBackends(
     state(id) {
       if (cache.has(id)) return cache.get(id);
 
-      const raw = states[id];
-      const info = normalizeBackendState(raw);
-      const dir = backendInstallDir(root, extensionId, id);
-      const dirInstalled = fs.existsSync(dir);
-      if (raw === undefined && !dirInstalled) {
-        cache.set(id, undefined);
-        return undefined;
-      }
-
-      const installed = info.installed || dirInstalled;
-      const installedPath = info.path ?? (dirInstalled ? dir : undefined);
-      const value: PluginBackendState = {
-        installed,
-        enabled: info.enabled,
-        ...(info.version ? { version: info.version } : {}),
-        ...(installedPath ? { path: installedPath } : {}),
-      };
+      const value = resolveBackendState(states, root, extensionId, id);
       cache.set(id, value);
       return value;
     },

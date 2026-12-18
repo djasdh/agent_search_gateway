@@ -80,7 +80,8 @@ search:
   # 以图搜图（reverse image search，ADR-0010/0011）：query 直接给图片 URL（http/https）或
   # file@ 引用，或改用 image_path 给本地图片路径（互斥；本地图只在以图搜图时可用）。
   # searxng 侧由 tineye 引擎承担（需在 searxng 的 settings.yml 里给 tineye 声明该类别），
-  # 网关侧 sources 列的附加源也按类别策略调度；候选按 URL 去重合并后进现有排序。
+  # 网关侧 sources 列的附加源也按类别策略调度；候选按统一身份合并，多源按源内名次
+  # 归一化融合后排序（不直接比较跨源原始分）。
   reverse_image:
     enabled: true
     category: search_by_image    # 触发类别（网关侧大小写不敏感，转发时用此规范名）
@@ -137,12 +138,9 @@ search:
 
 rerank:
   enabled: true
-  # 轻量重排层：绕过 searxng 的 category 分组排序，按「score × boost」降序重排，
-  # 让被分组算法埋掉的高分结果（如带缩略图的 bilibili 视频）正常入场。
-  # key 用 searxng 注册名（JSON engine 字段），非 settings.yml 的 name；
-  # 默认 1.0，不配 = 按原始 score 排序。
-  # 提示：图片搜索（categories=images）同样走这里，可按需抬高图片引擎，
-  # 例如 "bing images": 1.2 / "duckduckgo images": 1.1。
+  # 轻量重排：单源按原始分、多源按源内名次归一化后的融合分，乘以来源权重后稳定降序排列。
+  # 关闭时不加权，单源保留源内顺序，多源仍按融合分排序。搜图与反图也遵循此规则。
+  # 权重默认 1.0；键用已注册源的完整 id、短名或 SearXNG 返回的真实引擎名，例如 "bing images"。
   engine_boost:
     bilibili: 1.0
     "google cse": 1.0
@@ -193,7 +191,7 @@ ad_filter:
     - bing.com
 
 fetch:
-  timeout_ms: 15000
+  timeout_ms: 15000        # 一次抓取或对象读取的总期限，重定向和浏览器回退不重置预算
   max_bytes: 5242880       # 响应体上限 5MB
   user_agent: ""           # 空=默认 Chrome UA
   block_private_ips: true  # SSRF 防护
@@ -232,7 +230,7 @@ embedding:                 # 文本向量来源（外部服务），独立于 se
   base_url: http://127.0.0.1:11434/v1
   # api_key 写在 secrets.yaml 的 embedding.api_key（或环境变量 EMBEDDING_API_KEY）
   model: BAAI/bge-m3
-  dim: 0                   # 0=启动探针解析；>0 直接采用
+  dim: 0                   # 0=启动探针解析；>0 时探针校验返回维度与配置一致
   timeout_ms: 5000
   batch_size: 32
   concurrency: 4           # 单次 embed 内并发批次数上限（≥1，默认 4）
@@ -240,3 +238,32 @@ embedding:                 # 文本向量来源（外部服务），独立于 se
   # 非空则覆盖内置模型 profile（如 e5 需 query:/passage: 前缀）
   query_prefix: ""
   passage_prefix: ""
+
+plugin_cache:              # 第三方插件持久缓存（manifest 显式声明 services 含 "cache" 且此处 enabled=true 时注入）
+  enabled: true            # 总开关；未声明 services 含 "cache"、此处禁用或缺少 node:sqlite 时不注入 ctx.cache
+  max_bytes: 67108864      # 缓存值的 JSON 序列化 UTF-8 总字节上限（默认 64MB，非 SQLite 文件大小；正安全整数）
+  max_entries: 10000       # 缓存条目数上限（默认 10000，须为正安全整数）
+  # 数据库固定为 data/plugin-cache.sqlite；与 fetch 缓存无关。
+
+plugin_index:              # 第三方插件向量索引（默认关闭；独立于 plugin_cache）
+  enabled: false           # 总开关；只有 manifest 显式声明 services 含 "index"、此处 enabled=true、
+  #                          embedding 运行期可用，且 node:sqlite 与 sqlite-vec 均可用时，
+  #                          才注入 ctx.index；其余情况字段缺省。
+  # 仅插件显式调用 put/search/delete 时才写入或检索 data/plugin-index.sqlite；网关不自动写索引。
+  # 插件自行选择已获授权且可发送到向量模型的文本进入索引。
+  # 复用 embedding 段与已有 provider；模型变化时，本作用域下次显式检索按已存正文重建向量。
+
+# 第三方扩展（extensions.<manifest id>.*）：
+# - config 按 manifest id 写入 extensions.<manifest id>.config；
+# - 可选 storage_account 只能放在 manifest id 项上（不可放在 engineId 项上），
+#   是宿主设置的稳定非敏感账户别名（最长 256 字符，禁止空白/NUL 与首尾空格）；
+#   省略时按生效私有配置与密钥指纹隔离，指定后只按「插件 + 该账户」隔离，
+#   适合密钥轮换；更换账户身份时应更换该别名。
+#   storage_account 适用于插件缓存、向量索引与文件授权，不进入 config/secret。
+# 服务配置约定：
+# - http / fetch 共用 fetch 段的网络限制；browser 使用 browser 段及相同的私网限制；
+# - files 承接原 fetch 下载目录与限额/GC 配置（download_dir / max_download_bytes /
+#   download_ttl_ms / download_max_total_bytes）。
+# extensions:
+#   demo-plugin:           # 必须是 manifest id，不是 engineId
+#     storage_account: default-account

@@ -10,6 +10,7 @@ import {
   parseChecksums,
   removeExtension,
   searchExtensions,
+  type FetchJson,
   type InstallDeps,
 } from "../../src/extensions/index.js";
 
@@ -67,39 +68,67 @@ function makeRelease(tag: string, omit: string[] = [], urls: Record<string, stri
   };
 }
 
-function fakeDeps(options: FakeDepsOptions = {}): InstallDeps {
-  const manifestText = options.manifestText ?? JSON.stringify(MANIFEST);
-  const entryText = options.entryText ?? ENTRY_TEXT;
-  let version = "1.2.3";
+function manifestVersion(manifestText: string): string {
   try {
     const parsed = JSON.parse(manifestText) as { version?: unknown };
-    if (typeof parsed.version === "string") version = parsed.version;
+    if (typeof parsed.version === "string") return parsed.version;
   } catch {
     // 故意构造的坏 manifest：tag 用默认值即可。
   }
-  const release = options.release ?? makeRelease(options.tag ?? `v${version}`, options.omit, options.urls);
-  const contents: Record<string, string> = {
+  return "1.2.3";
+}
+
+function fakeDownload(contents: Record<string, string>): InstallDeps["download"] {
+  return vi.fn(async (url: string, dest: string) => {
+    const name = url.split("/").pop()!;
+    const body = contents[name];
+    if (body === undefined) throw new Error(`unexpected asset: ${url}`);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, body, "utf8");
+    return dest;
+  });
+}
+
+function defaultSha256File(): InstallDeps["sha256File"] {
+  return async (file: string) => sha256(fs.readFileSync(file, "utf8"));
+}
+
+function releaseFor(options: FakeDepsOptions, manifestText: string) {
+  const version = manifestVersion(manifestText);
+  return options.release ?? makeRelease(options.tag ?? `v${version}`, options.omit, options.urls);
+}
+
+function contentsFor(
+  options: FakeDepsOptions,
+  manifestText: string,
+  entryText: string,
+): Record<string, string> {
+  return {
     "asg-extension.json": manifestText,
     "index.mjs": entryText,
     SHA256SUMS: options.sumsText ?? sums(manifestText, "index.mjs", entryText),
   };
+}
 
+function depsImplementations(
+  options: FakeDepsOptions,
+  contents: Record<string, string>,
+  release: unknown,
+): InstallDeps {
   return {
     fetchJson: options.fetchJson ?? vi.fn(async () => release),
-    download:
-      options.download ??
-      vi.fn(async (url: string, dest: string) => {
-        const name = url.split("/").pop()!;
-        const body = contents[name];
-        if (body === undefined) throw new Error(`unexpected asset: ${url}`);
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, body, "utf8");
-        return dest;
-      }),
-    sha256File:
-      options.sha256File ?? (async (file: string) => sha256(fs.readFileSync(file, "utf8"))),
+    download: options.download ?? fakeDownload(contents),
+    sha256File: options.sha256File ?? defaultSha256File(),
     random: options.random ?? (() => "test"),
   };
+}
+
+function fakeDeps(options: FakeDepsOptions = {}): InstallDeps {
+  const manifestText = options.manifestText ?? JSON.stringify(MANIFEST);
+  const entryText = options.entryText ?? ENTRY_TEXT;
+  const contents = contentsFor(options, manifestText, entryText);
+  const release = releaseFor(options, manifestText);
+  return depsImplementations(options, contents, release);
 }
 
 function extensionsPath(root: string): string {
@@ -109,6 +138,13 @@ function extensionsPath(root: string): string {
 function assetNames(deps: InstallDeps): string[] {
   const calls = (deps.download as ReturnType<typeof vi.fn>).mock.calls as Array<[string, string]>;
   return calls.map(([url]) => url.split("/").pop()!);
+}
+
+function requestHeadersOf(call: Parameters<FetchJson>): Record<string, string> {
+  const request = call[1];
+  const headers = request?.headers;
+  if (!headers) throw new Error("fetchJson 调用缺少请求头");
+  return headers;
 }
 
 afterEach(() => {
@@ -539,7 +575,7 @@ describe("列出与卸载扩展", () => {
 
 describe("搜索扩展", () => {
   it("拼装 topic 查询并带 GitHub 请求头", async () => {
-    const fetchJson = vi.fn(async () => ({
+    const fetchJson = vi.fn<FetchJson>(async () => ({
       items: [
         {
           full_name: "owner/demo",
@@ -560,10 +596,8 @@ describe("搜索扩展", () => {
       deps: { fetchJson },
     });
 
-    const [url, request] = fetchJson.mock.calls[0] as [
-      string,
-      { headers: Record<string, string> },
-    ];
+    const [url] = fetchJson.mock.calls[0];
+    const headers = requestHeadersOf(fetchJson.mock.calls[0]);
     const parsed = new URL(url);
     expect(`${parsed.origin}${parsed.pathname}`).toBe(
       "https://api.github.com/search/repositories",
@@ -574,7 +608,7 @@ describe("搜索扩展", () => {
     expect(parsed.searchParams.get("sort")).toBe("updated");
     expect(parsed.searchParams.get("order")).toBe("desc");
     expect(parsed.searchParams.get("per_page")).toBe("5");
-    expect(request.headers).toMatchObject({
+    expect(headers).toMatchObject({
       Accept: "application/vnd.github+json",
       "X-GitHub-Api-Version": "2022-11-28",
       "User-Agent": "asg/test",
@@ -593,19 +627,19 @@ describe("搜索扩展", () => {
   });
 
   it("从 GITHUB_TOKEN / GH_TOKEN 读取 token", async () => {
-    const fetchJson = vi.fn(async () => ({ items: [] }));
+    const fetchJson = vi.fn<FetchJson>(async () => ({ items: [] }));
 
     vi.stubEnv("GITHUB_TOKEN", "");
     vi.stubEnv("GH_TOKEN", "gh-token");
     await searchExtensions({ deps: { fetchJson } });
-    let request = fetchJson.mock.calls[0]![1] as { headers: Record<string, string> };
-    expect(request.headers.Authorization).toBe("Bearer gh-token");
+    let headers = requestHeadersOf(fetchJson.mock.calls[0]);
+    expect(headers.Authorization).toBe("Bearer gh-token");
 
     vi.stubEnv("GITHUB_TOKEN", "github-token");
     fetchJson.mockClear();
     await searchExtensions({ deps: { fetchJson } });
-    request = fetchJson.mock.calls[0]![1] as { headers: Record<string, string> };
-    expect(request.headers.Authorization).toBe("Bearer github-token");
+    headers = requestHeadersOf(fetchJson.mock.calls[0]);
+    expect(headers.Authorization).toBe("Bearer github-token");
   });
 
   it("403/429 给出设置 GITHUB_TOKEN 的中文提示", async () => {

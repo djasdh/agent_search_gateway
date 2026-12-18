@@ -35,6 +35,103 @@ function hasNativeSource(source: string): source is NativeSearchSource {
   return Object.prototype.hasOwnProperty.call(NATIVE_SOURCE_CATEGORIES, source);
 }
 
+function invalidFailure(
+  source: NativeSearchSource,
+  started: number,
+  message: string,
+): GatewaySearchResult {
+  return failure(source, started, {
+    kind: "invalid",
+    message,
+    retryable: false,
+  });
+}
+
+function missingInputFailure(
+  source: NativeSearchSource,
+  label: string,
+  query: string,
+  options: NativeSearchOptions,
+  started: number,
+): GatewaySearchResult | undefined {
+  if (typeof query !== "string" || query.trim().length === 0) {
+    return invalidFailure(source, started, "搜索关键词不能为空");
+  }
+  if (!options || typeof options !== "object") {
+    return invalidFailure(source, started, "缺少搜索参数");
+  }
+  if (typeof options.apiKey !== "string" || options.apiKey.trim().length === 0) {
+    return failure(source, started, {
+      kind: "auth",
+      message: `${label} 缺少 API Key`,
+      retryable: false,
+    });
+  }
+  return undefined;
+}
+
+type CategoryResult =
+  | { category: string }
+  | { failure: GatewaySearchResult };
+
+function normalizedCategory(
+  source: NativeSearchSource,
+  label: string,
+  options: NativeSearchOptions,
+  started: number,
+): CategoryResult {
+  const category = typeof options.category === "string" ? options.category.trim().toLowerCase() : "";
+  if (category.length === 0) {
+    return { failure: invalidFailure(source, started, "缺少搜索类别") };
+  }
+  const supported: readonly string[] = NATIVE_SOURCE_CATEGORIES[source];
+  if (!supported.includes(category)) {
+    return {
+      failure: invalidFailure(
+        source,
+        started,
+        `${label} 不支持类别 "${String(options.category)}"`,
+      ),
+    };
+  }
+  return { category };
+}
+
+function limitFailure(
+  source: NativeSearchSource,
+  options: NativeSearchOptions,
+  started: number,
+): GatewaySearchResult | undefined {
+  if (
+    typeof options.limit !== "number" ||
+    !Number.isFinite(options.limit) ||
+    options.limit < 1
+  ) {
+    return invalidFailure(source, started, "limit 必须为大于等于 1 的有限数字");
+  }
+  return undefined;
+}
+
+async function dispatchNativeSearch(
+  source: NativeSearchSource,
+  query: string,
+  options: NativeSearchOptions,
+  timeoutMs: number,
+  started: number,
+): Promise<GatewaySearchResult> {
+  switch (source) {
+    case "exa":
+      return await searchExa(query, options, timeoutMs, started);
+    case "tavily":
+      return await searchTavily(query, options, timeoutMs, started);
+    case "firecrawl":
+      return await searchFirecrawl(query, options, timeoutMs, started);
+    case "zhihu":
+    case "zhihu-web":
+      return await searchZhihu(source, query, options, timeoutMs, started);
+  }
+}
+
 /**
  * 调用单个原生搜索源。
  *
@@ -59,67 +156,19 @@ export async function nativeSearch(
   }
 
   const label = NATIVE_SOURCE_LABELS[rawSource];
-  if (typeof query !== "string" || query.trim().length === 0) {
-    return failure(rawSource, started, {
-      kind: "invalid",
-      message: "搜索关键词不能为空",
-      retryable: false,
-    });
-  }
-  if (!options || typeof options !== "object") {
-    return failure(rawSource, started, {
-      kind: "invalid",
-      message: "缺少搜索参数",
-      retryable: false,
-    });
-  }
-  if (typeof options.apiKey !== "string" || options.apiKey.trim().length === 0) {
-    return failure(rawSource, started, {
-      kind: "auth",
-      message: `${label} 缺少 API Key`,
-      retryable: false,
-    });
-  }
+  const missing = missingInputFailure(rawSource, label, query, options, started);
+  if (missing) return missing;
 
-  const category = typeof options.category === "string" ? options.category.trim().toLowerCase() : "";
-  if (category.length === 0) {
-    return failure(rawSource, started, {
-      kind: "invalid",
-      message: "缺少搜索类别",
-      retryable: false,
-    });
-  }
-  if (!NATIVE_SOURCE_CATEGORIES[rawSource].includes(category as never)) {
-    return failure(rawSource, started, {
-      kind: "invalid",
-      message: `${label} 不支持类别 "${String(options.category)}"`,
-      retryable: false,
-    });
-  }
-  if (
-    typeof options.limit !== "number" ||
-    !Number.isFinite(options.limit) ||
-    options.limit < 1
-  ) {
-    return failure(rawSource, started, {
-      kind: "invalid",
-      message: "limit 必须为大于等于 1 的有限数字",
-      retryable: false,
-    });
-  }
+  const categoryResult = normalizedCategory(rawSource, label, options, started);
+  if ("failure" in categoryResult) return categoryResult.failure;
+
+  const limitError = limitFailure(rawSource, options, started);
+  if (limitError) return limitError;
 
   const timeoutMs = resolveTimeoutMs(options.timeoutMs);
-  const normalizedOptions: NativeSearchOptions = { ...options, category };
-
-  switch (rawSource) {
-    case "exa":
-      return await searchExa(query, normalizedOptions, timeoutMs, started);
-    case "tavily":
-      return await searchTavily(query, normalizedOptions, timeoutMs, started);
-    case "firecrawl":
-      return await searchFirecrawl(query, normalizedOptions, timeoutMs, started);
-    case "zhihu":
-    case "zhihu-web":
-      return await searchZhihu(rawSource, query, normalizedOptions, timeoutMs, started);
-  }
+  const normalizedOptions: NativeSearchOptions = {
+    ...options,
+    category: categoryResult.category,
+  };
+  return await dispatchNativeSearch(rawSource, query, normalizedOptions, timeoutMs, started);
 }

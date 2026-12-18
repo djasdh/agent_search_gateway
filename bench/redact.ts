@@ -5,6 +5,10 @@
  * 不保存 secrets.yaml、鉴权头、环境变量值与完整查询词。
  */
 
+import { collectSecretStrings, redactString } from "../src/utils/redact.js";
+
+export { collectSecretStrings, redactString };
+
 const SENSITIVE_KEY_PATTERNS = [
   /^api[_-]?key$/i,
   /(^|[_.-])api[_-]?key$/i,
@@ -41,43 +45,32 @@ export function isSensitiveKey(key: string): boolean {
   return SENSITIVE_KEY_PATTERNS.some((re) => re.test(key));
 }
 
-export function redactString(value: string, secretValues: readonly string[] = []): string {
-  let out = value;
-  for (const secret of secretValues) {
-    if (secret.length >= 4 && out.includes(secret)) out = out.split(secret).join(REDACTED);
-  }
-  out = out
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, `Bearer ${REDACTED}`)
-    .replace(/([?&](?:api[_-]?key|token|secret|password|access[_-]?key)=)[^&#\s]+/gi, `$1${REDACTED}`)
-    .replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, `$1${REDACTED}@`)
-    .replace(
-      /((?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&"',;]+)/gi,
-      `$1${REDACTED}`,
-    );
-  return out;
-}
-
 export interface RedactOptions {
   secretValues?: readonly string[];
 }
 
+function redactObject(input: Record<string, unknown>, secretValues: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [childKey, child] of Object.entries(input)) {
+    if (child === undefined) continue;
+    out[childKey] = walkRedact(child, secretValues, childKey);
+  }
+  return out;
+}
+
+function walkRedact(input: unknown, secretValues: readonly string[], key?: string): unknown {
+  if (key && isSensitiveKey(key)) return REDACTED;
+  if (typeof input === "string") return redactString(input, secretValues);
+  if (Array.isArray(input)) return input.map((item) => walkRedact(item, secretValues));
+  if (input && typeof input === "object") {
+    return redactObject(input as Record<string, unknown>, secretValues);
+  }
+  return input;
+}
+
 export function redactValue<T>(value: T, options: RedactOptions = {}): T {
   const secretValues = options.secretValues ?? [];
-  const walk = (input: unknown, key?: string): unknown => {
-    if (key && isSensitiveKey(key)) return REDACTED;
-    if (typeof input === "string") return redactString(input, secretValues);
-    if (Array.isArray(input)) return input.map((item) => walk(item));
-    if (input && typeof input === "object") {
-      const out: Record<string, unknown> = {};
-      for (const [childKey, child] of Object.entries(input as Record<string, unknown>)) {
-        if (child === undefined) continue;
-        out[childKey] = walk(child, childKey);
-      }
-      return out;
-    }
-    return input;
-  };
-  return walk(value) as T;
+  return walkRedact(value, secretValues) as T;
 }
 
 export function sanitizeHeaders(headers: Record<string, unknown>): Record<string, unknown> {
@@ -88,34 +81,42 @@ export function sanitizeHeaders(headers: Record<string, unknown>): Record<string
   return out;
 }
 
-/** 递归收集字符串叶子，用于把真实密钥值从错误文本中擦除（绝不写进产物）。 */
-export function collectSecretStrings(value: unknown, out: string[] = []): string[] {
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (trimmed.length > 0) out.push(trimmed);
-    return out;
+interface SecretPathEntry {
+  path: string;
+  configured: boolean;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function joinSecretPath(prefix: string, key: string): string {
+  return prefix ? `${prefix}.${key}` : key;
+}
+
+function appendSecretPathEntry(
+  key: string,
+  item: unknown,
+  prefix: string,
+  out: SecretPathEntry[],
+): void {
+  const path = joinSecretPath(prefix, key);
+  if (typeof item === "string") {
+    out.push({ path, configured: item.trim().length > 0 });
+  } else if (isPlainObject(item)) {
+    out.push(...secretsConfiguredList(item, path));
   }
-  if (Array.isArray(value)) {
-    for (const item of value) collectSecretStrings(item, out);
-    return out;
-  }
-  if (value && typeof value === "object") {
-    for (const item of Object.values(value as Record<string, unknown>)) collectSecretStrings(item, out);
-  }
-  return out;
 }
 
 /** 列出密钥路径是否已配置（不暴露值），供清单记录依赖状态。 */
-export function secretsConfiguredList(value: unknown, prefix = ""): Array<{ path: string; configured: boolean }> {
-  const out: Array<{ path: string; configured: boolean }> = [];
-  if (!value || typeof value !== "object" || Array.isArray(value)) return out;
-  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    const path = prefix ? `${prefix}.${key}` : key;
-    if (typeof item === "string") {
-      out.push({ path, configured: item.trim().length > 0 });
-    } else if (item && typeof item === "object" && !Array.isArray(item)) {
-      out.push(...secretsConfiguredList(item, path));
-    }
+export function secretsConfiguredList(
+  value: unknown,
+  prefix = "",
+): Array<{ path: string; configured: boolean }> {
+  const out: SecretPathEntry[] = [];
+  if (!isPlainObject(value)) return out;
+  for (const [key, item] of Object.entries(value)) {
+    appendSecretPathEntry(key, item, prefix, out);
   }
   return out.sort((a, b) => a.path.localeCompare(b.path));
 }

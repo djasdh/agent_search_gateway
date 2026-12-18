@@ -61,21 +61,25 @@ export type RerankSourceVia = "builtin" | "plugin" | "searxng";
 /** 测试夹具沿用 SearXNG 形状的原始候选；内置/插件边界显式映射为 camelCase WebHit。 */
 export type RerankCandidate = SearxngResult;
 
+function setHitField<K extends keyof WebHit>(hit: WebHit, key: K, value: WebHit[K] | undefined): void {
+  if (value !== undefined) hit[key] = value;
+}
+
 /** 夹具边界：把 SearxngResult 形状（含 snake_case 图片字段）显式映射成 WebHit。 */
 export function candidateToWebHit(candidate: RerankCandidate): WebHit {
   const hit: WebHit = {};
-  if (candidate.url !== undefined) hit.url = candidate.url;
-  if (candidate.title !== undefined) hit.title = candidate.title;
-  if (candidate.content !== undefined) hit.content = candidate.content;
-  if (candidate.engine !== undefined) hit.engine = candidate.engine;
+  setHitField(hit, "url", candidate.url);
+  setHitField(hit, "title", candidate.title);
+  setHitField(hit, "content", candidate.content);
+  setHitField(hit, "engine", candidate.engine);
   if (Array.isArray(candidate.engines)) hit.engines = [...candidate.engines];
-  if (candidate.score !== undefined) hit.score = candidate.score;
-  if (candidate.publishedDate !== undefined) hit.publishedDate = candidate.publishedDate;
-  if (candidate.img_src !== undefined) hit.imgSrc = candidate.img_src;
-  if (candidate.thumbnail_src !== undefined) hit.thumbnailSrc = candidate.thumbnail_src;
-  if (candidate.resolution !== undefined) hit.resolution = candidate.resolution;
-  if (candidate.img_format !== undefined) hit.imgFormat = candidate.img_format;
-  if (candidate.source !== undefined) hit.imgSource = candidate.source;
+  setHitField(hit, "score", candidate.score);
+  setHitField(hit, "publishedDate", candidate.publishedDate);
+  setHitField(hit, "imgSrc", candidate.img_src);
+  setHitField(hit, "thumbnailSrc", candidate.thumbnail_src);
+  setHitField(hit, "resolution", candidate.resolution);
+  setHitField(hit, "imgFormat", candidate.img_format);
+  setHitField(hit, "imgSource", candidate.source);
   return hit;
 }
 
@@ -312,15 +316,27 @@ function pluginIdOf(index: number, name: string): string {
   return id.length >= 3 && id.endsWith("-") ? `${id}x` : id;
 }
 
+function pluginDisplayName(spec: RerankSourceSpec): string {
+  return spec.displayName ?? `Rerank ${spec.via ?? "builtin"} ${spec.name}`;
+}
+
+function pluginPoolHits(spec: RerankSourceSpec): WebHit[] | null {
+  return spec.pool ? spec.pool.map(candidateToWebHit) : null;
+}
+
+function pluginFixedHits(spec: RerankSourceSpec): WebHit[] {
+  return (spec.results ?? []).map(candidateToWebHit);
+}
+
 function pluginModuleSource(spec: RerankSourceSpec, callLogPath: string): string {
   const id = sourceIdOf(spec);
   const name = sourceNameOf(spec);
   const categories = spec.categories ?? ["general"];
-  const displayName = spec.displayName ?? `Rerank ${spec.via ?? "builtin"} ${spec.name}`;
+  const displayName = pluginDisplayName(spec);
   const fixedResponse = responseFor({ ...spec, pool: undefined });
   const webModuleUrl = new URL("../../src/engines/web.ts", import.meta.url).href;
-  const poolHits = spec.pool ? spec.pool.map(candidateToWebHit) : null;
-  const fixedHits = (spec.results ?? []).map(candidateToWebHit);
+  const poolHits = pluginPoolHits(spec);
+  const fixedHits = pluginFixedHits(spec);
   return [
     "import { appendFileSync } from 'node:fs';",
     "import { webSearchResult } from " + JSON.stringify(webModuleUrl) + ";",
@@ -464,34 +480,118 @@ function decodeEscapedLabel(value: string): string {
   return value.replace(/\\([[\]])/g, "$1");
 }
 
+function splitMetaSegments(raw: string): string[] {
+  return raw
+    .split(" · ")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function isScoreSegment(segment: string): boolean {
+  return segment.startsWith("score ");
+}
+
+function isIgnoredMetaSegment(segment: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(segment) || segment.startsWith("本地缓存");
+}
+
+function parseMetaScore(segments: string[]): number | undefined {
+  let score: number | undefined;
+  for (const segment of segments) {
+    if (!isScoreSegment(segment)) continue;
+    const value = Number(segment.slice("score ".length));
+    if (Number.isFinite(value)) score = value;
+  }
+  return score;
+}
+
+function parseEngineLabels(engineSegment: string | undefined): string[] {
+  if (!engineSegment) return [];
+  return engineSegment.split("/").map((item) => item.trim()).filter(Boolean);
+}
+
 function parseMetaSegments(
   raw: string,
   mode: "text" | "image" = "text",
 ): { engines: string[]; score?: number } {
-  const segments = raw
-    .split(" · ")
-    .map((item) => item.trim())
-    .filter(Boolean);
-  let engines: string[] = [];
-  let score: number | undefined;
-  const body: string[] = [];
-  for (const segment of segments) {
-    if (segment.startsWith("score ")) {
-      const value = Number(segment.slice("score ".length));
-      if (Number.isFinite(value)) score = value;
-      continue;
-    }
-    if (/^\d{4}-\d{2}-\d{2}$/.test(segment) || segment.startsWith("本地缓存")) {
-      continue;
-    }
-    body.push(segment);
-  }
+  const segments = splitMetaSegments(raw);
+  const score = parseMetaScore(segments);
+  const body = segments.filter(
+    (segment) => !isScoreSegment(segment) && !isIgnoredMetaSegment(segment),
+  );
   // 文本结果的引擎标签在首段；图片结果的详情行先渲染分辨率/格式/来源，引擎标签在末尾。
   const engineSegment = mode === "text" ? body[0] : body.at(-1);
-  if (engineSegment) {
-    engines = engineSegment.split("/").map((item) => item.trim()).filter(Boolean);
-  }
+  const engines = parseEngineLabels(engineSegment);
   return { engines, ...(score !== undefined ? { score } : {}) };
+}
+
+const TEXT_RESULT_PATTERN = /^(\d+)\. \[((?:\\.|[^\]])*)\]\(([^)]*)\)(.*)$/;
+const IMAGE_RESULT_PATTERN = /^(\d+)\. !\[((?:\\.|[^\]])*)\]\(([^)]*)\)(.*)$/;
+
+interface ResultBlock {
+  first: string;
+  blockLines: string[];
+  end: number;
+}
+
+function collectResultBlock(lines: string[], start: number): ResultBlock {
+  const first = lines[start]!;
+  let end = start + 1;
+  while (end < lines.length && lines[end]!.trim() !== "") end += 1;
+  return { first, blockLines: lines.slice(start, end), end };
+}
+
+function parseTextBlock(first: string, block: string): RenderedSearchResult | undefined {
+  const match = TEXT_RESULT_PATTERN.exec(first);
+  if (!match) return undefined;
+  const meta = parseMetaSegments(match[4] ?? "");
+  return {
+    rank: Number(match[1]),
+    title: decodeEscapedLabel(match[2] ?? ""),
+    url: match[3],
+    engines: meta.engines,
+    ...(meta.score !== undefined ? { score: meta.score } : {}),
+    line: first,
+    block,
+  };
+}
+
+function parseImageDetail(blockLines: string[]): {
+  urlMatch: RegExpExecArray | null;
+  meta: ReturnType<typeof parseMetaSegments>;
+} {
+  const detailLine = blockLines.find((line) => line.includes("[来源页](")) ?? "";
+  const urlMatch = /\[来源页\]\(([^)]*)\)/.exec(detailLine);
+  const metaRaw = detailLine.slice((urlMatch?.index ?? 0) + (urlMatch?.[0].length ?? 0));
+  return { urlMatch, meta: parseMetaSegments(metaRaw, "image") };
+}
+
+function parseImageBlock(
+  first: string,
+  blockLines: string[],
+  block: string,
+): RenderedSearchResult | undefined {
+  const match = IMAGE_RESULT_PATTERN.exec(first);
+  if (!match) return undefined;
+  const { urlMatch, meta } = parseImageDetail(blockLines);
+  return {
+    rank: Number(match[1]),
+    title: decodeEscapedLabel(match[2] ?? ""),
+    ...(urlMatch ? { url: urlMatch[1] } : {}),
+    imageSrc: match[3],
+    engines: meta.engines,
+    ...(meta.score !== undefined ? { score: meta.score } : {}),
+    line: first,
+    block,
+  };
+}
+
+function parseResultBlock(block: ResultBlock): RenderedSearchResult | undefined {
+  const joined = block.blockLines.join("\n");
+  return (
+    parseTextBlock(block.first, joined) ??
+    parseImageBlock(block.first, block.blockLines, joined)
+  );
 }
 
 /**
@@ -501,50 +601,17 @@ function parseMetaSegments(
 export function parseRenderedResults(text: string): RenderedSearchResult[] {
   const lines = text.split(/\r?\n/);
   const results: RenderedSearchResult[] = [];
-  for (let i = 0; i < lines.length; i += 1) {
+  let i = 0;
+  while (i < lines.length) {
     const first = lines[i]!;
-    if (!/^\d+\. /.test(first)) continue;
-    const blockLines: string[] = [first];
-    let j = i + 1;
-    while (j < lines.length && lines[j]!.trim() !== "") {
-      blockLines.push(lines[j]!);
-      j += 1;
-    }
-    const block = blockLines.join("\n");
-    const textMatch = /^(\d+)\. \[((?:\\.|[^\]])*)\]\(([^)]*)\)(.*)$/.exec(first);
-    const imageMatch = /^(\d+)\. !\[((?:\\.|[^\]])*)\]\(([^)]*)\)(.*)$/.exec(first);
-    if (textMatch) {
-      const meta = parseMetaSegments(textMatch[4] ?? "");
-      results.push({
-        rank: Number(textMatch[1]),
-        title: decodeEscapedLabel(textMatch[2] ?? ""),
-        url: textMatch[3],
-        engines: meta.engines,
-        ...(meta.score !== undefined ? { score: meta.score } : {}),
-        line: first,
-        block,
-      });
-      i = j - 1;
+    if (!/^\d+\. /.test(first)) {
+      i += 1;
       continue;
     }
-    if (imageMatch) {
-      const detailLine = blockLines.find((line) => line.includes("[来源页](")) ?? "";
-      const urlMatch = /\[来源页\]\(([^)]*)\)/.exec(detailLine);
-      const metaRaw = detailLine.slice((urlMatch?.index ?? 0) + (urlMatch?.[0].length ?? 0));
-      const meta = parseMetaSegments(metaRaw, "image");
-      results.push({
-        rank: Number(imageMatch[1]),
-        title: decodeEscapedLabel(imageMatch[2] ?? ""),
-        ...(urlMatch ? { url: urlMatch[1] } : {}),
-        imageSrc: imageMatch[3],
-        engines: meta.engines,
-        ...(meta.score !== undefined ? { score: meta.score } : {}),
-        line: first,
-        block,
-      });
-      i = j - 1;
-      continue;
-    }
+    const block = collectResultBlock(lines, i);
+    const parsed = parseResultBlock(block);
+    if (parsed) results.push(parsed);
+    i = parsed ? block.end : i + 1;
   }
   return results;
 }
@@ -566,6 +633,336 @@ export function renderedResultHeader(text: string): RenderedResultHeader | undef
   };
 }
 
+type FetchStub = ReturnType<typeof makeFetchStub>;
+type LoadedExtensions = Awaited<ReturnType<typeof loadExtensions>>;
+
+function sourceIdsOf(sources: readonly RerankSourceSpec[]): Record<string, string> {
+  const sourceIds: Record<string, string> = {};
+  for (const source of sources) {
+    sourceIds[source.name] = sourceIdOf(source);
+  }
+  return sourceIds;
+}
+
+function writePluginFixture(
+  source: RerankSourceSpec,
+  index: number,
+  root: string,
+  callLogPath: string,
+  pluginIds: string[],
+): void {
+  const pluginId = pluginIdOf(index, source.name);
+  pluginIds.push(pluginId);
+  const id = sourceIdOf(source);
+  const dir = path.join(extensionsDir(root), pluginId);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    path.join(dir, "asg-extension.json"),
+    JSON.stringify({
+      id: pluginId,
+      name: `Rerank Fixture ${source.name}`,
+      version: "1.0.0",
+      api_version: 2,
+      provides: ["search"],
+      entry: "index.mjs",
+      search_engines: [{ id, name: source.displayName ?? `Rerank plugin ${source.name}` }],
+    }),
+    "utf8",
+  );
+  writeFileSync(path.join(dir, "index.mjs"), pluginModuleSource(source, callLogPath), "utf8");
+}
+
+// 真实 V2 插件夹具：按现有 data/extensions/<manifest id>/asg-extension.json 布局落盘，
+// 再交给正式 loadExtensions 解析/导入/包装，不绕过插件加载链路。
+function writePluginFixtures(
+  sources: readonly RerankSourceSpec[],
+  root: string,
+  callLogPaths: readonly string[],
+  pluginIds: string[],
+): void {
+  for (let index = 0; index < sources.length; index += 1) {
+    const source = sources[index]!;
+    if ((source.via ?? "builtin") !== "plugin") continue;
+    writePluginFixture(source, index, root, callLogPaths[index]!, pluginIds);
+  }
+}
+
+function pluginLoadError(loaded: LoadedExtensions): Error {
+  return new Error(
+    `source-rerank 插件夹具加载失败：${loaded.errors
+      .map((item) => `${item.id}: ${item.error}`)
+      .join("；")}`,
+  );
+}
+
+async function loadPluginEngines(
+  root: string,
+  logger: Logger,
+  pluginIds: readonly string[],
+): Promise<LoadedExtensions> {
+  const loaded: LoadedExtensions =
+    pluginIds.length > 0
+      ? await loadExtensions(root, { logger })
+      : { fetch: [], engines: [], objects: new Map(), errors: [] };
+  if (loaded.errors.length > 0) throw pluginLoadError(loaded);
+  return loaded;
+}
+
+function collectBuiltinProviders(
+  sources: readonly RerankSourceSpec[],
+  callLogPaths: readonly string[],
+): EngineProvider[] {
+  return sources
+    .map((source, index) => ({ source, index }))
+    .filter(({ source }) => (source.via ?? "builtin") === "builtin")
+    .map(({ source, index }) => makeBuiltinProvider(source, callLogPaths[index]!));
+}
+
+function unexpectedNetworkError(url: string): Error {
+  return new Error(`source-rerank fixture 未预期的网络请求：${url}`);
+}
+
+function searxngConfigResponse(): Response {
+  return jsonResponse({
+    engines: [{ name: "mock", enabled: true }],
+    categories: ["general", "news", "images", "science", "videos", "files"],
+  });
+}
+
+function searxngSearchResponse(
+  spec: RerankSourceSpec,
+  parsed: URL,
+  init: RequestInit,
+): Response | Promise<Response> {
+  const query = parsed.searchParams.get("q") ?? "";
+  const signal = init.signal ?? null;
+  if (spec.searxngFault) {
+    return buildSearxngFaultResponse(spec.searxngFault, query, signal);
+  }
+  if (spec.failure) return failureResponseForSearxng(spec, signal);
+  return jsonResponse({
+    query,
+    results: (spec.results ?? []).map((item) => ({ ...item })),
+  });
+}
+
+async function searxngFetchResponse(
+  spec: RerankSourceSpec,
+  parsed: URL,
+  init: RequestInit,
+  url: string,
+): Promise<Response> {
+  if (parsed.pathname === "/config") return searxngConfigResponse();
+  if (parsed.pathname === "/search") return await searxngSearchResponse(spec, parsed, init);
+  throw unexpectedNetworkError(url);
+}
+
+async function fixtureFetchResponse(
+  spec: RerankSourceSpec | undefined,
+  url: string,
+  init: RequestInit,
+): Promise<Response> {
+  const parsed = new URL(url);
+  if (!spec) throw unexpectedNetworkError(url);
+  if (parsed.origin !== "http://searxng.test") throw unexpectedNetworkError(url);
+  return await searxngFetchResponse(spec, parsed, init, url);
+}
+
+// 复用现有网络夹具：SearXNG 走 makeFetchStub，其余请求一律显式失败，避免真实外网。
+function makeFixtureFetchStub(searxngSpec: RerankSourceSpec | undefined): FetchStub {
+  return makeFetchStub((url, init) => fixtureFetchResponse(searxngSpec, url, init));
+}
+
+function searchViaOf(source: RerankSourceSpec): RerankSourceVia {
+  return source.via ?? "builtin";
+}
+
+function findSearxngSpec(sources: readonly RerankSourceSpec[]): RerankSourceSpec | undefined {
+  return sources.find((source) => searchViaOf(source) === "searxng");
+}
+
+function fixturePolicy(options: SourceRerankFixtureOptions): CategoryRoutingPolicy {
+  return {
+    ...buildCategoryPolicy(options.sources, options.fanout ?? options.sources.length),
+    ...(options.categoryPolicy ?? {}),
+  };
+}
+
+function fixtureBaseSettings(
+  category: string,
+  policy: CategoryRoutingPolicy,
+  hasSearxng: boolean,
+): DeepPartial<Settings> {
+  return {
+    searxng: { url: "http://searxng.test", timeout_ms: 200 },
+    rerank: { enabled: true, engine_boost: {} },
+    search: {
+      max_concurrent: 4,
+      source_max_concurrent: 8,
+      request_timeout_ms: 1_000,
+      routing: {
+        default_role: "rotating",
+        searxng_role: hasSearxng ? "fallback" : "exclude",
+        categories: { [category]: policy },
+      },
+    } as DeepPartial<Settings["search"]>,
+    ad_filter: { enabled: false, level: "off" },
+    embedding: { enabled: false },
+  } as DeepPartial<Settings>;
+}
+
+function mergeFixtureSettings(
+  base: DeepPartial<Settings>,
+  options: SourceRerankFixtureOptions,
+): DeepPartial<Settings> {
+  let merged = base;
+  if (options.rerank) merged = deepMerge(merged, { rerank: options.rerank });
+  if (options.settings) merged = deepMerge(merged, options.settings);
+  return merged;
+}
+
+function fixtureSettings(options: SourceRerankFixtureOptions, category: string): Settings {
+  const hasSearxng = options.sources.some((source) => searchViaOf(source) === "searxng");
+  const base = fixtureBaseSettings(category, fixturePolicy(options), hasSearxng);
+  return makeSettings(mergeFixtureSettings(base, options));
+}
+
+function fixtureDomainFilter(options: SourceRerankFixtureOptions): DomainFilter {
+  return options.domainFilter ?? buildDomainFilter(options.blockedHosts);
+}
+
+function buildDomainFilter(blockedHosts: readonly string[] = []): DomainFilter {
+  const blocked = blockedHosts.map((host) => host.toLowerCase());
+  return {
+    enabled: blocked.length > 0,
+    blocked: new Set(blocked),
+    allowlist: new Set(),
+    count: blocked.length,
+  };
+}
+
+function fixtureDefaults(options: SourceRerankFixtureOptions): {
+  category: string;
+  defaultQuery: string;
+  defaultNumResults: number | undefined;
+} {
+  return {
+    category: options.category ?? "general",
+    defaultQuery: options.query ?? "source rerank",
+    defaultNumResults: options.numResults,
+  };
+}
+
+function collectObservedCalls(
+  sources: readonly RerankSourceSpec[],
+  callLogPaths: readonly string[],
+): Record<string, ObservedSourceCall[]> {
+  const result: Record<string, ObservedSourceCall[]> = {};
+  for (let index = 0; index < sources.length; index += 1) {
+    const source = sources[index]!;
+    result[source.name] = readObservedCalls(callLogPaths[index]!);
+  }
+  return result;
+}
+
+function buildFixtureSearchParams(
+  category: string,
+  defaultQuery: string,
+  defaultNumResults: number | undefined,
+  overrides: Partial<SearchParams>,
+): SearchParams {
+  return {
+    query: defaultQuery,
+    categories: category,
+    ...(defaultNumResults !== undefined ? { numResults: defaultNumResults } : {}),
+    ...overrides,
+  };
+}
+
+function lastObservedCall(
+  sources: readonly RerankSourceSpec[],
+  callLogPaths: readonly string[],
+  sourceName: string,
+): ObservedSourceCall | undefined {
+  const index = sources.findIndex(
+    (source) => source.name === sourceName || sourceIdOf(source) === sourceName,
+  );
+  if (index < 0) return undefined;
+  return readObservedCalls(callLogPaths[index]!).at(-1);
+}
+
+function cleanupFixture(
+  root: string,
+  originalFetch: typeof globalThis.fetch,
+  stub: FetchStub | undefined,
+): void {
+  resetExternalEngineProvidersForTests();
+  if (stub && globalThis.fetch === stub.fetch) {
+    vi.stubGlobal("fetch", originalFetch);
+  }
+  rmSync(root, { recursive: true, force: true });
+}
+
+function disposeFixture(
+  state: { disposed: boolean },
+  root: string,
+  originalFetch: typeof globalThis.fetch,
+  stub: FetchStub | undefined,
+): void {
+  if (state.disposed) return;
+  state.disposed = true;
+  cleanupFixture(root, originalFetch, stub);
+}
+
+interface FixtureAssemblyInput {
+  root: string;
+  service: SearchService;
+  sourceIds: Record<string, string>;
+  pluginIds: string[];
+  metrics: SearchMetrics[];
+  networkCalls: readonly FetchCall[];
+  sources: RerankSourceSpec[];
+  callLogPaths: string[];
+  category: string;
+  defaultQuery: string;
+  defaultNumResults: number | undefined;
+  originalFetch: typeof globalThis.fetch;
+  stub: FetchStub;
+  state: { disposed: boolean };
+}
+
+function assembleSourceRerankFixture(input: FixtureAssemblyInput): SourceRerankFixture {
+  return {
+    root: input.root,
+    service: input.service,
+    sourceIds: input.sourceIds,
+    pluginIds: input.pluginIds,
+    metrics: input.metrics,
+    networkCalls: input.networkCalls,
+    get sourceCalls(): Readonly<Record<string, readonly ObservedSourceCall[]>> {
+      return collectObservedCalls(input.sources, input.callLogPaths);
+    },
+    async search(overrides: Partial<SearchParams> = {}): Promise<SearchOutcome> {
+      const params = buildFixtureSearchParams(
+        input.category,
+        input.defaultQuery,
+        input.defaultNumResults,
+        overrides,
+      );
+      return await input.service.search(params);
+    },
+    lastMetrics(): SearchMetrics | undefined {
+      return input.metrics.at(-1);
+    },
+    lastCall(sourceName: string): ObservedSourceCall | undefined {
+      return lastObservedCall(input.sources, input.callLogPaths, sourceName);
+    },
+    dispose(): void {
+      disposeFixture(input.state, input.root, input.originalFetch, input.stub);
+    },
+  };
+}
+
 /**
  * 安装夹具。创建后全局 provider/fetch 被替换，测试结束时必须调用 `fixture.dispose()`
  * （或在 afterEach 中 resetExternalEngineProvidersForTests + vi.unstubAllGlobals）。
@@ -580,195 +977,49 @@ export async function createSourceRerankFixture(
   );
   const originalFetch = globalThis.fetch;
   const logger = silentLogger();
-  const searxngSpec = options.sources.find((source) => (source.via ?? "builtin") === "searxng");
+  const sourceIds = sourceIdsOf(options.sources);
   const pluginIds: string[] = [];
-  const sourceIds: Record<string, string> = {};
-  for (const source of options.sources) {
-    sourceIds[source.name] = sourceIdOf(source);
-  }
-
-  let disposed = false;
-  let fixtureMetrics: SearchMetrics[] = [];
-  let stub: ReturnType<typeof makeFetchStub> | undefined;
+  const state = { disposed: false };
+  let stub: FetchStub | undefined;
 
   try {
-    // 真实 V2 插件夹具：按现有 data/extensions/<manifest id>/asg-extension.json 布局落盘，
-    // 再交给正式 loadExtensions 解析/导入/包装，不绕过插件加载链路。
-    for (let index = 0; index < options.sources.length; index += 1) {
-      const source = options.sources[index]!;
-      if ((source.via ?? "builtin") !== "plugin") continue;
-      const pluginId = pluginIdOf(index, source.name);
-      pluginIds.push(pluginId);
-      const id = sourceIdOf(source);
-      const dir = path.join(extensionsDir(root), pluginId);
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(
-        path.join(dir, "asg-extension.json"),
-        JSON.stringify({
-          id: pluginId,
-          name: `Rerank Fixture ${source.name}`,
-          version: "1.0.0",
-          api_version: 2,
-          provides: ["search"],
-          entry: "index.mjs",
-          search_engines: [{ id, name: source.displayName ?? `Rerank plugin ${source.name}` }],
-        }),
-        "utf8",
-      );
-      writeFileSync(
-        path.join(dir, "index.mjs"),
-        pluginModuleSource(source, callLogPaths[index]!),
-        "utf8",
-      );
-    }
-
-    const loaded =
-      pluginIds.length > 0
-        ? await loadExtensions(root, { logger })
-        : { fetch: [], engines: [], errors: [] };
-    if (loaded.errors.length > 0) {
-      throw new Error(
-        `source-rerank 插件夹具加载失败：${loaded.errors
-          .map((item) => `${item.id}: ${item.error}`)
-          .join("；")}`,
-      );
-    }
-    const builtinProviders = options.sources
-      .map((source, index) => ({ source, index }))
-      .filter(({ source }) => (source.via ?? "builtin") === "builtin")
-      .map(({ source, index }) => makeBuiltinProvider(source, callLogPaths[index]!));
+    writePluginFixtures(options.sources, root, callLogPaths, pluginIds);
+    const loaded = await loadPluginEngines(root, logger, pluginIds);
+    const builtinProviders = collectBuiltinProviders(options.sources, callLogPaths);
     setExternalEngineProviders([...builtinProviders, ...loaded.engines]);
 
-    // 复用现有网络夹具：SearXNG 走 makeFetchStub，其余请求一律显式失败，避免真实外网。
-    stub = makeFetchStub(async (url, init) => {
-      const parsed = new URL(url);
-      if (searxngSpec && parsed.origin === "http://searxng.test") {
-        if (parsed.pathname === "/config") {
-          return jsonResponse({
-            engines: [{ name: "mock", enabled: true }],
-            categories: ["general", "news", "images", "science", "videos", "files"],
-          });
-        }
-        if (parsed.pathname === "/search") {
-          const query = parsed.searchParams.get("q") ?? "";
-          const signal = init.signal ?? null;
-          if (searxngSpec.searxngFault) {
-            return buildSearxngFaultResponse(searxngSpec.searxngFault, query, signal);
-          }
-          if (searxngSpec.failure) {
-            return failureResponseForSearxng(searxngSpec, signal);
-          }
-          return jsonResponse({
-            query,
-            results: (searxngSpec.results ?? []).map((item) => ({ ...item })),
-          });
-        }
-      }
-      throw new Error(`source-rerank fixture 未预期的网络请求：${url}`);
-    });
+    stub = makeFixtureFetchStub(findSearxngSpec(options.sources));
     vi.stubGlobal("fetch", stub.fetch);
 
-    const category = options.category ?? "general";
-    const effectivePolicy: CategoryRoutingPolicy = {
-      ...buildCategoryPolicy(options.sources, options.fanout ?? options.sources.length),
-      ...(options.categoryPolicy ?? {}),
-    };
-    const hasSearxng = options.sources.some((source) => (source.via ?? "builtin") === "searxng");
-    const base: DeepPartial<Settings> = {
-      searxng: { url: "http://searxng.test", timeout_ms: 200 },
-      rerank: { enabled: true, engine_boost: {} },
-      search: {
-        max_concurrent: 4,
-        source_max_concurrent: 8,
-        request_timeout_ms: 1_000,
-        routing: {
-          default_role: "rotating",
-          searxng_role: hasSearxng ? "fallback" : "exclude",
-          categories: { [category]: effectivePolicy },
-        },
-      } as DeepPartial<Settings["search"]>,
-      ad_filter: { enabled: false, level: "off" },
-      embedding: { enabled: false },
-    } as DeepPartial<Settings>;
-    let merged: DeepPartial<Settings> = base;
-    if (options.rerank) merged = deepMerge(merged, { rerank: options.rerank });
-    if (options.settings) merged = deepMerge(merged, options.settings);
-    const settings = makeSettings(merged);
+    const { category, defaultQuery, defaultNumResults } = fixtureDefaults(options);
+    const settings = fixtureSettings(options, category);
     const secrets = makeSecrets(options.secrets);
-
-    const blockedHosts = (options.blockedHosts ?? []).map((host) => host.toLowerCase());
-    const domainFilter: DomainFilter =
-      options.domainFilter ??
-      ({
-        enabled: blockedHosts.length > 0,
-        blocked: new Set(blockedHosts),
-        allowlist: new Set(),
-        count: blockedHosts.length,
-      } satisfies DomainFilter);
-
     const metrics: SearchMetrics[] = [];
-    fixtureMetrics = metrics;
     const service = createRuntimeSearchService(settings, secrets, logger, {
-      domainFilter,
+      domainFilter: fixtureDomainFilter(options),
       metricsSink: (metric) => {
         metrics.push(metric);
         options.metricsSink?.(metric);
       },
     });
-    const networkCalls = stub.calls;
-    const defaultQuery = options.query ?? "source rerank";
-    const defaultNumResults = options.numResults;
-
-    return {
+    return assembleSourceRerankFixture({
       root,
       service,
       sourceIds,
       pluginIds,
       metrics,
-      networkCalls,
-      get sourceCalls(): Readonly<Record<string, readonly ObservedSourceCall[]>> {
-        const result: Record<string, ObservedSourceCall[]> = {};
-        for (let index = 0; index < options.sources.length; index += 1) {
-          const source = options.sources[index]!;
-          result[source.name] = readObservedCalls(callLogPaths[index]!);
-        }
-        return result;
-      },
-      async search(overrides: Partial<SearchParams> = {}): Promise<SearchOutcome> {
-        const params: SearchParams = {
-          query: defaultQuery,
-          categories: category,
-          ...(defaultNumResults !== undefined ? { numResults: defaultNumResults } : {}),
-          ...overrides,
-        };
-        return await service.search(params);
-      },
-      lastMetrics(): SearchMetrics | undefined {
-        return metrics.at(-1);
-      },
-      lastCall(sourceName: string): ObservedSourceCall | undefined {
-        const index = options.sources.findIndex(
-          (source) => source.name === sourceName || sourceIdOf(source) === sourceName,
-        );
-        if (index < 0) return undefined;
-        return readObservedCalls(callLogPaths[index]!).at(-1);
-      },
-      dispose(): void {
-        if (disposed) return;
-        disposed = true;
-        resetExternalEngineProvidersForTests();
-        if (globalThis.fetch === stub?.fetch) {
-          vi.stubGlobal("fetch", originalFetch);
-        }
-        rmSync(root, { recursive: true, force: true });
-      },
-    };
+      networkCalls: stub.calls,
+      sources: options.sources,
+      callLogPaths,
+      category,
+      defaultQuery,
+      defaultNumResults,
+      originalFetch,
+      stub,
+      state,
+    });
   } catch (error) {
-    resetExternalEngineProvidersForTests();
-    if (stub && globalThis.fetch === stub.fetch) {
-      vi.stubGlobal("fetch", originalFetch);
-    }
-    rmSync(root, { recursive: true, force: true });
+    cleanupFixture(root, originalFetch, stub);
     throw error;
   }
 }

@@ -135,6 +135,52 @@ export interface HtmlToMdResult {
   contentChars: number;
 }
 
+function extractTitle(doc: DominoDocument): string | undefined {
+  const titleEl = doc.querySelector("title");
+  const title = titleEl?.textContent?.trim() || undefined;
+  // title 由调用方作为标题使用，避免在正文里重复渲染
+  if (titleEl) titleEl.remove();
+  return title;
+}
+
+function removeNonVisibleElements(doc: DominoDocument): void {
+  for (const sel of NON_VISIBLE_SELECTORS) {
+    each(doc.querySelectorAll(sel), (el) => el.remove());
+  }
+}
+
+function prepareDocument(
+  doc: DominoDocument,
+  structural: HtmlToMdOptions["structural"],
+  opts: HtmlToMdOptions,
+  stripNonVisible: boolean,
+): string | undefined {
+  const title = extractTitle(doc);
+  // head 里的 meta/script 不是正文：turndown 会把整个文档序列化，
+  // 不删 head 时内联脚本源码会混进 markdown（Wikipedia 的 client-js 就是这种）。
+  doc.querySelector("head")?.remove();
+  if (structural === "clean") {
+    removeNoiseElements(doc);
+  }
+  if (stripNonVisible) {
+    removeNonVisibleElements(doc);
+  }
+  rewriteInlineDataImages(doc, opts.resolveImage);
+  absolutizeUrls(doc, opts.baseUrl);
+  return title;
+}
+
+function convertToMarkdown(doc: DominoDocument): string {
+  const td = new TurndownService({
+    headingStyle: "atx",
+    codeBlockStyle: "fenced",
+    bulletListMarker: "-",
+  });
+  return collapseBlankLines(
+    td.turndown(doc as unknown as Parameters<TurndownService["turndown"]>[0]),
+  );
+}
+
 /**
  * 单次解析 + 转换：parse →（clean 去噪）→ 图片/URL 规整 → turndown → 折叠空白。
  * contentChars 在此处（截断前）统计。
@@ -149,41 +195,8 @@ function renderMarkdown(
   stripNonVisible = false,
 ): HtmlToMdResult {
   const doc = createDocument(html);
-
-  const title = doc.querySelector("title")?.textContent?.trim() || undefined;
-
-  // title 由调用方作为标题使用，避免在正文里重复渲染
-  const titleEl = doc.querySelector("title");
-  if (titleEl) titleEl.remove();
-
-  // head 里的 meta/script 不是正文：turndown 会把整个文档序列化，
-  // 不删 head 时内联脚本源码会混进 markdown（Wikipedia 的 client-js 就是这种）。
-  doc.querySelector("head")?.remove();
-
-  if (structural === "clean") {
-    removeNoiseElements(doc);
-  }
-
-  if (stripNonVisible) {
-    for (const sel of NON_VISIBLE_SELECTORS) {
-      each(doc.querySelectorAll(sel), (el) => el.remove());
-    }
-  }
-
-  rewriteInlineDataImages(doc, opts.resolveImage);
-
-  absolutizeUrls(doc, opts.baseUrl);
-
-  const td = new TurndownService({
-    headingStyle: "atx",
-    codeBlockStyle: "fenced",
-    bulletListMarker: "-",
-  });
-
-  const markdown = collapseBlankLines(
-    td.turndown(doc as unknown as Parameters<TurndownService["turndown"]>[0]),
-  );
-
+  const title = prepareDocument(doc, structural, opts, stripNonVisible);
+  const markdown = convertToMarkdown(doc);
   return { markdown, title, contentChars: countVisibleChars(markdown) };
 }
 

@@ -1,4 +1,4 @@
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { baiduProvider } from "../src/engines/providers/baidu.js";
@@ -67,52 +67,68 @@ let port = 0;
 let mode: "ok" | "reject" | "noresult" | "structchange" = "ok";
 let lastUploadBody = "";
 
+async function handleUpload(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const chunks: Buffer[] = [];
+  for await (const c of req) chunks.push(c as Buffer);
+  lastUploadBody = Buffer.concat(chunks).toString("latin1");
+  res.setHeader("Content-Type", "application/json");
+  if (mode === "reject") {
+    res.end(JSON.stringify({ status: 1, msg: "Reject", data: null }));
+    return;
+  }
+  res.end(JSON.stringify({ status: 0, msg: "Success", data: { url: `http://127.0.0.1:${port}/s?sign=abc` } }));
+}
+
+function handleResultPage(res: ServerResponse): void {
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  if (mode === "noresult") {
+    res.end('<script>window.cardData = [{"cardName":"noresult","tplData":{}}];</script>');
+    return;
+  }
+  if (mode === "structchange") {
+    res.end("<html>changed</html>");
+    return;
+  }
+  res.end(
+    '<script>window.cardData = [{"cardName":"same","tplData":{"list":[{"url":"https://duitang/1","image_src":"https://img/1.jpg"}]}},' +
+      '{"cardName":"simipic","tplData":{"firstUrl":"http://127.0.0.1:' +
+      port +
+      '/ajax/pcsimi?x=1"}}];</script>',
+  );
+}
+
+function handlePcsimi(res: ServerResponse): void {
+  res.setHeader("Content-Type", "application/json");
+  res.end(
+    JSON.stringify({
+      status: 0,
+      data: { list: [{ thumbUrl: "https://img/2.jpg", fromUrl: "https://bilibili/2", width: 1409, height: 881 }] },
+    }),
+  );
+}
+
+function handleImage(res: ServerResponse): void {
+  res.setHeader("Content-Type", "image/jpeg");
+  res.end(JPEG);
+}
+
 beforeAll(async () => {
   server = createHttpServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
     if (req.method === "POST" && url.pathname === "/upload") {
-      const chunks: Buffer[] = [];
-      for await (const c of req) chunks.push(c as Buffer);
-      lastUploadBody = Buffer.concat(chunks).toString("latin1");
-      res.setHeader("Content-Type", "application/json");
-      if (mode === "reject") {
-        res.end(JSON.stringify({ status: 1, msg: "Reject", data: null }));
-        return;
-      }
-      res.end(JSON.stringify({ status: 0, msg: "Success", data: { url: `http://127.0.0.1:${port}/s?sign=abc` } }));
+      await handleUpload(req, res);
       return;
     }
     if (url.pathname === "/s") {
-      res.setHeader("Content-Type", "text/html; charset=utf-8");
-      if (mode === "noresult") {
-        res.end('<script>window.cardData = [{"cardName":"noresult","tplData":{}}];</script>');
-        return;
-      }
-      if (mode === "structchange") {
-        res.end("<html>changed</html>");
-        return;
-      }
-      res.end(
-        '<script>window.cardData = [{"cardName":"same","tplData":{"list":[{"url":"https://duitang/1","image_src":"https://img/1.jpg"}]}},' +
-          '{"cardName":"simipic","tplData":{"firstUrl":"http://127.0.0.1:' +
-          port +
-          '/ajax/pcsimi?x=1"}}];</script>',
-      );
+      handleResultPage(res);
       return;
     }
     if (url.pathname === "/ajax/pcsimi") {
-      res.setHeader("Content-Type", "application/json");
-      res.end(
-        JSON.stringify({
-          status: 0,
-          data: { list: [{ thumbUrl: "https://img/2.jpg", fromUrl: "https://bilibili/2", width: 1409, height: 881 }] },
-        }),
-      );
+      handlePcsimi(res);
       return;
     }
     if (url.pathname === "/img.jpg") {
-      res.setHeader("Content-Type", "image/jpeg");
-      res.end(JPEG);
+      handleImage(res);
       return;
     }
     res.statusCode = 404;

@@ -110,30 +110,21 @@ export function stripGatewaySecrets(env: NodeJS.ProcessEnv): void {
   }
 }
 
+const SECRET_ENV_BY_PATH = new Map<string, string>([
+  ["gateway.token", "GATEWAY_TOKEN"],
+  ["embedding.api_key", "EMBEDDING_API_KEY"],
+  ["search.reverse_image.saucenao.api_key", "SAUCENAO_API_KEY"],
+  ["search.deepseek.api_key", "DEEPSEEK_API_KEY"],
+  ["search.exa.api_key", "EXA_API_KEY"],
+  ["search.tavily.api_key", "TAVILY_API_KEY"],
+  ["search.firecrawl.api_key", "FIRECRAWL_API_KEY"],
+  ["search.zhihu.api_key", "ZHIHU_ACCESS_SECRET"],
+  ["browser.proxy_password", "BROWSER_PROXY_PASSWORD"],
+]);
+
 /** 内置密钥路径 → 环境变量名；供 CLI 在未落盘密钥时判断依赖是否满足。 */
 export function secretEnvNameForPath(path: readonly string[]): string | undefined {
-  switch (path.join(".")) {
-    case "gateway.token":
-      return "GATEWAY_TOKEN";
-    case "embedding.api_key":
-      return "EMBEDDING_API_KEY";
-    case "search.reverse_image.saucenao.api_key":
-      return "SAUCENAO_API_KEY";
-    case "search.deepseek.api_key":
-      return "DEEPSEEK_API_KEY";
-    case "search.exa.api_key":
-      return "EXA_API_KEY";
-    case "search.tavily.api_key":
-      return "TAVILY_API_KEY";
-    case "search.firecrawl.api_key":
-      return "FIRECRAWL_API_KEY";
-    case "search.zhihu.api_key":
-      return "ZHIHU_ACCESS_SECRET";
-    case "browser.proxy_password":
-      return "BROWSER_PROXY_PASSWORD";
-    default:
-      return undefined;
-  }
+  return SECRET_ENV_BY_PATH.get(path.join("."));
 }
 
 /** 用非空环境变量覆盖密钥（空值保持 secrets.yaml / 默认值）。 */

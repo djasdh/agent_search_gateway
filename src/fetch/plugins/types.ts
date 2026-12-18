@@ -1,31 +1,29 @@
 /**
  * 取件 provider 契约（ADR-0007 / ADR-0009）。
  *
- * Provider 自管 headers / cookies / 会话与逐跳重定向，网关**不**向其传递也不干预；
- * 匹配规则由 provider 提供，网关**无条件信任**（安全边界在扩展作者，见 TODO「取件插件安全」）。
- * 产物一律走"bytes + contentType"返回，由 service 层决定落盘还是转文本。
+ * Provider 负责站点参数和会话，可使用自有客户端或声明公共网络服务。
+ * 使用宿主网络服务时，协议、重定向、私网、期限与响应体上限由宿主检查。
+ * 产物为 HTML 或 bytes + contentType，由 service 层决定落盘还是转文本。
  *
  * 契约要点：
  * - `match(url)` 只看 URL，不读配置、不抛错（注册表仍会兜底 catch）；
  * - `enabled(ctx)` 是统一的开关，禁用后注册表直接跳过，回退通用抓取；
- * - `available(ctx)` 只用于维护面（健康检查 / 列表），**不参与** `find`。
+ * - `available(ctx)` 只用于维护面（健康检查 / 列表），**不参与** `find`；
+ * - 实际 `fetch` 调用获得只读请求级 `ctx.signal`，元数据钩子不注入信号或基础设施服务。
  */
-import type { PluginBackends } from "../../extensions/paths.js";
+import type { PluginContext, PluginPrivateContext } from "../../extensions/services.js";
 import type { FetchChannel } from "../channels/types.js";
 
 /**
- * 取件插件运行期上下文（V2）。
+ * 取件插件 fetch 调用上下文（V2）。
  *
- * 只向插件暴露其自身的私有配置、密钥与后端；宿主完整 settings / secrets /
- * getSecret / logger 不进入该上下文。配置注入由扩展加载器的包装层完成。
+ * 只向插件暴露其自身的私有配置、密钥、后端与公共插件服务，以及本次请求的
+ * 只读取消信号；宿主完整 settings / secrets / getSecret / logger 不进入该上下文。
+ * 配置注入与请求级字段由扩展加载器的包装层完成。
  */
-export interface FetchProviderContext {
-  /** 外部扩展密钥（extensions.<manifest id>.<name>，已解析 env:，空值不注入）。 */
-  pluginSecrets?: Record<string, string>;
-  /** 外部扩展的私有配置（extensions.<manifest id>.config；未声明 schema 时原样透传）。 */
-  pluginConfig?: Readonly<Record<string, unknown>>;
-  /** 外部扩展自己安装的后端；manifest 声明 backends 时注入。 */
-  pluginBackends?: PluginBackends;
+export interface FetchProviderContext extends PluginContext {
+  /** 本次 fetch 调用的只读请求级取消信号；仅实际 fetch 调用注入，元数据钩子不提供。 */
+  readonly signal?: AbortSignal;
 }
 
 export interface FetchProviderResult {
@@ -65,10 +63,10 @@ export interface FetchProvider {
 
   /** 是否接管该 URL：纯 URL 判断，不读配置、不抛错。 */
   match(url: URL): boolean;
-  /** 统一开关；返回 false 时注册表跳过该 provider，回退通用抓取。 */
-  enabled?(ctx: FetchProviderContext): boolean;
-  /** 维护面可用性（健康检查 / 列表），不参与 find。 */
-  available?(ctx: FetchProviderContext): boolean;
+  /** 统一开关；返回 false 时注册表跳过该 provider，回退通用抓取。只拿私有上下文。 */
+  enabled?(ctx: PluginPrivateContext): boolean;
+  /** 维护面可用性（健康检查 / 列表），不参与 find。只拿私有上下文。 */
+  available?(ctx: PluginPrivateContext): boolean;
   fetch(url: URL, ctx: FetchProviderContext): Promise<FetchProviderResult>;
 }
 

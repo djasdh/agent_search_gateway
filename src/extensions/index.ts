@@ -3,6 +3,7 @@
 export {
   EXTENSION_ID_RE,
   EXTENSION_PROVIDES,
+  EXTENSION_SERVICES,
   EXTENSION_VERSION_RE,
   ManifestError,
   V2_MANIFEST_FILE,
@@ -19,6 +20,7 @@ export type {
   ExtensionObjectDefinition,
   ExtensionProvide,
   ExtensionSearchEngine,
+  ExtensionService,
 } from "./manifest.js";
 
 export {
@@ -33,6 +35,19 @@ export {
 } from "./install.js";
 export { loadExtensions } from "./loader.js";
 export type { LoadExtensionsOptions, LoadedExtensions } from "./loader.js";
+export { createExtensionServices } from "./services.js";
+export type {
+  ExtensionServices,
+  PluginContext,
+  PluginPrivateContext,
+  PluginServices,
+} from "./services.js";
+export type { PluginCache } from "./cache.js";
+export type { PluginFile, PluginFileReader, PluginFiles } from "./files.js";
+export type { PluginHttp, PluginHttpOptions, PluginRequestOptions } from "./http.js";
+export type { PluginBrowser, PluginFetch, PluginPageOptions } from "./pages.js";
+export type { PluginIndex } from "./vector-index.js";
+export type { IndexHit } from "../search/embedding/store.js";
 export {
   ObjectResolveError,
   createObjectPlugin,

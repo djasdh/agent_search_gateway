@@ -24,7 +24,7 @@ import type { CleanResult } from "./clean.js";
 import type { RequestBudget } from "./budget.js";
 import type { SourceRuntimeState } from "./source-state.js";
 import type { SearxngScope } from "../engines/searxng-policy.js";
-import type { RoutePlan } from "./routing.js";
+import type { PlanCandidate, RoutePlan, RoutePlanBatch } from "./routing.js";
 import type { SourceExecutionMetric } from "./metrics.js";
 import type { Semaphore } from "../utils/semaphore.js";
 import { executeSingleSource } from "./executor.js";
@@ -44,6 +44,8 @@ export interface SchedulerRequest {
   queryForSearxng?: () => Promise<string | undefined>;
   /** 本地图片未取得公网 URL 时跳过 SearXNG（tineye 不参与）。 */
   disableSearxng?: boolean;
+  /** 正式请求入口捕获的 performance.now() 单调时钟起点，源时间线相对该点记录。 */
+  requestStartMs: number;
 }
 
 export interface ScheduledSourceOutcome {
@@ -106,146 +108,207 @@ function orderOutcomesByPlan(outcomes: ScheduledSourceOutcome[], plan: RoutePlan
     .map((entry) => entry.outcome);
 }
 
+interface PlanRunState {
+  plan: RoutePlan;
+  req: SchedulerRequest;
+  deps: SchedulerDeps;
+  metricById: Map<string, SourceExecutionMetric>;
+  metricOrder: SourceExecutionMetric[];
+  taskById: Map<string, Promise<ScheduledSourceOutcome | undefined>>;
+  outcomes: ScheduledSourceOutcome[];
+}
+
+function metricForCandidate(candidate: PlanCandidate): SourceExecutionMetric {
+  const isExcluded = candidate.skipReason === "excluded" || candidate.skipReason === "not_allowed";
+  return {
+    sourceId: candidate.sourceId,
+    role: candidate.isSearxng ? "searxng" : candidate.role,
+    batch: candidate.batch,
+    planned: !isExcluded,
+    called: false,
+    status: candidate.skipReason ? "skipped" : "not_triggered",
+    ...(candidate.skipReason ? { skipReason: candidate.skipReason } : {}),
+    selectedReason: candidate.reason,
+  };
+}
+
+function createPlanRunState(
+  plan: RoutePlan,
+  req: SchedulerRequest,
+  deps: SchedulerDeps,
+): PlanRunState {
+  const metricById = new Map<string, SourceExecutionMetric>();
+  const metricOrder: SourceExecutionMetric[] = [];
+  for (const candidate of plan.candidates) {
+    const metric = metricForCandidate(candidate);
+    metricById.set(candidate.sourceId, metric);
+    metricOrder.push(metric);
+  }
+  return {
+    plan,
+    req,
+    deps,
+    metricById,
+    metricOrder,
+    taskById: new Map(),
+    outcomes: [],
+  };
+}
+
+function markNotTriggered(state: PlanRunState, sourceId: string, reason: string): void {
+  const metric = state.metricById.get(sourceId);
+  if (!metric) return;
+  if (metric.called) return;
+  if (metric.status === "skipped") return;
+  metric.status = "not_triggered";
+  metric.skipReason ??= reason;
+}
+
+function markSourcesNotTriggered(
+  state: PlanRunState,
+  sourceIds: readonly string[],
+  reason: string,
+): void {
+  for (const sourceId of sourceIds) markNotTriggered(state, sourceId, reason);
+}
+
+function executeSource(
+  state: PlanRunState,
+  sourceId: string,
+): Promise<ScheduledSourceOutcome | undefined> {
+  const existing = state.taskById.get(sourceId);
+  if (existing) return existing;
+  const source = state.deps.catalog.byId.get(sourceId);
+  const metric = state.metricById.get(sourceId);
+  if (!source) return Promise.resolve(undefined);
+  if (!metric) return Promise.resolve(undefined);
+  if (metric.skipReason) return Promise.resolve(undefined);
+  const task = executeSingleSource(source, state.req, state.deps, metric).then((outcome) => {
+    if (outcome) state.outcomes.push(outcome);
+    return outcome;
+  });
+  state.taskById.set(sourceId, task);
+  return task;
+}
+
+function outcomeContributed(outcome: ScheduledSourceOutcome | undefined): boolean {
+  if (!outcome) return false;
+  if (!outcome.ok) return false;
+  return outcome.cleaned.results.length > 0;
+}
+
+function budgetStopReason(budget: RequestBudget): "cancelled" | "budget_exhausted" | undefined {
+  if (budget.canceled) return "cancelled";
+  if (budget.exhausted) return "budget_exhausted";
+  return undefined;
+}
+
+function buildScheduleResult(state: PlanRunState): ScheduleResult {
+  const orderedOutcomes = orderOutcomesByPlan(state.outcomes, state.plan);
+  return {
+    plan: state.plan,
+    outcomes: orderedOutcomes,
+    sourceMetrics: state.metricOrder,
+    canceled: state.deps.budget.canceled,
+    timedOut: state.deps.budget.timedOut,
+    usable: orderedOutcomes.some(outcomeContributed),
+  };
+}
+
+async function executeExplicitPlan(state: PlanRunState): Promise<ScheduleResult> {
+  await Promise.all(
+    state.plan.candidates.map((candidate) => executeSource(state, candidate.sourceId)),
+  );
+  for (const metric of state.metricOrder) {
+    if (metric.called) continue;
+    if (metric.status !== "not_triggered") continue;
+    metric.skipReason ??= "not_called";
+  }
+  return buildScheduleResult(state);
+}
+
+function markLaterBatchesNotTriggered(state: PlanRunState, batch: RoutePlanBatch): void {
+  const currentIndex = state.plan.rotatingBatches.findIndex((item) => item.index === batch.index);
+  const laterBatches = state.plan.rotatingBatches.slice(currentIndex + 1);
+  for (const later of laterBatches) {
+    markSourcesNotTriggered(state, later.sources, "previous_batch_contributed");
+  }
+}
+
+async function runRotatingBatches(state: PlanRunState): Promise<void> {
+  for (const batch of state.plan.rotatingBatches) {
+    const reason = budgetStopReason(state.deps.budget);
+    if (reason) {
+      markSourcesNotTriggered(state, batch.sources, reason);
+      continue;
+    }
+    const batchTasks = batch.sources.map((sourceId) => executeSource(state, sourceId));
+    const batchResults = await Promise.all(batchTasks);
+    if (!batchResults.some(outcomeContributed)) continue;
+    markLaterBatchesNotTriggered(state, batch);
+    break;
+  }
+}
+
+async function executeFallbackSequence(state: PlanRunState): Promise<void> {
+  let fallbackContributed = false;
+  for (const sourceId of state.plan.fallback) {
+    const reason = budgetStopReason(state.deps.budget);
+    if (reason) {
+      markNotTriggered(state, sourceId, reason);
+      continue;
+    }
+    if (state.metricById.get(sourceId)?.skipReason) continue;
+    if (fallbackContributed) {
+      markNotTriggered(state, sourceId, "fallback_contributed");
+      continue;
+    }
+    const outcome = await executeSource(state, sourceId);
+    if (outcomeContributed(outcome)) fallbackContributed = true;
+  }
+}
+
+async function runFallback(state: PlanRunState): Promise<void> {
+  const reason = state.outcomes.some(outcomeContributed)
+    ? "results_available"
+    : budgetStopReason(state.deps.budget);
+  if (reason !== undefined) {
+    markSourcesNotTriggered(state, state.plan.fallback, reason);
+    return;
+  }
+  await executeFallbackSequence(state);
+}
+
+function finalizeUncalledMetrics(
+  metrics: readonly SourceExecutionMetric[],
+  budget: RequestBudget,
+): void {
+  for (const metric of metrics) {
+    if (metric.called) continue;
+    if (metric.status !== "not_triggered") continue;
+    if (metric.skipReason) continue;
+    metric.skipReason = budgetStopReason(budget) ?? "not_triggered";
+  }
+}
+
+async function executeStrategyPlan(state: PlanRunState): Promise<ScheduleResult> {
+  const residentTasks = state.plan.resident.map((sourceId) => executeSource(state, sourceId));
+  await runRotatingBatches(state);
+  await Promise.all(residentTasks);
+  await runFallback(state);
+  finalizeUncalledMetrics(state.metricOrder, state.deps.budget);
+  return buildScheduleResult(state);
+}
+
 /** 执行一次已生成的路由计划。调用方负责全局信号量与请求预算生命周期。 */
 export async function executeRoutePlan(
   plan: RoutePlan,
   req: SchedulerRequest,
   deps: SchedulerDeps,
 ): Promise<ScheduleResult> {
-  const { catalog, budget } = deps;
-  const requestStart = performance.now();
-  const metricById = new Map<string, SourceExecutionMetric>();
-  const metricOrder: SourceExecutionMetric[] = [];
-
-  for (const candidate of plan.candidates) {
-    const isExcluded = candidate.skipReason === "excluded" || candidate.skipReason === "not_allowed";
-    const metric: SourceExecutionMetric = {
-      sourceId: candidate.sourceId,
-      role: candidate.isSearxng ? "searxng" : candidate.role,
-      batch: candidate.batch,
-      planned: !isExcluded,
-      called: false,
-      status: candidate.skipReason ? "skipped" : "not_triggered",
-      ...(candidate.skipReason ? { skipReason: candidate.skipReason } : {}),
-      selectedReason: candidate.reason,
-    };
-    metricById.set(candidate.sourceId, metric);
-    metricOrder.push(metric);
-  }
-
-  const taskById = new Map<string, Promise<ScheduledSourceOutcome | undefined>>();
-  const outcomes: ScheduledSourceOutcome[] = [];
-
-  const markNotTriggered = (sourceId: string, reason: string): void => {
-    const metric = metricById.get(sourceId);
-    if (!metric || metric.called) return;
-    if (metric.status === "skipped") return;
-    metric.status = "not_triggered";
-    metric.skipReason = metric.skipReason ?? reason;
-  };
-
-  const executeSource = (sourceId: string): Promise<ScheduledSourceOutcome | undefined> => {
-    const existing = taskById.get(sourceId);
-    if (existing) return existing;
-    const source = catalog.byId.get(sourceId);
-    const metric = metricById.get(sourceId);
-    if (!source || !metric || metric.skipReason) return Promise.resolve(undefined);
-    const task = executeSingleSource(source, req, deps, metric, requestStart).then((outcome) => {
-      if (outcome) outcomes.push(outcome);
-      return outcome;
-    });
-    taskById.set(sourceId, task);
-    return task;
-  };
-
-  // ---- 显式源：严格集合、并发一次执行完 ----
+  const state = createPlanRunState(plan, req, deps);
   if (plan.candidates.some((candidate) => candidate.role === "explicit")) {
-    await Promise.all(plan.candidates.map((candidate) => executeSource(candidate.sourceId)));
-    for (const metric of metricOrder) {
-      if (!metric.called && metric.status === "not_triggered") {
-        metric.skipReason ??= "not_called";
-      }
-    }
-    const ordered = orderOutcomesByPlan(outcomes, plan);
-    const usable = ordered.some((outcome) => outcome.ok && outcome.cleaned.results.length > 0);
-    return {
-      plan,
-      outcomes: ordered,
-      sourceMetrics: metricOrder,
-      canceled: budget.canceled,
-      timedOut: budget.timedOut,
-      usable,
-    };
+    return executeExplicitPlan(state);
   }
-
-  // ---- 策略路由：resident 与首批 rotating 并发 ----
-  const residentTasks = plan.resident.map(executeSource);
-  for (const batch of plan.rotatingBatches) {
-    if (budget.canceled || budget.exhausted) {
-      for (const id of batch.sources) markNotTriggered(id, budget.canceled ? "cancelled" : "budget_exhausted");
-      continue;
-    }
-    const batchTasks = batch.sources.map(executeSource);
-    const batchResults = await Promise.all(batchTasks);
-    const contributed = batchResults.some(
-      (outcome) => outcome?.ok && outcome.cleaned.results.length > 0,
-    );
-    if (contributed) {
-      // 后续轮换批次不再触发（标记原因）。
-      const currentIndex = plan.rotatingBatches.findIndex((item) => item.index === batch.index);
-      for (const later of plan.rotatingBatches.slice(currentIndex + 1)) {
-        for (const id of later.sources) markNotTriggered(id, "previous_batch_contributed");
-      }
-      break;
-    }
-  }
-
-  // 等 resident 完成（它们从开始就与首批轮换并发）。
-  await Promise.all(residentTasks);
-  const hasUsableBeforeFallback = outcomes.some(
-    (outcome) => outcome.ok && outcome.cleaned.results.length > 0,
-  );
-
-  if (!hasUsableBeforeFallback) {
-    if (budget.canceled || budget.exhausted) {
-      for (const id of plan.fallback) {
-        markNotTriggered(id, budget.canceled ? "cancelled" : "budget_exhausted");
-      }
-    } else {
-      let fallbackContributed = false;
-      for (const id of plan.fallback) {
-        if (budget.canceled || budget.exhausted) {
-          markNotTriggered(id, budget.canceled ? "cancelled" : "budget_exhausted");
-          continue;
-        }
-        if (metricById.get(id)?.skipReason) continue;
-        if (fallbackContributed) {
-          markNotTriggered(id, "fallback_contributed");
-          continue;
-        }
-        const outcome = await executeSource(id);
-        if (outcome?.ok && outcome.cleaned.results.length > 0) fallbackContributed = true;
-      }
-    }
-  } else {
-    for (const id of plan.fallback) markNotTriggered(id, "results_available");
-  }
-
-  // 未调用且仍为 not_triggered 的候选补充明确原因。
-  for (const metric of metricOrder) {
-    if (!metric.called && metric.status === "not_triggered" && !metric.skipReason) {
-      metric.skipReason = budget.canceled ? "cancelled" : budget.exhausted ? "budget_exhausted" : "not_triggered";
-    }
-  }
-
-  const orderedOutcomes = orderOutcomesByPlan(outcomes, plan);
-  const usable = orderedOutcomes.some((outcome) => outcome.ok && outcome.cleaned.results.length > 0);
-  return {
-    plan,
-    outcomes: orderedOutcomes,
-    sourceMetrics: metricOrder,
-    canceled: budget.canceled,
-    timedOut: budget.timedOut,
-    usable,
-  };
+  return executeStrategyPlan(state);
 }

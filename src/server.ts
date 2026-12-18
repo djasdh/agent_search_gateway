@@ -1,26 +1,37 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { basename } from "node:path";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { BrowserPool } from "./browser/pool.js";
+import type { BrowserPool } from "./browser/pool.js";
 import { BrowserTools } from "./browser/tools.js";
-import { ssrfOf, type GatewaySettings, type Secrets, type Settings } from "./settings/index.js";
+import { ssrfOf, type Secrets, type Settings } from "./settings/index.js";
 import { fetchAdList, isAdListStale, startAdListScheduler } from "./filter/adlist.js";
 import { buildDomainFilter, type DomainFilter } from "./filter/domain-filter.js";
 import { createFlareSolverrClient, type FlareSolverrClient } from "./fetch/flaresolverr.js";
 import { createFetchProviderRegistry } from "./fetch/plugins/index.js";
 import type { FetchProviderRegistry } from "./fetch/plugins/registry.js";
 import { createFetchService } from "./fetch/service.js";
-import { FetchStore } from "./fetch/store.js";
+import type { FetchStore, StoredFileRef } from "./fetch/store.js";
 import { loadExtensions, type LoadedExtensions } from "./extensions/loader.js";
 import type { ObjectPlugin } from "./extensions/objects.js";
-import type { EngineProvider } from "./engines/provider.js";
+import {
+  createBrowserPool,
+  createFetchStoreRuntime,
+  createReverseImageFiles,
+  extensionRuntimeResources,
+  filesBaseUrl,
+  probeEmbeddingProvider,
+  type FetchStoreRuntime,
+} from "./extensions/runtime-resources.js";
+import { createExtensionServices } from "./extensions/services.js";
 import { setExternalEngineProviders } from "./engines/registry.js";
 import { getHealth, type SemanticHealth } from "./health.js";
 import type { Logger } from "./logger.js";
 import { createRuntimeSearchService } from "./search/runtime-service.js";
-import { createEmbeddingProvider, type EmbeddingProvider } from "./search/embedding/provider.js";
+import type { EmbeddingProvider } from "./search/embedding/provider.js";
+import { collectSecretStrings, redactString } from "./utils/redact.js";
 import { mcpSessionContext } from "./utils/session-context.js";
 import { GATEWAY_VERSION } from "./version.js";
 
@@ -28,6 +39,16 @@ export { GATEWAY_VERSION };
 
 /** 进程启动时间：health.uptimeSec 按进程计算，而不是按 MCP 会话。 */
 const PROCESS_STARTED_AT = Date.now();
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** 日志脱敏：擦除密钥值、常见凭据形态与本地绝对路径前缀。 */
+function sanitizeLogText(text: string, secretValues: readonly string[], root: string): string {
+  const out = redactString(text, secretValues);
+  return root.length > 1 && out.includes(root) ? out.split(root).join(".") : out;
+}
 
 /**
  * 去掉终端转义序列（playwright / locator 报错里常带 \u001b[2m 等着色码），
@@ -42,14 +63,7 @@ let sharedBrowserPool: BrowserPool | null = null;
 
 function getBrowserPool(settings: Settings, secrets: Secrets, logger: Logger): BrowserPool {
   if (!sharedBrowserPool) {
-    sharedBrowserPool = new BrowserPool(
-      {
-        browser: settings.browser,
-        ssrf: ssrfOf(settings.fetch),
-        proxy_password: secrets.browser.proxy_password,
-      },
-      logger,
-    );
+    sharedBrowserPool = createBrowserPool(settings, secrets, logger);
   }
   return sharedBrowserPool;
 }
@@ -69,75 +83,94 @@ function getFlareSolverrClient(settings: Settings): FlareSolverrClient {
 }
 
 // fetch 产物存储全局单例（跨 MCP 会话共享；落盘目录与配额是进程级资源）
-let sharedFetchStore: FetchStore | null = null;
-let fetchStoreSweep: ReturnType<typeof setInterval> | null = null;
-
-/** 产物 TTL/配额清扫周期。 */
-const FETCH_STORE_SWEEP_INTERVAL_MS = 3600000;
+let sharedFetchStoreRuntime: FetchStoreRuntime | null = null;
 
 export function getFetchStore(settings: Settings, logger: Logger): FetchStore {
-  if (!sharedFetchStore) {
-    const fetch = settings.fetch;
-    const dir = resolve(fetch.download_dir);
-    sharedFetchStore = new FetchStore(dir, fetch.download_ttl_ms, fetch.download_max_total_bytes, logger);
-    fetchStoreSweep = setInterval(() => {
-      try {
-        sharedFetchStore?.gc(Date.now());
-      } catch (err) {
-        logger.warn(`fetch 产物清扫失败: ${String(err)}`);
-      }
-    }, FETCH_STORE_SWEEP_INTERVAL_MS);
-    fetchStoreSweep.unref?.();
-    logger.info(`fetch 产物目录: ${dir} (TTL ${Math.round(fetch.download_ttl_ms / 86400000)}d, 配额 ${Math.round(fetch.download_max_total_bytes / 1024 / 1024)}MB)`);
+  if (!sharedFetchStoreRuntime) {
+    sharedFetchStoreRuntime = createFetchStoreRuntime(settings, logger);
   }
-  return sharedFetchStore;
+  return sharedFetchStoreRuntime.store;
 }
 
 // ---- 第三方扩展：进程级单例 ----
 // `createServer` 每个 MCP 会话都会调用；缓存 Promise 避免重复 import 同一插件文件。
 interface SharedExtensions {
   registry: FetchProviderRegistry;
-  engines: EngineProvider[];
   objects: LoadedExtensions["objects"];
 }
 
-let sharedExtensions: Promise<SharedExtensions> | null = null;
+interface SharedExtensionsRuntime {
+  extensions: Promise<SharedExtensions>;
+  close: () => void;
+}
+
+let sharedExtensionsRuntime: SharedExtensionsRuntime | null = null;
+
+interface ExtensionResources {
+  semantic: SemanticRuntime;
+  browserPool: BrowserPool;
+  fetchStore: FetchStore;
+}
 
 function getExtensions(
   settings: Settings,
   secrets: Secrets,
   logger: Logger,
+  resources: ExtensionResources,
 ): Promise<SharedExtensions> {
-  if (!sharedExtensions) {
-    sharedExtensions = loadExtensions(process.cwd(), {
+  if (!sharedExtensionsRuntime) {
+    const root = process.cwd();
+    const secretValues = collectSecretStrings(secrets);
+    const services = createExtensionServices(
+      root,
+      settings.plugin_cache,
       logger,
-      extensionConfig: settings.extensions,
-      extensionSecrets: secrets.extensions,
-    })
-      .then((loaded) => {
-        for (const error of loaded.errors) {
-          logger.warn(`扩展 ${error.id} 加载失败：${error.error}`);
-        }
-        setExternalEngineProviders(loaded.engines);
-        logger.info(
-          `第三方扩展已加载：fetch ${loaded.fetch.length} 个，engine ${loaded.engines.length} 个，对象 ${loaded.objects.size} 个`,
-        );
-        return {
-          registry: createFetchProviderRegistry(loaded.fetch),
-          engines: loaded.engines,
-          objects: loaded.objects,
-        };
+      extensionRuntimeResources({
+        settings,
+        provider: resources.semantic.provider,
+        dim: resources.semantic.dim,
+        pool: resources.browserPool,
+        store: resources.fetchStore,
+      }),
+    );
+    const runtime: SharedExtensionsRuntime = {
+      close: () => services.close(),
+      extensions: loadExtensions(root, {
+        services,
+        extensionConfig: settings.extensions,
+        extensionSecrets: secrets.extensions,
       })
-      .catch((err) => {
-        // 加载器本身异常（非单个插件问题）时回退内置实现，不让网关启动失败。
-        sharedExtensions = null;
-        logger.warn(
-          `第三方扩展加载失败，继续使用内置实现：${err instanceof Error ? err.message : String(err)}`,
-        );
-        return { registry: createFetchProviderRegistry([]), engines: [], objects: new Map<string, ObjectPlugin>() };
-      });
+        .then((loaded) => {
+          for (const error of loaded.errors) {
+            logger.warn(
+              `扩展 ${error.id} 加载失败：${sanitizeLogText(error.error, secretValues, root)}`,
+            );
+          }
+          if (sharedExtensionsRuntime === runtime) setExternalEngineProviders(loaded.engines);
+          logger.info(
+            `第三方扩展已加载：fetch ${loaded.fetch.length} 个，engine ${loaded.engines.length} 个，对象 ${loaded.objects.size} 个`,
+          );
+          return {
+            registry: createFetchProviderRegistry(loaded.fetch),
+            objects: loaded.objects,
+          };
+        })
+        .catch((err) => {
+          // 加载器本身异常（非单个插件问题）时回退内置实现，不让网关启动失败。
+          if (sharedExtensionsRuntime === runtime) {
+            sharedExtensionsRuntime = null;
+            services.close();
+            setExternalEngineProviders([]);
+          }
+          logger.warn(
+            `第三方扩展加载失败，继续使用内置实现：${sanitizeLogText(errorText(err), secretValues, root)}`,
+          );
+          return { registry: createFetchProviderRegistry([]), objects: new Map<string, ObjectPlugin>() };
+        }),
+    };
+    sharedExtensionsRuntime = runtime;
   }
-  return sharedExtensions;
+  return sharedExtensionsRuntime.extensions;
 }
 
 // ---- 广告过滤器 / adlist 调度器：进程级单例 ----
@@ -185,7 +218,7 @@ function startAdListRuntime(adFilter: Settings["ad_filter"], logger: Logger): vo
   adListInit = fetchAdList(adFilter)
     .then((ok) => {
       if (ok) {
-        logger.info(`adlist 已更新: ${adFilter.hosts_file}`);
+        logger.info(`adlist 已更新: ${basename(adFilter.hosts_file)}`);
         rebuildDomainFilter(adFilter, logger);
       } else {
         logger.warn("adlist 拉取失败，使用本地/空列表");
@@ -193,7 +226,7 @@ function startAdListRuntime(adFilter: Settings["ad_filter"], logger: Logger): vo
     })
     .catch((err) => {
       adListInit = null; // 异常才允许下一次会话重试；失败（返回 false）不重试，避免反复阻塞
-      logger.warn(`adlist 拉取异常: ${err instanceof Error ? err.message : String(err)}`);
+      logger.warn(`adlist 拉取异常: ${sanitizeLogText(errorText(err), [], process.cwd())}`);
     });
 }
 
@@ -206,6 +239,19 @@ function getDomainFilter(adFilter: Settings["ad_filter"], logger: Logger): Domai
  * 进程退出时统一释放进程级资源。由 index.ts 的 shutdown 调用；
  * MCP 会话内不再各自注册 SIGTERM/SIGINT 或启动调度器。
  */
+function closeExtensionsRuntime(): void {
+  const runtime = sharedExtensionsRuntime;
+  sharedExtensionsRuntime = null;
+  runtime?.close();
+  setExternalEngineProviders([]);
+}
+
+function closeSharedFetchStore(): void {
+  const runtime = sharedFetchStoreRuntime;
+  sharedFetchStoreRuntime = null;
+  runtime?.close();
+}
+
 export async function closeGatewayRuntime(): Promise<void> {
   if (stopAdListScheduler) {
     stopAdListScheduler();
@@ -213,16 +259,13 @@ export async function closeGatewayRuntime(): Promise<void> {
   }
   adListInit = null;
   sharedDomainFilter = null;
-  sharedExtensions = null;
-  setExternalEngineProviders([]);
+  closeExtensionsRuntime();
   sharedSemantic = null;
-  if (fetchStoreSweep) clearInterval(fetchStoreSweep);
-  fetchStoreSweep = null;
-  sharedFetchStore = null;
+  closeSharedFetchStore();
   sharedFlareSolverrClient = null;
   const pool = sharedBrowserPool;
   sharedBrowserPool = null;
-  if (pool) await pool.closeAll().catch(() => {});
+  if (pool) await pool.closeAll();
 }
 
 // 向量计算客户端跨 MCP 会话共享；开启重排不需要打开历史语料库。
@@ -249,53 +292,33 @@ export function semanticHealthSnapshot(
 
 let sharedSemantic: Promise<SemanticRuntime> | null = null;
 
-async function initSemantic(settings: Settings, secrets: Secrets, logger: Logger): Promise<SemanticRuntime> {
-  let provider: EmbeddingProvider | null = null;
-  let dim = 0;
-  const embedding = settings.embedding;
-  if (embedding.enabled && embedding.model) {
-    try {
-      provider = createEmbeddingProvider(
-        {
-          provider: embedding.provider,
-          baseUrl: embedding.base_url,
-          apiKey: secrets.embedding.api_key,
-          model: embedding.model,
-          dim: embedding.dim,
-          timeoutMs: embedding.timeout_ms,
-          batchSize: embedding.batch_size,
-          concurrency: embedding.concurrency,
-          maxInputChars: embedding.max_input_chars,
-          queryPrefix: embedding.query_prefix,
-          passagePrefix: embedding.passage_prefix,
-        },
-        logger,
-      );
-      // 无论是否配置 dim，都做一次真实探针：验证可达性 + 维度一致
-      const pr = await provider.probe();
-      if (!pr.ok || !pr.dim || pr.dim <= 0) {
-        throw new Error(pr.detail ?? "embedding 探针失败");
-      }
-      dim = pr.dim;
-      logger.info(`embedding 已启用: ${embedding.provider}:${embedding.model} (dim=${dim})`);
-    } catch (err) {
-      logger.warn(`embedding 探针失败，已禁用语义重排: ${err instanceof Error ? err.message : String(err)}`);
-      provider = null;
-    }
-  }
+async function createEmbeddingRuntime(
+  embedding: Settings["embedding"],
+  apiKey: string,
+  logger: Logger,
+): Promise<SemanticRuntime> {
+  // 无论是否配置 dim，都做一次真实探针：验证可达性 + 维度一致
+  const probed = await probeEmbeddingProvider(embedding, apiKey, logger);
+  if (probed.dim <= 0) throw new Error(probed.probe.detail ?? "embedding 探针失败");
+  logger.info(`embedding 已启用: ${embedding.provider}:${embedding.model} (dim=${probed.dim})`);
+  return { provider: probed.provider, dim: probed.dim };
+}
 
-  return { provider, dim };
+async function initSemantic(settings: Settings, secrets: Secrets, logger: Logger): Promise<SemanticRuntime> {
+  const embedding = settings.embedding;
+  if (!embedding.enabled || !embedding.model) return { provider: null, dim: 0 };
+  try {
+    return await createEmbeddingRuntime(embedding, secrets.embedding.api_key, logger);
+  } catch (err) {
+    const detail = sanitizeLogText(errorText(err), collectSecretStrings(secrets), process.cwd());
+    logger.warn(`embedding 探针失败，已禁用语义重排: ${detail}`);
+    return { provider: null, dim: 0 };
+  }
 }
 
 function getSemanticRuntime(settings: Settings, secrets: Secrets, logger: Logger): Promise<SemanticRuntime> {
   if (!sharedSemantic) sharedSemantic = initSemantic(settings, secrets, logger);
   return sharedSemantic;
-}
-
-function filesBaseUrl(gateway: GatewaySettings): string {
-  const host =
-    gateway.host === "0.0.0.0" || gateway.host === "::" || gateway.host === "" ? "127.0.0.1" : gateway.host;
-  return `http://${host}:${gateway.port}`;
 }
 
 export async function createServer(settings: Settings, secrets: Secrets, logger: Logger): Promise<McpServer> {
@@ -316,7 +339,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
   const browserPool = getBrowserPool(settings, secrets, logger);
   const fetchStore = getFetchStore(settings, logger);
   const flareSolverr = getFlareSolverrClient(settings);
-  const extensions = await getExtensions(settings, secrets, logger);
+  const extensions = await getExtensions(settings, secrets, logger, { semantic, browserPool, fetchStore });
 
   // searchService / fetchService 仍按会话持有；
   // 但广告过滤器通过进程级 getter 现取，fetch 共享进程级 FlareSolverr 闸门。
@@ -324,18 +347,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     domainFilter: () => getDomainFilter(settings.ad_filter, logger),
     embeddingProvider: semantic.provider,
     objectPlugins: extensions.objects,
-    files: {
-      get(ref) {
-        const file = ref.startsWith("file@") && fetchStore.get(ref.slice(5));
-        if (!file || !file.contentType.startsWith("image/") || file.size > settings.search.reverse_image.local_max_bytes) {
-          return undefined;
-        }
-        return { ref, name: file.id + file.ext, contentType: file.contentType, size: file.size };
-      },
-      openReadStream(ref) {
-        return this.get(ref) ? fetchStore.openReadStream(ref.slice(5)) : undefined;
-      },
-    },
+    files: createReverseImageFiles(fetchStore, settings.search.reverse_image.local_max_bytes),
   });
   const fetchService = createFetchService(
     {
@@ -453,8 +465,9 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           ),
       },
     },
-    async (args) => {
+    async (args, { signal }) => {
       const result = await fetchService.fetch({
+        signal,
         url: args.url,
         maxChars: args.max_chars,
         render: args.render,
@@ -669,13 +682,346 @@ function readJsonBody(req: import("node:http").IncomingMessage): Promise<unknown
 }
 
 function writeJson(
-  res: import("node:http").ServerResponse,
+  res: ServerResponse,
   status: number,
   body: unknown,
   headers: Record<string, string> = {},
 ): void {
   res.writeHead(status, { "Content-Type": "application/json", ...headers });
   res.end(JSON.stringify(body));
+}
+
+interface HttpRuntime {
+  settings: Settings;
+  secrets: Secrets;
+  logger: Logger;
+  createMcpServer: (settings: Settings, secrets: Secrets, logger: Logger) => Promise<McpServer>;
+  sessions: Map<string, Session>;
+  releaseBrowserSession: (sessionId: string) => void;
+}
+
+function parseRequestUrl(req: IncomingMessage): URL {
+  return new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+}
+
+function isHealthRequest(req: IncomingMessage, url: URL): boolean {
+  return req.method === "GET" && url.pathname === "/health";
+}
+
+function isFilesRequest(req: IncomingMessage, url: URL, settings: Settings): boolean {
+  return settings.fetch.files_route && req.method === "GET" && url.pathname.startsWith("/files/");
+}
+
+function isUnauthorized(req: IncomingMessage, secrets: Secrets): boolean {
+  return Boolean(secrets.gateway.token) && req.headers.authorization !== `Bearer ${secrets.gateway.token}`;
+}
+
+async function handleHealthRequest(runtime: HttpRuntime, res: ServerResponse): Promise<void> {
+  const { settings, secrets, logger } = runtime;
+  // 语义层是进程级单例：首次 /health 会触发一次探针，之后直接复用结果。
+  // 这样探针与 MCP health 看到同一份 embedding 状态，不会一边 up 一边 down。
+  const semantic = await getSemanticRuntime(settings, secrets, logger);
+  const report = await getHealth(
+    { searxng: settings.searxng, flaresolverr: settings.flaresolverr, embedding: settings.embedding },
+    PROCESS_STARTED_AT,
+    semanticHealthSnapshot(settings, semantic),
+  );
+  writeJson(res, 200, report);
+}
+
+const ACTIVE_FILE_TYPES = new Set([
+  "text/html",
+  "application/xhtml+xml",
+  "image/svg+xml",
+  "application/xml",
+  "text/xml",
+  "text/javascript",
+  "application/javascript",
+]);
+
+function isActiveFileType(contentType: string): boolean {
+  const base = contentType.split(";", 1)[0]!.trim().toLowerCase();
+  return ACTIVE_FILE_TYPES.has(base) || base.endsWith("+xml") || base.endsWith("+html");
+}
+
+function fileDisposition(contentType: string, filename: string): string {
+  const kind = isActiveFileType(contentType) ? "attachment" : "inline";
+  return `${kind}; filename="${filename}"`;
+}
+
+function fileIdOf(url: URL): string | undefined {
+  try {
+    return decodeURIComponent(url.pathname.slice("/files/".length));
+  } catch {
+    return undefined;
+  }
+}
+
+function errorCodeOf(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? code : "EIO";
+}
+
+function writeFileHeaders(res: ServerResponse, ref: StoredFileRef): void {
+  res.writeHead(200, {
+    "Content-Type": ref.contentType,
+    "Content-Length": String(ref.size),
+    "Cache-Control": "private, max-age=3600",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "sandbox; default-src 'none'",
+    "Content-Disposition": fileDisposition(ref.contentType, `${ref.id}${ref.ext}`),
+  });
+}
+
+function handleFilesRequest(url: URL, res: ServerResponse, runtime: HttpRuntime): void {
+  const { settings, logger } = runtime;
+  const id = fileIdOf(url);
+  const store = getFetchStore(settings, logger);
+  const ref = id ? store.get(id) : undefined;
+  if (!id || !ref) {
+    writeJson(res, 404, { error: "not found" });
+    return;
+  }
+  let stream: ReturnType<FetchStore["openReadStream"]>;
+  try {
+    stream = store.openReadStream(id);
+  } catch (err) {
+    logger.warn(`/files 读取失败: ${id} (${errorCodeOf(err)})`);
+    writeJson(res, 500, { error: "read error" });
+    return;
+  }
+  if (!stream) {
+    writeJson(res, 404, { error: "not found" });
+    return;
+  }
+  writeFileHeaders(res, ref);
+  res.once("close", () => {
+    if (!res.writableEnded) stream.destroy();
+  });
+  stream.on("error", (err) => {
+    logger.warn(`/files 读取失败: ${id} (${errorCodeOf(err)})`);
+    stream.destroy();
+    if (!res.headersSent) writeJson(res, 500, { error: "read error" });
+    else res.end();
+  });
+  stream.pipe(res);
+}
+
+function handleBodyReadError(
+  req: IncomingMessage,
+  res: ServerResponse,
+  logger: Logger,
+  err: unknown,
+): void {
+  const kind = err instanceof BodyReadError ? err.kind : "read_error";
+  if (kind === "too_large") {
+    writeJson(
+      res,
+      413,
+      { jsonrpc: "2.0", error: { code: -32600, message: "Request body too large" }, id: null },
+      { Connection: "close" },
+    );
+    // 继续读出并丢弃剩余数据：直接把 socket 掐掉会让客户端在读到 413 前遇到 RST。
+    // 不累积到内存，仅排空；卡住的连接由 requestTimeout 兜底。
+    req.resume();
+    return;
+  }
+  if (kind === "invalid_json") {
+    writeJson(res, 400, {
+      jsonrpc: "2.0",
+      error: { code: -32700, message: "Parse error" },
+      id: null,
+    });
+    return;
+  }
+  logger.warn(`read request body failed: ${err instanceof Error ? err.message : String(err)}`);
+  writeJson(res, 400, {
+    jsonrpc: "2.0",
+    error: { code: -32600, message: "Bad Request: cannot read request body" },
+    id: null,
+  });
+}
+
+async function readPostBody(
+  req: IncomingMessage,
+  res: ServerResponse,
+  logger: Logger,
+): Promise<{ ok: true; body: unknown } | { ok: false }> {
+  // 读取失败必须就地回错误并结束：rejection 若继续向上冒泡会被进程级
+  // unhandledRejection 吞掉，请求永不返回、socket 泄漏。
+  try {
+    return { ok: true, body: await readJsonBody(req) };
+  } catch (err) {
+    handleBodyReadError(req, res, logger, err);
+    return { ok: false };
+  }
+}
+
+function getReusableSession(
+  sessions: Map<string, Session>,
+  sessionId: string | undefined,
+  logger: Logger,
+): Session | undefined {
+  if (!sessionId) return undefined;
+  const session = sessions.get(sessionId);
+  if (!session) return undefined;
+  session.lastSeenAt = Date.now();
+  logger.debug(`reusing session: ${sessionId}`);
+  return session;
+}
+
+async function createPostSession(runtime: HttpRuntime): Promise<StreamableHTTPServerTransport> {
+  const { settings, secrets, logger, sessions, releaseBrowserSession } = runtime;
+  const mcpServer = await runtime.createMcpServer(settings, secrets, logger);
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: () => randomUUID(),
+    onsessioninitialized: (sid) => {
+      sessions.set(sid, {
+        transport,
+        server: mcpServer,
+        lastSeenAt: Date.now(),
+        openStreams: 0,
+      });
+      logger.debug(`session initialized: ${sid}`);
+    },
+  });
+  transport.onclose = () => {
+    if (transport.sessionId) {
+      sessions.delete(transport.sessionId);
+      releaseBrowserSession(transport.sessionId);
+    }
+  };
+  await mcpServer.connect(transport);
+  return transport;
+}
+
+function writeMissingPostSession(res: ServerResponse, sessionId: string | undefined): void {
+  // 无有效 session 且非 initialize
+  writeJson(res, sessionId ? 404 : 400, {
+    jsonrpc: "2.0",
+    error: { code: -32000, message: "Bad Request: missing or invalid session" },
+    id: null,
+  });
+}
+
+async function forwardToTransport(
+  req: IncomingMessage,
+  res: ServerResponse,
+  logger: Logger,
+  transport: StreamableHTTPServerTransport,
+  body: unknown,
+  sessionId: string | undefined,
+  errorPrefix: string,
+): Promise<void> {
+  try {
+    // 注入 sessionId 到 AsyncLocalStorage：browser_* 工具据此隔离上下文
+    await mcpSessionContext.run(sessionId ?? undefined, () => transport.handleRequest(req, res, body));
+  } catch (err) {
+    logger.error(`${errorPrefix}${String(err)}`);
+    if (!res.headersSent) {
+      writeJson(res, 500, { error: "internal error" });
+    }
+  }
+}
+
+async function handleMcpPost(req: IncomingMessage, res: ServerResponse, runtime: HttpRuntime): Promise<void> {
+  const sessionId = req.headers["mcp-session-id"] as string | undefined;
+  const parsed = await readPostBody(req, res, runtime.logger);
+  if (!parsed.ok) return;
+  const reusable = getReusableSession(runtime.sessions, sessionId, runtime.logger);
+  let transport: StreamableHTTPServerTransport;
+  if (reusable) {
+    transport = reusable.transport;
+  } else if (isInitializeRequest(parsed.body)) {
+    transport = await createPostSession(runtime);
+  } else {
+    writeMissingPostSession(res, sessionId);
+    return;
+  }
+  await forwardToTransport(
+    req,
+    res,
+    runtime.logger,
+    transport,
+    parsed.body,
+    sessionId,
+    "transport handleRequest failed: ",
+  );
+}
+
+async function handleMcpGet(req: IncomingMessage, res: ServerResponse, runtime: HttpRuntime): Promise<void> {
+  const sessionId = req.headers["mcp-session-id"] as string | undefined;
+  const session = sessionId ? runtime.sessions.get(sessionId) : undefined;
+  if (!session) {
+    // 带 id 但不认识 → 404（会话已失效，规范要求 404）；完全没 id → 400
+    writeJson(res, sessionId ? 404 : 400, { error: "invalid or missing session id" });
+    return;
+  }
+  // GET /mcp 就是客户端的长活心跳：开流即视为活动，关流后再给一个
+  // 完整 TTL。openStreams > 0 的会话不参与空闲清扫（见下方 sweep）。
+  session.lastSeenAt = Date.now();
+  session.openStreams += 1;
+  res.once("close", () => {
+    session.openStreams = Math.max(0, session.openStreams - 1);
+    session.lastSeenAt = Date.now();
+  });
+  await forwardToTransport(
+    req,
+    res,
+    runtime.logger,
+    session.transport,
+    undefined,
+    sessionId,
+    "GET /mcp failed: ",
+  );
+}
+
+async function handleMcpDelete(req: IncomingMessage, res: ServerResponse, runtime: HttpRuntime): Promise<void> {
+  const sessionId = req.headers["mcp-session-id"] as string | undefined;
+  if (!sessionId) {
+    writeJson(res, 400, {
+      jsonrpc: "2.0",
+      error: { code: -32000, message: "Bad Request: missing session id" },
+      id: null,
+    });
+    return;
+  }
+  const session = runtime.sessions.get(sessionId);
+  if (!session) {
+    writeJson(res, 404, { error: "session not found" });
+    return;
+  }
+  runtime.sessions.delete(sessionId);
+  runtime.releaseBrowserSession(sessionId);
+  try {
+    await session.transport.close();
+  } catch (err) {
+    runtime.logger.warn(`error closing session transport: ${String(err)}`);
+  }
+  runtime.logger.debug(`session deleted: ${sessionId}`);
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ ok: true }));
+}
+
+async function handleMcpRequest(req: IncomingMessage, res: ServerResponse, runtime: HttpRuntime): Promise<void> {
+  const method = req.method ?? "GET";
+  if (method === "POST") {
+    await handleMcpPost(req, res, runtime);
+    return;
+  }
+  if (method === "GET") {
+    await handleMcpGet(req, res, runtime);
+    return;
+  }
+  if (method === "DELETE") {
+    await handleMcpDelete(req, res, runtime);
+    return;
+  }
+  writeJson(res, 405, { error: "method not allowed" }, { Allow: "GET, POST, DELETE" });
+}
+
+function hostForUrl(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
 
 export async function startHttpServer(
@@ -695,7 +1041,6 @@ export async function startHttpServer(
   const { createServer: createHttp } = await import("node:http");
 
   const sessions = new Map<string, Session>();
-  let shutdown = false;
   // session 结束时同步清理对应的浏览器上下文（context/page），防泄漏
   const releaseBrowserSession = (sessionId: string) => {
     const pool = sharedBrowserPool;
@@ -703,46 +1048,27 @@ export async function startHttpServer(
     void mcpSessionContext.run(sessionId, () => pool.closeSession()).catch(() => {});
   };
 
+  const runtime: HttpRuntime = {
+    settings,
+    secrets,
+    logger,
+    createMcpServer,
+    sessions,
+    releaseBrowserSession,
+  };
+
   const httpServer = createHttp(async (req, res) => {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const url = parseRequestUrl(req);
 
     // 健康检查端点（不经 MCP）
-    if (url.pathname === "/health" && req.method === "GET") {
-      // 语义层是进程级单例：首次 /health 会触发一次探针，之后直接复用结果。
-      // 这样探针与 MCP health 看到同一份 embedding 状态，不会一边 up 一边 down。
-      const semantic = await getSemanticRuntime(settings, secrets, logger);
-      const report = await getHealth(
-        { searxng: settings.searxng, flaresolverr: settings.flaresolverr, embedding: settings.embedding },
-        PROCESS_STARTED_AT,
-        semanticHealthSnapshot(settings, semantic),
-      );
-      writeJson(res, 200, report);
+    if (isHealthRequest(req, url)) {
+      await handleHealthRequest(runtime, res);
       return;
     }
 
     // 产物下载端点（公开：id 是内容 sha256，不可猜；见 ADR-0009）
-    if (settings.fetch.files_route && req.method === "GET" && url.pathname.startsWith("/files/")) {
-      const id = decodeURIComponent(url.pathname.slice("/files/".length));
-      const store = getFetchStore(settings, logger);
-      const ref = store.get(id);
-      const stream = ref ? store.openReadStream(id) : undefined;
-      if (!ref || !stream) {
-        writeJson(res, 404, { error: "not found" });
-        return;
-      }
-      res.writeHead(200, {
-        "Content-Type": ref.contentType,
-        "Content-Length": String(ref.size),
-        "Cache-Control": "private, max-age=3600",
-        "X-Content-Type-Options": "nosniff",
-        "Content-Disposition": `inline; filename="${ref.id}${ref.ext}"`,
-      });
-      stream.on("error", (err) => {
-        logger.warn(`/files 读取失败: ${id} ${String(err)}`);
-        if (!res.headersSent) writeJson(res, 500, { error: "read error" });
-        else res.end();
-      });
-      stream.pipe(res);
+    if (isFilesRequest(req, url, settings)) {
+      handleFilesRequest(url, res, runtime);
       return;
     }
 
@@ -752,164 +1078,12 @@ export async function startHttpServer(
     }
 
     // 可选 Bearer token 认证
-    if (secrets.gateway.token && req.headers.authorization !== `Bearer ${secrets.gateway.token}`) {
+    if (isUnauthorized(req, secrets)) {
       writeJson(res, 401, { error: "unauthorized" }, { "WWW-Authenticate": "Bearer" });
       return;
     }
 
-    const method = req.method ?? "GET";
-
-    if (method === "POST") {
-      const sessionId = (req.headers["mcp-session-id"] as string | undefined) ?? undefined;
-
-      // 读取失败必须就地回错误并结束：rejection 若继续向上冒泡会被进程级
-      // unhandledRejection 吞掉，请求永不返回、socket 泄漏。
-      let body: unknown;
-      try {
-        body = await readJsonBody(req);
-      } catch (err) {
-        const kind = err instanceof BodyReadError ? err.kind : "read_error";
-        if (kind === "too_large") {
-          writeJson(
-            res,
-            413,
-            { jsonrpc: "2.0", error: { code: -32600, message: "Request body too large" }, id: null },
-            { Connection: "close" },
-          );
-          // 继续读出并丢弃剩余数据：直接把 socket 掐掉会让客户端在读到 413 前遇到 RST。
-          // 不累积到内存，仅排空；卡住的连接由 requestTimeout 兜底。
-          req.resume();
-        } else if (kind === "invalid_json") {
-          writeJson(res, 400, {
-            jsonrpc: "2.0",
-            error: { code: -32700, message: "Parse error" },
-            id: null,
-          });
-        } else {
-          logger.warn(`read request body failed: ${err instanceof Error ? err.message : String(err)}`);
-          writeJson(res, 400, {
-            jsonrpc: "2.0",
-            error: { code: -32600, message: "Bad Request: cannot read request body" },
-            id: null,
-          });
-        }
-        return;
-      }
-
-      let transport: StreamableHTTPServerTransport;
-      let mcpServer: McpServer;
-
-      if (sessionId && sessions.has(sessionId)) {
-        const s = sessions.get(sessionId)!;
-        s.lastSeenAt = Date.now();
-        transport = s.transport;
-        mcpServer = s.server;
-        logger.debug(`reusing session: ${sessionId}`);
-      } else if (isInitializeRequest(body)) {
-        mcpServer = await createMcpServer(settings, secrets, logger);
-        transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: () => randomUUID(),
-          onsessioninitialized: (sid) => {
-            sessions.set(sid, {
-              transport,
-              server: mcpServer,
-              lastSeenAt: Date.now(),
-              openStreams: 0,
-            });
-            logger.debug(`session initialized: ${sid}`);
-          },
-        });
-        transport.onclose = () => {
-          if (transport.sessionId) {
-            sessions.delete(transport.sessionId);
-            releaseBrowserSession(transport.sessionId);
-          }
-        };
-        await mcpServer.connect(transport);
-      } else {
-        // 无有效 session 且非 initialize
-        writeJson(res, sessionId ? 404 : 400, {
-          jsonrpc: "2.0",
-          error: { code: -32000, message: "Bad Request: missing or invalid session" },
-          id: null,
-        });
-        return;
-      }
-
-      try {
-        // 注入 sessionId 到 AsyncLocalStorage：browser_* 工具据此隔离上下文
-        await mcpSessionContext.run(sessionId ?? undefined, () =>
-          transport.handleRequest(req, res, body),
-        );
-      } catch (err) {
-        logger.error(`transport handleRequest failed: ${String(err)}`);
-        if (!res.headersSent) {
-          writeJson(res, 500, { error: "internal error" });
-        }
-      }
-      return;
-    }
-
-    if (method === "GET") {
-      const sessionId = req.headers["mcp-session-id"] as string | undefined;
-      const s = sessionId ? sessions.get(sessionId) : undefined;
-      if (!s) {
-        // 带 id 但不认识 → 404（会话已失效，规范要求 404）；完全没 id → 400
-        writeJson(res, sessionId ? 404 : 400, { error: "invalid or missing session id" });
-        return;
-      }
-
-      // GET /mcp 就是客户端的长活心跳：开流即视为活动，关流后再给一个
-      // 完整 TTL。openStreams > 0 的会话不参与空闲清扫（见下方 sweep）。
-      s.lastSeenAt = Date.now();
-      s.openStreams += 1;
-      res.once("close", () => {
-        s.openStreams = Math.max(0, s.openStreams - 1);
-        s.lastSeenAt = Date.now();
-      });
-
-      try {
-        await mcpSessionContext.run(sessionId, () =>
-          s.transport.handleRequest(req, res, undefined),
-        );
-      } catch (err) {
-        logger.error(`GET /mcp failed: ${String(err)}`);
-        if (!res.headersSent) {
-          writeJson(res, 500, { error: "internal error" });
-        }
-      }
-      return;
-    }
-
-    if (method === "DELETE") {
-      const sessionId = req.headers["mcp-session-id"] as string | undefined;
-      if (!sessionId) {
-        writeJson(res, 400, {
-          jsonrpc: "2.0",
-          error: { code: -32000, message: "Bad Request: missing session id" },
-          id: null,
-        });
-        return;
-      }
-      if (!sessions.has(sessionId)) {
-        writeJson(res, 404, { error: "session not found" });
-        return;
-      }
-      const s = sessions.get(sessionId)!;
-      sessions.delete(sessionId);
-      releaseBrowserSession(sessionId);
-      try {
-        await s.transport.close();
-      } catch (err) {
-        logger.warn(`error closing session transport: ${String(err)}`);
-      }
-      logger.debug(`session deleted: ${sessionId}`);
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
-
-    writeJson(res, 405, { error: "method not allowed" }, { Allow: "GET, POST, DELETE" });
+    await handleMcpRequest(req, res, runtime);
   });
 
   // 读取超时：requestTimeout 限制「收完整个请求」的时长，headersTimeout 限制头部到达；
@@ -941,12 +1115,12 @@ export async function startHttpServer(
 
   const address = httpServer.address();
   const port = typeof address === "object" && address ? address.port : settings.gateway.port;
-  logger.info(`gateway listening on http://${settings.gateway.host}:${port}/mcp`);
+  const host = hostForUrl(settings.gateway.host);
+  logger.info(`gateway listening on http://${host}:${port}/mcp`);
 
   return {
-    url: `http://${settings.gateway.host}:${port}/mcp`,
+    url: `http://${host}:${port}/mcp`,
     close: async () => {
-      shutdown = true;
       clearInterval(sweep);
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       for (const [, s] of sessions) {

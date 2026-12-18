@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * 运行可重放的网络故障与有状态模型 fuzz 属性测试。
+ * 运行可重放的网络故障、候选交付与有状态模型 fuzz 属性测试。
  *
- * 用法：node scripts/fuzz.mjs [--property <id>] [--seed <非负整数>] [--runs <正整数>] [--path <反例路径>] [--replay-path <模型路径>]
+ * 用法：node scripts/fuzz.mjs [--property <id>] [--seed <整数>] [--runs <正整数>] [--path <反例路径>] [--replay-path <模型路径>]
  * 等价环境变量：FUZZ_PROPERTY / FUZZ_SEED / FUZZ_RUNS / FUZZ_PATH / FUZZ_REPLAY_PATH。
+ * seed 接受 fast-check 输出的带符号整数及历史非负安全整数，统一规范为带符号 32 位种子。
  * --path 对应 fast-check 的反例路径，重放时必须同时指定 seed（建议同时指定 property）；
  * 模型（fc.commands）反例还需要 --replay-path（错误输出 Counterexample 中的 replayPath）。
  */
@@ -17,6 +18,11 @@ const PROPERTY_FILES = {
   'network.searxng': '__tests__/network-fuzz.test.ts',
   'network.direct': '__tests__/network-fuzz.test.ts',
   'network.flaresolverr': '__tests__/network-fuzz.test.ts',
+  'fetch.deadline': '__tests__/fetch-deadline-fuzz.test.ts',
+  'cache.stateful': '__tests__/plugin-cache-stateful-fuzz.test.ts',
+  'index.stateful': '__tests__/plugin-index-stateful-fuzz.test.ts',
+  'plugin.http': '__tests__/plugin-http-fuzz.test.ts',
+  'search.candidates': '__tests__/search-candidate-fuzz.test.ts',
   'search.stateful': '__tests__/search-stateful-fuzz.test.ts',
   'search.connection': '__tests__/search-connection-fuzz.test.ts',
   'flaresolverr.stateful': '__tests__/flaresolverr-stateful-fuzz.test.ts',
@@ -27,7 +33,7 @@ const USAGE = `用法: node scripts/fuzz.mjs [选项]
 
 选项:
   --property <id>  只运行指定属性（${PROPERTY_LIST}）
-  --seed <n>       fast-check 随机种子（非负整数）
+  --seed <n>       fast-check 随机种子（安全整数，可为负）
   --runs <n>       属性测试运行次数（正整数）
   --path <p>       fast-check 反例路径（重放时需同时给出 --seed）
   --replay-path <p> 模型属性（fc.commands）的 replayPath（重放时需配合 --seed/--path）
@@ -40,81 +46,112 @@ function fail(message) {
   process.exit(2);
 }
 
-const env = { ...process.env };
-const args = process.argv.slice(2);
+function requireFlagText(flag, text) {
+  if (!text) fail(`${flag} 不能为空`);
+  return text;
+}
 
-for (let i = 0; i < args.length; i += 1) {
-  const raw = args[i];
-  if (raw === '-h' || raw === '--help') {
-    console.log(USAGE);
-    process.exit(0);
-  }
-  let flag = raw;
-  let value;
+function requireIntegerText(flag, text) {
+  const value = Number(text);
+  if (!text || text.trim() !== text) fail(`${flag} 不能为空或包含空白，收到：${text}`);
+  if (!Number.isSafeInteger(value)) fail(`${flag} 必须是安全整数，收到：${text}`);
+  return value;
+}
+
+function parseSeed(text) {
+  return String(requireIntegerText('--seed/FUZZ_SEED', text) | 0);
+}
+
+function parseRuns(text) {
+  const runs = requireIntegerText('--runs/FUZZ_RUNS', text);
+  if (runs <= 0) fail(`--runs/FUZZ_RUNS 必须是正整数，收到：${text}`);
+  return String(runs);
+}
+
+function randomSeed() {
+  return Math.floor(Math.random() * 0x100000000) | 0;
+}
+
+function normalizeEnv(env) {
+  if (env.FUZZ_SEED !== undefined) env.FUZZ_SEED = parseSeed(env.FUZZ_SEED);
+  if (env.FUZZ_RUNS !== undefined) env.FUZZ_RUNS = parseRuns(env.FUZZ_RUNS);
+}
+
+const FLAG_ENV = {
+  '--property': 'FUZZ_PROPERTY',
+  '--seed': 'FUZZ_SEED',
+  '--runs': 'FUZZ_RUNS',
+  '--path': 'FUZZ_PATH',
+  '--replay-path': 'FUZZ_REPLAY_PATH',
+};
+
+function parseArgToken(raw) {
   const eq = raw.indexOf('=');
-  if (raw.startsWith('--') && eq !== -1) {
-    flag = raw.slice(0, eq);
-    value = raw.slice(eq + 1);
+  if (!raw.startsWith('--') || eq === -1) return { flag: raw, inline: undefined };
+  return { flag: raw.slice(0, eq), inline: raw.slice(eq + 1) };
+}
+
+function takeFlagValue(flag, inline, args, index) {
+  if (inline !== undefined) return { text: inline, consumed: 0 };
+  const next = args[index + 1];
+  if (next === undefined || next.startsWith('--')) fail(`${flag} 需要一个值`);
+  return { text: next, consumed: 1 };
+}
+
+function applyFlag(raw, token, args, index, env) {
+  if (!Object.hasOwn(FLAG_ENV, token.flag)) {
+    fail(`未知参数或多余位置参数：${raw}`);
   }
-  const takeValue = () => {
-    if (value !== undefined) return value;
-    const next = args[++i];
-    if (next === undefined || next.startsWith('--')) fail(`${flag} 需要一个值`);
-    return next;
-  };
-  switch (flag) {
-    case '--property': {
-      const text = takeValue();
-      if (!text) fail('--property 不能为空');
-      env.FUZZ_PROPERTY = text;
-      break;
+  const value = takeFlagValue(token.flag, token.inline, args, index);
+  env[FLAG_ENV[token.flag]] = requireFlagText(token.flag, value.text);
+  return value.consumed;
+}
+
+function parseArgs(args, env) {
+  for (let i = 0; i < args.length; i += 1) {
+    const raw = args[i];
+    if (raw === '-h' || raw === '--help') {
+      console.log(USAGE);
+      process.exit(0);
     }
-    case '--seed': {
-      const text = takeValue();
-      const seed = Number(text);
-      if (!Number.isInteger(seed) || seed < 0) fail(`--seed 必须是非负整数，收到：${text}`);
-      env.FUZZ_SEED = String(seed);
-      break;
-    }
-    case '--runs': {
-      const text = takeValue();
-      const runs = Number(text);
-      if (!Number.isInteger(runs) || runs <= 0) fail(`--runs 必须是正整数，收到：${text}`);
-      env.FUZZ_RUNS = String(runs);
-      break;
-    }
-    case '--path': {
-      const text = takeValue();
-      if (!text) fail('--path 不能为空');
-      env.FUZZ_PATH = text;
-      break;
-    }
-    case '--replay-path': {
-      const text = takeValue();
-      if (!text) fail('--replay-path 不能为空');
-      env.FUZZ_REPLAY_PATH = text;
-      break;
-    }
-    default:
-      fail(`未知参数或多余位置参数：${raw}`);
+    i += applyFlag(raw, parseArgToken(raw), args, i, env);
   }
 }
 
-if (env.FUZZ_PATH && !env.FUZZ_SEED) {
-  fail('--path 重放必须同时提供 --seed（或 FUZZ_SEED）');
+function validateReplayEnv(env) {
+  if (env.FUZZ_PATH && !env.FUZZ_SEED) {
+    fail('--path 重放必须同时提供 --seed（或 FUZZ_SEED）');
+  }
+  if (env.FUZZ_REPLAY_PATH && !env.FUZZ_PATH) {
+    fail('--replay-path 重放必须同时提供 --seed 与 --path');
+  }
 }
-if (env.FUZZ_REPLAY_PATH && !env.FUZZ_PATH) {
-  fail('--replay-path 重放必须同时提供 --seed 与 --path');
+
+function normalizeProperty(env) {
+  if (env.FUZZ_PROPERTY === '') delete env.FUZZ_PROPERTY;
+  if (env.FUZZ_PROPERTY && !Object.hasOwn(PROPERTY_FILES, env.FUZZ_PROPERTY)) {
+    fail(`未知属性：${env.FUZZ_PROPERTY}（可选：${PROPERTY_LIST}）`);
+  }
 }
-if (env.FUZZ_PROPERTY === '') delete env.FUZZ_PROPERTY;
-if (env.FUZZ_PROPERTY && !(env.FUZZ_PROPERTY in PROPERTY_FILES)) {
-  fail(`未知属性：${env.FUZZ_PROPERTY}（可选：${PROPERTY_LIST}）`);
+
+function applyEnvDefaults(env) {
+  if (env.FUZZ_SEED === undefined) env.FUZZ_SEED = String(randomSeed());
+  if (env.FUZZ_RUNS === undefined) env.FUZZ_RUNS = '50';
 }
-if (!env.FUZZ_SEED) env.FUZZ_SEED = String(Math.floor(Math.random() * 0xffffffff));
-if (!env.FUZZ_RUNS) env.FUZZ_RUNS = '50';
-console.log(
-  `[fuzz]${env.FUZZ_PROPERTY ? ` property=${env.FUZZ_PROPERTY}` : ''} seed=${env.FUZZ_SEED} runs=${env.FUZZ_RUNS}${env.FUZZ_PATH ? ` path=${env.FUZZ_PATH}` : ''}${env.FUZZ_REPLAY_PATH ? ` replayPath=${env.FUZZ_REPLAY_PATH}` : ''}`,
-);
+
+function logFuzzRun(env) {
+  console.log(
+    `[fuzz]${env.FUZZ_PROPERTY ? ` property=${env.FUZZ_PROPERTY}` : ''} seed=${env.FUZZ_SEED} runs=${env.FUZZ_RUNS}${env.FUZZ_PATH ? ` path=${env.FUZZ_PATH}` : ''}${env.FUZZ_REPLAY_PATH ? ` replayPath=${env.FUZZ_REPLAY_PATH}` : ''}`,
+  );
+}
+
+const env = { ...process.env };
+parseArgs(process.argv.slice(2), env);
+normalizeEnv(env);
+validateReplayEnv(env);
+normalizeProperty(env);
+applyEnvDefaults(env);
+logFuzzRun(env);
 
 const vitestBin = path.join(ROOT, 'node_modules', 'vitest', 'vitest.mjs');
 if (!existsSync(vitestBin)) fail('未找到 vitest，请先执行 npm install');

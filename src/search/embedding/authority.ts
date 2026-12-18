@@ -93,6 +93,14 @@ function isBlogLike(host: string, reg: string): boolean {
   return false;
 }
 
+function hasDomain(domains: ReadonlySet<string>, reg: string, host: string): boolean {
+  return domains.has(reg) || domains.has(host);
+}
+
+function isUgcDomain(host: string, reg: string): boolean {
+  return hasDomain(UGC_DOMAINS, reg, host) || isBlogLike(host, reg);
+}
+
 /**
  * 权威分：传入 URL 或主机名，返回 [0,1]。
  *
@@ -103,9 +111,9 @@ export function authorityScore(urlOrHost: string): number {
   if (!host) return AUTHORITY_UNKNOWN;
   if (OFFICIAL_SUFFIX_RE.test(host)) return AUTHORITY_OFFICIAL;
   const reg = registeredDomain(host);
-  if (OFFICIAL_DOMAINS.has(reg) || OFFICIAL_DOMAINS.has(host)) return AUTHORITY_OFFICIAL;
-  if (TRUSTED_DOMAINS.has(reg) || TRUSTED_DOMAINS.has(host)) return AUTHORITY_TRUSTED;
-  if (UGC_DOMAINS.has(reg) || UGC_DOMAINS.has(host) || isBlogLike(host, reg)) return AUTHORITY_UGC;
+  if (hasDomain(OFFICIAL_DOMAINS, reg, host)) return AUTHORITY_OFFICIAL;
+  if (hasDomain(TRUSTED_DOMAINS, reg, host)) return AUTHORITY_TRUSTED;
+  if (isUgcDomain(host, reg)) return AUTHORITY_UGC;
   return AUTHORITY_UNKNOWN;
 }
 

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { EXTENSION_SERVICES } from "../../src/extensions/manifest.js";
 import { runPluginSetup, type RunPluginSetupResult } from "../../src/extensions/setup/runner.js";
 
 const PLUGIN = { id: "example-plugin", name: "Example Plugin", version: "0.1.0" };
@@ -94,6 +95,7 @@ describe("runPluginSetup（真实 fork，tsx 运行 worker.ts）", () => {
     expect(result.ok).toBe(true);
     const value = result.result as {
       action: string;
+      contextKeys: string[];
       backends: string[];
       plugin: typeof PLUGIN;
       host: { os: string; arch: string };
@@ -105,6 +107,10 @@ describe("runPluginSetup（真实 fork，tsx 运行 worker.ts）", () => {
       backendState: unknown;
     };
     expect(value.action).toBe("install");
+    expect(value.contextKeys).toEqual(expect.arrayContaining(["fetchText", "fetchJson", "download"]));
+    for (const key of [...EXTENSION_SERVICES, "signal", "pluginSecrets"]) {
+      expect(value.contextKeys).not.toContain(key);
+    }
     expect(value.backends).toEqual(["demo"]);
     expect(value.plugin).toEqual(PLUGIN);
     expect(["linux", "darwin", "win32"]).toContain(value.host.os);

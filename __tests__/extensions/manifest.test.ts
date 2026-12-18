@@ -82,6 +82,41 @@ describe("插件 manifest", () => {
     expect(() => parseManifest(manifest({ provides: ["other"] }))).toThrow(/provides/);
   });
 
+  it("services 可以缺省、留空或声明全部六种服务", () => {
+    expect(parseManifest(manifest())).not.toHaveProperty("services");
+    expect(parseManifest(manifest({ services: [] })).services).toEqual([]);
+    for (const services of [
+      ["cache"],
+      ["index"],
+      ["http"],
+      ["fetch"],
+      ["browser"],
+      ["files"],
+      ["cache", "index", "http", "fetch", "browser", "files"],
+    ]) {
+      expect(parseManifest(manifest({ services })).services).toEqual(services);
+    }
+  });
+
+  it("services 拒绝未知值、非数组与重复值", () => {
+    for (const services of [["other"], ["cache", "other"], "cache", {}, null, [1]]) {
+      expect(
+        () => parseManifest(manifest({ services })),
+        JSON.stringify(services),
+      ).toThrow(/services/);
+    }
+    for (const services of [
+      ["cache", "cache"],
+      ["index", "index"],
+      ["http", "fetch", "browser", "files", "index", "cache", "files"],
+    ]) {
+      expect(
+        () => parseManifest(manifest({ services })),
+        JSON.stringify(services),
+      ).toThrow(/services.*重复/);
+    }
+  });
+
   it("entry 只能是单个 .mjs/.js 文件名", () => {
     for (const entry of [
       "dist/index.mjs",

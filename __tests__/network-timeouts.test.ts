@@ -264,7 +264,7 @@ describe("Direct Fetch 超时与故障分类（虚拟时钟）", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("重定向每跳独立预算：两跳各 60ms 仍成功（总墙钟超过单跳 100ms）", async () => {
+  it("多跳重定向共享请求总期限：每跳各 60ms 不重置预算，100ms 超时", async () => {
     vi.useFakeTimers();
     const stub = makeFetchStub((url, init) => {
       if (url.endsWith("/start")) {
@@ -283,13 +283,17 @@ describe("Direct Fetch 超时与故障分类（虚拟时钟）", () => {
     vi.stubGlobal("fetch", stub.fetch);
 
     const promise = directFetch(directDepsFor(100), "http://example.test/start");
+    const probe = pendingProbe(promise);
     await vi.advanceTimersByTimeAsync(60);
     expect(stub.calls).toHaveLength(2);
-    await vi.advanceTimersByTimeAsync(60);
+    await vi.advanceTimersByTimeAsync(39);
+    expect(probe.isSettled()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
     const result = await promise;
-    expect(result.ok).toBe(true);
-    expect(result.html).toContain("hop2");
-    expect(result.finalUrl).toBe("http://example.test/next");
+    expect(result.ok).toBe(false);
+    expect(result.errorKind).toBe("timeout");
+    expect(result.errorMessage).toContain("100ms");
+    expect(probe.isSettled()).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
   });
 

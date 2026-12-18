@@ -105,57 +105,80 @@ function searchResult(
   };
 }
 
+function handleConfigRequest(res: ServerResponse): void {
+  mock.configRequests++;
+  sendJson(res, {
+    engines: [{ name: "mock", enabled: true }],
+    categories: ["general"],
+  });
+}
+
+function handleSearxngSearch(url: URL, res: ServerResponse): void {
+  mock.searxngRequests++;
+  mock.searxngStartedAt = Date.now();
+  mock.lastSearxngQuery = url.searchParams.get("q") ?? "";
+  if (mock.searxngStatus !== 200) {
+    res.statusCode = mock.searxngStatus;
+    res.end("searxng mock failure");
+    return;
+  }
+  sendJson(res, { query: mock.lastSearxngQuery, results: mock.searxngResults });
+}
+
+async function handleRawSearch(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  mock.rawRequests++;
+  mock.rawStartedAt = Date.now();
+  mock.lastRawBody = JSON.parse(await readBody(req)) as Record<string, unknown>;
+  mock.lastRawHeaders = req.headers;
+  if (mock.rawDelayMs > 0) await delay(mock.rawDelayMs);
+  if (mock.rawStatus !== 200) {
+    sendJson(res, { error: { message: "raw upstream boom" } }, mock.rawStatus);
+    return;
+  }
+  sendJson(res, { results: mock.rawResults });
+}
+
+async function handleHarness(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  mock.harnessRequests++;
+  mock.lastHarnessBody = JSON.parse(await readBody(req)) as Record<string, unknown>;
+  mock.lastHarnessHeaders = req.headers;
+  if (mock.harnessStatus !== 200) {
+    sendJson(res, { type: "error", error: { message: "harness upstream boom" } }, mock.harnessStatus);
+    return;
+  }
+  sendJson(res, { content: mock.harnessContent });
+}
+
+function routeGet(req: IncomingMessage, url: URL, res: ServerResponse): boolean {
+  if (req.method !== "GET") return false;
+  if (url.pathname === "/config") {
+    handleConfigRequest(res);
+    return true;
+  }
+  if (url.pathname === "/search") {
+    handleSearxngSearch(url, res);
+    return true;
+  }
+  return false;
+}
+
+async function routePost(req: IncomingMessage, url: URL, res: ServerResponse): Promise<boolean> {
+  if (req.method !== "POST") return false;
+  if (url.pathname === "/v1/tools/search") {
+    await handleRawSearch(req, res);
+    return true;
+  }
+  if (url.pathname === "/anthropic/v1/messages") {
+    await handleHarness(req, res);
+    return true;
+  }
+  return false;
+}
+
 async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const url = new URL(req.url ?? "/", "http://localhost");
-
-  if (req.method === "GET" && url.pathname === "/config") {
-    mock.configRequests++;
-    sendJson(res, {
-      engines: [{ name: "mock", enabled: true }],
-      categories: ["general"],
-    });
-    return;
-  }
-
-  if (req.method === "GET" && url.pathname === "/search") {
-    mock.searxngRequests++;
-    mock.searxngStartedAt = Date.now();
-    mock.lastSearxngQuery = url.searchParams.get("q") ?? "";
-    if (mock.searxngStatus !== 200) {
-      res.statusCode = mock.searxngStatus;
-      res.end("searxng mock failure");
-      return;
-    }
-    sendJson(res, { query: mock.lastSearxngQuery, results: mock.searxngResults });
-    return;
-  }
-
-  if (req.method === "POST" && url.pathname === "/v1/tools/search") {
-    mock.rawRequests++;
-    mock.rawStartedAt = Date.now();
-    mock.lastRawBody = JSON.parse(await readBody(req)) as Record<string, unknown>;
-    mock.lastRawHeaders = req.headers;
-    if (mock.rawDelayMs > 0) await delay(mock.rawDelayMs);
-    if (mock.rawStatus !== 200) {
-      sendJson(res, { error: { message: "raw upstream boom" } }, mock.rawStatus);
-      return;
-    }
-    sendJson(res, { results: mock.rawResults });
-    return;
-  }
-
-  if (req.method === "POST" && url.pathname === "/anthropic/v1/messages") {
-    mock.harnessRequests++;
-    mock.lastHarnessBody = JSON.parse(await readBody(req)) as Record<string, unknown>;
-    mock.lastHarnessHeaders = req.headers;
-    if (mock.harnessStatus !== 200) {
-      sendJson(res, { type: "error", error: { message: "harness upstream boom" } }, mock.harnessStatus);
-      return;
-    }
-    sendJson(res, { content: mock.harnessContent });
-    return;
-  }
-
+  if (routeGet(req, url, res)) return;
+  if (await routePost(req, url, res)) return;
   res.statusCode = 404;
   res.end("not found");
 }
@@ -292,12 +315,27 @@ describe("searxng + DeepSeek 通用上游融合", () => {
     const r = await svc.search({ query: "duplicate" });
     expect(r.ok).toBe(true);
 
-    // 只渲染一次（规范化 URL 去重）
-    expect((r.text.match(/dup\.example\/page/g) ?? []).length).toBe(1);
-    // engines 并集（searxng 的 mock + deepseek）
-    const dupLine = lineWith(r.text, "Dup Searxng");
+    // 规范化 URL 合并为单一单元，原始来源引用全部保留。
+    const results = r.results ?? [];
+    expect(results).toHaveLength(1);
+    expect(results[0]!.origins.map((origin) => origin.ref)).toEqual(expect.arrayContaining([
+      "web@https://dup.example/page?utm_source=searxng",
+      "web@https://dup.example/page",
+    ]));
+    expect(results[0]!.origins).toHaveLength(2);
+    // 仅 1 条 Markdown 标题链接与 1 条 locator，不再按 URL 出现次数计数。
+    const lines = r.text.split(/\r?\n/);
+    const titleLines = lines.filter((line) => /^\d+\. \[Dup Searxng\]\(https:\/\/dup\.example\/page/.test(line));
+    const locatorLines = lines.filter((line) =>
+      line.includes("`web@https://dup.example/page?utm_source=searxng` · 0–0"),
+    );
+    expect(titleLines).toHaveLength(1);
+    expect(locatorLines).toHaveLength(1);
+    // engines 并集（searxng 的 mock + deepseek）。
+    const dupLine = titleLines[0]!;
     expect(dupLine.includes("mock/deepseek") || dupLine.includes("deepseek/mock")).toBe(true);
-    // 空 content 由另一源补齐
+    // 空 content 由另一源补齐，作为附加展示保留原始命中。
+    expect(r.text).toContain("Dup Searxng");
     expect(r.text).toContain("deepseek content");
   });
 
@@ -359,7 +397,14 @@ describe("searxng + DeepSeek 通用上游融合", () => {
     expect(harnessOutcome.text).toContain("Harness Unscored");
   });
 
-  it("engine_boost 影响最终顺序（deepseek: 2 时 DeepSeek 条目前置）", async () => {
+  it.each([
+    { label: "开启", enabled: true, first: "DeepSeek First", second: "Searxng First" },
+    { label: "关闭", enabled: false, first: "Searxng First", second: "DeepSeek First" },
+  ])("engine_boost 影响最终顺序（$label：开启 DeepSeek 置顶，关闭同分按计划顺序）", async ({
+    enabled,
+    first,
+    second,
+  }) => {
     mock.searxngResults = [
       searchResult("https://searxng.example/first", "Searxng First", { score: 0.9 }),
       searchResult("https://searxng.example/second", "Searxng Second", { score: 0.5 }),
@@ -369,13 +414,13 @@ describe("searxng + DeepSeek 通用上游融合", () => {
       { url: "https://deepseek.example/second", title: "DeepSeek Second", summary: "d", rerank_score: 1.2 },
     ];
 
-    const deps = makeDeps({ rerank: { enabled: false, engine_boost: { deepseek: 2 } } });
+    const deps = makeDeps({ rerank: { enabled, engine_boost: { deepseek: 2 } } });
     const svc = createSearchService(deps, domainFilter, silentLogger);
     const r = await svc.search({ query: "boosted" });
     expect(r.ok).toBe(true);
-
-    // 两边第一名原始名次分都是 1.0；deepseek ×2 → 排到最前
-    expect(r.text.indexOf("DeepSeek First")).toBeLessThan(r.text.indexOf("Searxng First"));
+    expect(r.text).toContain(first);
+    expect(r.text).toContain(second);
+    expect(r.text.indexOf(first)).toBeLessThan(r.text.indexOf(second));
   });
 
   it("DeepSeek HTTP 500 → searxng 结果正常 + 降级提示 + 标记结果不完整", async () => {

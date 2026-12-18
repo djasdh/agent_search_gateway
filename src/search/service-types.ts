@@ -1,0 +1,178 @@
+import type { DomainFilter } from "../filter/domain-filter.js";
+import type { EngineProviderContext } from "../engines/provider.js";
+import type { SearxngScope } from "../engines/searxng-policy.js";
+import type { Logger } from "../logger.js";
+import type { RerankSettings, SearchSettings, SearxngSettings, Secrets } from "../settings/index.js";
+import { ErrorCodes } from "../utils/errors.js";
+import type { Semaphore } from "../utils/semaphore.js";
+import type { RequestBudget } from "./budget.js";
+import type { CleanedResult } from "./clean.js";
+import type { EmbeddingProvider } from "./embedding/provider.js";
+import type { SemanticTimings } from "./embedding/semantic.js";
+import type { CriticalPathMetric, RoutePlanMetric, SourceExecutionMetric } from "./metrics.js";
+import type { SourceRuntimeState } from "./source-state.js";
+
+export interface SearchParams {
+  query: string;
+  language?: string;
+  safeSearch?: string;
+  categories?: string;
+  engines?: string;
+  fanout?: number;
+  minScore?: number;
+  numResults?: number;
+  /** 显式请求的单源召回数量；缺省时由源能力决定。 */
+  recallLimit?: number;
+  /** 反向图搜（ADR-0011）：本地图片路径；与 query 里的图片 URL 互斥。 */
+  imagePath?: string;
+  /** 可选请求级取消信号（S-05）。 */
+  signal?: AbortSignal;
+  /** 可选请求级时间预算覆盖（毫秒）。 */
+  timeoutMs?: number;
+}
+
+export interface SearchOutcome {
+  ok: boolean;
+  code?: (typeof ErrorCodes)[keyof typeof ErrorCodes];
+  text: string;
+  /** 内部命中保留原文与出处；MCP/CLI 仍只交付本次渲染的文本。 */
+  results?: CleanedResult[];
+}
+
+/** 内部阶段失败结果：ok=false 的 SearchOutcome，可直接作为对外结果返回。 */
+export type SearchFailure = SearchOutcome & { ok: false };
+
+export interface SingleSourceRequest extends Omit<SearchParams, "engines" | "fanout" | "imagePath"> {
+  sourceId: string;
+}
+
+export interface SingleSourceResult {
+  ok: boolean;
+  code?: string;
+  metric: SourceExecutionMetric;
+  /** 按本次单源结果选择和条数上限得到的真实交付数；失败/未调用时省略。 */
+  finalCount?: number;
+  /** 单源成功/空结果实际经过语义层时的状态；失败或未到达该阶段时省略。 */
+  semanticStatus?: NonNullable<SearchMetrics["semanticStatus"]>;
+  /** 单源语义层是否降级；失败或未到达该阶段时省略。 */
+  degraded?: boolean;
+}
+
+export interface SearchService {
+  search(params: SearchParams): Promise<SearchOutcome>;
+  single(request: SingleSourceRequest): Promise<SingleSourceResult>;
+}
+
+/**
+ * 广告过滤器来源：固定值（单测/独立使用），或每次搜索时现取。
+ * 进程级共享时用 getter，adlist 刷新后所有会话的 searchService 都能看到新过滤器，
+ * 不必重建服务和并发闸门。
+ */
+export type DomainFilterSource = DomainFilter | (() => DomainFilter);
+
+/** 搜索只对本次候选使用向量计算。 */
+export interface SearchDeps {
+  embeddingProvider?: EmbeddingProvider | null;
+  files?: EngineProviderContext["files"];
+  objectPlugins?: ReadonlyMap<string, unknown>;
+  /** 结构化耗时打点回调；缺省时仅落一条 debug 日志。 */
+  metricsSink?: (metrics: SearchMetrics) => void;
+}
+
+/** 单次搜索的分阶段耗时（ms），供瓶颈定位。 */
+export interface SearchMetrics {
+  query: string;
+  totalMs: number;
+  preMs: number;
+  queueMs?: number;
+  upstreamMs: number;
+  upstreamBatches: number;
+  upstreamRaw: number;
+  engineCounts: Record<string, number>;
+  localMs: number;
+  mergeMs: number;
+  renderMs: number;
+  residualMs: number;
+  semantic: SemanticTimings | null;
+  degraded: boolean;
+
+  // ---- 请求级/源级观测（T-02 / T-03 / T-04）----
+  requestId?: string;
+  category?: string;
+  categories?: string[];
+  resultLimit?: number;
+  totalBudgetMs?: number;
+  routeMs?: number;
+  filterMs?: number;
+  fusionMs?: number;
+  semanticMs?: number;
+  upstreamWaitMs?: number;
+  semanticStatus?: "disabled" | "ok" | "degraded" | "failed";
+  finalCount?: number;
+  resultSources?: string[];
+  outcome?:
+    | "success"
+    | "empty"
+    | "filtered_empty"
+    | "partial_empty"
+    | "invalid"
+    | "auth_required"
+    | "timeout"
+    | "upstream_error"
+    | "cancelled"
+    | "exception"
+    | "no_source";
+  errorCode?: string;
+  incomplete?: boolean;
+  sourceMetrics?: SourceExecutionMetric[];
+  routePlan?: RoutePlanMetric;
+  criticalPath?: CriticalPathMetric;
+}
+
+/** createSearchService 所需设置切片 + 密钥。 */
+export interface SearchSettingsDeps {
+  search: SearchSettings;
+  rerank: RerankSettings;
+  searxng: SearxngSettings;
+  secrets: Pick<Secrets, "search">;
+}
+
+/** searxng `/config` 里与参数校验相关的部分。 */
+export interface SearxngConfigSnapshot extends SearxngScope {
+  categories: Set<string>;
+}
+
+/** 单次请求的观测上下文；由 service 创建，随阶段填充。 */
+export interface RequestMetricContext {
+  requestId: string;
+  tStart: number;
+  params: SearchParams;
+  extra: Partial<SearchMetrics>;
+  /** 指定时仅诊断该源，执行到最终单源选择为止。 */
+  single?: SourceExecutionMetric;
+  singleResultCount?: number;
+}
+
+/** 服务级共享运行时（不含请求进度）。 */
+export interface SearchRuntime {
+  deps: SearchSettingsDeps;
+  searchDeps: SearchDeps;
+  logger: Logger;
+  sem: Semaphore;
+  resolveDomainFilter: () => DomainFilter;
+  getSearxngConfig: (signal: AbortSignal) => Promise<SearxngConfigSnapshot | undefined>;
+  provider: EmbeddingProvider | null;
+  diversity: { enabled: boolean; mmrLambda: number; maxPerDomain: number };
+  authority: { enabled: boolean; weight: number };
+  sourceState: SourceRuntimeState;
+  sourceSemaphores: Map<string, Semaphore>;
+  loggedCatalogWarnings: Set<string>;
+  metricsSink?: SearchDeps["metricsSink"];
+}
+
+/** 一次请求的统一上下文：共享运行时 + 观测指标 + 时间预算。 */
+export interface RequestScope {
+  runtime: SearchRuntime;
+  metrics: RequestMetricContext;
+  budget: RequestBudget;
+}

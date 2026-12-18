@@ -30,59 +30,78 @@ function assertOk(result: CommandResult, action: string): void {
   }
 }
 
+interface SplitState {
+  args: string[];
+  current: string;
+  quote: '"' | "'" | null;
+  escaped: boolean;
+  has: boolean;
+}
+
+function consumeQuotedChar(state: SplitState, char: string): void {
+  if (char === state.quote) state.quote = null;
+  else state.current += char;
+  state.has = true;
+}
+
+function consumeUnquotedChar(state: SplitState, char: string): void {
+  if (char === '"' || char === "'") {
+    state.quote = char;
+    state.has = true;
+    return;
+  }
+  if (/\s/.test(char)) {
+    if (state.has) {
+      state.args.push(state.current);
+      state.current = "";
+      state.has = false;
+    }
+    return;
+  }
+  state.current += char;
+  state.has = true;
+}
+
+function consumeSystemdChar(state: SplitState, char: string): void {
+  if (state.escaped) {
+    state.current += char;
+    state.escaped = false;
+    state.has = true;
+    return;
+  }
+  if (char === "\\") {
+    state.escaped = true;
+    state.has = true;
+    return;
+  }
+  if (state.quote) {
+    consumeQuotedChar(state, char);
+    return;
+  }
+  consumeUnquotedChar(state, char);
+}
+
 /** systemd ExecStart 的简单分词：支持单/双引号与反斜杠转义。 */
 export function splitSystemdCommand(value: string): string[] {
-  const args: string[] = [];
-  let current = "";
-  let quote: '"' | "'" | null = null;
-  let escaped = false;
-  let has = false;
-
+  const state: SplitState = { args: [], current: "", quote: null, escaped: false, has: false };
   for (const char of value) {
-    if (escaped) {
-      current += char;
-      escaped = false;
-      has = true;
-      continue;
-    }
-    if (char === "\\") {
-      escaped = true;
-      has = true;
-      continue;
-    }
-    if (quote) {
-      if (char === quote) quote = null;
-      else current += char;
-      has = true;
-      continue;
-    }
-    if (char === '"' || char === "'") {
-      quote = char;
-      has = true;
-      continue;
-    }
-    if (/\s/.test(char)) {
-      if (has) {
-        args.push(current);
-        current = "";
-        has = false;
-      }
-      continue;
-    }
-    current += char;
-    has = true;
+    consumeSystemdChar(state, char);
   }
-  if (has) args.push(current);
-  return args;
+  if (state.has) state.args.push(state.current);
+  return state.args;
+}
+
+function unitWorkingDirectory(text: string): string | undefined {
+  const workingDirectory = /^WorkingDirectory\s*=\s*(.*)$/m.exec(text)?.[1]?.trim();
+  if (!workingDirectory) return undefined;
+  const value = workingDirectory.replace(/^"(.*)"$/, "$1");
+  return path.isAbsolute(value) ? value : undefined;
 }
 
 /** 从单元文件文本解析安装根；优先 WorkingDirectory，其次 ExecStart 的 bin/asg.mjs。 */
 export function unitRoot(text: string): string | undefined {
-  const workingDirectory = /^WorkingDirectory\s*=\s*(.*)$/m.exec(text)?.[1]?.trim();
-  if (workingDirectory) {
-    const value = workingDirectory.replace(/^"(.*)"$/, "$1");
-    if (path.isAbsolute(value)) return value;
-  }
+  const workingDirectory = unitWorkingDirectory(text);
+  if (workingDirectory) return workingDirectory;
 
   for (const match of text.matchAll(/^ExecStart\s*=\s*(.*)$/gm)) {
     for (const token of splitSystemdCommand(match[1] ?? "")) {
@@ -93,28 +112,52 @@ export function unitRoot(text: string): string | undefined {
   return undefined;
 }
 
-function readUnitText(env: PlatformEnv, active: boolean): string | undefined {
-  const file = systemdUnitPath(env.home);
-  if (fs.existsSync(file)) {
-    try {
-      return fs.readFileSync(file, "utf8");
-    } catch {
-      // 继续尝试 systemctl cat。
-    }
+function readUnitFile(file: string): string | undefined {
+  if (!fs.existsSync(file)) return undefined;
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    // 继续尝试 systemctl cat。
+    return undefined;
   }
+}
 
+function readUnitViaSystemctl(env: PlatformEnv, active: boolean): string | undefined {
   const cat = env.runner("systemctl", ["--user", "cat", SERVICE_NAME], { timeoutMs: 5000 });
   if (cat.ok && cat.stdout.trim()) return cat.stdout;
 
-  if (active) {
-    const show = env.runner(
-      "systemctl",
-      ["--user", "show", SERVICE_NAME, "-p", "WorkingDirectory"],
-      { timeoutMs: 5000 },
-    );
-    if (show.ok && show.stdout.trim()) return show.stdout;
-  }
+  if (!active) return undefined;
+  const show = env.runner(
+    "systemctl",
+    ["--user", "show", SERVICE_NAME, "-p", "WorkingDirectory"],
+    { timeoutMs: 5000 },
+  );
+  if (show.ok && show.stdout.trim()) return show.stdout;
   return undefined;
+}
+
+function readUnitText(env: PlatformEnv, active: boolean): string | undefined {
+  const file = systemdUnitPath(env.home);
+  return readUnitFile(file) ?? readUnitViaSystemctl(env, active);
+}
+
+function resolveUnitDetection(
+  ownerRoot: string | undefined,
+  root: string,
+  active: boolean,
+  statusText: string,
+): DetectResult {
+  if (!ownerRoot) {
+    return { registered: false, active: false, detail: "无法识别服务单元所属安装根" };
+  }
+  if (!samePath(ownerRoot, root, "linux")) {
+    return {
+      registered: false,
+      active: false,
+      detail: `服务单元属于其他安装根：${ownerRoot}`,
+    };
+  }
+  return { registered: true, active, detail: statusText || undefined };
 }
 
 /**
@@ -132,20 +175,7 @@ export function detect(env: PlatformEnv, root: string): DetectResult {
 
   const text = readUnitText(env, active);
   if (!text) return { registered: false, active: false, detail: statusText || "未注册" };
-
-  const ownerRoot = unitRoot(text);
-  if (!ownerRoot) {
-    return { registered: false, active: false, detail: "无法识别服务单元所属安装根" };
-  }
-  if (!samePath(ownerRoot, root, "linux")) {
-    return {
-      registered: false,
-      active: false,
-      detail: `服务单元属于其他安装根：${ownerRoot}`,
-    };
-  }
-
-  return { registered: true, active, detail: statusText || undefined };
+  return resolveUnitDetection(unitRoot(text), root, active, statusText);
 }
 
 export function start(env: PlatformEnv): void {

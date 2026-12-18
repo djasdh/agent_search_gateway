@@ -14,7 +14,7 @@ description: 为 agent-search-gateway（asg）编写或发布 V2 插件时使用
 - **新插件 / 发布**：直接读 [`v2skills.md`](v2skills.md)，那里有完整步骤、
   manifest 模板、`FetchProvider` / `EngineProvider`、`setup(ctx)`、配置与密钥、CI 发布。
 - **Q&A 与示例**：V2 的 fetch 示例见 [`examples/fetch-plugin.ts`](examples/fetch-plugin.ts)，
-  搜索源示例见 [`examples/search-engine.ts`](examples/search-engine.ts)。
+  搜索源示例见 [`examples/search-engine.ts`](examples/search-engine.ts)。两个模板均需在 manifest 声明 `services: ["http"]`。
 - **旧 V1 文档**：[`legacy/`](legacy/) 只适用于 0.3.x，0.4.0 起不要再按它新建或发布插件。
   - [`legacy/v1skills.md`](legacy/v1skills.md)：V1 完整指南；
   - [`legacy/references/`](legacy/references/)：V1 manifest / setup / release 等细节。
@@ -25,7 +25,16 @@ description: 为 agent-search-gateway（asg）编写或发布 V2 插件时使用
 2. 运行期抓取类型统一为 `FetchProvider`。
 3. 插件配置、密钥与后端只读 `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends`；
    不注入宿主 `settings` / `secrets` / `getSecret`。第三方搜索的 `ctx.config` / `ctx.secrets`
-   为空对象，`ctx.logger` 可选；fetch 与对象 `resolve` 不提供 `logger`；反图 `ctx.files` 仅对本次请求有效。
+   为空对象，`ctx.logger` 可选；fetch 与对象 `resolve` 不提供 `logger`。第三方 `fetch` 实际调用总能获得只读
+   `ctx.signal`（调用方取消与顶层 `fetch.timeout_ms` 整次总期限合并），自有请求/子进程应协作取消；元数据钩子
+   （`enabled` / `available` / `capabilities` / `timeoutMs`）与 `setup` 不注入 `signal` 或任何服务，`match(url)`
+   只读 URL；`resolve` 的 `signal` 通过 `options` 传入。反图 `runtime.search` 仅在输入为 `file@...` 或 `image_path`
+   （网关转为 `file@...`）时获得当次只读 `ctx.files`（仅授权本次查询引用，不随共享缓存 loader 延长）；URL 输入不建立额外文件授权。
+   声明 `"files"` 时始终获得完整文件服务并叠加该临时引用。
+   - 可选 `services` 元素限 `cache` / `index` / `http` / `fetch` / `browser` / `files`（省略或 `[]` 表示不使用，拒绝重复与未知项）：仅在 `runtime.search` / `fetch.fetch` / 对象 `resolve` 实际调用且已声明、可用时注入对应 `ctx.*`；元数据钩子、`match` 与 `setup` 不注入。各服务独立：`cache` 需 `plugin_cache.enabled`（默认开启）与内置 `node:sqlite`；`index` 需 `plugin_index.enabled=true`（默认关闭）、embedding 启用且启动探针成功、`node:sqlite` 与 `sqlite-vec`；`http` / `fetch` / `files` 声明后沿用现有 fetch 配置；`browser` 需 `browser.enabled` 开启（已装配浏览器池；启用后的启动/渲染失败是调用错误，不会使字段缺省）。未满足时字段缺省，显式调用才建库；网关不自动缓存/回放搜索或写索引。
+   - 服务句柄仅当次调用有效，不得跨调用保存；`cache.remember` 共享 loader 内各服务默认跟随共享任务生命周期（普通调用受请求生命周期与关闭约束），`remember` 的 loader 自身异步逻辑仍使用传入的 `sharedSignal`，等待者各自取消。loader 内由外部上下文触发的异步回调若要继续调用缓存/服务，应在注册时用 `AsyncResource.bind` 保留上下文。
+   - 持久缓存、向量索引与文件授权/元数据共用 `manifest.id + 账户` 持久作用域，宿主可用 `extensions.<manifest id>.storage_account` 提供稳定非敏感账户别名（规则见契约 §3.6）。索引 `search` 命中保留 `ref` / `key?` / `version?` / `text` / `range` / `similarity`，可直接作为 `SearchCandidate` 返回（不设 `score`，宿主按候选结构读取会剥掉 `similarity`）；只有要把语义相似度作为来源分时才显式转换为 `score`。`delete` 按 `key ?? ref`。完整 API、HTTP 安全限制（含非重放流式请求体）、文件授权与生命周期见 [`v2skills.md`](v2skills.md) 及契约 §3.6–3.8。
+   - `ctx.files` 私有读写仅限自身插件 + 账户作用域；`fetch.files_route` 开启时返回的 `url` 是公开 `/files/<sha256>` 链接（不按账号鉴权，持有 URL 即可访问），关闭路由时没有 `url`。
 4. 配置只写 `gateway.yaml → extensions.<manifest id>.config`；密钥只写
    `secrets.yaml → extensions.<manifest id>.<name>`；键都按 manifest id，不是 engineId。
 5. 搜索源必填 `capabilities(ctx)` 与 `runtime.search(query, options, ctx)`，`id` 必须是
@@ -36,8 +45,8 @@ description: 为 agent-search-gateway（asg）编写或发布 V2 插件时使用
    （限 `secret:<name>` 或 `config:extensions.<manifest id>.config.<path>`）与
    `enabledPathV2`（指向 `extensions.<manifest id>.config.<path>`），加载时归一化为
    `requires` / `enabledPath`。
-6. fetch 插件接管后的失败结果直接返回，不再回退通用抓取或升级浏览器渲染。
-7. `manifest.objects` 可声明业务对象；非空时入口导出 `resolve(address, { version?, signal }, ctx)`（`provides` 可为 `[]`），`type`/`schema` 必填且 `type` 插件内唯一，`schema` 仅作发现元数据（不走 `config_schema` 校验，当前不用于校验或 Catalog/CLI 展示）。对象按 `manifest.id@address` 寻址，网关保留 `web` / `file`；失败不转交、不猜测。
+6. fetch 插件接管后的自身失败结果直接返回，不再回退通用抓取或升级浏览器渲染；`fetch.timeout_ms` 是 `fetch` / `web@` / 第三方对象读取共用的整次总期限，宿主超时或调用方取消返回 `FETCH_TIMEOUT`；插件自身异常仍走原契约（错误码透传或不回退失败）。对象读取宿主超时返回 `OBJECT_TIMEOUT`（`web@` 为 `FETCH_TIMEOUT`），`resolve` 仅真正调用方取消返回 `OBJECT_ABORTED`。
+7. `manifest.objects` 可声明业务对象；非空时入口导出 `resolve(address, { version?, signal }, ctx)`（`provides` 可为 `[]`），`type`/`schema` 必填且 `type` 插件内唯一，`schema` 仅作发现元数据（不走 `config_schema` 校验，当前不用于校验或 Catalog/CLI 展示）。对象按 `manifest.id@address` 寻址，网关保留 `web` / `file`；失败不转交、不猜测；插件自身异常仍按原契约透传 `code` 或 `OBJECT_RESOLVE_FAILED`。
 
 ## 交付前
 

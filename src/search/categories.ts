@@ -89,6 +89,34 @@ function splitRaw(value: string | undefined): string[] {
     .filter((part) => part.length > 0);
 }
 
+function splitSourcePrefix(
+  raw: string,
+  ids: readonly string[],
+): { sourceId?: string; rest: string } {
+  const lower = raw.toLowerCase();
+  for (const id of ids) {
+    const prefix = `${id}:`.toLowerCase();
+    if (lower.startsWith(prefix)) return { sourceId: id, rest: raw.slice(prefix.length) };
+  }
+  return { rest: raw };
+}
+
+function parseCategoryToken(raw: string, ids: readonly string[]): ParsedCategoryToken | undefined {
+  const { sourceId, rest } = splitSourcePrefix(raw, ids);
+  const category = normalizeCategory(rest);
+  // 已注册源限定但缺少类别时保留 token，交给调用方拒绝，避免静默丢弃限定后改投默认源。
+  if (!category && !sourceId) return undefined;
+  return sourceId ? { category, raw, sourceId } : { category, raw };
+}
+
+function collectUnique(values: Iterable<string | undefined>): string[] {
+  const unique: string[] = [];
+  for (const value of values) {
+    if (value && !unique.includes(value)) unique.push(value);
+  }
+  return unique;
+}
+
 /**
  * 解析请求类别与源限定名（D-02）。
  *
@@ -100,37 +128,13 @@ export function parseCategories(
   registeredSourceIds: readonly string[] = [],
 ): ParsedCategories {
   const ids = [...registeredSourceIds].filter((id) => id.length > 0).sort((a, b) => b.length - a.length);
-  const tokens: ParsedCategoryToken[] = [];
-  for (const raw of splitRaw(value)) {
-    const lower = raw.toLowerCase();
-    let sourceId: string | undefined;
-    let rest = raw;
-    for (const id of ids) {
-      const prefix = `${id}:`.toLowerCase();
-      if (lower.startsWith(prefix)) {
-        sourceId = id;
-        rest = raw.slice(prefix.length);
-        break;
-      }
-    }
-    const category = normalizeCategory(rest);
-    if (!category) {
-      // 已注册源限定但缺少类别时保留 token，交给调用方拒绝，避免静默丢弃限定后改投默认源。
-      if (sourceId) tokens.push({ category, raw, sourceId });
-      continue;
-    }
-    tokens.push({ category, raw, ...(sourceId ? { sourceId } : {}) });
-  }
-  const normalized: string[] = [];
-  for (const token of tokens) {
-    if (token.category && !normalized.includes(token.category)) normalized.push(token.category);
-  }
-  const sourceFilters: string[] = [];
-  for (const token of tokens) {
-    if (token.sourceId && token.category && !sourceFilters.includes(token.sourceId)) {
-      sourceFilters.push(token.sourceId);
-    }
-  }
+  const tokens = splitRaw(value)
+    .map((raw) => parseCategoryToken(raw, ids))
+    .filter((token): token is ParsedCategoryToken => token !== undefined);
+  const normalized = collectUnique(tokens.map((token) => token.category));
+  const sourceFilters = collectUnique(
+    tokens.filter((token) => token.category).map((token) => token.sourceId),
+  );
   const ambiguousSources = sourceFilters.length > 1 ? sourceFilters : [];
   return {
     tokens,

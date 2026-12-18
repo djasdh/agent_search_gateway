@@ -167,20 +167,7 @@ export function loadSettings(options: LoadSettingsOptions = {}): LoadedSettings 
   return loadSettingsFrom(configPath, secretsPath, options.env ?? process.env);
 }
 
-/**
- * 按显式路径加载（CLI 校验临时文件用）。
- *
- * 与 loadSettings 行为完全一致，只是路径由调用方给定：CLI 写入前的校验必须能
- * 指定临时 gateway.yaml/secrets.yaml，而不是进程 cwd 下的文件。
- * `env` 仅供 loadSettings 透传，CLI 校验时传空对象以隔离外部密钥环境。
- */
-export function loadSettingsFrom(
-  configPath: string,
-  secretsPath: string,
-  env: NodeJS.ProcessEnv = process.env,
-): LoadedSettings {
-  const warnings: string[] = [];
-
+function loadConfigSettings(configPath: string): Settings {
   const raw = readYaml(configPath, true);
   if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error(`${configPath} 内容为空或格式非法`);
@@ -191,31 +178,49 @@ export function loadSettingsFrom(
   if (!parsed.success) {
     throw new Error(`${configPath} 校验失败: ${formatIssues(parsed.error.issues)}`);
   }
-  const settings = normalizeSettings(parsed.data);
+  return normalizeSettings(parsed.data);
+}
 
+function parseSecretsObject(
+  secretsPath: string,
+  rawSecrets: unknown,
+  env: NodeJS.ProcessEnv,
+): Secrets {
+  if (typeof rawSecrets !== "object" || Array.isArray(rawSecrets)) {
+    throw new Error(`${secretsPath} 内容格式非法`);
+  }
+  assertNoLegacySecrets(rawSecrets as JsonObject, secretsPath);
+  const parsedSecrets = secretsSchema.safeParse(rawSecrets);
+  if (!parsedSecrets.success) {
+    throw new Error(`${secretsPath} 校验失败: ${formatIssues(parsedSecrets.error.issues)}`);
+  }
+  return resolveSecretTree(parsedSecrets.data, env);
+}
+
+function loadSecrets(secretsPath: string, env: NodeJS.ProcessEnv): Secrets {
   const rawSecrets = readYaml(secretsPath, false);
-  let secrets: Secrets;
   if (rawSecrets === undefined || rawSecrets === null) {
     // 默认值里没有 env:，仍走一次解析，保持与文件路径一致的行为。
-    secrets = resolveSecretTree(defaultSecrets(), env);
-  } else {
-    if (typeof rawSecrets !== "object" || Array.isArray(rawSecrets)) {
-      throw new Error(`${secretsPath} 内容格式非法`);
-    }
-    assertNoLegacySecrets(rawSecrets as JsonObject, secretsPath);
-    const parsedSecrets = secretsSchema.safeParse(rawSecrets);
-    if (!parsedSecrets.success) {
-      throw new Error(`${secretsPath} 校验失败: ${formatIssues(parsedSecrets.error.issues)}`);
-    }
-    secrets = resolveSecretTree(parsedSecrets.data, env);
+    return resolveSecretTree(defaultSecrets(), env);
   }
+  return parseSecretsObject(secretsPath, rawSecrets, env);
+}
 
+function collectSecretsWarnings(secretsPath: string): string[] {
+  if (!existsSync(secretsPath)) return [];
+  const warning = secretsPermissionWarning(secretsPath);
+  return warning ? [warning] : [];
+}
+
+/** 按显式路径加载，供 CLI 写入前校验临时配置；传入空 env 可隔离外部密钥。 */
+export function loadSettingsFrom(
+  configPath: string,
+  secretsPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): LoadedSettings {
+  const settings = loadConfigSettings(configPath);
+  const secrets = loadSecrets(secretsPath, env);
   applySecretEnv(secrets, env);
-
-  if (existsSync(secretsPath)) {
-    const warning = secretsPermissionWarning(secretsPath);
-    if (warning) warnings.push(warning);
-  }
-
+  const warnings = collectSecretsWarnings(secretsPath);
   return { settings, secrets, warnings, configPath, secretsPath };
 }

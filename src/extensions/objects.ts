@@ -12,17 +12,10 @@
 import { abortError, raceWithAbort } from "../utils/timeout.js";
 import { deepFreeze } from "./config.js";
 import type { ExtensionObjectDefinition } from "./manifest.js";
-import type { PluginBackends } from "./paths.js";
+import type { PluginContext, PluginPrivateContext } from "./services.js";
 
-/** 对象读取插件可见的上下文：只含自身私有信息，不含宿主 config/secrets/logger。 */
-export interface ObjectPluginContext {
-  /** 插件私有配置（extensions.<manifest id>.config，已补默认值并冻结）。 */
-  pluginConfig?: Readonly<Record<string, unknown>>;
-  /** 插件私有密钥（extensions.<manifest id>.<name>，已解析 env:，空值不注入）。 */
-  pluginSecrets?: Record<string, string>;
-  /** 插件自己安装的后端；manifest 未声明 backends 时不注入。 */
-  pluginBackends?: PluginBackends;
-}
+/** 对象读取插件可见的上下文：只含自身私有信息与授权服务，不含宿主 config/secrets/logger。 */
+export type ObjectPluginContext = PluginContext;
 
 export interface ObjectResolveOptions {
   /** 期望的对象版本；省略表示不限定版本。 */
@@ -80,6 +73,73 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isNonBlankString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function resolveResultType(
+  pluginId: string,
+  raw: Record<string, unknown>,
+  definitions: readonly ExtensionObjectDefinition[],
+): string {
+  const type = raw.type;
+  if (!isNonBlankString(type)) {
+    throw new ObjectResolveError(
+      "OBJECT_INVALID_RESULT",
+      `对象插件 ${pluginId} 的 resolve 返回缺少合法的 type`,
+    );
+  }
+  if (!definitions.some((item) => item.type === type)) {
+    const declared = definitions.map((item) => item.type).join(", ") || "（无）";
+    throw new ObjectResolveError(
+      "OBJECT_INVALID_RESULT",
+      `对象插件 ${pluginId} 返回了未声明的对象类型 ${type}（已声明：${declared}）`,
+    );
+  }
+  return type;
+}
+
+function assertResultData(
+  pluginId: string,
+  raw: Record<string, unknown>,
+  type: string,
+): void {
+  if (!Object.prototype.hasOwnProperty.call(raw, "data") || raw.data === undefined) {
+    throw new ObjectResolveError(
+      "OBJECT_INVALID_RESULT",
+      `对象插件 ${pluginId} 的 resolve 返回缺少 data（类型 ${type}）`,
+    );
+  }
+}
+
+function readResultVersion(
+  pluginId: string,
+  raw: Record<string, unknown>,
+): string | undefined {
+  const value = raw.version;
+  if (value === undefined) return undefined;
+  if (!isNonBlankString(value)) {
+    throw new ObjectResolveError(
+      "OBJECT_INVALID_RESULT",
+      `对象插件 ${pluginId} 的 resolve 返回的 version 必须是非空字符串`,
+    );
+  }
+  return value;
+}
+
+function assertMatchingVersion(
+  ref: string,
+  requestedVersion: string | undefined,
+  version: string | undefined,
+): void {
+  if (requestedVersion === undefined || version === requestedVersion) return;
+  const actual = version === undefined ? "未提供版本" : `"${version}"`;
+  throw new ObjectResolveError(
+    "OBJECT_VERSION_MISMATCH",
+    `对象 ${ref} 请求版本 "${requestedVersion}" 无法匹配：插件返回 ${actual}`,
+  );
+}
+
 /** 校验并归一化插件返回值，补上原始 ref。 */
 export function normalizeObjectResult(params: {
   pluginId: string;
@@ -95,48 +155,10 @@ export function normalizeObjectResult(params: {
       `对象插件 ${pluginId} 的 resolve 必须返回 { type, data, version? } 对象`,
     );
   }
-
-  const type = raw.type;
-  if (typeof type !== "string" || type.trim().length === 0) {
-    throw new ObjectResolveError(
-      "OBJECT_INVALID_RESULT",
-      `对象插件 ${pluginId} 的 resolve 返回缺少合法的 type`,
-    );
-  }
-  if (!definitions.some((item) => item.type === type)) {
-    const declared = definitions.map((item) => item.type).join(", ") || "（无）";
-    throw new ObjectResolveError(
-      "OBJECT_INVALID_RESULT",
-      `对象插件 ${pluginId} 返回了未声明的对象类型 ${type}（已声明：${declared}）`,
-    );
-  }
-
-  if (!Object.prototype.hasOwnProperty.call(raw, "data") || raw.data === undefined) {
-    throw new ObjectResolveError(
-      "OBJECT_INVALID_RESULT",
-      `对象插件 ${pluginId} 的 resolve 返回缺少 data（类型 ${type}）`,
-    );
-  }
-
-  let version: string | undefined;
-  if (raw.version !== undefined) {
-    if (typeof raw.version !== "string" || raw.version.trim().length === 0) {
-      throw new ObjectResolveError(
-        "OBJECT_INVALID_RESULT",
-        `对象插件 ${pluginId} 的 resolve 返回的 version 必须是非空字符串`,
-      );
-    }
-    version = raw.version;
-  }
-
-  if (requestedVersion !== undefined && version !== requestedVersion) {
-    const actual = version === undefined ? "未提供版本" : `"${version}"`;
-    throw new ObjectResolveError(
-      "OBJECT_VERSION_MISMATCH",
-      `对象 ${ref} 请求版本 "${requestedVersion}" 无法匹配：插件返回 ${actual}`,
-    );
-  }
-
+  const type = resolveResultType(pluginId, raw, definitions);
+  assertResultData(pluginId, raw, type);
+  const version = readResultVersion(pluginId, raw);
+  assertMatchingVersion(ref, requestedVersion, version);
   return {
     ref,
     type,
@@ -145,12 +167,46 @@ export function normalizeObjectResult(params: {
   };
 }
 
+function assertObjectAddress(pluginId: string, address: string): void {
+  if (typeof address !== "string" || address.length === 0 || address.includes("\0")) {
+    throw new ObjectResolveError(
+      "OBJECT_INVALID_REF",
+      `对象插件 ${pluginId} 的地址必须是非空字符串`,
+    );
+  }
+}
+
+async function invokeRawResolve(
+  rawResolve: ObjectResolveFunction,
+  address: string,
+  version: string | undefined,
+  signal: AbortSignal,
+  frozenContext: PluginPrivateContext,
+): Promise<unknown> {
+  const pluginOptions: ObjectPluginResolveOptions = {
+    ...(version !== undefined ? { version } : {}),
+    signal,
+  };
+  try {
+    return await raceWithAbort(
+      Promise.resolve().then(() => {
+        if (signal.aborted) throw abortError();
+        return rawResolve(address, pluginOptions, { ...frozenContext });
+      }),
+      signal,
+    );
+  } catch (error) {
+    if (signal.aborted) throw abortError();
+    throw error;
+  }
+}
+
 /** 创建 loader 使用的对象插件包装器：隔离上下文、校验结果、补 ref。 */
 export function createObjectPlugin(params: {
   pluginId: string;
   definitions: readonly ExtensionObjectDefinition[];
   resolve: ObjectResolveFunction;
-  context: ObjectPluginContext;
+  context: PluginPrivateContext;
 }): ObjectPlugin {
   const { pluginId, definitions, resolve: rawResolve, context } = params;
   if (typeof rawResolve !== "function") {
@@ -168,26 +224,17 @@ export function createObjectPlugin(params: {
     pluginId,
     objects: declared,
     async resolve(address: string, options: ObjectResolveOptions = {}): Promise<ResolvedObject> {
-      if (typeof address !== "string" || address.length === 0 || address.includes("\0")) {
-        throw new ObjectResolveError("OBJECT_INVALID_REF", `对象插件 ${pluginId} 的地址必须是非空字符串`);
-      }
+      assertObjectAddress(pluginId, address);
       const ref = `${pluginId}@${address}`;
       const signal = options.signal ?? new AbortController().signal;
       if (signal.aborted) throw abortError();
-      const pluginOptions: ObjectPluginResolveOptions = {
-        ...(options.version !== undefined ? { version: options.version } : {}),
+      const raw = await invokeRawResolve(
+        rawResolve,
+        address,
+        options.version,
         signal,
-      };
-      let raw: unknown;
-      try {
-        raw = await raceWithAbort(
-          Promise.resolve().then(() => rawResolve(address, pluginOptions, { ...frozenContext })),
-          signal,
-        );
-      } catch (error) {
-        if (signal.aborted) throw abortError();
-        throw error;
-      }
+        frozenContext,
+      );
       return normalizeObjectResult({
         pluginId,
         ref,

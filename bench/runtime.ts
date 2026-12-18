@@ -6,13 +6,26 @@
  */
 
 import { loadSettings } from "../src/settings/index.js";
-import type { LoadedSettings, Secrets, Settings } from "../src/settings/index.js";
+import type { LoadedSettings, LoadSettingsOptions, Secrets, Settings } from "../src/settings/index.js";
 import { Logger } from "../src/logger.js";
 import { loadExtensions } from "../src/extensions/loader.js";
+import type { BrowserPool } from "../src/browser/pool.js";
+import {
+  createBrowserPool,
+  createFetchStoreRuntime,
+  createReverseImageFiles,
+  extensionRuntimeResources,
+  probeEmbeddingProvider,
+  type FetchStoreRuntime,
+} from "../src/extensions/runtime-resources.js";
+import {
+  createExtensionServices,
+  type ExtensionServices,
+} from "../src/extensions/services.js";
 import { resetExternalEngineProvidersForTests, setExternalEngineProviders } from "../src/engines/registry.js";
 import type { EngineProviderContext } from "../src/engines/provider.js";
 import { buildSourceCatalog } from "../src/engines/source-catalog.js";
-import { createEmbeddingProvider, type EmbeddingProvider } from "../src/search/embedding/provider.js";
+import type { EmbeddingProvider } from "../src/search/embedding/provider.js";
 import { createRuntimeSearchService } from "../src/search/runtime-service.js";
 import { collectSecretStrings, redactString, secretsConfiguredList } from "./redact.js";
 import type {
@@ -34,14 +47,63 @@ export interface BenchLoadOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-/** 复用正式 loadSettings（工作目录、GATEWAY_CONFIG_FILE/SECRETS_FILE、env 覆盖语义一致）。 */
-export function loadBenchSettings(options: BenchLoadOptions = {}): LoadedSettings {
-  const hasExplicit = options.configPath !== undefined || options.secretsPath !== undefined;
-  const loadOptions: { configPath?: string; secretsPath?: string; env?: NodeJS.ProcessEnv } = {};
+function explicitLoadOptions(options: BenchLoadOptions): LoadSettingsOptions {
+  const loadOptions: LoadSettingsOptions = {};
   if (options.configPath !== undefined) loadOptions.configPath = options.configPath;
   if (options.secretsPath !== undefined) loadOptions.secretsPath = options.secretsPath;
   if (options.env !== undefined) loadOptions.env = options.env;
-  return hasExplicit || options.env !== undefined ? loadSettings(loadOptions) : loadSettings();
+  return loadOptions;
+}
+
+/** 复用正式 loadSettings（工作目录、GATEWAY_CONFIG_FILE/SECRETS_FILE、env 覆盖语义一致）。 */
+export function loadBenchSettings(options: BenchLoadOptions = {}): LoadedSettings {
+  return loadSettings(explicitLoadOptions(options));
+}
+
+function applyConcurrencyOverride(
+  effective: Settings,
+  concurrency: number,
+  records: OverrideRecord[],
+): void {
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 16) {
+    throw new Error(`并发槽必须为 1..16 的整数，收到 ${String(concurrency)}`);
+  }
+  const before = effective.search.max_concurrent;
+  effective.search.max_concurrent = concurrency;
+  records.push({
+    path: "search.max_concurrent",
+    requested: String(concurrency),
+    applied: true,
+    before,
+    after: concurrency,
+    note: "网关服务并发上限（提交并发量另行记录）",
+  });
+}
+
+function applyEmbeddingOverride(
+  effective: Settings,
+  embedding: "enable" | "disable",
+  records: OverrideRecord[],
+  warnings: string[],
+): void {
+  const before = effective.embedding.enabled;
+  const after = embedding === "enable";
+  effective.embedding.enabled = after;
+  if (after && effective.embedding.model.trim() === "") {
+    warnings.push("显式启用向量但 embedding.model 为空，正式初始化会跳过 embedding。");
+  }
+  records.push({
+    path: "embedding.enabled",
+    requested: embedding,
+    applied: true,
+    before,
+    after,
+    note: "显式切换向量/语义层开关",
+  });
+}
+
+function isExplicitEmbedding(value: BenchOverrides["embedding"]): value is "enable" | "disable" {
+  return value === "enable" || value === "disable";
 }
 
 /** 显式覆盖项（只修改本次测试运行的副本，不写回配置）。 */
@@ -52,40 +114,12 @@ export function applyOverrides(
   const effective = structuredClone(settings) as Settings;
   const records: OverrideRecord[] = [];
   const warnings: string[] = [];
-
   if (overrides.concurrency !== undefined) {
-    if (!Number.isSafeInteger(overrides.concurrency) || overrides.concurrency < 1 || overrides.concurrency > 16) {
-      throw new Error(`并发槽必须为 1..16 的整数，收到 ${String(overrides.concurrency)}`);
-    }
-    const before = effective.search.max_concurrent;
-    effective.search.max_concurrent = overrides.concurrency;
-    records.push({
-      path: "search.max_concurrent",
-      requested: String(overrides.concurrency),
-      applied: true,
-      before,
-      after: overrides.concurrency,
-      note: "网关服务并发上限（提交并发量另行记录）",
-    });
+    applyConcurrencyOverride(effective, overrides.concurrency, records);
   }
-
-  if (overrides.embedding === "enable" || overrides.embedding === "disable") {
-    const before = effective.embedding.enabled;
-    const after = overrides.embedding === "enable";
-    effective.embedding.enabled = after;
-    if (after && effective.embedding.model.trim() === "") {
-      warnings.push("显式启用向量但 embedding.model 为空，正式初始化会跳过 embedding。");
-    }
-    records.push({
-      path: "embedding.enabled",
-      requested: overrides.embedding,
-      applied: true,
-      before,
-      after,
-      note: "显式切换向量/语义层开关",
-    });
+  if (isExplicitEmbedding(overrides.embedding)) {
+    applyEmbeddingOverride(effective, overrides.embedding, records, warnings);
   }
-
   return { settings: effective, applied: { requested: { ...overrides }, records, warnings } };
 }
 
@@ -121,102 +155,183 @@ function buildSources(catalog: ReturnType<typeof catalogFor>): SourceDescriptor[
   }));
 }
 
-function embeddingProbeDetail(detail: string | undefined, secretValues: readonly string[]): string | undefined {
-  return detail === undefined ? undefined : redactString(detail, secretValues);
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
-async function initSemanticRuntime(input: RuntimeFactoryInput): Promise<{
-  provider: EmbeddingProvider | null;
-  probe: { attempted: boolean; ok?: boolean; detail?: string };
-  warnings: string[];
-}> {
-  const { settings, secrets, logger } = input;
-  const warnings: string[] = [];
-  const secretValues = collectSecretStrings(secrets);
-  let provider: EmbeddingProvider | null = null;
-  let probe: { attempted: boolean; ok?: boolean; detail?: string } = { attempted: false };
-  const embedding = settings.embedding;
-  if (embedding.enabled && embedding.model) {
-    try {
-      provider = createEmbeddingProvider(
-        {
-          provider: embedding.provider,
-          baseUrl: embedding.base_url,
-          apiKey: secrets.embedding.api_key,
-          model: embedding.model,
-          dim: embedding.dim,
-          timeoutMs: embedding.timeout_ms,
-          batchSize: embedding.batch_size,
-          concurrency: embedding.concurrency,
-          maxInputChars: embedding.max_input_chars,
-          queryPrefix: embedding.query_prefix,
-          passagePrefix: embedding.passage_prefix,
-        },
-        logger,
-      );
-      probe = { attempted: true };
-      const result = await provider.probe();
-      probe = { attempted: true, ok: result.ok && Boolean(result.dim), detail: embeddingProbeDetail(result.detail, secretValues) };
-      if (!probe.ok || !result.dim || result.dim <= 0) {
-        throw new Error(result.detail ?? "embedding 探针失败");
-      }
-    } catch (err) {
-      provider = null;
-      warnings.push(`embedding 初始化失败，语义重排已禁用：${redactString(err instanceof Error ? err.message : String(err), secretValues)}`);
+/** 日志与诊断文本脱敏密钥并去掉本地工作目录前缀。 */
+function sanitizeMessage(message: string, secretValues: readonly string[], root: string): string {
+  const redacted = redactString(message, secretValues);
+  return root.length > 1 ? redacted.split(root).join(".") : redacted;
+}
+
+function sanitizeLoadedWarnings(
+  warnings: readonly string[],
+  loaded: Pick<LoadedSettings, "configPath" | "secretsPath">,
+  secretValues: readonly string[],
+  root: string,
+): string[] {
+  const paths: Array<[string, string]> = [
+    [loaded.secretsPath, "secrets.yaml"],
+    [loaded.configPath, "gateway.yaml"],
+  ];
+  return warnings.map((warning) => {
+    let out = sanitizeMessage(warning, secretValues, root);
+    for (const [path, label] of paths) {
+      if (path.length > 1 && out.includes(path)) out = out.split(path).join(label);
     }
-  } else if (embedding.enabled) {
-    warnings.push("embedding.enabled=true 但 embedding.model 为空，语义层未启用。");
-  }
-
-  return { provider, probe, warnings };
+    return out;
+  });
 }
 
-async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRuntimeHandle> {
-  const { loaded, settings, secrets, logger } = input;
-  const secretValues = collectSecretStrings(secrets);
-  const warnings: string[] = [...loaded.warnings];
+type SemanticProbe = { attempted: boolean; ok?: boolean; detail?: string };
 
-  let loadedExtensionCounts = { loadedFetch: 0, loadedEngines: 0, errors: [] as Array<{ id: string; error: string }> };
-  let loadedObjectPlugins: ReadonlyMap<string, unknown> | undefined;
+interface SemanticRuntimeInit {
+  provider: EmbeddingProvider | null;
+  dim: number;
+  probe: SemanticProbe;
+  warnings: string[];
+}
+
+function disabledSemantic(warnings: string[] = []): SemanticRuntimeInit {
+  return { provider: null, dim: 0, probe: { attempted: false }, warnings };
+}
+
+function failedSemantic(probe: SemanticProbe, detail: string, secretValues: readonly string[], root: string): SemanticRuntimeInit {
+  const message = `embedding 初始化失败，语义重排已禁用：${sanitizeMessage(detail, secretValues, root)}`;
+  return { provider: null, dim: 0, probe, warnings: [message] };
+}
+
+function probeDetail(
+  detail: string | undefined,
+  secretValues: readonly string[],
+  root: string,
+): string | undefined {
+  return detail === undefined ? undefined : sanitizeMessage(detail, secretValues, root);
+}
+
+async function initSemanticRuntime(input: RuntimeFactoryInput, root: string): Promise<SemanticRuntimeInit> {
+  const { settings, secrets, logger } = input;
+  const embedding = settings.embedding;
+  if (!embedding.enabled) return disabledSemantic();
+  if (!embedding.model) return disabledSemantic(["embedding.enabled=true 但 embedding.model 为空，语义层未启用。"]);
+  const secretValues = collectSecretStrings(secrets);
   try {
-    const loadedExtensions = await loadExtensions(process.cwd(), {
-      logger,
+    const runtime = await probeEmbeddingProvider(embedding, secrets.embedding.api_key, logger);
+    const probe: SemanticProbe = {
+      attempted: true,
+      ok: runtime.probe.ok && Boolean(runtime.probe.dim),
+      detail: probeDetail(runtime.probe.detail, secretValues, root),
+    };
+    if (runtime.dim <= 0) {
+      return failedSemantic(probe, runtime.probe.detail ?? "embedding 探针失败", secretValues, root);
+    }
+    return { provider: runtime.provider, dim: runtime.dim, probe, warnings: [] };
+  } catch (error) {
+    return failedSemantic({ attempted: true }, errorText(error), secretValues, root);
+  }
+}
+
+type ExtensionCounts = NonNullable<DependencyStatus["extensions"]>;
+
+interface LoadedRuntimeExtensions {
+  objects: ReadonlyMap<string, unknown> | undefined;
+  counts: ExtensionCounts;
+  warnings: string[];
+}
+
+function closeFormalResources(
+  storeRuntime: FetchStoreRuntime,
+  pool: BrowserPool | undefined,
+  services: ExtensionServices | undefined,
+): Promise<void> {
+  services?.close();
+  resetExternalEngineProvidersForTests();
+  storeRuntime.close();
+  return pool ? pool.closeAll() : Promise.resolve();
+}
+
+function extensionCountsOf(
+  loadedExtensions: Awaited<ReturnType<typeof loadExtensions>>,
+  secretValues: readonly string[],
+  root: string,
+): ExtensionCounts {
+  return {
+    loadedFetch: loadedExtensions.fetch.length,
+    loadedEngines: loadedExtensions.engines.length,
+    errors: loadedExtensions.errors.map((error) => ({
+      id: error.id,
+      error: sanitizeMessage(error.error, secretValues, root),
+    })),
+  };
+}
+
+async function loadRuntimeExtensions(
+  input: RuntimeFactoryInput,
+  root: string,
+  services: ExtensionServices,
+): Promise<LoadedRuntimeExtensions> {
+  const { settings, secrets, logger } = input;
+  const secretValues = collectSecretStrings(secrets);
+  try {
+    const loadedExtensions = await loadExtensions(root, {
+      services,
       extensionConfig: settings.extensions,
       extensionSecrets: secrets.extensions,
     });
     for (const error of loadedExtensions.errors) {
-      logger.warn(`扩展 ${error.id} 加载失败：${error.error}`);
+      logger.warn(`扩展 ${error.id} 加载失败：${sanitizeMessage(error.error, secretValues, root)}`);
     }
     setExternalEngineProviders(loadedExtensions.engines);
-    loadedObjectPlugins = loadedExtensions.objects;
-    loadedExtensionCounts = {
-      loadedFetch: loadedExtensions.fetch.length,
-      loadedEngines: loadedExtensions.engines.length,
-      errors: loadedExtensions.errors.map((error) => ({
-        id: error.id,
-        error: redactString(error.error, secretValues),
-      })),
+    return {
+      objects: loadedExtensions.objects,
+      counts: extensionCountsOf(loadedExtensions, secretValues, root),
+      warnings: [],
     };
-  } catch (err) {
-    setExternalEngineProviders([]);
-    const message = redactString(err instanceof Error ? err.message : String(err), secretValues);
-    warnings.push(`第三方扩展加载失败，继续使用内置实现：${message}`);
-    loadedExtensionCounts = { loadedFetch: 0, loadedEngines: 0, errors: [{ id: "extensions", error: message }] };
+  } catch (error) {
+    services.close();
+    resetExternalEngineProvidersForTests();
+    const message = sanitizeMessage(errorText(error), secretValues, root);
+    return {
+      objects: undefined,
+      counts: { loadedFetch: 0, loadedEngines: 0, errors: [{ id: "extensions", error: message }] },
+      warnings: [`第三方扩展加载失败，继续使用内置实现：${message}`],
+    };
   }
+}
 
-  const semantic = await initSemanticRuntime(input);
-  warnings.push(...semantic.warnings);
+function appendCatalogDiagnostics(
+  warnings: string[],
+  catalog: ReturnType<typeof catalogFor>,
+  secretValues: readonly string[],
+  root: string,
+): void {
+  for (const warning of catalog.warnings) warnings.push(sanitizeMessage(warning, secretValues, root));
+  for (const conflict of catalog.conflicts) warnings.push(sanitizeMessage(conflict.message, secretValues, root));
+}
 
-  const service = createRuntimeSearchService(settings, secrets, logger, {
-    embeddingProvider: semantic.provider,
-    metricsSink: input.metricsSink,
-    objectPlugins: loadedObjectPlugins,
-  });
+function embeddingDependency(
+  settings: Settings,
+  semantic: SemanticRuntimeInit,
+): NonNullable<DependencyStatus["embedding"]> {
+  return {
+    enabledRequested: settings.embedding.enabled,
+    enabledActual: semantic.provider !== null,
+    ...(settings.embedding.provider ? { provider: settings.embedding.provider } : {}),
+    ...(settings.embedding.model ? { model: settings.embedding.model } : {}),
+    probed: semantic.probe.attempted,
+    ...(semantic.probe.ok !== undefined ? { probeOk: semantic.probe.ok } : {}),
+    ...(semantic.probe.detail ? { detail: semantic.probe.detail } : {}),
+  };
+}
 
-  const catalog = catalogFor(settings, secrets);
-  for (const warning of catalog.warnings) warnings.push(redactString(warning, secretValues));
-  for (const conflict of catalog.conflicts) warnings.push(redactString(conflict.message, secretValues));
-  const dependencies: DependencyStatus = {
+function buildRuntimeDependencies(
+  settings: Settings,
+  secrets: Secrets,
+  semantic: SemanticRuntimeInit,
+  extensionCounts: ExtensionCounts,
+): DependencyStatus {
+  return {
     searxng: {
       url: settings.searxng.url,
       timeoutMs: settings.searxng.timeout_ms,
@@ -229,33 +344,71 @@ async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRu
       maxConcurrent: settings.search.max_concurrent,
       fanoutDefault: settings.search.fanout_default,
     },
-    embedding: {
-      enabledRequested: settings.embedding.enabled,
-      enabledActual: semantic.provider !== null,
-      ...(settings.embedding.provider ? { provider: settings.embedding.provider } : {}),
-      ...(settings.embedding.model ? { model: settings.embedding.model } : {}),
-      probed: semantic.probe.attempted,
-      ...(semantic.probe.ok !== undefined ? { probeOk: semantic.probe.ok } : {}),
-      ...(semantic.probe.detail ? { detail: semantic.probe.detail } : {}),
-    },
-    extensions: loadedExtensionCounts,
+    embedding: embeddingDependency(settings, semantic),
+    extensions: extensionCounts,
     secretsConfigured: secretsConfiguredList(secrets),
   };
-  const status: RuntimeStatus = {
-    boundary: "service",
-    sources: buildSources(catalog),
-    dependencies,
-    warnings,
-  };
+}
 
-  return {
-    status,
-    search: (params) => service.search(params),
-    single: (request) => service.single(request),
-    close: () => {
-      resetExternalEngineProvidersForTests();
-    },
+async function createFormalRuntime(input: RuntimeFactoryInput): Promise<SearchRuntimeHandle> {
+  const { loaded, settings, secrets, logger } = input;
+  const secretValues = collectSecretStrings(secrets);
+  const root = process.cwd();
+  const warnings: string[] = sanitizeLoadedWarnings(loaded.warnings, loaded, secretValues, root);
+  const storeRuntime = createFetchStoreRuntime(settings, logger, { sweep: false });
+  let pool: BrowserPool | undefined;
+  let services: ExtensionServices | undefined;
+  let closing: Promise<void> | undefined;
+  const close = (): Promise<void> => {
+    closing ??= closeFormalResources(storeRuntime, pool, services);
+    return closing;
   };
+  try {
+    const browserPool = createBrowserPool(settings, secrets, logger);
+    pool = browserPool;
+    const semantic = await initSemanticRuntime(input, root);
+    warnings.push(...semantic.warnings);
+    services = createExtensionServices(
+      root,
+      settings.plugin_cache,
+      logger,
+      extensionRuntimeResources({
+        settings,
+        provider: semantic.provider,
+        dim: semantic.dim,
+        pool: browserPool,
+        store: storeRuntime.store,
+      }),
+    );
+    const extensions = await loadRuntimeExtensions(input, root, services);
+    warnings.push(...extensions.warnings);
+
+    const service = createRuntimeSearchService(settings, secrets, logger, {
+      embeddingProvider: semantic.provider,
+      metricsSink: input.metricsSink,
+      objectPlugins: extensions.objects,
+      files: createReverseImageFiles(storeRuntime.store, settings.search.reverse_image.local_max_bytes),
+    });
+
+    const catalog = catalogFor(settings, secrets);
+    appendCatalogDiagnostics(warnings, catalog, secretValues, root);
+    const status: RuntimeStatus = {
+      boundary: "service",
+      sources: buildSources(catalog),
+      dependencies: buildRuntimeDependencies(settings, secrets, semantic, extensions.counts),
+      warnings,
+    };
+
+    return {
+      status,
+      search: (params) => service.search(params),
+      single: (request) => service.single(request),
+      close,
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
 
 export function createFormalRuntimeFactory(): SearchRuntimeFactory {
@@ -270,7 +423,7 @@ export function defineRuntimeFactory(
   id: string,
   create: (input: RuntimeFactoryInput) => Promise<SearchRuntimeHandle> | SearchRuntimeHandle,
 ): SearchRuntimeFactory {
-  return { id, create: async (input) => await create(input) };
+  return { id, create: async (input) => create(input) };
 }
 
 export function defaultLogger(): Logger {

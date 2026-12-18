@@ -73,22 +73,18 @@ interface SearxngEval {
   kind?: "http" | "timeout" | "network" | "invalid_json";
 }
 
+const SEARXNG_EVAL_BY_MODE: Record<SearxngMode, () => SearxngEval> = {
+  ok: () => ({ ok: true, hasResults: true }),
+  empty: () => ({ ok: true, hasResults: false }),
+  http500: () => ({ ok: false, kind: "http" }),
+  timeout: () => ({ ok: false, kind: "timeout" }),
+  body_hang: () => ({ ok: false, kind: "timeout" }),
+  network: () => ({ ok: false, kind: "network" }),
+  invalid_json: () => ({ ok: false, kind: "invalid_json" }),
+};
+
 function evalSearxng(mode: SearxngMode): SearxngEval {
-  switch (mode) {
-    case "ok":
-      return { ok: true, hasResults: true };
-    case "empty":
-      return { ok: true, hasResults: false };
-    case "http500":
-      return { ok: false, kind: "http" };
-    case "timeout":
-    case "body_hang":
-      return { ok: false, kind: "timeout" };
-    case "network":
-      return { ok: false, kind: "network" };
-    case "invalid_json":
-      return { ok: false, kind: "invalid_json" };
-  }
+  return SEARXNG_EVAL_BY_MODE[mode]();
 }
 
 interface DeepseekEval {
@@ -97,24 +93,19 @@ interface DeepseekEval {
   kind?: "api" | "auth" | "timeout" | "network" | "invalid";
 }
 
+const DEEPSEEK_EVAL_BY_MODE: Record<DeepseekMode, () => DeepseekEval> = {
+  ok: () => ({ ok: true, hasResults: true }),
+  empty: () => ({ ok: true, hasResults: false }),
+  api: () => ({ ok: false, kind: "api" }),
+  auth: () => ({ ok: false, kind: "auth" }),
+  timeout: () => ({ ok: false, kind: "timeout" }),
+  body_hang: () => ({ ok: false, kind: "timeout" }),
+  network: () => ({ ok: false, kind: "network" }),
+  invalid: () => ({ ok: false, kind: "invalid" }),
+};
+
 function evalDeepseek(mode: DeepseekMode): DeepseekEval {
-  switch (mode) {
-    case "ok":
-      return { ok: true, hasResults: true };
-    case "empty":
-      return { ok: true, hasResults: false };
-    case "api":
-      return { ok: false, kind: "api" };
-    case "auth":
-      return { ok: false, kind: "auth" };
-    case "timeout":
-    case "body_hang":
-      return { ok: false, kind: "timeout" };
-    case "network":
-      return { ok: false, kind: "network" };
-    case "invalid":
-      return { ok: false, kind: "invalid" };
-  }
+  return DEEPSEEK_EVAL_BY_MODE[mode]();
 }
 
 function searxngMetricStatus(mode: SearxngMode): "success" | "empty" | "timeout" | "failed" {
@@ -167,32 +158,47 @@ function expectedErrorCode(searxngKind: SearxngEval["kind"], deepseekKind: Deeps
   }
 }
 
-function evaluateFresh(searxngMode: SearxngMode, deepseekMode: DeepseekMode): ExpectedOutcome {
-  const searxng = evalSearxng(searxngMode);
-  const deepseek = evalDeepseek(deepseekMode);
-  const upstreamProvided = Boolean(deepseek.ok && deepseek.hasResults);
-  const lastData = searxng.ok;
+function evaluationHasResults(evaluation: SearxngEval | DeepseekEval): boolean {
+  return Boolean(evaluation.ok && evaluation.hasResults);
+}
 
-  if (!lastData && !upstreamProvided) {
-    return {
-      ok: false,
-      code: expectedErrorCode(searxng.kind, deepseek.ok ? undefined : deepseek.kind),
-      searxngResult: false,
-      deepseekResult: false,
-      searxngFallbackNote: false,
-      incomplete: true,
-    };
-  }
+function freshFailureOutcome(searxng: SearxngEval, deepseek: DeepseekEval): ExpectedOutcome {
+  return {
+    ok: false,
+    code: expectedErrorCode(searxng.kind, deepseek.ok ? undefined : deepseek.kind),
+    searxngResult: false,
+    deepseekResult: false,
+    searxngFallbackNote: false,
+    incomplete: true,
+  };
+}
 
+function freshSuccessOutcome(
+  searxng: SearxngEval,
+  deepseek: DeepseekEval,
+  upstreamProvided: boolean,
+): ExpectedOutcome {
   const degraded = !searxng.ok || !deepseek.ok;
   return {
     ok: true,
-    searxngResult: Boolean(searxng.ok && searxng.hasResults),
-    deepseekResult: Boolean(deepseek.ok && deepseek.hasResults),
+    searxngResult: evaluationHasResults(searxng),
+    deepseekResult: evaluationHasResults(deepseek),
     deepseekFailureKind: deepseek.ok ? undefined : deepseek.kind,
     searxngFallbackNote: !searxng.ok && upstreamProvided,
     incomplete: degraded,
   };
+}
+
+function evaluateFresh(searxngMode: SearxngMode, deepseekMode: DeepseekMode): ExpectedOutcome {
+  const searxng = evalSearxng(searxngMode);
+  const deepseek = evalDeepseek(deepseekMode);
+  const upstreamProvided = evaluationHasResults(deepseek);
+
+  if (!searxng.ok && !upstreamProvided) {
+    return freshFailureOutcome(searxng, deepseek);
+  }
+
+  return freshSuccessOutcome(searxng, deepseek, upstreamProvided);
 }
 
 interface SearchModel {
@@ -223,6 +229,52 @@ function noteConfigFetch(model: SearchModel): void {
   model.configAt = model.now;
 }
 
+function configSearchResponse(world: SearchWorld): Response {
+  world.calls.config += 1;
+  return new Response(
+    JSON.stringify({ engines: [{ name: "mock", enabled: true }], categories: ["general"] }),
+    { status: 200, headers: JSON_HEADERS },
+  );
+}
+
+function searxngSearchResponse(
+  world: SearchWorld,
+  url: string,
+  signal: AbortSignal | null,
+): Response | Promise<Response> {
+  world.calls.searxng += 1;
+  const query = new URL(url).searchParams.get("q") ?? "";
+  return buildSearxngFaultResponse(world.state.searxngMode, query, signal);
+}
+
+function deepseekSearchResponse(
+  world: SearchWorld,
+  init: RequestInit,
+  signal: AbortSignal | null,
+): Response | Promise<Response> {
+  world.calls.deepseek += 1;
+  const body = JSON.parse(String(init.body ?? "{}")) as { query?: string };
+  return buildDeepseekFaultResponse(world.state.deepseekMode, String(body.query ?? ""), signal);
+}
+
+function routeSearchFetch(
+  world: SearchWorld,
+  url: string,
+  init: RequestInit,
+  signal: AbortSignal | null,
+): Response | Promise<Response> {
+  if (url.startsWith(`${SEARXNG_URL}/config`)) return configSearchResponse(world);
+  if (url.startsWith(`${SEARXNG_URL}/search`)) return searxngSearchResponse(world, url, signal);
+  if (url.startsWith(`${DEEPSEEK_URL}/search`)) return deepseekSearchResponse(world, init, signal);
+  throw new Error(`意外网络请求：${url}`);
+}
+
+function finishSearchFetch<T>(world: SearchWorld, promise: Promise<T>): Promise<T> {
+  return promise.finally(() => {
+    world.inflight -= 1;
+  });
+}
+
 function createWorld(): SearchWorld {
   vi.useFakeTimers();
   vi.setSystemTime(BASE_TIME_MS);
@@ -238,35 +290,8 @@ function createWorld(): SearchWorld {
   const stub = makeFetchStub((url, init) => {
     const signal = init.signal ?? null;
     world.inflight += 1;
-    const done = <T>(p: Promise<T>): Promise<T> =>
-      p.finally(() => {
-        world.inflight -= 1;
-      });
     try {
-      if (url.startsWith(`${SEARXNG_URL}/config`)) {
-        world.calls.config += 1;
-        return done(
-          Promise.resolve(
-            new Response(
-              JSON.stringify({ engines: [{ name: "mock", enabled: true }], categories: ["general"] }),
-              { status: 200, headers: JSON_HEADERS },
-            ),
-          ),
-        );
-      }
-      if (url.startsWith(`${SEARXNG_URL}/search`)) {
-        world.calls.searxng += 1;
-        const query = new URL(url).searchParams.get("q") ?? "";
-        return done(Promise.resolve(buildSearxngFaultResponse(world.state.searxngMode, query, signal)));
-      }
-      if (url.startsWith(`${DEEPSEEK_URL}/search`)) {
-        world.calls.deepseek += 1;
-        const body = JSON.parse(String(init.body ?? "{}")) as { query?: string };
-        return done(
-            Promise.resolve(buildDeepseekFaultResponse(world.state.deepseekMode, String(body.query ?? ""), signal)),
-          );
-      }
-      throw new Error(`意外网络请求：${url}`);
+      return finishSearchFetch(world, Promise.resolve(routeSearchFetch(world, url, init, signal)));
     } catch (err) {
       world.inflight -= 1;
       return Promise.reject(err);

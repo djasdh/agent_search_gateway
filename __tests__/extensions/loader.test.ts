@@ -74,7 +74,7 @@ const ENGINE_ENTRY = [
   "",
 ].join("\n");
 
-/** 把收到的 pluginConfig / pluginSecrets / 上下文隔离结果塞进失败消息，测试里可直接读回。 */
+/** 失败消息只回传非敏感字段与私有密钥的布尔校验，不携带密钥原值。 */
 const CONTEXT_PROBE_ENGINE_ENTRY = [
   "export const engine = {",
   '  id: "gateway.search:demo",',
@@ -96,11 +96,11 @@ const CONTEXT_PROBE_ENGINE_ENTRY = [
   "          nestedFrozen: ctx.pluginConfig?.nested",
   "            ? Object.isFrozen(ctx.pluginConfig.nested)",
   "            : null,",
-  "          secrets: ctx.pluginSecrets ?? null,",
+  "          secretKeys: ctx.pluginSecrets ? Object.keys(ctx.pluginSecrets).sort() : null,",
+  "          secretCookieMatches: ctx.pluginSecrets?.cookie === 'manifest-value',",
   "          secretsFrozen: ctx.pluginSecrets ? Object.isFrozen(ctx.pluginSecrets) : null,",
   "          hostConfig: ctx.config ?? null,",
   "          hostSecrets: ctx.secrets ?? null,",
-  "          filesSame: ctx.files === globalThis.__asgTestFiles,",
   "          files: ctx.files",
   "            ? {",
   "                get: typeof ctx.files.get === 'function',",
@@ -154,11 +154,11 @@ interface ContextProbe {
   config: unknown;
   configFrozen: boolean | null;
   nestedFrozen: boolean | null;
-  secrets: unknown;
+  secretKeys: string[] | null;
+  secretCookieMatches: boolean;
   secretsFrozen: boolean | null;
   hostConfig: unknown;
   hostSecrets: unknown;
-  filesSame: boolean;
   files: { get: boolean; openReadStream: boolean } | null;
   query: string;
   categories: string[] | null;
@@ -166,30 +166,24 @@ interface ContextProbe {
 }
 
 /** 调用被包装的 search runtime，读回宿主注入的配置/密钥与上下文隔离结果。 */
-async function readContextProbe(provider: EngineProvider): Promise<ContextProbe> {
+async function readContextProbe(provider: EngineProvider, query = "q"): Promise<ContextProbe> {
   const runtime = provider.runtime;
   if (runtime?.kind !== "search") throw new Error("expected search runtime");
   const files = {
     get: () => undefined,
     openReadStream: () => undefined,
   };
-  const key = "__asgTestFiles";
-  (globalThis as Record<string, unknown>)[key] = files;
-  try {
-    const result = await runtime.search(
-      "q",
-      { categories: ["demo"], recallLimit: 10, signal: new AbortController().signal },
-      {
-        config: { search: { builtin: { leak: true } } },
-        secrets: { search: { leak: { api_key: "host-secret" } } },
-        files,
-      },
-    );
-    if (result.ok) throw new Error("expected probe failure");
-    return JSON.parse(result.error.message) as ContextProbe;
-  } finally {
-    delete (globalThis as Record<string, unknown>)[key];
-  }
+  const result = await runtime.search(
+    query,
+    { categories: ["demo"], recallLimit: 10, signal: new AbortController().signal },
+    {
+      config: { search: { builtin: { leak: true } } },
+      secrets: { search: { leak: { api_key: "host-secret" } } },
+      files,
+    },
+  );
+  if (result.ok) throw new Error("expected probe failure");
+  return JSON.parse(result.error.message) as ContextProbe;
 }
 
 
@@ -750,7 +744,7 @@ describe("扩展配置覆盖（类别重绑定 / 上下文隔离 / secret）", (
     ).resolves.toMatchObject({ ok: false });
   });
 
-  it("外部插件拿不到宿主 config / secrets，并透传 files / 请求 options", async () => {
+  it("普通文本搜索只透传请求 options，不泄漏宿主 config / secrets / files", async () => {
     const root = tempRoot();
     writeExtension(
       root,
@@ -763,11 +757,79 @@ describe("扩展配置覆盖（类别重绑定 / 上下文隔离 / secret）", (
     const probe = await readContextProbe(loaded.engines[0]!);
     expect(probe.hostConfig).toEqual({});
     expect(probe.hostSecrets).toEqual({});
-    expect(probe.filesSame).toBe(true);
-    expect(probe.files).toEqual({ get: true, openReadStream: true });
+    expect(probe.files).toBeNull();
     expect(probe.query).toBe("q");
     expect(probe.categories).toEqual(["demo"]);
     expect(probe.recallLimit).toBe(10);
+  });
+
+  it("普通搜索查询形如 file@ 引用时也不获得临时文件读取权", async () => {
+    const root = tempRoot();
+    writeExtension(
+      root,
+      "demo-search",
+      manifest({ id: "demo-search", name: "Demo 搜索", provides: ["search"] }),
+      CONTEXT_PROBE_ENGINE_ENTRY,
+    );
+
+    const loaded = await loadExtensions(root);
+    const probe = await readContextProbe(loaded.engines[0]!, "file@abcdef");
+    expect(probe.files).toBeNull();
+    expect(probe.query).toBe("file@abcdef");
+  });
+
+  it("反图 URL 查询不注入额外文件视图，也不泄漏宿主引用内容", async () => {
+    const root = tempRoot();
+    const entry = CONTEXT_PROBE_ENGINE_ENTRY
+      .replaceAll("gateway.search", "gateway.reverse_image")
+      .replace('runtime: {\n    kind: "search",', 'runtime: {\n    kind: "reverse_image",');
+    writeExtension(
+      root,
+      "demo-image",
+      manifest({ id: "demo-image", name: "Demo 图搜", provides: ["search"] }),
+      entry,
+    );
+
+    const loaded = await loadExtensions(root);
+    const provider = loaded.engines[0]!;
+    expect(provider.runtime!.kind).toBe("reverse_image");
+    const runtime = provider.runtime!;
+    const result = await runtime.search(
+      "https://example.com/a.jpg",
+      { categories: ["demo"], signal: new AbortController().signal },
+      { config: {}, secrets: {}, files: { get: () => undefined, openReadStream: () => undefined } },
+    );
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    const probe = JSON.parse(result.error.message) as ContextProbe;
+    expect(probe.files).toBeNull();
+    expect(probe.hostConfig).toEqual({});
+  });
+
+  it("反图 file@ 输入获得仅授权当前引用的只读文件视图", async () => {
+    const root = tempRoot();
+    const entry = CONTEXT_PROBE_ENGINE_ENTRY
+      .replaceAll("gateway.search", "gateway.reverse_image")
+      .replace('runtime: {\n    kind: "search",', 'runtime: {\n    kind: "reverse_image",');
+    writeExtension(
+      root,
+      "demo-image",
+      manifest({ id: "demo-image", name: "Demo 图搜", provides: ["search"] }),
+      entry,
+    );
+
+    const loaded = await loadExtensions(root);
+    const runtime = loaded.engines[0]!.runtime!;
+    const result = await runtime.search(
+      "file@abcdef",
+      { categories: ["demo"], signal: new AbortController().signal },
+      { config: {}, secrets: {}, files: { get: () => undefined, openReadStream: () => undefined } },
+    );
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    const probe = JSON.parse(result.error.message) as ContextProbe;
+    expect(probe.files).toEqual({ get: true, openReadStream: true });
+    expect(probe.hostConfig).toEqual({});
   });
 
   it("防御性忽略非对象的扩展配置", async () => {
@@ -1051,7 +1113,8 @@ describe("密钥只认 manifest id", () => {
       extensionSecrets: { "gateway.search:demo": { cookie: "legacy-value" } },
     });
     const legacyProbe = await readContextProbe(legacy.engines[0]!);
-    expect(legacyProbe.secrets).toBeNull();
+    expect(legacyProbe.secretKeys).toBeNull();
+    expect(legacyProbe.secretCookieMatches).toBe(false);
 
     const current = await loadExtensions(root, {
       extensionSecrets: {
@@ -1060,7 +1123,8 @@ describe("密钥只认 manifest id", () => {
       },
     });
     const currentProbe = await readContextProbe(current.engines[0]!);
-    expect(currentProbe.secrets).toEqual({ cookie: "manifest-value" });
+    expect(currentProbe.secretKeys).toEqual(["cookie"]);
+    expect(currentProbe.secretCookieMatches).toBe(true);
     expect(currentProbe.secretsFrozen).toBe(true);
   });
 

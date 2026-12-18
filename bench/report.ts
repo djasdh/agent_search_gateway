@@ -104,8 +104,23 @@ function sourceRow(stats: SourceStats): unknown[] {
   ];
 }
 
-export function renderReport(manifest: RunManifest, summary: RunSummary): string {
-  const lines: string[] = [];
+type RuntimeDependencies = RunManifest["runtime"]["dependencies"];
+
+function formatCodeVersion(manifest: RunManifest): string {
+  const cv = manifest.codeVersion;
+  const branch = cv.gitBranch ? `@${cv.gitBranch}` : "";
+  return (
+    `package=${cv.packageVersion} gateway=${cv.gatewayVersion ?? "unknown"} ` +
+    `git=${cv.gitCommit ?? "unknown"}${branch} dirty=${String(cv.gitDirty)}`
+  );
+}
+
+function formatTestTime(manifest: RunManifest): string {
+  const finished = manifest.testTime.finishedAt ? ` → ${manifest.testTime.finishedAt}` : "";
+  return `${manifest.testTime.startedAt}${finished} (${manifest.testTime.timezone})`;
+}
+
+function appendManifestSection(lines: string[], manifest: RunManifest): void {
   lines.push(`# 搜索性能与观测报告：${manifest.runId}`);
   lines.push("");
   lines.push("## 运行清单摘要");
@@ -120,12 +135,8 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
     `- 并发：每轮提交并发=${manifest.parameters.submitConcurrency}，网关并发上限=${manifest.parameters.gatewayConcurrencyLimit}` +
       `（配置值 ${manifest.parameters.gatewayConcurrencyConfigured}）`,
   );
-  const cv = manifest.codeVersion;
-  lines.push(
-    `- 代码版本：package=${cv.packageVersion} gateway=${cv.gatewayVersion ?? "unknown"} ` +
-      `git=${cv.gitCommit ?? "unknown"}${cv.gitBranch ? `@${cv.gitBranch}` : ""} dirty=${String(cv.gitDirty)}`,
-  );
-  lines.push(`- 测试时间：${manifest.testTime.startedAt}${manifest.testTime.finishedAt ? ` → ${manifest.testTime.finishedAt}` : ""} (${manifest.testTime.timezone})`);
+  lines.push(`- 代码版本：${formatCodeVersion(manifest)}`);
+  lines.push(`- 测试时间：${formatTestTime(manifest)}`);
   lines.push(`- 配置：\`${manifest.config.configPath}\` / 密钥文件：\`${manifest.config.secretsPath}\`　工作目录：\`${manifest.config.workingDirectory}\``);
   lines.push(`- 配置摘要：\`${manifest.config.configDigest}\`　·　脱敏策略版本：${manifest.redaction.policyVersion}`);
   if (manifest.resumeInfo) {
@@ -135,7 +146,9 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
   }
   if (manifest.lastError) lines.push(`- 最近错误：${manifest.lastError}`);
   lines.push("");
+}
 
+function appendSampleSection(lines: string[], summary: RunSummary): void {
   lines.push("## 样本与吞吐");
   lines.push("");
   const sc = summary.sampleCounts;
@@ -150,7 +163,9 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
   lines.push(`- 分位数算法：${summary.quantileAlgorithm}`);
   lines.push(`- 缺失指标：${summary.missingMetrics.length > 0 ? summary.missingMetrics.join(", ") : "无"}`);
   lines.push("");
+}
 
+function appendOverallSection(lines: string[], summary: RunSummary): void {
   lines.push("## 总体指标");
   lines.push("");
   const overall = summary.overall;
@@ -176,9 +191,12 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
   lines.push("");
   lines.push("注：非空率不能代替相关性或新闻时效性评价；质量评价沿用 `eval/run_eval.py`（hit-rate/precision）。");
   lines.push("");
+}
 
+function appendLatencySection(lines: string[], summary: RunSummary): void {
   lines.push("### 延迟与阶段（ms）");
   lines.push("");
+  const overall = summary.overall;
   lines.push(
     ...table(
       ["阶段", "样本", "缺失", "平均", "中位数", "P90", "P95", "P99", "最大"],
@@ -203,7 +221,9 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
     ),
   );
   lines.push("");
+}
 
+function appendCategorySection(lines: string[], summary: RunSummary): void {
   lines.push("## 按类别分组");
   lines.push("");
   lines.push(
@@ -216,7 +236,9 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
     ),
   );
   lines.push("");
+}
 
+function appendSourceSection(lines: string[], summary: RunSummary): void {
   lines.push("## 按源分组");
   lines.push("");
   lines.push(
@@ -230,7 +252,9 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
     ),
   );
   lines.push("");
+}
 
+function appendBatchSection(lines: string[], summary: RunSummary): void {
   lines.push("## 按批次分组");
   lines.push("");
   lines.push(
@@ -244,10 +268,11 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
     ),
   );
   lines.push("");
+}
 
+function appendCriticalPathSection(lines: string[], cp: RunSummary["criticalPathSummary"]): void {
   lines.push("## 关键路径（T-04）");
   lines.push("");
-  const cp = summary.criticalPathSummary;
   lines.push(
     `- 来源：metrics=${cp.metricsOriginCount}，单源=${cp.singleOriginCount}，缺失=${cp.missingOriginCount}` +
       `　·　检测到并发重叠请求数：${cp.overlapDetectedCount}　·　源时间区间数：${cp.sourceIntervalCount}`,
@@ -286,27 +311,29 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
     );
     lines.push("");
   }
+}
 
-  lines.push("## 配置覆盖与依赖状态");
-  lines.push("");
+function appendOverridesSection(lines: string[], manifest: RunManifest): void {
   if (manifest.config.overrides.length === 0) {
     lines.push("- 配置覆盖项：无（沿用本地生效配置）");
-  } else {
-    lines.push(
-      ...table(
-        ["路径", "请求", "已应用", "原值", "新值", "说明"],
-        manifest.config.overrides.map((item) => [
-          item.path,
-          item.requested,
-          item.applied,
-          JSON.stringify(item.before),
-          JSON.stringify(item.after),
-          item.note ?? "",
-        ]),
-      ),
-    );
+    return;
   }
-  lines.push("");
+  lines.push(
+    ...table(
+      ["路径", "请求", "已应用", "原值", "新值", "说明"],
+      manifest.config.overrides.map((item) => [
+        item.path,
+        item.requested,
+        item.applied,
+        JSON.stringify(item.before),
+        JSON.stringify(item.after),
+        item.note ?? "",
+      ]),
+    ),
+  );
+}
+
+function appendWarningsAndEnabledSources(lines: string[], manifest: RunManifest): void {
   if (manifest.config.warnings.length > 0 || manifest.runtime.warnings.length > 0) {
     lines.push("- 配置/运行警告：");
     for (const warning of [...manifest.config.warnings, ...manifest.runtime.warnings]) {
@@ -314,7 +341,9 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
     }
   }
   lines.push(`- 启用源（${manifest.runtime.enabledSourceIds.length}）：${manifest.runtime.enabledSourceIds.join(", ") || "—"}`);
-  lines.push("");
+}
+
+function appendRuntimeSourcesTable(lines: string[], manifest: RunManifest): void {
   lines.push(
     ...table(
       ["源", "组", "启用", "可用", "路由", "来源"],
@@ -328,43 +357,114 @@ export function renderReport(manifest: RunManifest, summary: RunSummary): string
       ]),
     ),
   );
-  lines.push("");
-  const dep = manifest.runtime.dependencies;
-  lines.push(
-    ...table(
-      ["依赖", "状态"],
-      [
-        ["searxng", `configured=${dep.searxng?.configured ?? "N/A"} url=${dep.searxng?.url ?? "—"} probed=${dep.searxng?.probed ?? "N/A"}`],
-        [
-          "search",
-          `max_results=${dep.search?.maxResults ?? "—"} cap=${dep.search?.maxResultsCap ?? "—"} ` +
-            `max_concurrent=${dep.search?.maxConcurrent ?? "—"}`,
-        ],
-        [
-          "embedding",
-          `requested=${dep.embedding?.enabledRequested ?? "—"} actual=${dep.embedding?.enabledActual ?? "—"} ` +
-            `model=${dep.embedding?.model ?? "—"} probed=${dep.embedding?.probed ?? "—"} ok=${dep.embedding?.probeOk ?? "—"}` +
-            `${dep.embedding?.detail ? ` detail=${dep.embedding.detail}` : ""}`,
-        ],
-        [
-          "extensions",
-          `fetch=${dep.extensions?.loadedFetch ?? "—"} engines=${dep.extensions?.loadedEngines ?? "—"} ` +
-            `errors=${dep.extensions?.errors.length ?? 0}` +
-            `${dep.extensions?.errors.length ? ` (${dep.extensions.errors.map((e) => `${e.id}: ${e.error}`).join("; ")})` : ""}`,
-        ],
-        [
-          "secrets",
-          (dep.secretsConfigured ?? [])
-            .map((item) => `${item.path}=${item.configured ? "已配置" : "空"}`)
-            .join(", ") || "—",
-        ],
-      ],
-    ),
+}
+
+function searxngDependencyRow(dep: RuntimeDependencies): unknown[] {
+  return [
+    "searxng",
+    `configured=${dep.searxng?.configured ?? "N/A"} url=${dep.searxng?.url ?? "—"} probed=${dep.searxng?.probed ?? "N/A"}`,
+  ];
+}
+
+function searchDependencyRow(dep: RuntimeDependencies): unknown[] {
+  return [
+    "search",
+    `max_results=${dep.search?.maxResults ?? "—"} cap=${dep.search?.maxResultsCap ?? "—"} ` +
+      `max_concurrent=${dep.search?.maxConcurrent ?? "—"}`,
+  ];
+}
+
+type EmbeddingDependency = NonNullable<RuntimeDependencies["embedding"]>;
+type ExtensionsDependency = NonNullable<RuntimeDependencies["extensions"]>;
+
+function embeddingDetailSuffix(embedding: EmbeddingDependency): string {
+  if (embedding.detail) return ` detail=${embedding.detail}`;
+  return "";
+}
+
+function embeddingSummary(embedding: EmbeddingDependency): string {
+  return (
+    `requested=${embedding.enabledRequested ?? "—"} actual=${embedding.enabledActual ?? "—"} ` +
+    `model=${embedding.model ?? "—"} probed=${embedding.probed ?? "—"} ok=${embedding.probeOk ?? "—"}` +
+    embeddingDetailSuffix(embedding)
   );
+}
+
+function embeddingDependencyRow(dep: RuntimeDependencies): unknown[] {
+  const embedding = dep.embedding;
+  if (!embedding) return ["embedding", "requested=— actual=— model=— probed=— ok=—"];
+  return ["embedding", embeddingSummary(embedding)];
+}
+
+function extensionsSummary(extensions: ExtensionsDependency): string {
+  const suffix = extensions.errors.length
+    ? ` (${extensions.errors.map((e) => `${e.id}: ${e.error}`).join("; ")})`
+    : "";
+  return (
+    `fetch=${extensions.loadedFetch ?? "—"} engines=${extensions.loadedEngines ?? "—"} ` +
+    `errors=${extensions.errors.length}${suffix}`
+  );
+}
+
+function extensionsDependencyRow(dep: RuntimeDependencies): unknown[] {
+  const extensions = dep.extensions;
+  if (!extensions) return ["extensions", "fetch=— engines=— errors=0"];
+  return ["extensions", extensionsSummary(extensions)];
+}
+
+function secretsDependencyRow(dep: RuntimeDependencies): unknown[] {
+  const secrets = dep.secretsConfigured ?? [];
+  return [
+    "secrets",
+    secrets.map((item) => `${item.path}=${item.configured ? "已配置" : "空"}`).join(", ") || "—",
+  ];
+}
+
+function dependencyRows(dep: RuntimeDependencies): unknown[][] {
+  return [
+    searxngDependencyRow(dep),
+    searchDependencyRow(dep),
+    embeddingDependencyRow(dep),
+    extensionsDependencyRow(dep),
+    secretsDependencyRow(dep),
+  ];
+}
+
+function appendDependenciesTable(lines: string[], manifest: RunManifest): void {
+  lines.push(...table(["依赖", "状态"], dependencyRows(manifest.runtime.dependencies)));
+}
+
+function appendConfigSection(lines: string[], manifest: RunManifest): void {
+  lines.push("## 配置覆盖与依赖状态");
   lines.push("");
+  appendOverridesSection(lines, manifest);
+  lines.push("");
+  appendWarningsAndEnabledSources(lines, manifest);
+  lines.push("");
+  appendRuntimeSourcesTable(lines, manifest);
+  lines.push("");
+  appendDependenciesTable(lines, manifest);
+  lines.push("");
+}
+
+function appendRedactionSection(lines: string[], manifest: RunManifest): void {
   lines.push("## 脱敏说明");
   lines.push("");
   for (const note of manifest.redaction.notes) lines.push(`- ${note}`);
   lines.push("");
+}
+
+export function renderReport(manifest: RunManifest, summary: RunSummary): string {
+  const lines: string[] = [];
+  appendManifestSection(lines, manifest);
+  appendSampleSection(lines, summary);
+  appendOverallSection(lines, summary);
+  appendLatencySection(lines, summary);
+  appendCategorySection(lines, summary);
+  appendSourceSection(lines, summary);
+  appendBatchSection(lines, summary);
+  appendCriticalPathSection(lines, summary.criticalPathSummary);
+  appendConfigSection(lines, manifest);
+  appendRedactionSection(lines, manifest);
   return `${lines.join("\n")}\n`;
 }

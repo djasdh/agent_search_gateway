@@ -222,65 +222,87 @@ function serializableResult(value: unknown): unknown {
   }
 }
 
-function validateInit(init: unknown): SetupInit {
-  if (typeof init !== "object" || init === null) {
-    throw new Error("setup worker 收到的 init 不是对象");
+const PLUGIN_STRING_KEYS = ["id", "name", "version"] as const;
+const PATH_STRING_KEYS = [
+  "root",
+  "pluginDir",
+  "dataDir",
+  "tempDir",
+  "config",
+  "secrets",
+  "backendDirBase",
+] as const;
+
+function requireInitObject(value: unknown, message: string): Record<string, unknown> {
+  if (typeof value !== "object" || value === null) {
+    throw new Error(message);
   }
-  const raw = init as Record<string, unknown>;
-  if (raw.protocolVersion !== SETUP_PROTOCOL_VERSION) {
+  return value as Record<string, unknown>;
+}
+
+function validateProtocolVersion(value: unknown): void {
+  if (value !== SETUP_PROTOCOL_VERSION) {
     throw new Error(
-      `setup 协议版本不匹配：worker 期望 ${SETUP_PROTOCOL_VERSION}，收到 ${String(raw.protocolVersion)}`,
+      `setup 协议版本不匹配：worker 期望 ${SETUP_PROTOCOL_VERSION}，收到 ${String(value)}`,
     );
   }
-  if (typeof raw.entry !== "string" || raw.entry.length === 0) {
+}
+
+function validateInitEntry(value: unknown): void {
+  if (typeof value !== "string" || value.length === 0) {
     throw new Error("setup init 缺少 entry");
   }
-  if (!SETUP_ACTIONS.includes(raw.action as SetupAction)) {
-    throw new Error(`setup init 的 action 不合法：${String(raw.action)}`);
+}
+
+function validateInitAction(value: unknown): void {
+  if (!SETUP_ACTIONS.includes(value as SetupAction)) {
+    throw new Error(`setup init 的 action 不合法：${String(value)}`);
   }
-  if (!Array.isArray(raw.backends) || raw.backends.some((item) => typeof item !== "string")) {
+}
+
+function validateInitBackends(value: unknown): void {
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
     throw new Error("setup init 的 backends 必须是字符串数组");
   }
+}
 
-  if (typeof raw.plugin !== "object" || raw.plugin === null) {
-    throw new Error("setup init 缺少 plugin 信息");
-  }
-  const plugin = raw.plugin as Record<string, unknown>;
-  for (const key of ["id", "name", "version"] as const) {
+function validateInitPlugin(value: unknown): void {
+  const plugin = requireInitObject(value, "setup init 缺少 plugin 信息");
+  for (const key of PLUGIN_STRING_KEYS) {
     if (typeof plugin[key] !== "string" || plugin[key].length === 0) {
       throw new Error(`setup init 的 plugin.${key} 必须是非空字符串`);
     }
   }
+}
 
-  if (typeof raw.host !== "object" || raw.host === null) {
-    throw new Error("setup init 缺少 host 信息");
-  }
-  const host = raw.host as Record<string, unknown>;
+function validateInitHost(value: unknown): void {
+  const host = requireInitObject(value, "setup init 缺少 host 信息");
   if (host.os !== "linux" && host.os !== "darwin" && host.os !== "win32") {
     throw new Error(`setup init 的 host.os 不合法：${String(host.os)}`);
   }
   if (typeof host.arch !== "string" || host.arch.length === 0) {
     throw new Error("setup init 的 host.arch 必须是非空字符串");
   }
+}
 
-  if (typeof raw.paths !== "object" || raw.paths === null) {
-    throw new Error("setup init 缺少 paths");
-  }
-  const paths = raw.paths as Record<string, unknown>;
-  for (const key of [
-    "root",
-    "pluginDir",
-    "dataDir",
-    "tempDir",
-    "config",
-    "secrets",
-    "backendDirBase",
-  ] as const) {
+function validateInitPaths(value: unknown): void {
+  const paths = requireInitObject(value, "setup init 缺少 paths");
+  for (const key of PATH_STRING_KEYS) {
     if (typeof paths[key] !== "string" || paths[key].length === 0) {
       throw new Error(`setup init 的 paths.${key} 必须是非空字符串`);
     }
   }
+}
 
+function validateInit(init: unknown): SetupInit {
+  const raw = requireInitObject(init, "setup worker 收到的 init 不是对象");
+  validateProtocolVersion(raw.protocolVersion);
+  validateInitEntry(raw.entry);
+  validateInitAction(raw.action);
+  validateInitBackends(raw.backends);
+  validateInitPlugin(raw.plugin);
+  validateInitHost(raw.host);
+  validateInitPaths(raw.paths);
   return raw as unknown as SetupInit;
 }
 

@@ -53,16 +53,7 @@ export function readTextIfExists(file: string): string | undefined {
   }
 }
 
-/**
- * 读取 YAML Document；文件缺失时返回空对象文档（exists=false），
- * 便于 `config set` 在 secrets.yaml 不存在时新建。
- */
-export function readYamlDocument(file: string): LoadedDocument {
-  if (!fs.existsSync(file)) {
-    return { doc: parseDocument("{}") as Document.Parsed, text: "", exists: false };
-  }
-
-  const text = fs.readFileSync(file, "utf8");
+function parseYamlOrThrow(file: string, text: string): Document.Parsed {
   let doc: Document.Parsed;
   try {
     doc = parseDocument(text) as Document.Parsed;
@@ -81,6 +72,20 @@ export function readYamlDocument(file: string): LoadedDocument {
       `${file} 解析失败：${doc.errors.map((e) => e.message).join("; ")}`,
     );
   }
+  return doc;
+}
+
+/**
+ * 读取 YAML Document；文件缺失时返回空对象文档（exists=false），
+ * 便于 `config set` 在 secrets.yaml 不存在时新建。
+ */
+export function readYamlDocument(file: string): LoadedDocument {
+  if (!fs.existsSync(file)) {
+    return { doc: parseDocument("{}") as Document.Parsed, text: "", exists: false };
+  }
+
+  const text = fs.readFileSync(file, "utf8");
+  const doc = parseYamlOrThrow(file, text);
 
   if (doc.contents === null || doc.contents === undefined) {
     return { doc: parseDocument("{}") as Document.Parsed, text, exists: true };
@@ -181,6 +186,18 @@ export function parseConfigValue(raw: string, forceString = false): unknown {
   }
 }
 
+function splitConfigTarget(trimmed: string): { target: ConfigTarget; rest: string } {
+  if (trimmed !== "secrets" && !trimmed.startsWith("secrets.")) {
+    return { target: "config", rest: trimmed };
+  }
+  const rest = trimmed.slice("secrets".length).replace(/^\./, "");
+  return { target: "secrets", rest };
+}
+
+function configDisplay(target: ConfigTarget, segments: readonly string[]): string {
+  return target === "secrets" ? ["secrets", ...segments].join(".") : segments.join(".");
+}
+
 /**
  * 解析 `secrets.gateway.token` 这类路径。
  * 顶层 `secrets` 前缀选择 secrets.yaml，其余段原样作为 YAML 路径。
@@ -191,14 +208,7 @@ export function resolveConfigPath(raw: string): ResolvedConfigPath {
     throw new CliError("UNEXPECTED", EXIT.USAGE, "配置路径不能为空");
   }
 
-  let target: ConfigTarget = "config";
-  let rest = trimmed;
-  if (trimmed === "secrets" || trimmed.startsWith("secrets.")) {
-    target = "secrets";
-    rest = trimmed.slice("secrets".length);
-    if (rest.startsWith(".")) rest = rest.slice(1);
-  }
-
+  const { target, rest } = splitConfigTarget(trimmed);
   const segments = rest.length === 0 ? [] : rest.split(".");
   if (segments.some((segment) => segment.length === 0)) {
     throw new CliError("UNEXPECTED", EXIT.USAGE, `非法配置路径：${raw}`);
@@ -210,7 +220,7 @@ export function resolveConfigPath(raw: string): ResolvedConfigPath {
   return {
     target,
     path: segments,
-    display: target === "secrets" ? ["secrets", ...segments].join(".") : segments.join("."),
+    display: configDisplay(target, segments),
   };
 }
 

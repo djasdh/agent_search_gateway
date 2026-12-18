@@ -21,6 +21,13 @@ export const EXTENSION_PROVIDES = ["search", "fetch"] as const;
 
 export type ExtensionProvide = (typeof EXTENSION_PROVIDES)[number];
 
+/** 扩展可声明的宿主服务：缓存、向量索引、基础 HTTP、抓取、浏览器与文件。 */
+export const EXTENSION_SERVICES = ["cache", "index", "http", "fetch", "browser", "files"] as const;
+
+export type ExtensionService = (typeof EXTENSION_SERVICES)[number];
+
+const EXTENSION_SERVICES_MESSAGE = `services 只能包含 ${EXTENSION_SERVICES.join(" / ")}`;
+
 /** V2 manifest 文件名；0.4.0 起是唯一接受的 manifest 文件。 */
 export const V2_MANIFEST_FILE = "asg-extension.json";
 
@@ -111,6 +118,11 @@ const manifestV2Schema = z.object({
   backends: z.array(backendSchema).optional(),
   fetch_channels: z.array(fetchChannelSchema).optional(),
   search_engines: z.array(searchEngineSchema).optional(),
+  /** 只允许声明已支持的服务，省略或空数组均表示不使用。 */
+  services: z
+    .array(z.enum(EXTENSION_SERVICES, EXTENSION_SERVICES_MESSAGE), "services 必须是数组")
+    .refine((items) => new Set(items).size === items.length, "services 不允许重复值")
+    .optional(),
   objects: z
     .array(objectDefinitionSchema)
     .superRefine((items, ctx) => {
@@ -166,15 +178,27 @@ export function isValidExtensionVersion(value: string): boolean {
   return EXTENSION_VERSION_RE.test(value);
 }
 
+function hasDisallowedEntryChars(value: string): boolean {
+  return (
+    value.includes("/") ||
+    value.includes("\\") ||
+    value.includes("\0") ||
+    value.includes("..") ||
+    value.includes(":") ||
+    path.isAbsolute(value)
+  );
+}
+
+function hasValidEntryExtension(value: string): boolean {
+  return value.endsWith(".mjs") || value.endsWith(".js");
+}
+
 /** entry 必须是安装目录内的单个文件名，不能带路径、不能是绝对路径。 */
 export function isValidEntryName(value: string): boolean {
-  if (!value || value === "." || value === "..") return false;
+  if (!value) return false;
   if (value.startsWith(".")) return false;
-  if (value.includes("/") || value.includes("\\") || value.includes("\0")) return false;
-  if (value.includes("..")) return false;
-  if (value.includes(":")) return false;
-  if (path.isAbsolute(value)) return false;
-  return value.endsWith(".mjs") || value.endsWith(".js");
+  if (hasDisallowedEntryChars(value)) return false;
+  return hasValidEntryExtension(value);
 }
 
 function formatIssues(error: z.ZodError): string {
@@ -186,39 +210,50 @@ function formatIssues(error: z.ZodError): string {
     .join("；");
 }
 
-/** 解析 manifest 文本；失败抛 ManifestError（中文说明）。 */
-export function parseManifest(text: string, file: string = V2_MANIFEST_FILE): ExtensionManifest {
-  let raw: unknown;
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function parseManifestJson(text: string, file: string): unknown {
   try {
-    raw = JSON.parse(text);
+    return JSON.parse(text);
   } catch (error) {
+    throw new ManifestError(`${file} 不是合法 JSON：${errorMessage(error)}`);
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function assertManifestApiVersion(raw: unknown, file: string): void {
+  if (!isPlainRecord(raw)) return;
+  if (raw.api_version !== 2) {
     throw new ManifestError(
-      `${file} 不是合法 JSON：${error instanceof Error ? error.message : String(error)}`,
+      `${file} 校验失败：0.4.0 起只接受 asg-extension.json（api_version: 2）；V1 插件请升级到 0.2.x`,
     );
   }
+}
 
-  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
-    const apiVersion = (raw as { api_version?: unknown }).api_version;
-    if (apiVersion !== 2) {
-      throw new ManifestError(
-        `${file} 校验失败：0.4.0 起只接受 asg-extension.json（api_version: 2）；V1 插件请升级到 0.2.x`,
-      );
-    }
+function assertManifestConfigSchema(configSchema: unknown, file: string): void {
+  if (configSchema === undefined) return;
+  try {
+    validateConfigSchemaDefinition(configSchema);
+  } catch (error) {
+    throw new ManifestError(`${file} 校验失败：${errorMessage(error)}`);
   }
+}
+
+/** 解析 manifest 文本；失败抛 ManifestError（中文说明）。 */
+export function parseManifest(text: string, file: string = V2_MANIFEST_FILE): ExtensionManifest {
+  const raw = parseManifestJson(text, file);
+  assertManifestApiVersion(raw, file);
 
   const result = manifestV2Schema.safeParse(raw);
   if (!result.success) {
     throw new ManifestError(`${file} 校验失败：${formatIssues(result.error)}`);
   }
 
-  if (result.data.config_schema !== undefined) {
-    try {
-      validateConfigSchemaDefinition(result.data.config_schema);
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new ManifestError(`${file} 校验失败：${detail}`);
-    }
-  }
-
+  assertManifestConfigSchema(result.data.config_schema, file);
   return result.data as ExtensionManifest;
 }

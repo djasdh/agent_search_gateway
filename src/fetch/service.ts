@@ -1,18 +1,40 @@
 import type { Logger } from "../logger.js";
 import type { BrowserPool } from "../browser/pool.js";
 import { renderWithPlaywright } from "../browser/render.js";
-import { parseRef } from "../engines/ref.js";
+import { invalidRefMessage, parseRef } from "../engines/ref.js";
 import { ObjectResolveError, type ObjectPlugin } from "../extensions/objects.js";
 import { ErrorCodes, withCode } from "../utils/errors.js";
-import { abortError, isAbortLikeError, raceWithAbort } from "../utils/timeout.js";
+import {
+  abortError,
+  raceWithAbort,
+  startDeadline,
+  type DeadlineHandle,
+} from "../utils/timeout.js";
 import { FetchCache, type RenderMode } from "./cache.js";
-import { baseContentType, formatBytes, renderTextBody } from "./convert.js";
-import { analyzeJsShell, countVisibleChars } from "./content.js";
+import { formatBytes } from "./convert.js";
+import { analyzeJsShell, countVisibleChars, type JsShellAnalysis } from "./content.js";
 import { parseDataImage } from "./data-uri.js";
-import { directFetch, findFetchProvider, type DirectFetchResult } from "./direct.js";
+import {
+  directFetch,
+  findFetchProvider,
+  type DirectFetchResult,
+  type FetchErrorKind,
+} from "./direct.js";
 import { createFlareSolverrClient, type FlareSolverrClient } from "./flaresolverr.js";
-import { htmlToMarkdown } from "./html2md.js";
-import { pdfToText } from "./pdf.js";
+import {
+  appendTruncationNote,
+  browserFailureReason,
+  capOutput,
+  clampMaxChars,
+  directErrorCode,
+  directFailureSummary,
+  extractPdfContent,
+  hasPdfContentType,
+  renderDirectText,
+  renderHtmlContent,
+  safeLogUrl,
+} from "./page-content.js";
+import type { FetchProvider } from "./plugins/types.js";
 import type { FetchStore } from "./store.js";
 import type { FetchProviderRegistry } from "./plugins/registry.js";
 import {
@@ -22,6 +44,8 @@ import {
   type FlaresolverrSettings,
 } from "../settings/index.js";
 
+export { capOutput } from "./page-content.js";
+
 /** fetch 的浏览器渲染策略；默认 auto（内容判空后自动升级）。 */
 export type FetchRenderMode = "auto" | "always" | "never";
 
@@ -29,6 +53,8 @@ export interface FetchParams {
   url: string;
   maxChars?: number;
   render?: FetchRenderMode;
+  /** 调用方取消信号（MCP handler signal 等）；中止时立即结束等待并返回取消错误。 */
+  signal?: AbortSignal;
 }
 
 export interface FetchOutcome {
@@ -84,8 +110,122 @@ function resolveFailure(ref: string, code: string, message: string): FetchResolv
   return { ok: false, ref, code, text: withCode(code, message) };
 }
 
+/** 抓取请求被调用方中止：不改 MCP 契约，沿用 FETCH_TIMEOUT 错误码与取消文本。 */
+function canceledFetchOutcome(): FetchOutcome {
+  const code = ErrorCodes.FETCH_TIMEOUT;
+  return { ok: false, code, text: withCode(code, "抓取已取消") };
+}
+
+/** 普通抓取触及 fetch.timeout_ms 总期限：沿用 FETCH_TIMEOUT。 */
+function timedOutFetchOutcome(timeoutMs: number): FetchOutcome {
+  const code = ErrorCodes.FETCH_TIMEOUT;
+  return { ok: false, code, text: withCode(code, `抓取超时 (>${timeoutMs}ms)`) };
+}
+
 function abortFailure(ref: string): FetchResolveOutcome {
   return resolveFailure(ref, "OBJECT_ABORTED", "对象读取已取消");
+}
+
+function resolveTimeoutFailure(ref: string, timeoutMs: number): FetchResolveOutcome {
+  return resolveFailure(ref, "OBJECT_TIMEOUT", `对象读取超时 (>${timeoutMs}ms)`);
+}
+
+function resolveWebTimeoutFailure(ref: string, timeoutMs: number): FetchResolveOutcome {
+  const outcome = timedOutFetchOutcome(timeoutMs);
+  return { ok: false, ref, code: outcome.code, text: outcome.text };
+}
+
+function renderFailOutcome(message: string): FetchOutcome {
+  const code = ErrorCodes.FETCH_RENDER_FAIL;
+  return { ok: false, code, text: withCode(code, message) };
+}
+
+function renderFailureDetail(errors: string[]): string {
+  return errors.length > 0 ? `（${errors.join("；")}）` : "";
+}
+
+const STATIC_FAILURE_HINTS: Readonly<Partial<Record<FetchErrorKind, string>>> = {
+  unsupported_type: "\n\n该内容类型无法处理。",
+  blocked_private_ip: "\n\n出于安全考虑已阻止内网地址访问。",
+  timeout: "\n\n目标站响应过慢。",
+};
+
+function invalidRefOutcome(ref: string): FetchResolveOutcome {
+  return resolveFailure(
+    ref,
+    "OBJECT_INVALID_REF",
+    invalidRefMessage(ref) ?? `无效的对象引用：${ref}`,
+  );
+}
+
+function resolveDeadlineFailure(
+  ref: string,
+  pluginId: string,
+  deadline: DeadlineHandle,
+  timeoutMs: number,
+): FetchResolveOutcome | undefined {
+  if (deadline.canceled()) return abortFailure(ref);
+  if (!deadline.timedOut()) return undefined;
+  if (pluginId === "web") return resolveWebTimeoutFailure(ref, timeoutMs);
+  return resolveTimeoutFailure(ref, timeoutMs);
+}
+
+function resolveErrorFailure(
+  ref: string,
+  pluginId: string,
+  deadline: DeadlineHandle,
+  timeoutMs: number,
+  error: unknown,
+): FetchResolveOutcome {
+  const failure = resolveDeadlineFailure(ref, pluginId, deadline, timeoutMs);
+  if (failure) return failure;
+  if (pluginId === "web") {
+    return resolveFailure(ref, "OBJECT_RESOLVE_FAILED", "web@ 对象读取失败");
+  }
+  if (pluginId === "file") {
+    return resolveFailure(ref, "OBJECT_RESOLVE_FAILED", "file@ 对象读取失败");
+  }
+  return pluginErrorFailure(ref, error);
+}
+
+function fetchDeadlineFailure(
+  deadline: DeadlineHandle,
+  timeoutMs: number,
+): FetchOutcome | undefined {
+  if (deadline.canceled()) return canceledFetchOutcome();
+  if (deadline.timedOut()) return timedOutFetchOutcome(timeoutMs);
+  return undefined;
+}
+
+function checkDeadline(deadline: DeadlineHandle): void {
+  if (deadline.canceled()) throw abortError();
+  if (deadline.expired()) throw abortError(true);
+}
+
+function resolvedPluginOutcome(
+  ref: string,
+  resolved: { type: string; data: unknown; version?: string },
+): FetchResolveOutcome {
+  return {
+    ok: true,
+    ref,
+    type: resolved.type,
+    data: resolved.data,
+    ...(resolved.version !== undefined ? { version: resolved.version } : {}),
+    text: textOfData(resolved.data),
+  };
+}
+
+function pluginErrorFailure(ref: string, error: unknown): FetchResolveOutcome {
+  if (error instanceof ObjectResolveError) {
+    return resolveFailure(ref, error.code, error.message);
+  }
+  const rawCode = (error as { code?: unknown } | null | undefined)?.code;
+  const code =
+    typeof rawCode === "string" && rawCode.trim().length > 0
+      ? rawCode.trim()
+      : "OBJECT_RESOLVE_FAILED";
+  return resolveFailure(ref, code, `对象 ${ref} 读取失败：${errorMessageOf(error)}`);
 }
 
 function textOfData(data: unknown): string {
@@ -96,11 +236,6 @@ function textOfData(data: unknown): string {
   } catch {
     return String(data);
   }
-}
-
-/** 只在提供取消信号时与 signal 竞速；复用统一实现。 */
-function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  return signal ? raceWithAbort(promise, signal) : promise;
 }
 
 function shouldUpgradeToFlareSolverr(
@@ -115,41 +250,12 @@ function shouldUpgradeToFlareSolverr(
   return false;
 }
 
-/** max_chars 参数钳制上限：防止 agent 传超大值把整页塞进 LLM context */
-const MAX_OUTPUT_CHARS_LIMIT = 200000;
-
-/** 截断标记；capOutput 用它兜住标题、PDF 头、渲染注释等“预算外”文本。 */
-const TRUNCATION_MARKER = "\n\n…(内容已截断)";
-/** 只有 limit 至少能放下标记 + 一点正文时才追加标记，否则直接硬切。 */
-const MIN_MARKER_LIMIT = TRUNCATION_MARKER.length + 10;
-
 const RENDER_NOTE = "\n\n> 注：此页面通过浏览器渲染获取。";
 
 /** 内嵌 data: 图片的落盘上限：单张 2MB、单次 10MB / 20 张。 */
 const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
 const MAX_INLINE_IMAGE_TOTAL_BYTES = 10 * 1024 * 1024;
 const MAX_INLINE_IMAGES = 20;
-
-function clampMaxChars(v: number | undefined): number | undefined {
-  if (v === undefined) return undefined;
-  if (v <= 0) return undefined;
-  return Math.min(v, MAX_OUTPUT_CHARS_LIMIT);
-}
-
-/**
- * 把最终输出硬性压到 limit 以内。
- *
- * 内部各路径（PDF/HTML/文本转换）只截正文，标题、PDF 头、渲染注释、截断提示都算在
- * 预算之外；这里做最后兜底，保证 `text.length <= limit`。
- * limit 太小放不下标记时直接切，绝不返回空字符串（limit >= 1 至少 1 个字符）。
- */
-export function capOutput(text: string, limit: number | undefined): string {
-  if (limit === undefined || text.length <= limit) return text;
-  if (limit >= MIN_MARKER_LIMIT) {
-    return text.slice(0, limit - TRUNCATION_MARKER.length) + TRUNCATION_MARKER;
-  }
-  return text.slice(0, limit);
-}
 
 /**
  * 日志/错误文本里抹掉 URL 凭据（https://user:pass@host/ → https://host/），
@@ -174,12 +280,41 @@ interface RenderedHtml {
   contentChars: number;
 }
 
+type BrowserEngine = "playwright" | "flaresolverr";
+
 interface BrowserRenderOutcome {
   ok: boolean;
   /** 渲染后的 markdown（不含“浏览器渲染获取”注释，便于比较正文长度）。 */
   text?: string;
-  mode?: "playwright" | "flaresolverr";
+  mode?: BrowserEngine;
   errors: string[];
+}
+
+type BrowserStep =
+  | { kind: "done"; text: string; mode: BrowserEngine }
+  | { kind: "retry"; error: string }
+  | { kind: "canceled" };
+
+interface BrowserEngineEntry {
+  engine: BrowserEngine;
+  run: (ctx: FetchRunContext) => Promise<BrowserStep>;
+}
+
+interface HtmlDirectPage {
+  md: RenderedHtml;
+  full: string;
+  analysis: JsShellAnalysis;
+  plugin: string | undefined;
+}
+
+interface FetchRunContext {
+  deadline: DeadlineHandle;
+  url: string;
+  maxChars: number | undefined;
+  mode: FetchRenderMode;
+  logUrl: string;
+  provider: FetchProvider | undefined;
+  hideLocalPath: boolean;
 }
 
 export function createFetchService(
@@ -195,71 +330,146 @@ export function createFetchService(
   const fsClient = flareSolverr ?? createFlareSolverrClient({ flaresolverr: deps.flaresolverr, ssrf });
   const cache = new FetchCache(fetchSettings.cache_max_entries, fetchSettings.cache_ttl_ms);
   const objectPlugins = deps.plugins.objects ?? new Map<string, ObjectPlugin>();
+  const filesRouteEnabled = fetchSettings.files_route !== false;
 
-  async function renderWithHtml(html: string, baseUrl: string, maxChars?: number): Promise<RenderedHtml> {
-    const imageStore = store;
+  async function renderWithHtml(
+    ctx: FetchRunContext,
+    html: string,
+    baseUrl: string,
+  ): Promise<RenderedHtml> {
+    const { deadline } = ctx;
+    checkDeadline(deadline);
+    const imageStore = filesRouteEnabled ? store : undefined;
     let inlineImages = 0;
     let inlineBytes = 0;
     const resolveImage = imageStore
       ? (src: string): string | undefined => {
+          if (deadline.expired()) return undefined;
           if (inlineImages >= MAX_INLINE_IMAGES) return undefined;
           const parsed = parseDataImage(src);
           if (!parsed) return undefined;
           if (parsed.bytes.length > MAX_INLINE_IMAGE_BYTES) return undefined;
           if (inlineBytes + parsed.bytes.length > MAX_INLINE_IMAGE_TOTAL_BYTES) return undefined;
+          if (deadline.expired()) return undefined;
           inlineImages += 1;
           inlineBytes += parsed.bytes.length;
-          const f = imageStore.put(parsed.bytes, {
-            contentType: parsed.contentType,
-            sourceUrl: baseUrl,
-          });
+          const f = imageStore.put(
+            parsed.bytes,
+            { contentType: parsed.contentType, sourceUrl: baseUrl },
+            () => checkDeadline(deadline),
+          );
           return `${deps.files_base_url}${f.url}`;
         }
       : undefined;
 
-    const md = htmlToMarkdown(html, {
+    const content = renderHtmlContent(html, {
       structural: fetchSettings.structural,
       baseUrl,
-      maxOutputChars: maxChars ?? fetchSettings.max_output_chars,
+      maxOutputChars: ctx.maxChars ?? fetchSettings.max_output_chars,
       ...(resolveImage ? { resolveImage } : {}),
     });
+    checkDeadline(deadline);
     if (inlineImages > 0) {
-      logger.debug(`fetch inline images stored: ${inlineImages} (${inlineBytes} bytes) ${baseUrl}`);
+      logger.debug(
+        `fetch inline images stored: ${inlineImages} (${inlineBytes} bytes) ${safeLogUrl(baseUrl)}`,
+      );
     }
-    const lines: string[] = [];
-    if (md.title) lines.push(`# ${md.title}`);
-    lines.push("");
-    lines.push(md.markdown);
-    return { text: lines.join("\n"), markdown: md.markdown, contentChars: md.contentChars };
+    return content;
   }
 
-  function cachedGet(mode: RenderMode, url: string, maxChars?: number): string | undefined {
-    return cache.get(mode, url, maxChars);
+  const pwPool = browserPool?.enabled ? browserPool : undefined;
+
+  function cachedSet(ctx: FetchRunContext, mode: RenderMode, text: string): void {
+    checkDeadline(ctx.deadline);
+    cache.set(mode, ctx.url, text, ctx.maxChars);
   }
-  function cachedSet(mode: RenderMode, url: string, text: string, maxChars?: number): void {
-    cache.set(mode, url, text, maxChars);
+
+  function directFailureHint(kind: FetchErrorKind | undefined): string {
+    if (kind === "too_large") {
+      return `\n\n如需下载请调大 fetch.max_download_bytes（当前上限 ${formatBytes(fetchSettings.max_download_bytes)}）。`;
+    }
+    return kind === undefined ? "" : STATIC_FAILURE_HINTS[kind] ?? "";
   }
 
   /** 文本类响应：轻转换（JSON/CSV/XML）后直出。 */
-  function renderText(direct: DirectFetchResult, url: string, maxChars?: number): FetchOutcome {
-    const base = baseContentType(direct.contentType);
-    const rendered = renderTextBody(base, direct.text ?? "", maxChars ?? fetchSettings.max_output_chars);
-    const lines = [rendered.text];
-    if (direct.truncated) {
-      lines.push("");
-      lines.push(`> 注：响应体超过 ${(fetchSettings.max_bytes / 1024 / 1024).toFixed(1)}MB，内容已截断。`);
-    }
-    const full = lines.join("\n");
+  function renderText(direct: DirectFetchResult, ctx: FetchRunContext): FetchOutcome {
+    checkDeadline(ctx.deadline);
+    const rendered = renderDirectText(
+      direct,
+      fetchSettings.max_bytes,
+      ctx.maxChars ?? fetchSettings.max_output_chars,
+    );
     // 204/205 等空响应体：ok=true 但绝不能返回空字符串，否则 agent 会以为没拿到内容。
-    if (full.trim() === "") {
-      logger.debug(`fetch empty body (${base || "unknown"}): ${url}`);
-      const detail = direct.status !== undefined ? `；HTTP ${direct.status}` : "";
-      return { ok: true, text: `（响应体为空${detail}）` };
+    if (rendered.empty) {
+      logger.debug(`fetch empty body (${rendered.base || "unknown"}): ${ctx.logUrl}`);
+      return { ok: true, text: rendered.text };
     }
     // 插件结果不进缓存：评论/直链这类产物会随调用变化，缓存会让续传和直链刷新失效。
-    if (!direct.plugin) cachedSet("direct", url, full, maxChars);
-    logger.debug(`fetch done (${base}): ${url} (${full.length} chars)`);
-    return { ok: true, text: full };
+    if (!direct.plugin) cachedSet(ctx, "direct", rendered.text);
+    logger.debug(`fetch done (${rendered.base}): ${ctx.logUrl} (${rendered.text.length} chars)`);
+    return { ok: true, text: rendered.text };
+  }
+
+  async function tryPdfTextOutcome(
+    direct: DirectFetchResult,
+    bytes: Buffer,
+    ctx: FetchRunContext,
+  ): Promise<FetchOutcome | undefined> {
+    // 取件插件产物 = 明确的「取件」语义：不抽正文，直接落盘给链接（D16 / D22）
+    if (direct.plugin !== undefined || !hasPdfContentType(direct)) return undefined;
+    const { deadline } = ctx;
+    const limit = ctx.maxChars ?? fetchSettings.max_output_chars;
+    const pdf = await extractPdfContent(bytes, deadline, limit);
+    checkDeadline(deadline);
+    if (pdf.status === "failed") {
+      logger.warn(`PDF 抽取失败，改为落盘: ${ctx.logUrl}`);
+      return undefined;
+    }
+    if (pdf.status === "empty") {
+      logger.debug(`fetch pdf 无文本层，改为落盘: ${ctx.logUrl}`);
+      return undefined;
+    }
+    cachedSet(ctx, "direct", pdf.text);
+    logger.debug(`fetch pdf done: ${ctx.logUrl} (${pdf.pages}p, ${pdf.text.length} chars)`);
+    return { ok: true, text: pdf.text };
+  }
+
+  function unsupportedBinaryOutcome(contentType: string): FetchOutcome {
+    const code = ErrorCodes.FETCH_UNSUPPORTED_TYPE;
+    return {
+      ok: false,
+      code,
+      text: withCode(code, `非网页内容（${contentType || "未知"}），且未启用产物落盘。`),
+    };
+  }
+
+  function storeBinaryOutcome(
+    targetStore: FetchStore,
+    bytes: Buffer,
+    direct: DirectFetchResult,
+    contentType: string,
+    ctx: FetchRunContext,
+  ): FetchOutcome {
+    const f = targetStore.put(
+      bytes,
+      { contentType, sourceUrl: direct.finalUrl ?? ctx.url },
+      () => checkDeadline(ctx.deadline),
+    );
+    logger.debug(
+      `fetch stored: ${ctx.logUrl} (${f.size} bytes${f.deduped ? ", deduped" : ""})`,
+    );
+    const lines = [
+      "已下载文件（非网页内容，正文未注入上下文）。",
+      "",
+      `- 类型：${contentType}`,
+      `- 大小：${f.size} 字节`,
+      `- sha256：${f.id}`,
+      ...(ctx.hideLocalPath ? [] : [`- 本地路径：${f.path}`]),
+      filesRouteEnabled
+        ? `- 下载链接：${deps.files_base_url}${f.url}`
+        : `- 文件引用：file@${f.id}`,
+    ];
+    return { ok: true, text: lines.join("\n") };
   }
 
   /**
@@ -268,62 +478,101 @@ export function createFetchService(
    */
   async function renderBinary(
     direct: DirectFetchResult,
-    url: string,
-    maxChars?: number,
-    options: { hideLocalPath?: boolean; signal?: AbortSignal } = {},
+    ctx: FetchRunContext,
   ): Promise<FetchOutcome> {
+    const { deadline } = ctx;
     const contentType = direct.contentType ?? "application/octet-stream";
-    const base = baseContentType(contentType);
     const bytes = direct.bytes ?? Buffer.alloc(0);
-    const checkAborted = (): void => {
-      if (options.signal?.aborted) throw abortError();
-    };
-    checkAborted();
+    checkDeadline(deadline);
+    const pdfOutcome = await tryPdfTextOutcome(direct, bytes, ctx);
+    if (pdfOutcome) return pdfOutcome;
+    if (!store) return unsupportedBinaryOutcome(contentType);
+    checkDeadline(deadline);
+    return storeBinaryOutcome(store, bytes, direct, contentType, ctx);
+  }
 
-    // 取件插件产物 = 明确的「取件」语义：不抽正文，直接落盘给链接（D16 / D22）
-    if (base === "application/pdf" && direct.plugin === undefined) {
-      const pdf = await pdfToText(bytes);
-      checkAborted();
-      if (pdf.ok) {
-        const body = pdf.text.trim();
-        if (body.length > 0) {
-          const limit = maxChars ?? fetchSettings.max_output_chars;
-          const clipped = body.length > limit ? `${body.slice(0, limit)}\n\n…(内容已截断)` : body;
-          const full = [`# PDF 正文（共 ${pdf.pages} 页）`, "", clipped].join("\n");
-          cachedSet("direct", url, full, maxChars);
-          logger.debug(`fetch pdf done: ${url} (${pdf.pages}p, ${clipped.length} chars)`);
-          return { ok: true, text: full };
+  function browserOrder(prefer: BrowserEngine): BrowserEngineEntry[] {
+    const playwrightEntry: BrowserEngineEntry | undefined = pwPool
+      ? {
+          engine: "playwright",
+          run: (ctx) => renderPlaywrightStep(pwPool, ctx),
         }
-        logger.debug(`fetch pdf 无文本层，改为落盘: ${url}`);
-      } else {
-        logger.warn(`PDF 抽取失败，改为落盘: ${url} (${pdf.error})`);
-      }
-    }
+      : undefined;
+    const flareEntry: BrowserEngineEntry | undefined = deps.flaresolverr.enabled
+      ? {
+          engine: "flaresolverr",
+          run: (ctx) => renderFlareStep(ctx),
+        }
+      : undefined;
+    const entries =
+      prefer === "flaresolverr"
+        ? [flareEntry, playwrightEntry]
+        : [playwrightEntry, flareEntry];
+    return entries.filter((entry): entry is BrowserEngineEntry => entry !== undefined);
+  }
 
-    if (!store) {
-      return {
-        ok: false,
-        code: ErrorCodes.FETCH_UNSUPPORTED_TYPE,
-        text: withCode(
-          ErrorCodes.FETCH_UNSUPPORTED_TYPE,
-          `非网页内容（${contentType || "未知"}），且未启用产物落盘。`,
-        ),
-      };
+  async function attemptBrowserEngine(
+    entry: BrowserEngineEntry,
+    ctx: FetchRunContext,
+  ): Promise<BrowserStep> {
+    if (ctx.deadline.expired()) return { kind: "canceled" };
+    const cached = cache.get(entry.engine, ctx.url, ctx.maxChars);
+    if (cached !== undefined) {
+      logger.debug(`fetch cache hit (${entry.engine}): ${ctx.logUrl}`);
+      return { kind: "done", text: cached, mode: entry.engine };
     }
+    return entry.run(ctx);
+  }
 
-    checkAborted();
-    const f = store.put(bytes, { contentType, sourceUrl: direct.finalUrl ?? url });
-    logger.debug(`fetch stored: ${url} -> ${f.path} (${f.size} bytes${f.deduped ? ", deduped" : ""})`);
-    const lines = [
-      "已下载文件（非网页内容，正文未注入上下文）。",
-      "",
-      `- 类型：${contentType}`,
-      `- 大小：${f.size} 字节`,
-      `- sha256：${f.id}`,
-      ...(options.hideLocalPath ? [] : [`- 本地路径：${f.path}`]),
-      `- 下载链接：${deps.files_base_url}${f.url}`,
-    ];
-    return { ok: true, text: lines.join("\n") };
+  async function acceptRenderedHtml(
+    engine: BrowserEngine,
+    page: { html: string; finalUrl?: string },
+    ctx: FetchRunContext,
+  ): Promise<BrowserStep> {
+    const md = await renderWithHtml(ctx, page.html, page.finalUrl ?? ctx.url);
+    if (ctx.deadline.expired()) return { kind: "canceled" };
+    const analysis = analyzeJsShell(page.html, md.contentChars);
+    if (md.contentChars > 0 && analysis.reason !== "cf") {
+      cachedSet(ctx, engine, md.text);
+      return { kind: "done", text: md.text, mode: engine };
+    }
+    const reason = analysis.reason === "cf" ? "仍为 Cloudflare 挑战页" : "渲染结果无正文";
+    return { kind: "retry", error: `${engine}: ${reason}` };
+  }
+
+  async function renderPlaywrightStep(
+    pool: BrowserPool,
+    ctx: FetchRunContext,
+  ): Promise<BrowserStep> {
+    const { deadline } = ctx;
+    logger.debug(`fetch render via playwright: ${ctx.logUrl}`);
+    const pw = await renderWithPlaywright(
+      pool,
+      { browser: deps.browser, ssrf },
+      logger,
+      ctx.url,
+      { minTextChars: 1, signal: deadline.signal },
+    );
+    if (deadline.expired()) return { kind: "canceled" };
+    if (!pw.ok || !pw.html) {
+      return { kind: "retry", error: `playwright: ${browserFailureReason(pw.errorCode)}` };
+    }
+    return acceptRenderedHtml("playwright", { html: pw.html, finalUrl: pw.finalUrl }, ctx);
+  }
+
+  async function renderFlareStep(ctx: FetchRunContext): Promise<BrowserStep> {
+    logger.debug(`fetch render via FlareSolverr: ${ctx.logUrl}`);
+    const fs = await fsClient.requestGet(ctx.url, ctx.deadline.signal, ctx.deadline);
+    if (ctx.deadline.expired()) return { kind: "canceled" };
+    if (!fs.ok) {
+      return { kind: "retry", error: "flaresolverr: 渲染失败" };
+    }
+    if (fs.renderedHtml === undefined) return { kind: "retry", error: "flaresolverr: 失败" };
+    return acceptRenderedHtml(
+      "flaresolverr",
+      { html: fs.renderedHtml, finalUrl: fs.finalUrl },
+      ctx,
+    );
   }
 
   /**
@@ -331,300 +580,301 @@ export function createFetchService(
    * CF 挑战页即使有少量文字也不算成功，继续下一个引擎。
    */
   async function renderViaBrowser(
-    url: string,
-    maxChars: number | undefined,
-    prefer: "playwright" | "flaresolverr",
-    signal?: AbortSignal,
+    ctx: FetchRunContext,
+    prefer: BrowserEngine,
   ): Promise<BrowserRenderOutcome> {
-    const order: Array<"playwright" | "flaresolverr"> = [];
-    if (prefer === "flaresolverr") {
-      if (deps.flaresolverr.enabled) order.push("flaresolverr");
-      if (browserPool?.enabled) order.push("playwright");
-    } else {
-      if (browserPool?.enabled) order.push("playwright");
-      if (deps.flaresolverr.enabled) order.push("flaresolverr");
-    }
-
-    if (order.length === 0) {
-      return { ok: false, errors: ["浏览器渲染未启用"] };
-    }
-
+    const order = browserOrder(prefer);
+    if (order.length === 0) return { ok: false, errors: ["浏览器渲染未启用"] };
     const errors: string[] = [];
-    for (const engine of order) {
-      if (signal?.aborted) return { ok: false, errors: ["浏览器渲染已取消"] };
-      const cached = cachedGet(engine, url, maxChars);
-      if (cached !== undefined) {
-        logger.debug(`fetch cache hit (${engine}): ${url}`);
-        return { ok: true, text: cached, mode: engine, errors };
-      }
-
-      if (engine === "playwright") {
-        logger.debug(`fetch render via playwright: ${url}`);
-        const pw = await renderWithPlaywright(
-          browserPool!,
-          { browser: deps.browser, ssrf },
-          logger,
-          url,
-          { minTextChars: 1, signal },
-        );
-        if (signal?.aborted) return { ok: false, errors: ["浏览器渲染已取消"] };
-        if (pw.ok && pw.html) {
-          const md = await renderWithHtml(pw.html, pw.finalUrl ?? url, maxChars);
-          if (signal?.aborted) return { ok: false, errors: ["浏览器渲染已取消"] };
-          const analysis = analyzeJsShell(pw.html, md.contentChars);
-          if (md.contentChars > 0 && analysis.reason !== "cf") {
-            cachedSet("playwright", url, md.text, maxChars);
-            return { ok: true, text: md.text, mode: "playwright", errors };
-          }
-          errors.push(
-            analysis.reason === "cf" ? "playwright: 仍为 Cloudflare 挑战页" : "playwright: 渲染结果无正文",
-          );
-        } else {
-          errors.push(`playwright: ${pw.errorMessage ?? "失败"}`);
-        }
-        continue;
-      }
-
-      logger.debug(`fetch render via FlareSolverr: ${url}`);
-      const fs = await fsClient.requestGet(url, signal);
-      if (signal?.aborted) return { ok: false, errors: ["浏览器渲染已取消"] };
-      if (fs.ok) {
-        const md = await renderWithHtml(fs.renderedHtml!, fs.finalUrl ?? url, maxChars);
-        if (signal?.aborted) return { ok: false, errors: ["浏览器渲染已取消"] };
-        const analysis = analyzeJsShell(fs.renderedHtml!, md.contentChars);
-        if (md.contentChars > 0 && analysis.reason !== "cf") {
-          cachedSet("flaresolverr", url, md.text, maxChars);
-          return { ok: true, text: md.text, mode: "flaresolverr", errors };
-        }
-        errors.push(
-          analysis.reason === "cf" ? "flaresolverr: 仍为 Cloudflare 挑战页" : "flaresolverr: 渲染结果无正文",
-        );
-      } else {
-        errors.push(`flaresolverr: ${fs.errorMessage ?? fs.errorKind ?? "失败"}`);
-      }
+    for (const entry of order) {
+      const step = await attemptBrowserEngine(entry, ctx);
+      if (step.kind === "canceled") return { ok: false, errors: ["浏览器渲染已取消"] };
+      if (step.kind === "done") return { ok: true, text: step.text, mode: step.mode, errors };
+      errors.push(step.error);
     }
-
     return { ok: false, errors };
   }
 
   /** 403 / 405 / 429：沿用 FlareSolverr 优先、playwright 兜底。 */
-  async function renderBlocked(url: string, maxChars?: number, signal?: AbortSignal): Promise<FetchOutcome> {
-    const rendered = await renderViaBrowser(url, maxChars, "flaresolverr", signal);
+  async function renderBlocked(ctx: FetchRunContext): Promise<FetchOutcome> {
+    const rendered = await renderViaBrowser(ctx, "flaresolverr");
     if (rendered.ok && rendered.text) {
       return { ok: true, text: rendered.text + RENDER_NOTE };
     }
-    const detail = rendered.errors.length > 0 ? `（${rendered.errors.join("；")}）` : "";
+    return renderFailOutcome(
+      `浏览器渲染失败${renderFailureDetail(rendered.errors)}。目标站可能有强反爬或网络异常。`,
+    );
+  }
+
+  function cachedDirectOutcome(
+    ctx: FetchRunContext,
+    cacheMode: "auto" | "direct",
+  ): FetchOutcome | undefined {
+    const hit = cache.get(cacheMode, ctx.url, ctx.maxChars);
+    if (hit === undefined) return undefined;
+    logger.debug(`fetch cache hit (${cacheMode}): ${ctx.logUrl}`);
+    return { ok: true, text: hit };
+  }
+
+  function cachedAlwaysOutcome(ctx: FetchRunContext): FetchOutcome | undefined {
+    const hit =
+      cache.get("playwright", ctx.url, ctx.maxChars) ??
+      cache.get("flaresolverr", ctx.url, ctx.maxChars);
+    if (hit === undefined) return undefined;
+    logger.debug(`fetch cache hit (always): ${ctx.logUrl}`);
+    return { ok: true, text: hit + RENDER_NOTE };
+  }
+
+  function cachedFetchOutcome(ctx: FetchRunContext): FetchOutcome | undefined {
+    // 插件接管判定先于缓存：避免按 URL 回放通用缓存绕过插件；插件结果也不写回通用缓存。
+    if (ctx.provider) return undefined;
+    if (ctx.mode === "always") return cachedAlwaysOutcome(ctx);
+    // 缓存按模式隔离：auto 缓存最终结果，never 复用 direct；always 只复用渲染结果。
+    const cacheMode = ctx.mode === "auto" ? "auto" : "direct";
+    return cachedDirectOutcome(ctx, cacheMode);
+  }
+
+  function hasCredentialUserInfo(rawUrl: string): boolean {
+    try {
+      const parsed = new URL(rawUrl);
+      return parsed.username !== "" || parsed.password !== "";
+    } catch {
+      return false;
+    }
+  }
+
+  function directFailureMessage(rawUrl: string, direct: DirectFetchResult): string {
+    const code = directErrorCode(direct);
+    if (code === ErrorCodes.FETCH_INVALID_URL && hasCredentialUserInfo(rawUrl)) {
+      return `抓取失败（${direct.errorKind}）：URL 不允许包含用户名或密码`;
+    }
+    return `${directFailureSummary(direct)}${directFailureHint(direct.errorKind)}`;
+  }
+
+  function directFailureOutcome(
+    ctx: FetchRunContext,
+    direct: DirectFetchResult,
+  ): FetchOutcome {
+    // 插件自定义错误码优先，避免被包成 FETCH_NETWORK。
+    if (direct.errorCode) {
+      const msg = direct.errorMessage ?? "未知错误";
+      logger.debug(`fetch failed (plugin code ${direct.errorCode}): ${ctx.logUrl}`);
+      return { ok: false, code: direct.errorCode, text: withCode(direct.errorCode, msg) };
+    }
+    const code = directErrorCode(direct);
+    logger.debug(`fetch failed: ${ctx.logUrl} kind=${direct.errorKind}`);
+    return { ok: false, code, text: withCode(code, directFailureMessage(ctx.url, direct)) };
+  }
+
+  /** direct 失败且 HTTP 状态命中 trigger_status → 浏览器反爬链路；插件错误不降级。 */
+  async function blockedFallbackOutcome(
+    ctx: FetchRunContext,
+    direct: DirectFetchResult,
+  ): Promise<FetchOutcome | undefined> {
+    if (direct.plugin !== undefined) return undefined;
+    if (ctx.mode === "never") return undefined;
+    if (!shouldUpgradeToFlareSolverr(deps.flaresolverr, direct)) return undefined;
+    const blocked = await renderBlocked(ctx);
+    checkDeadline(ctx.deadline);
+    return blocked;
+  }
+
+  async function handleDirectFailure(
+    ctx: FetchRunContext,
+    direct: DirectFetchResult,
+  ): Promise<FetchOutcome> {
+    const blocked = await blockedFallbackOutcome(ctx, direct);
+    if (blocked) return blocked;
+    return directFailureOutcome(ctx, direct);
+  }
+
+  function autoNoFallbackOutcome(
+    ctx: FetchRunContext,
+    page: HtmlDirectPage,
+  ): FetchOutcome {
+    if (page.md.markdown.trim().length === 0) {
+      return renderFailOutcome(
+        "页面正文为空，疑似依赖 JavaScript；自动渲染已关闭（flaresolverr.fallback_on_empty=false）。可改用 render=always。",
+      );
+    }
+    const text = `${page.full}\n\n> 注：页面疑似依赖 JavaScript，但自动渲染已关闭（flaresolverr.fallback_on_empty=false）。`;
+    cachedSet(ctx, "auto", text);
+    return { ok: true, text };
+  }
+
+  function jsNeverOutcome(ctx: FetchRunContext, page: HtmlDirectPage): FetchOutcome {
+    if (page.md.markdown.trim().length === 0) {
+      return renderFailOutcome(
+        "页面正文为空，疑似依赖 JavaScript 渲染（render=never）。可改用 render=auto 或 render=always。",
+      );
+    }
+    const text = `${page.full}\n\n> 注：页面疑似依赖 JavaScript；如需完整内容请使用 render=auto 或 render=always。`;
+    cachedSet(ctx, "direct", text);
+    return { ok: true, text };
+  }
+
+  function jsWarningOutcome(
+    ctx: FetchRunContext,
+    page: HtmlDirectPage,
+  ): FetchOutcome | undefined {
+    if (ctx.mode === "auto" && page.analysis.likely) return autoNoFallbackOutcome(ctx, page);
+    if (ctx.mode === "never" && page.analysis.likely) return jsNeverOutcome(ctx, page);
+    return undefined;
+  }
+
+  function finishDirectHtml(
+    ctx: FetchRunContext,
+    page: HtmlDirectPage,
+    cacheMode: RenderMode | undefined,
+  ): FetchOutcome {
+    if (cacheMode !== undefined) cachedSet(ctx, cacheMode, page.full);
+    logger.debug(`fetch done: ${ctx.logUrl} (${page.md.text.length} chars, render=${ctx.mode})`);
+    return { ok: true, text: page.full };
+  }
+
+  function noBrowserOutcome(ctx: FetchRunContext, page: HtmlDirectPage): FetchOutcome {
+    // 插件自己负责内容；显式 always 也不改写插件结果。
+    if (page.plugin !== undefined) return finishDirectHtml(ctx, page, undefined);
+    const warned = jsWarningOutcome(ctx, page);
+    if (warned) return warned;
+    return finishDirectHtml(ctx, page, ctx.mode === "auto" ? "auto" : "direct");
+  }
+
+  async function renderDirectHtml(
+    ctx: FetchRunContext,
+    direct: DirectFetchResult,
+  ): Promise<HtmlDirectPage> {
+    const html = direct.html ?? "";
+    const md = await renderWithHtml(ctx, html, direct.finalUrl ?? ctx.url);
+    checkDeadline(ctx.deadline);
+    const full = appendTruncationNote(md.text, direct.truncated, fetchSettings.max_bytes, "页面");
     return {
-      ok: false,
-      code: ErrorCodes.FETCH_RENDER_FAIL,
-      text: withCode(
-        ErrorCodes.FETCH_RENDER_FAIL,
-        `浏览器渲染失败${detail}。目标站可能有强反爬或网络异常。`,
-      ),
+      md,
+      full,
+      analysis: analyzeJsShell(html, md.contentChars),
+      plugin: direct.plugin,
     };
+  }
+
+  function shouldBrowserRender(ctx: FetchRunContext, page: HtmlDirectPage): boolean {
+    return (
+      page.plugin === undefined &&
+      (ctx.mode === "always" ||
+        (ctx.mode === "auto" && page.analysis.likely && deps.flaresolverr.fallback_on_empty))
+    );
+  }
+
+  function browserSuccessOutcome(
+    ctx: FetchRunContext,
+    page: HtmlDirectPage,
+    renderedText: string,
+    mode: BrowserEngine | undefined,
+  ): FetchOutcome {
+    const renderedFull = renderedText + RENDER_NOTE;
+    const useRendered = countVisibleChars(renderedText) > countVisibleChars(page.full);
+    const chosen = useRendered ? renderedFull : page.full;
+    // auto 缓存最终结果；always 且 direct 更完整时也写 auto，避免下次重复渲染。
+    if (ctx.mode === "auto" || !useRendered) cachedSet(ctx, "auto", chosen);
+    logger.debug(
+      `fetch done: ${ctx.logUrl} (render=${ctx.mode}, used=${useRendered ? mode : "direct"})`,
+    );
+    return { ok: true, text: chosen };
+  }
+
+  function browserFailureOutcome(
+    ctx: FetchRunContext,
+    page: HtmlDirectPage,
+    rendered: BrowserRenderOutcome,
+  ): FetchOutcome {
+    const detail = renderFailureDetail(rendered.errors);
+    // 渲染失败：direct 有正文（含图片/链接等非文本内容）就保留，绝不让“渲染失败”把已有内容吞掉。
+    if (page.md.markdown.trim().length > 0) {
+      const text = `${page.full}\n\n> 注：浏览器渲染失败${detail}，已返回直连内容。`;
+      const cacheMode = ctx.mode === "auto" ? "auto" : "direct";
+      cachedSet(ctx, cacheMode, text);
+      return { ok: true, text };
+    }
+    return renderFailOutcome(
+      `页面疑似依赖 JavaScript 或需要登录，浏览器渲染后仍无正文${detail}。`,
+    );
+  }
+
+  /** 浏览器渲染：CF 挑战优先 FlareSolverr，普通 JS 空壳优先本地 playwright。 */
+  async function renderBrowserOutcome(
+    ctx: FetchRunContext,
+    page: HtmlDirectPage,
+  ): Promise<FetchOutcome> {
+    checkDeadline(ctx.deadline);
+    const prefer = page.analysis.reason === "cf" ? "flaresolverr" : "playwright";
+    const rendered = await renderViaBrowser(ctx, prefer);
+    checkDeadline(ctx.deadline);
+    const renderedText = rendered.text;
+    if (rendered.ok && renderedText) {
+      return browserSuccessOutcome(ctx, page, renderedText, rendered.mode);
+    }
+    return browserFailureOutcome(ctx, page, rendered);
+  }
+
+  async function handleDirectHtml(
+    ctx: FetchRunContext,
+    direct: DirectFetchResult,
+  ): Promise<FetchOutcome> {
+    const page = await renderDirectHtml(ctx, direct);
+    if (shouldBrowserRender(ctx, page)) return renderBrowserOutcome(ctx, page);
+    return noBrowserOutcome(ctx, page);
+  }
+
+  async function handleDirectResult(
+    ctx: FetchRunContext,
+    direct: DirectFetchResult,
+  ): Promise<FetchOutcome> {
+    if (!direct.ok) return handleDirectFailure(ctx, direct);
+    // 非 HTML 的直出路径：不走 FlareSolverr / playwright（那些是给 HTML 反爬的）。
+    if (direct.kind === "binary") {
+      const outcome = await renderBinary(direct, ctx);
+      checkDeadline(ctx.deadline);
+      return outcome;
+    }
+    if (direct.kind === "text") return renderText(direct, ctx);
+    return handleDirectHtml(ctx, direct);
+  }
+
+  function requestDirect(ctx: FetchRunContext): Promise<DirectFetchResult> {
+    return directFetch(
+      { fetch: fetchSettings, plugins: { registry: deps.plugins.registry } },
+      ctx.url,
+      logger,
+      {
+        ...(ctx.provider ? { provider: ctx.provider } : { skipProviderSelection: true }),
+        deadline: ctx.deadline,
+      },
+    );
   }
 
   async function runFetch(
     params: FetchParams,
-    runOptions: { bypassPlugins?: boolean; signal?: AbortSignal; hideLocalPath?: boolean } = {},
+    deadline: DeadlineHandle,
+    runOptions: { bypassPlugins?: boolean; hideLocalPath?: boolean } = {},
   ): Promise<FetchOutcome> {
-    const maxChars = clampMaxChars(params.maxChars);
-    const mode: FetchRenderMode = params.render ?? "auto";
-    const signal = runOptions.signal;
-    const checkAborted = (): void => {
-      if (signal?.aborted) throw abortError();
-    };
-    checkAborted();
+    checkDeadline(deadline);
     // 入口统一脱敏一次；后续各路径的 URL 都经过 directFetch 的凭据检查，不会带 userinfo。
-    const logUrl = redactUrl(params.url);
-
-    // 插件接管判定先于缓存：避免按 URL 回放通用缓存绕过插件；插件结果也不写回通用缓存。
-    // web@ 保留对象必须走通用抓取，因此显式跳过 URL 插件匹配（后续 directFetch 也不再查表）。
-    const matchedProvider = runOptions.bypassPlugins
-      ? undefined
-      : findFetchProvider(params.url, deps.plugins.registry);
-
-    // 缓存按模式隔离：auto 缓存“最终选中的结果”，always 只复用渲染结果。
-    if (!matchedProvider) {
-      if (mode === "auto") {
-        const hit = cachedGet("auto", params.url, maxChars);
-        if (hit !== undefined) {
-          logger.debug(`fetch cache hit (auto): ${logUrl}`);
-          return { ok: true, text: hit };
-        }
-      } else if (mode === "never") {
-        const hit = cachedGet("direct", params.url, maxChars);
-        if (hit !== undefined) {
-          logger.debug(`fetch cache hit (direct): ${logUrl}`);
-          return { ok: true, text: hit };
-        }
-      } else {
-        const hit =
-          cachedGet("playwright", params.url, maxChars) ?? cachedGet("flaresolverr", params.url, maxChars);
-        if (hit !== undefined) {
-          logger.debug(`fetch cache hit (always): ${logUrl}`);
-          return { ok: true, text: hit + RENDER_NOTE };
-        }
-      }
-    }
-
-    // ① direct（已选路由时不再进入插件选择）
-    const direct = await directFetch(
-      { fetch: fetchSettings, plugins: { registry: deps.plugins.registry } },
-      params.url,
-      logger,
-      {
-        ...(matchedProvider ? { provider: matchedProvider } : { skipProviderSelection: true }),
-        ...(signal ? { signal } : {}),
-      },
-    );
-    checkAborted();
-
-    // 非 HTML 的直出路径：不走 FlareSolverr / playwright（那些是给 HTML 反爬的）
-    if (direct.ok && direct.kind === "binary") {
-      const result = await renderBinary(direct, params.url, maxChars, {
-        hideLocalPath: runOptions.hideLocalPath,
-        signal,
-      });
-      checkAborted();
-      return result;
-    }
-    if (direct.ok && direct.kind === "text") {
-      return renderText(direct, params.url, maxChars);
-    }
-
-    // ② direct 失败：插件已接管的错误不交给浏览器或通用抓取；
-    //    通用直连失败且 HTTP 状态命中 trigger_status → 浏览器反爬链路。
-    if (!direct.ok) {
-      if (
-        direct.plugin === undefined &&
-        mode !== "never" &&
-        shouldUpgradeToFlareSolverr(deps.flaresolverr, direct)
-      ) {
-        const blocked = await renderBlocked(params.url, maxChars, signal);
-        checkAborted();
-        return blocked;
-      }
-
-      const msg = direct.errorMessage ?? "未知错误";
-      // 插件自定义错误码优先，避免被包成 FETCH_NETWORK。
-      if (direct.errorCode) {
-        logger.debug(`fetch failed (plugin code ${direct.errorCode}): ${logUrl}`);
-        return { ok: false, code: direct.errorCode, text: withCode(direct.errorCode, msg) };
-      }
-      let code: FetchOutcome["code"] = ErrorCodes.FETCH_NETWORK;
-      if (direct.errorKind === "blocked_private_ip") code = ErrorCodes.FETCH_BLOCKED;
-      else if (direct.errorKind === "not_html") code = ErrorCodes.FETCH_NOT_HTML;
-      else if (direct.errorKind === "unsupported_type") code = ErrorCodes.FETCH_UNSUPPORTED_TYPE;
-      else if (direct.errorKind === "too_large") code = ErrorCodes.FETCH_TOO_LARGE;
-      else if (direct.errorKind === "timeout") code = ErrorCodes.FETCH_TIMEOUT;
-      else if (direct.errorKind === "invalid_url") code = ErrorCodes.FETCH_INVALID_URL;
-      else if (direct.errorKind === "http" && direct.status !== undefined) code = ErrorCodes.FETCH_HTTP_STATUS;
-
-      let hint = "";
-      if (direct.errorKind === "too_large") {
-        hint = `\n\n如需下载请调大 fetch.max_download_bytes（当前上限 ${formatBytes(fetchSettings.max_download_bytes)}）。`;
-      } else if (direct.errorKind === "unsupported_type") {
-        hint = "\n\n该内容类型无法处理。";
-      } else if (direct.errorKind === "blocked_private_ip") {
-        hint = "\n\n出于安全考虑已阻止内网地址访问。";
-      } else if (direct.errorKind === "timeout") {
-        hint = "\n\n目标站响应过慢。";
-      }
-      logger.debug(`fetch failed: ${logUrl} kind=${direct.errorKind} msg=${redactUrl(msg)}`);
-      return { ok: false, code, text: withCode(code, `抓取失败（${direct.errorKind}${direct.status ? ` ${direct.status}` : ""}）：${msg}${hint}`) };
-    }
-
-    // ④ direct 成功路径（HTML）
-    const html = direct.html!;
-    const md = await renderWithHtml(html, direct.finalUrl ?? params.url, maxChars);
-    checkAborted();
-    const analysis = analyzeJsShell(html, md.contentChars);
-
-    const directLines: string[] = [md.text];
-    if (direct.truncated) {
-      directLines.push("");
-      directLines.push(`> 注：页面超过 ${(fetchSettings.max_bytes / 1024 / 1024).toFixed(1)}MB，内容已截断。`);
-    }
-    const directFull = directLines.join("\n");
-
-    // 插件自己负责内容；显式 always 也不改写插件结果。
-    const wantRender =
-      direct.plugin === undefined &&
-      (mode === "always" ||
-        (mode === "auto" && analysis.likely && deps.flaresolverr.fallback_on_empty));
-
-    if (!wantRender) {
-      if (direct.plugin === undefined && mode === "never" && analysis.likely) {
-        if (md.markdown.trim().length === 0) {
-          const text = withCode(
-            ErrorCodes.FETCH_RENDER_FAIL,
-            "页面正文为空，疑似依赖 JavaScript 渲染（render=never）。可改用 render=auto 或 render=always。",
-          );
-          return { ok: false, code: ErrorCodes.FETCH_RENDER_FAIL, text };
-        }
-        const text = `${directFull}\n\n> 注：页面疑似依赖 JavaScript；如需完整内容请使用 render=auto 或 render=always。`;
-        cachedSet("direct", params.url, text, maxChars);
-        return { ok: true, text };
-      }
-
-      if (direct.plugin === undefined && mode === "auto" && analysis.likely) {
-        if (md.markdown.trim().length === 0) {
-          const text = withCode(
-            ErrorCodes.FETCH_RENDER_FAIL,
-            "页面正文为空，疑似依赖 JavaScript；自动渲染已关闭（flaresolverr.fallback_on_empty=false）。可改用 render=always。",
-          );
-          return { ok: false, code: ErrorCodes.FETCH_RENDER_FAIL, text };
-        }
-        const text = `${directFull}\n\n> 注：页面疑似依赖 JavaScript，但自动渲染已关闭（flaresolverr.fallback_on_empty=false）。`;
-        cachedSet("auto", params.url, text, maxChars);
-        return { ok: true, text };
-      }
-
-      if (direct.plugin === undefined) {
-        cachedSet(mode === "auto" ? "auto" : "direct", params.url, directFull, maxChars);
-      }
-      logger.debug(`fetch done: ${logUrl} (${md.text.length} chars, render=${mode})`);
-      return { ok: true, text: directFull };
-    }
-
-    // ③ 浏览器渲染：CF 挑战优先 FlareSolverr，普通 JS 空壳优先本地 playwright。
-    checkAborted();
-    const prefer = analysis.reason === "cf" ? "flaresolverr" : "playwright";
-    const rendered = await renderViaBrowser(params.url, maxChars, prefer, signal);
-    checkAborted();
-
-    if (rendered.ok && rendered.text) {
-      const renderedText = rendered.text + RENDER_NOTE;
-      const useRendered = countVisibleChars(rendered.text) > countVisibleChars(directFull);
-      const chosen = useRendered ? renderedText : directFull;
-      // auto 缓存最终结果；always 且 direct 更完整时也写 auto，避免下次重复渲染。
-      if (mode === "auto" || !useRendered) {
-        cachedSet("auto", params.url, chosen, maxChars);
-      }
-      logger.debug(
-        `fetch done: ${logUrl} (render=${mode}, used=${useRendered ? rendered.mode : "direct"})`,
-      );
-      return { ok: true, text: chosen };
-    }
-
-    // 渲染失败：direct 有正文（含图片/链接等非文本内容）就保留，绝不让“渲染失败”把已有内容吞掉。
-    if (md.markdown.trim().length > 0) {
-      const detail = rendered.errors.length > 0 ? `（${rendered.errors.join("；")}）` : "";
-      const text = `${directFull}\n\n> 注：浏览器渲染失败${detail}，已返回直连内容。`;
-      cachedSet(mode === "auto" ? "auto" : "direct", params.url, text, maxChars);
-      return { ok: true, text };
-    }
-
-    const detail = rendered.errors.length > 0 ? `（${rendered.errors.join("；")}）` : "";
-    return {
-      ok: false,
-      code: ErrorCodes.FETCH_RENDER_FAIL,
-      text: withCode(
-        ErrorCodes.FETCH_RENDER_FAIL,
-        `页面疑似依赖 JavaScript 或需要登录，浏览器渲染后仍无正文${detail}。`,
-      ),
+    const ctx: FetchRunContext = {
+      deadline,
+      url: params.url,
+      maxChars: clampMaxChars(params.maxChars),
+      mode: params.render ?? "auto",
+      logUrl: safeLogUrl(params.url),
+      // web@ 保留对象必须走通用抓取：显式跳过 URL 插件匹配（后续 directFetch 也不再查表）。
+      provider: runOptions.bypassPlugins
+        ? undefined
+        : findFetchProvider(params.url, deps.plugins.registry),
+      hideLocalPath: runOptions.hideLocalPath === true,
     };
+    const cached = cachedFetchOutcome(ctx);
+    if (cached) return cached;
+    const direct = await requestDirect(ctx);
+    checkDeadline(deadline);
+    return handleDirectResult(ctx, direct);
   }
 
   /**
@@ -632,9 +882,25 @@ export function createFetchService(
    * 缓存里存的是未（外层）截断的文本，读取时在这里统一 cap。
    */
   async function fetch(params: FetchParams): Promise<FetchOutcome> {
-    const outcome = await runFetch(params);
-    if (!outcome.ok) return outcome;
-    return { ...outcome, text: capOutput(outcome.text, clampMaxChars(params.maxChars)) };
+    if (params.signal?.aborted) return canceledFetchOutcome();
+    const deadline = startDeadline(fetchSettings.timeout_ms, params.signal);
+    try {
+      const outcome = await raceWithAbort(
+        runFetch(params, deadline),
+        deadline.signal,
+        deadline.timedOut,
+      );
+      const failure = fetchDeadlineFailure(deadline, fetchSettings.timeout_ms);
+      if (failure) return failure;
+      if (!outcome.ok) return outcome;
+      return { ...outcome, text: capOutput(outcome.text, clampMaxChars(params.maxChars)) };
+    } catch (error) {
+      const failure = fetchDeadlineFailure(deadline, fetchSettings.timeout_ms);
+      if (failure) return failure;
+      throw error;
+    } finally {
+      deadline.dispose();
+    }
   }
 
   /** 保留 web@：始终走通用 URL 抓取（跳过 URL 插件接管），不提供版本。 */
@@ -642,6 +908,7 @@ export function createFetchService(
     ref: string,
     address: string,
     params: FetchResolveParams,
+    deadline: DeadlineHandle,
   ): Promise<FetchResolveOutcome> {
     if (params.version !== undefined) {
       return resolveFailure(
@@ -650,24 +917,12 @@ export function createFetchService(
         `对象 ${ref} 请求版本 "${params.version}" 无法匹配：web@ 通用抓取不提供版本`,
       );
     }
-    if (params.signal?.aborted) return abortFailure(ref);
-    let outcome: FetchOutcome;
-    try {
-      outcome = await raceWithSignal(
-        runFetch(
-          { url: address },
-          { bypassPlugins: true, signal: params.signal, hideLocalPath: true },
-        ),
-        params.signal,
-      );
-    } catch (error) {
-      if (params.signal?.aborted || isAbortLikeError(error)) return abortFailure(ref);
-      return resolveFailure(
-        ref,
-        "OBJECT_RESOLVE_FAILED",
-        `web@ 对象读取失败：${errorMessageOf(error)}`,
-      );
-    }
+    const outcome = await runFetch(
+      { url: address },
+      deadline,
+      { bypassPlugins: true, hideLocalPath: true },
+    );
+    checkDeadline(deadline);
     if (!outcome.ok) {
       return {
         ok: false,
@@ -691,7 +946,6 @@ export function createFetchService(
     address: string,
     params: FetchResolveParams,
   ): FetchResolveOutcome {
-    if (params.signal?.aborted) return abortFailure(ref);
     if (!store) {
       return resolveFailure(ref, "OBJECT_NOT_FOUND", "未启用文件存储，无法读取 file@ 对象");
     }
@@ -728,43 +982,33 @@ export function createFetchService(
     ref: string,
     parsed: { pluginId: string; address: string },
     params: FetchResolveParams,
+    deadline: DeadlineHandle,
   ): Promise<FetchResolveOutcome> {
-    if (parsed.address.includes("\0")) {
-      return resolveFailure(ref, "OBJECT_INVALID_REF", `无效的对象地址：address 不能包含 NUL`);
-    }
     const plugin = objectPlugins.get(parsed.pluginId);
     if (!plugin) {
       return resolveFailure(ref, "OBJECT_NOT_FOUND", `未找到对象插件 ${parsed.pluginId}`);
     }
-    if (params.signal?.aborted) return abortFailure(ref);
-    try {
-      const resolved = await raceWithSignal(
-        plugin.resolve(parsed.address, {
-          ...(params.version !== undefined ? { version: params.version } : {}),
-          ...(params.signal ? { signal: params.signal } : {}),
-        }),
-        params.signal,
-      );
-      return {
-        ok: true,
-        ref,
-        type: resolved.type,
-        data: resolved.data,
-        ...(resolved.version !== undefined ? { version: resolved.version } : {}),
-        text: textOfData(resolved.data),
-      };
-    } catch (error) {
-      if (params.signal?.aborted) return abortFailure(ref);
-      if (error instanceof ObjectResolveError) {
-        return resolveFailure(ref, error.code, error.message);
-      }
-      const rawCode = (error as { code?: unknown } | null | undefined)?.code;
-      const code =
-        typeof rawCode === "string" && rawCode.trim().length > 0
-          ? rawCode.trim()
-          : "OBJECT_RESOLVE_FAILED";
-      return resolveFailure(ref, code, `对象 ${ref} 读取失败：${errorMessageOf(error)}`);
+    const resolved = await plugin.resolve(parsed.address, {
+      ...(params.version !== undefined ? { version: params.version } : {}),
+      signal: deadline.signal,
+    });
+    checkDeadline(deadline);
+    const outcome = resolvedPluginOutcome(ref, resolved);
+    checkDeadline(deadline);
+    return outcome;
+  }
+
+  async function resolveObject(
+    ref: string,
+    parsed: { pluginId: string; address: string },
+    params: FetchResolveParams,
+    deadline: DeadlineHandle,
+  ): Promise<FetchResolveOutcome> {
+    if (parsed.pluginId === "web") {
+      return resolveWebObject(ref, parsed.address, params, deadline);
     }
+    if (parsed.pluginId === "file") return resolveFileObject(ref, parsed.address, params);
+    return resolvePluginObject(ref, parsed, params, deadline);
   }
 
   /**
@@ -776,13 +1020,24 @@ export function createFetchService(
     params: FetchResolveParams = {},
   ): Promise<FetchResolveOutcome> {
     const parsed = parseRef(ref);
-    if (!parsed) {
-      return resolveFailure(ref, "OBJECT_INVALID_REF", `无效的对象引用：${ref}`);
-    }
+    if (!parsed) return invalidRefOutcome(ref);
     if (params.signal?.aborted) return abortFailure(ref);
-    if (parsed.pluginId === "web") return resolveWebObject(ref, parsed.address, params);
-    if (parsed.pluginId === "file") return resolveFileObject(ref, parsed.address, params);
-    return resolvePluginObject(ref, parsed, params);
+    const timeoutMs = fetchSettings.timeout_ms;
+    const deadline = startDeadline(timeoutMs, params.signal);
+    try {
+      const outcome = await raceWithAbort(
+        resolveObject(ref, parsed, params, deadline),
+        deadline.signal,
+        deadline.timedOut,
+      );
+      const failure = resolveDeadlineFailure(ref, parsed.pluginId, deadline, timeoutMs);
+      if (failure) return failure;
+      return outcome;
+    } catch (error) {
+      return resolveErrorFailure(ref, parsed.pluginId, deadline, timeoutMs, error);
+    } finally {
+      deadline.dispose();
+    }
   }
 
   return { fetch, resolve };

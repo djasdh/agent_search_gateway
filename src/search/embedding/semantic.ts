@@ -99,6 +99,139 @@ function zeroTimings(): SemanticTimings {
   };
 }
 
+interface ScoredCandidate {
+  item: CleanedResult;
+  score: number;
+  order: number;
+  vec: Vector;
+}
+
+async function embedQueryVector(
+  query: string,
+  provider: EmbeddingProvider,
+  opts: SemanticOptions,
+  timings: SemanticTimings,
+): Promise<Vector | undefined> {
+  const started = performance.now();
+  let result: EmbedResult;
+  try {
+    result = await (opts.queryEmbed ?? provider.embed([query], "query", opts.signal));
+  } catch {
+    return undefined;
+  } finally {
+    timings.queryEmbedMs = performance.now() - started;
+  }
+  return extractQueryVector(result, opts.signal, timings);
+}
+
+function extractQueryVector(
+  result: EmbedResult,
+  signal: AbortSignal | undefined,
+  timings: SemanticTimings,
+): Vector | undefined {
+  if (!result.ok || signal?.aborted) return undefined;
+  const queryVec = result.vectors[0];
+  timings.queryVecDim = queryVec ? queryVec.length : 0;
+  if (!timings.queryVecDim || result.vectors.length !== 1) return undefined;
+  return queryVec;
+}
+
+function validPassageVectors(result: EmbedResult, count: number, dim: number): Vector[] | undefined {
+  if (!result.ok) return undefined;
+  if (result.vectors.length !== count) return undefined;
+  if (result.vectors.some((vector) => vector.length !== dim)) return undefined;
+  return result.vectors;
+}
+
+async function embedPassageVectors(
+  upstream: CleanedResult[],
+  provider: EmbeddingProvider,
+  opts: SemanticOptions,
+  timings: SemanticTimings,
+  queryVec: Vector,
+): Promise<Vector[] | undefined> {
+  if (upstream.length === 0) return [];
+  timings.passageCount = upstream.length;
+  const started = performance.now();
+  let result: EmbedResult;
+  try {
+    result = await provider.embed(upstream.map((item) => item.text), "passage", opts.signal);
+  } catch {
+    return undefined;
+  } finally {
+    timings.passageEmbedMs = performance.now() - started;
+  }
+  timings.passageBatches = result.ok ? (result.batches ?? 0) : 0;
+  return validPassageVectors(result, upstream.length, queryVec.length);
+}
+
+function scoreCandidates(upstream: CleanedResult[], passageVecs: Vector[], queryVec: Vector): ScoredCandidate[] {
+  return upstream.map((item, order) => {
+    const vec = passageVecs[order]!;
+    return { item, score: dot(queryVec, vec), order, vec };
+  });
+}
+
+function byScoreDesc(a: ScoredCandidate, b: ScoredCandidate): number {
+  return b.score - a.score || a.order - b.order;
+}
+
+function applyAuthority(
+  candidate: ScoredCandidate,
+  norm: number,
+  auth: NonNullable<SemanticOptions["authority"]>,
+): ScoredCandidate {
+  const authValue = candidate.item.url ? authorityScore(candidate.item.url) : AUTHORITY_UNKNOWN;
+  return { ...candidate, score: combineAuthority(norm, authValue, auth.weight) };
+}
+
+// 综合排序：默认纯语义（同分保持原顺序）；启用权威信号时叠加 w·auth
+function rankCandidates(candidates: ScoredCandidate[], auth: SemanticOptions["authority"]): ScoredCandidate[] {
+  if (!auth?.enabled) return candidates.slice().sort(byScoreDesc);
+  const norms = minMaxNormalize(candidates.map((candidate) => candidate.score));
+  return candidates
+    .map((candidate, order) => applyAuthority(candidate, norms[order], auth))
+    .sort(byScoreDesc);
+}
+
+const domainOfCandidate = (candidate: ScoredCandidate): string | undefined =>
+  candidate.item.url ? registeredDomainOfUrl(candidate.item.url) : undefined;
+
+function toReranked(candidate: ScoredCandidate): CleanedResult {
+  return { ...candidate.item, rerankScore: candidate.score };
+}
+
+function canStart(
+  provider: SemanticOptions["provider"],
+  signal: AbortSignal | undefined,
+): provider is EmbeddingProvider {
+  return provider !== undefined && provider !== null && signal?.aborted !== true;
+}
+
+function isDiversityEnabled(
+  diversity: SemanticOptions["diversity"],
+): diversity is NonNullable<SemanticOptions["diversity"]> {
+  return diversity?.enabled === true;
+}
+
+// 多样性：MMR 去冗余 + 同注册域上限
+function selectWithDiversity(
+  ranked: ScoredCandidate[],
+  limit: number,
+  diversity: NonNullable<SemanticOptions["diversity"]>,
+  timings: SemanticTimings,
+): CleanedResult[] {
+  const started = performance.now();
+  const chosen = mmrSelect(
+    ranked,
+    limit,
+    { mmrLambda: diversity.mmrLambda, maxPerDomain: diversity.maxPerDomain },
+    domainOfCandidate,
+  );
+  timings.mmrMs = performance.now() - started;
+  return chosen.map(toReranked);
+}
+
 /**
  * 对当次传入候选做纯语义重排（与历史向量索引相互独立）。
  *
@@ -126,84 +259,36 @@ export async function mergeAndRank(
       total: upstream.length,
     });
   const provider = opts.provider;
-  if (!provider || opts.signal?.aborted) return fallback();
+  if (!canStart(provider, opts.signal)) return fallback();
 
   // 1) query 向量（编排层可预先启动 Promise 与上游召回 overlap）
-  let p = performance.now();
-  let q: EmbedResult;
-  try {
-    q = await (opts.queryEmbed ?? provider.embed([query], "query", opts.signal));
-  } catch {
-    t.queryEmbedMs = performance.now() - p;
-    return fallback();
-  }
-  t.queryEmbedMs = performance.now() - p;
-  if (!q.ok || opts.signal?.aborted) return fallback();
-  const queryVec: Vector | undefined = q.vectors[0];
-  t.queryVecDim = queryVec?.length ?? 0;
-  if (!queryVec?.length || q.vectors.length !== 1) return fallback();
+  const queryVec = await embedQueryVector(query, provider, opts, t);
+  if (!queryVec) return fallback();
 
   // 2) 当次候选 passage 向量（仅本批，不读取/写回历史索引）
-  let passageVecs: Vector[] = [];
-  if (upstream.length > 0) {
-    t.passageCount = upstream.length;
-    p = performance.now();
-    let e: EmbedResult;
-    try {
-      e = await provider.embed(upstream.map((item) => item.text), "passage", opts.signal);
-    } catch {
-      t.passageEmbedMs = performance.now() - p;
-      return fallback();
-    }
-    t.passageEmbedMs = performance.now() - p;
-    t.passageBatches = e.ok ? (e.batches ?? 0) : 0;
-    if (!e.ok || e.vectors.length !== upstream.length || e.vectors.some((v) => v.length !== queryVec.length)) {
-      return fallback();
-    }
-    passageVecs = e.vectors;
-  }
+  const passageVecs = await embedPassageVectors(upstream, provider, opts, t, queryVec);
+  if (!passageVecs) return fallback();
 
   // 3) 仅对传入候选打分（同分稳定保持原顺序）
-  const scored = upstream.map((item, order) => {
-    const vec = passageVecs[order]!;
-    return { item, score: dot(queryVec, vec), order, vec };
-  });
+  const scored = scoreCandidates(upstream, passageVecs, queryVec);
   t.mergedCount = scored.length;
 
-  // 4) 综合排序：默认纯语义（同分保持原顺序）；启用权威信号时叠加 w·auth
-  const auth = opts.authority;
-  let ranked = scored;
-  p = performance.now();
-  if (auth?.enabled) {
-    const norms = minMaxNormalize(scored.map((s) => s.score));
-    ranked = scored
-      .map((s, i) => ({
-        ...s,
-        score: combineAuthority(norms[i], s.item.url ? authorityScore(s.item.url) : AUTHORITY_UNKNOWN, auth.weight),
-      }))
-      .sort((a, b) => b.score - a.score || a.order - b.order);
-  } else {
-    ranked = scored.slice().sort((a, b) => b.score - a.score || a.order - b.order);
-  }
-  t.rankMs = performance.now() - p;
+  // 4) 综合排序
+  const rankStart = performance.now();
+  const ranked = rankCandidates(scored, opts.authority);
+  t.rankMs = performance.now() - rankStart;
 
-  // 5) 多样性：MMR 去冗余 + 同注册域上限；关闭时严格等于综合分取前 k
-  const div = opts.diversity;
-  const selectedItem = (s: typeof scored[number]): CleanedResult => ({ ...s.item, rerankScore: s.score });
-  if (div?.enabled) {
-    p = performance.now();
-    const chosen = mmrSelect(
-      ranked,
-      limit,
-      { mmrLambda: div.mmrLambda, maxPerDomain: div.maxPerDomain },
-      (s) => s.item.url ? registeredDomainOfUrl(s.item.url) : undefined,
-    );
-    t.mmrMs = performance.now() - p;
-    return finish({ results: chosen.map(selectedItem), degraded: false, total: ranked.length });
+  // 5) 多样性；关闭时严格等于综合分取前 k
+  const diversity = opts.diversity;
+  if (isDiversityEnabled(diversity)) {
+    return finish({
+      results: selectWithDiversity(ranked, limit, diversity, t),
+      degraded: false,
+      total: ranked.length,
+    });
   }
-
   return finish({
-    results: ranked.slice(0, limit).map(selectedItem),
+    results: ranked.slice(0, limit).map(toReranked),
     degraded: false,
     total: ranked.length,
   });

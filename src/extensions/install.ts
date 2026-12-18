@@ -194,33 +194,52 @@ function assertInstallableId(id: string): void {
   }
 }
 
-function readRelease(data: unknown): ReleaseInfo {
+function releaseRecord(data: unknown): Record<string, unknown> {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     throw new CliError("PLUGIN_FAILED", EXIT.INVALID, "GitHub Release 返回格式不是对象");
   }
-  const record = data as Record<string, unknown>;
+  return data as Record<string, unknown>;
+}
+
+function releaseTag(record: Record<string, unknown>): string {
   if (typeof record.tag_name !== "string" || !record.tag_name.trim()) {
     throw new CliError("PLUGIN_FAILED", EXIT.INVALID, "GitHub Release 缺少 tag_name");
   }
+  return record.tag_name.trim();
+}
+
+function releaseAssetUrl(asset: Record<string, unknown>): string {
+  if (typeof asset.browser_download_url === "string") return asset.browser_download_url;
+  return typeof asset.url === "string" ? asset.url : "";
+}
+
+function releaseAssetEntry(item: unknown): [string, string] | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+  const asset = item as Record<string, unknown>;
+  if (typeof asset.name !== "string") return null;
+  const url = releaseAssetUrl(asset);
+  if (!url) return null;
+  return [asset.name, url];
+}
+
+function collectReleaseAssets(items: unknown[]): Map<string, string> {
+  const assets = new Map<string, string>();
+  for (const item of items) {
+    const entry = releaseAssetEntry(item);
+    if (!entry) continue;
+    const [name, url] = entry;
+    if (!assets.has(name)) assets.set(name, url);
+  }
+  return assets;
+}
+
+function readRelease(data: unknown): ReleaseInfo {
+  const record = releaseRecord(data);
+  const tag = releaseTag(record);
   if (!Array.isArray(record.assets)) {
     throw new CliError("PLUGIN_FAILED", EXIT.INVALID, "GitHub Release 缺少 assets");
   }
-
-  const assets = new Map<string, string>();
-  for (const item of record.assets) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const asset = item as Record<string, unknown>;
-    if (typeof asset.name !== "string") continue;
-    const url =
-      typeof asset.browser_download_url === "string"
-        ? asset.browser_download_url
-        : typeof asset.url === "string"
-          ? asset.url
-          : "";
-    if (!url) continue;
-    if (!assets.has(asset.name)) assets.set(asset.name, url);
-  }
-  return { tag: record.tag_name.trim(), assets };
+  return { tag, assets: collectReleaseAssets(record.assets) };
 }
 
 async function fetchRelease(
@@ -237,6 +256,60 @@ async function fetchRelease(
   return readRelease(data);
 }
 
+async function resolveLatestRelease(
+  repo: string,
+  deps: InstallDeps,
+  request: RequestOptions,
+): Promise<ReleaseInfo> {
+  const base = `https://api.github.com/repos/${repo}/releases`;
+  try {
+    return await fetchRelease(`${base}/latest`, deps, request);
+  } catch (error) {
+    if (!isNotFound(error)) throw error;
+    // 底层下载层会把 404 也提示成“检查代理”，这里换成明确的“没有 Release”。
+    throw new CliError(
+      "PLUGIN_FAILED",
+      EXIT.FAIL,
+      `仓库 ${repo} 没有可用的 Release。\n处理：确认 owner/repo 正确，且该仓库已发布 Release。`,
+    );
+  }
+}
+
+async function fetchTagIfExists(
+  repo: string,
+  tag: string,
+  deps: InstallDeps,
+  request: RequestOptions,
+): Promise<ReleaseInfo | null> {
+  const url = `https://api.github.com/repos/${repo}/releases/tags/${tag}`;
+  try {
+    return await fetchRelease(url, deps, request);
+  } catch (error) {
+    // 只有 404 才回退到下一个 tag 形式；其它网络/限流错误直接上报。
+    if (isNotFound(error)) return null;
+    throw error;
+  }
+}
+
+async function resolveVersionedRelease(
+  repo: string,
+  version: string,
+  deps: InstallDeps,
+  request: RequestOptions,
+): Promise<ReleaseInfo> {
+  const withV = await fetchTagIfExists(repo, `v${version}`, deps, request);
+  if (withV) return withV;
+
+  const withoutV = await fetchTagIfExists(repo, version, deps, request);
+  if (withoutV) return withoutV;
+
+  throw new CliError(
+    "PLUGIN_FAILED",
+    EXIT.FAIL,
+    `未找到 ${repo} 的 Release ${version}（已尝试 tag v${version} 与 ${version}）。\n处理：确认版本号；或省略版本号安装最新版本：asg extensions install ${repo}`,
+  );
+}
+
 /** 指定版本时先查 v<version>，再回退到不带 v 的 tag；不指定则用 latest。 */
 async function resolveRelease(
   repo: string,
@@ -244,40 +317,8 @@ async function resolveRelease(
   deps: InstallDeps,
   request: RequestOptions,
 ): Promise<ReleaseInfo> {
-  const base = `https://api.github.com/repos/${repo}/releases`;
-  if (!version) {
-    try {
-      return await fetchRelease(`${base}/latest`, deps, request);
-    } catch (error) {
-      if (!isNotFound(error)) throw error;
-      // 底层下载层会把 404 也提示成“检查代理”，这里换成明确的“没有 Release”。
-      throw new CliError(
-        "PLUGIN_FAILED",
-        EXIT.FAIL,
-        `仓库 ${repo} 没有可用的 Release。\n处理：确认 owner/repo 正确，且该仓库已发布 Release。`,
-      );
-    }
-  }
-
-  const withV = `${base}/tags/v${version}`;
-  const withoutV = `${base}/tags/${version}`;
-  try {
-    return await fetchRelease(withV, deps, request);
-  } catch (first) {
-    // 只有 404 才回退到不带 v 的 tag；其它网络/限流错误直接上报。
-    if (!isNotFound(first)) throw first;
-  }
-
-  try {
-    return await fetchRelease(withoutV, deps, request);
-  } catch (second) {
-    if (!isNotFound(second)) throw second;
-    throw new CliError(
-      "PLUGIN_FAILED",
-      EXIT.FAIL,
-      `未找到 ${repo} 的 Release ${version}（已尝试 tag v${version} 与 ${version}）。\n处理：确认版本号；或省略版本号安装最新版本：asg extensions install ${repo}`,
-    );
-  }
+  if (version) return resolveVersionedRelease(repo, version, deps, request);
+  return resolveLatestRelease(repo, deps, request);
 }
 
 async function downloadAsset(
@@ -383,6 +424,219 @@ export function extensionsDir(root: string): string {
   return path.join(root, "data", "extensions");
 }
 
+interface InstallRuntime {
+  root: string;
+  repo: string;
+  logger: (message: string) => void;
+  deps: InstallDeps;
+  random: () => string;
+  request: RequestOptions;
+}
+
+function validateInstallRepo(repo: string): void {
+  if (!isValidRepo(repo)) {
+    throw new CliError(
+      "PLUGIN_FAILED",
+      EXIT.INVALID,
+      `仓库格式应为 owner/name：${repo}`,
+    );
+  }
+}
+
+function normalizeVersionOption(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  return normalizeVersionInput(value);
+}
+
+function createInstallRuntime(options: InstallExtensionOptions): InstallRuntime {
+  const logger = options.logger === undefined ? () => {} : options.logger;
+  const deps: InstallDeps = { ...DEFAULT_DEPS, ...options.deps };
+  const token = githubToken();
+  return {
+    root: options.root,
+    repo: options.repo,
+    logger,
+    deps,
+    random: deps.random ?? DEFAULT_RANDOM,
+    request: {
+      token,
+      logger,
+      headers: githubHeaders(token),
+    },
+  };
+}
+
+function requireReleaseAsset(
+  release: ReleaseInfo,
+  name: string,
+  message: string,
+): string {
+  const url = release.assets.get(name);
+  if (!url) {
+    throw new CliError("PLUGIN_FAILED", EXIT.INVALID, message);
+  }
+  return url;
+}
+
+async function resolveInstallRelease(
+  runtime: InstallRuntime,
+  version: string | undefined,
+): Promise<{ release: ReleaseInfo; manifestUrl: string; checksumsUrl: string }> {
+  const release = await resolveRelease(
+    runtime.repo,
+    version,
+    runtime.deps,
+    runtime.request,
+  );
+  runtime.logger(`已找到 release ${release.tag}`);
+  const manifestUrl = requireReleaseAsset(
+    release,
+    V2_MANIFEST_FILE,
+    `release ${release.tag} 缺少资产 ${V2_MANIFEST_FILE}（0.4.0 起不再接受 ${LEGACY_MANIFEST_FILE}）`,
+  );
+  const checksumsUrl = requireReleaseAsset(
+    release,
+    CHECKSUMS_FILE,
+    `release ${release.tag} 缺少资产 ${CHECKSUMS_FILE}`,
+  );
+  return { release, manifestUrl, checksumsUrl };
+}
+
+function sanitizeRandom(value: string): string {
+  return (value || "0").replace(/[^A-Za-z0-9]/g, "") || "0";
+}
+
+async function downloadPendingManifest(
+  pending: string,
+  manifestUrl: string,
+  runtime: InstallRuntime,
+): Promise<ExtensionManifest> {
+  await fsp.mkdir(pending, { recursive: false });
+  runtime.logger(`下载 ${V2_MANIFEST_FILE}`);
+  await downloadAsset(
+    manifestUrl,
+    path.join(pending, V2_MANIFEST_FILE),
+    V2_MANIFEST_FILE,
+    runtime.deps,
+    runtime.request,
+  );
+
+  try {
+    const text = await fsp.readFile(path.join(pending, V2_MANIFEST_FILE), "utf8");
+    return parseManifest(text, V2_MANIFEST_FILE);
+  } catch (error) {
+    throw new CliError(
+      "PLUGIN_FAILED",
+      EXIT.INVALID,
+      `插件 manifest 校验失败：${messageOf(error)}`,
+    );
+  }
+}
+
+function assertManifestMatchesRelease(
+  manifest: ExtensionManifest,
+  version: string | undefined,
+  release: ReleaseInfo,
+): void {
+  assertInstallableId(manifest.id);
+  if (version && manifest.version !== version) {
+    throw new CliError(
+      "PLUGIN_FAILED",
+      EXIT.INVALID,
+      `请求版本 ${version} 与 manifest.version ${manifest.version} 不一致`,
+    );
+  }
+  const tagVersion = release.tag.replace(/^[vV]/, "");
+  if (tagVersion !== manifest.version) {
+    throw new CliError(
+      "PLUGIN_FAILED",
+      EXIT.INVALID,
+      `Release tag ${release.tag} 与 manifest.version ${manifest.version} 不一致`,
+    );
+  }
+}
+
+function requireEntryAsset(
+  manifest: ExtensionManifest,
+  release: ReleaseInfo,
+): string {
+  if (!isValidEntryName(manifest.entry)) {
+    throw new CliError(
+      "PLUGIN_FAILED",
+      EXIT.INVALID,
+      `manifest.entry 不合法：${manifest.entry}`,
+    );
+  }
+  const entryUrl = release.assets.get(manifest.entry);
+  if (!entryUrl) {
+    throw new CliError(
+      "PLUGIN_FAILED",
+      EXIT.INVALID,
+      `release ${release.tag} 缺少 manifest.entry 指向的资产 ${manifest.entry}`,
+    );
+  }
+  return entryUrl;
+}
+
+async function downloadStagedFiles(
+  pending: string,
+  staging: string,
+  manifest: ExtensionManifest,
+  entryUrl: string,
+  checksumsUrl: string,
+  runtime: InstallRuntime,
+): Promise<void> {
+  await fsp.rename(pending, staging);
+
+  runtime.logger(`下载 ${manifest.entry} 与 ${CHECKSUMS_FILE}`);
+  await downloadAsset(
+    entryUrl,
+    path.join(staging, manifest.entry),
+    manifest.entry,
+    runtime.deps,
+    runtime.request,
+  );
+  await downloadAsset(
+    checksumsUrl,
+    path.join(staging, CHECKSUMS_FILE),
+    CHECKSUMS_FILE,
+    runtime.deps,
+    runtime.request,
+  );
+
+  const checksums = parseChecksums(
+    await fsp.readFile(path.join(staging, CHECKSUMS_FILE), "utf8"),
+  );
+  await verifyChecksum(staging, V2_MANIFEST_FILE, checksums, runtime.deps);
+  await verifyChecksum(staging, manifest.entry, checksums, runtime.deps);
+}
+
+async function removeTrashDirectory(
+  trash: string | null,
+  logger: (message: string) => void,
+): Promise<void> {
+  if (!trash) return;
+  await fsp.rm(trash, { recursive: true, force: true }).catch((error: unknown) => {
+    logger(`警告：旧目录未能删除（${trash}）：${messageOf(error)}`);
+  });
+}
+
+function buildInstalledInfo(
+  manifest: ExtensionManifest,
+  target: string,
+): InstalledExtensionInfo {
+  return {
+    id: manifest.id,
+    version: manifest.version,
+    name: manifest.name,
+    provides: manifest.provides,
+    backends: declaredBackends(manifest),
+    fetch_channels: declaredFetchChannels(manifest),
+    search_engines: declaredSearchEngines(manifest),
+    path: target,
+  };
+}
+
 /**
  * 安装单个插件。
  *
@@ -392,156 +646,44 @@ export function extensionsDir(root: string): string {
 export async function installExtension(
   options: InstallExtensionOptions,
 ): Promise<InstalledExtensionInfo> {
-  const { root, repo, logger = () => {} } = options;
-  if (!isValidRepo(repo)) {
-    throw new CliError(
-      "PLUGIN_FAILED",
-      EXIT.INVALID,
-      `仓库格式应为 owner/name：${repo}`,
-    );
-  }
+  validateInstallRepo(options.repo);
+  const version = normalizeVersionOption(options.version);
+  const runtime = createInstallRuntime(options);
+  const { release, manifestUrl, checksumsUrl } = await resolveInstallRelease(
+    runtime,
+    version,
+  );
 
-  const version = options.version === undefined ? undefined : normalizeVersionInput(options.version);
-  const deps: InstallDeps = { ...DEFAULT_DEPS, ...options.deps };
-  const random = deps.random ?? DEFAULT_RANDOM;
-  const token = githubToken();
-  const request: RequestOptions = {
-    token,
-    logger,
-    headers: githubHeaders(token),
-  };
-
-  const release = await resolveRelease(repo, version, deps, request);
-  logger(`已找到 release ${release.tag}`);
-
-  const manifestUrl = release.assets.get(V2_MANIFEST_FILE);
-  if (!manifestUrl) {
-    throw new CliError(
-      "PLUGIN_FAILED",
-      EXIT.INVALID,
-      `release ${release.tag} 缺少资产 ${V2_MANIFEST_FILE}（0.4.0 起不再接受 ${LEGACY_MANIFEST_FILE}）`,
-    );
-  }
-  const checksumsUrl = release.assets.get(CHECKSUMS_FILE);
-  if (!checksumsUrl) {
-    throw new CliError(
-      "PLUGIN_FAILED",
-      EXIT.INVALID,
-      `release ${release.tag} 缺少资产 ${CHECKSUMS_FILE}`,
-    );
-  }
-
-  const baseDir = extensionsDir(root);
+  const baseDir = extensionsDir(runtime.root);
   await fsp.mkdir(baseDir, { recursive: true });
 
-  const rand = (random() || "0").replace(/[^A-Za-z0-9]/g, "") || "0";
+  const rand = sanitizeRandom(runtime.random());
   const pending = path.join(baseDir, `.staging-pending-${rand}`);
   let staging: string | null = null;
   let success = false;
 
   try {
-    await fsp.mkdir(pending, { recursive: false });
-    logger(`下载 ${V2_MANIFEST_FILE}`);
-    await downloadAsset(
-      manifestUrl,
-      path.join(pending, V2_MANIFEST_FILE),
-      V2_MANIFEST_FILE,
-      deps,
-      request,
-    );
-
-    let manifest: ExtensionManifest;
-    try {
-      manifest = parseManifest(
-        await fsp.readFile(path.join(pending, V2_MANIFEST_FILE), "utf8"),
-        V2_MANIFEST_FILE,
-      );
-    } catch (error) {
-      throw new CliError(
-        "PLUGIN_FAILED",
-        EXIT.INVALID,
-        `插件 manifest 校验失败：${messageOf(error)}`,
-      );
-    }
-
-    assertInstallableId(manifest.id);
-    if (version && manifest.version !== version) {
-      throw new CliError(
-        "PLUGIN_FAILED",
-        EXIT.INVALID,
-        `请求版本 ${version} 与 manifest.version ${manifest.version} 不一致`,
-      );
-    }
-    const tagVersion = release.tag.replace(/^[vV]/, "");
-    if (tagVersion !== manifest.version) {
-      throw new CliError(
-        "PLUGIN_FAILED",
-        EXIT.INVALID,
-        `Release tag ${release.tag} 与 manifest.version ${manifest.version} 不一致`,
-      );
-    }
-
-    if (!isValidEntryName(manifest.entry)) {
-      throw new CliError(
-        "PLUGIN_FAILED",
-        EXIT.INVALID,
-        `manifest.entry 不合法：${manifest.entry}`,
-      );
-    }
-    const entryUrl = release.assets.get(manifest.entry);
-    if (!entryUrl) {
-      throw new CliError(
-        "PLUGIN_FAILED",
-        EXIT.INVALID,
-        `release ${release.tag} 缺少 manifest.entry 指向的资产 ${manifest.entry}`,
-      );
-    }
+    const manifest = await downloadPendingManifest(pending, manifestUrl, runtime);
+    assertManifestMatchesRelease(manifest, version, release);
+    const entryUrl = requireEntryAsset(manifest, release);
 
     staging = path.join(baseDir, `.staging-${manifest.id}-${rand}`);
-    await fsp.rename(pending, staging);
-
-    logger(`下载 ${manifest.entry} 与 ${CHECKSUMS_FILE}`);
-    await downloadAsset(
+    await downloadStagedFiles(
+      pending,
+      staging,
+      manifest,
       entryUrl,
-      path.join(staging, manifest.entry),
-      manifest.entry,
-      deps,
-      request,
-    );
-    await downloadAsset(
       checksumsUrl,
-      path.join(staging, CHECKSUMS_FILE),
-      CHECKSUMS_FILE,
-      deps,
-      request,
+      runtime,
     );
-
-    const checksums = parseChecksums(
-      await fsp.readFile(path.join(staging, CHECKSUMS_FILE), "utf8"),
-    );
-    await verifyChecksum(staging, V2_MANIFEST_FILE, checksums, deps);
-    await verifyChecksum(staging, manifest.entry, checksums, deps);
 
     const target = path.join(baseDir, manifest.id);
     const trash = await swapIntoPlace(target, staging, baseDir, manifest.id, rand);
     success = true;
-    if (trash) {
-      await fsp.rm(trash, { recursive: true, force: true }).catch((error: unknown) => {
-        logger(`警告：旧目录未能删除（${trash}）：${messageOf(error)}`);
-      });
-    }
+    await removeTrashDirectory(trash, runtime.logger);
 
-    logger(`已安装 ${manifest.id} ${manifest.version}`);
-    return {
-      id: manifest.id,
-      version: manifest.version,
-      name: manifest.name,
-      provides: manifest.provides,
-      backends: declaredBackends(manifest),
-      fetch_channels: declaredFetchChannels(manifest),
-      search_engines: declaredSearchEngines(manifest),
-      path: target,
-    };
+    runtime.logger(`已安装 ${manifest.id} ${manifest.version}`);
+    return buildInstalledInfo(manifest, target);
   } finally {
     if (!success) {
       await fsp.rm(pending, { recursive: true, force: true }).catch(() => {});
@@ -550,6 +692,76 @@ export async function installExtension(
       }
     }
   }
+}
+
+function missingManifestItem(dir: string, name: string): InstalledExtension {
+  const onlyLegacy = fs.existsSync(path.join(dir, LEGACY_MANIFEST_FILE));
+  return {
+    id: name,
+    path: dir,
+    error: onlyLegacy ? LEGACY_UPGRADE_MESSAGE : `未找到 ${V2_MANIFEST_FILE}`,
+  };
+}
+
+function readManifestEntry(
+  manifestPath: string,
+  dir: string,
+  name: string,
+): { manifest: ExtensionManifest } | { item: InstalledExtension } {
+  let text: string;
+  try {
+    text = fs.readFileSync(manifestPath, "utf8");
+  } catch (error) {
+    return {
+      item: {
+        id: name,
+        path: dir,
+        error: `无法读取 ${V2_MANIFEST_FILE}：${messageOf(error)}`,
+      },
+    };
+  }
+
+  try {
+    return { manifest: parseManifest(text, V2_MANIFEST_FILE) };
+  } catch (error) {
+    return { item: { id: name, path: dir, error: messageOf(error) } };
+  }
+}
+
+function buildInstalledExtension(
+  manifest: ExtensionManifest,
+  dir: string,
+  entryName: string,
+): InstalledExtension {
+  const item: InstalledExtension = {
+    id: manifest.id,
+    name: manifest.name,
+    version: manifest.version,
+    provides: manifest.provides,
+    backends: declaredBackends(manifest),
+    fetch_channels: declaredFetchChannels(manifest),
+    search_engines: declaredSearchEngines(manifest),
+    entry: manifest.entry,
+    path: dir,
+  };
+  if (manifest.id !== entryName) {
+    item.error = `目录名 ${entryName} 与 manifest.id ${manifest.id} 不一致`;
+  }
+  return item;
+}
+
+function listExtensionEntry(
+  baseDir: string,
+  entry: Dirent,
+): InstalledExtension | null {
+  if (!entry.isDirectory() || entry.name.startsWith(".")) return null;
+  const dir = path.join(baseDir, entry.name);
+  const manifestPath = path.join(dir, V2_MANIFEST_FILE);
+  if (!fs.existsSync(manifestPath)) return missingManifestItem(dir, entry.name);
+
+  const read = readManifestEntry(manifestPath, dir, entry.name);
+  if ("item" in read) return read.item;
+  return buildInstalledExtension(read.manifest, dir, entry.name);
 }
 
 /** 读取本地安装目录；单个坏包返回带 error 的条目，不中断整条命令。 */
@@ -565,57 +777,9 @@ export function listExtensions(root: string): InstalledExtension[] {
 
   const items: InstalledExtension[] = [];
   for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-    const dir = path.join(baseDir, entry.name);
-    const manifestPath = path.join(dir, V2_MANIFEST_FILE);
-
-    if (!fs.existsSync(manifestPath)) {
-      const onlyLegacy = fs.existsSync(path.join(dir, LEGACY_MANIFEST_FILE));
-      items.push({
-        id: entry.name,
-        path: dir,
-        error: onlyLegacy ? LEGACY_UPGRADE_MESSAGE : `未找到 ${V2_MANIFEST_FILE}`,
-      });
-      continue;
-    }
-
-    let text: string;
-    try {
-      text = fs.readFileSync(manifestPath, "utf8");
-    } catch (error) {
-      items.push({
-        id: entry.name,
-        path: dir,
-        error: `无法读取 ${V2_MANIFEST_FILE}：${messageOf(error)}`,
-      });
-      continue;
-    }
-
-    let manifest: ExtensionManifest;
-    try {
-      manifest = parseManifest(text, V2_MANIFEST_FILE);
-    } catch (error) {
-      items.push({ id: entry.name, path: dir, error: messageOf(error) });
-      continue;
-    }
-
-    const item: InstalledExtension = {
-      id: manifest.id,
-      name: manifest.name,
-      version: manifest.version,
-      provides: manifest.provides,
-      backends: declaredBackends(manifest),
-      fetch_channels: declaredFetchChannels(manifest),
-      search_engines: declaredSearchEngines(manifest),
-      entry: manifest.entry,
-      path: dir,
-    };
-    if (manifest.id !== entry.name) {
-      item.error = `目录名 ${entry.name} 与 manifest.id ${manifest.id} 不一致`;
-    }
-    items.push(item);
+    const item = listExtensionEntry(baseDir, entry);
+    if (item) items.push(item);
   }
-
   return items.sort((a, b) => a.id.localeCompare(b.id));
 }
 
@@ -694,58 +858,102 @@ export async function removeExtension(
   return { id, removed: true };
 }
 
-/** 搜索 GitHub 上带 asg-plugin topic 的仓库。 */
-export async function searchExtensions(
-  options: SearchExtensionsOptions = {},
-): Promise<ExtensionSearchItem[]> {
-  const limit = options.limit ?? 20;
+function validateSearchLimit(limit: number): number {
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw new CliError("PLUGIN_FAILED", EXIT.INVALID, "limit 必须是 1..100 的整数");
   }
+  return limit;
+}
 
-  const query = options.query?.trim();
+function normalizeSearchQuery(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  return value.trim();
+}
+
+function buildSearchUrl(query: string | undefined, limit: number): string {
   const terms = ["topic:asg-plugin", "fork:false", "archived:false"];
   if (query) {
     const encoded = encodeURIComponent(query).replace(/%20/g, "+");
     terms.push(`${encoded} in:name,description`);
   }
-  const url =
+  return (
     "https://api.github.com/search/repositories" +
-    `?q=${terms.join("+")}&sort=updated&order=desc&per_page=${limit}`;
+    `?q=${terms.join("+")}&sort=updated&order=desc&per_page=${limit}`
+  );
+}
+
+function createSearchRuntime(options: SearchExtensionsOptions): {
+  deps: InstallDeps;
+  request: RequestOptions;
+} {
   const token = (options.token ?? githubToken()).trim();
   const deps: InstallDeps = { ...DEFAULT_DEPS, ...options.deps };
-  const request: RequestOptions = {
-    token,
-    logger: options.logger,
-    headers: githubHeaders(token, options.userAgent),
+  return {
+    deps,
+    request: {
+      token,
+      logger: options.logger,
+      headers: githubHeaders(token, options.userAgent),
+    },
   };
+}
 
-  let data: unknown;
+async function fetchSearchData(
+  url: string,
+  deps: InstallDeps,
+  request: RequestOptions,
+): Promise<unknown> {
   try {
-    data = await deps.fetchJson(url, request);
+    return await deps.fetchJson(url, request);
   } catch (error) {
     throw toDownloadError(error, "搜索扩展");
   }
+}
 
+function stringOrDefault(value: unknown, fallback: string): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function searchRecord(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  return raw as Record<string, unknown>;
+}
+
+function parseSearchItem(raw: unknown): ExtensionSearchItem | null {
+  const item = searchRecord(raw);
+  if (!item || typeof item.full_name !== "string") return null;
+  const repo = item.full_name;
+  return {
+    repo,
+    description: stringOrDefault(item.description, ""),
+    url: stringOrDefault(item.html_url, `https://github.com/${repo}`),
+    stars: typeof item.stargazers_count === "number" ? item.stargazers_count : 0,
+    updated_at: stringOrDefault(item.updated_at, ""),
+  };
+}
+
+function responseItems(data: unknown): unknown[] {
   if (!data || typeof data !== "object" || Array.isArray(data)) return [];
   const record = data as Record<string, unknown>;
-  if (!Array.isArray(record.items)) return [];
+  return Array.isArray(record.items) ? record.items : [];
+}
 
+function parseSearchResponse(data: unknown): ExtensionSearchItem[] {
   const items: ExtensionSearchItem[] = [];
-  for (const raw of record.items) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-    const item = raw as Record<string, unknown>;
-    if (typeof item.full_name !== "string") continue;
-    items.push({
-      repo: item.full_name,
-      description: typeof item.description === "string" ? item.description : "",
-      url:
-        typeof item.html_url === "string"
-          ? item.html_url
-          : `https://github.com/${item.full_name}`,
-      stars: typeof item.stargazers_count === "number" ? item.stargazers_count : 0,
-      updated_at: typeof item.updated_at === "string" ? item.updated_at : "",
-    });
+  for (const raw of responseItems(data)) {
+    const item = parseSearchItem(raw);
+    if (item) items.push(item);
   }
   return items;
+}
+
+/** 搜索 GitHub 上带 asg-plugin topic 的仓库。 */
+export async function searchExtensions(
+  options: SearchExtensionsOptions = {},
+): Promise<ExtensionSearchItem[]> {
+  const limit = validateSearchLimit(options.limit ?? 20);
+  const url = buildSearchUrl(normalizeSearchQuery(options.query), limit);
+  const { deps, request } = createSearchRuntime(options);
+  const data = await fetchSearchData(url, deps, request);
+  return parseSearchResponse(data);
 }

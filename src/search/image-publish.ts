@@ -1,4 +1,5 @@
 import { readFile, stat } from "node:fs/promises";
+import type { Stats } from "node:fs";
 import { basename } from "node:path";
 import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
 
@@ -21,24 +22,23 @@ import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
  * 且只在显式提供 `image_path` 时才会用到。
  */
 
+function matchesAt(bytes: Uint8Array, offset: number, signature: readonly number[]): boolean {
+  return signature.every((value, index) => bytes[offset + index] === value);
+}
+
 /** magic bytes → MIME（只认图片，避免把任意本地文件发到公网）。 */
 const IMAGE_SIGNATURES: Array<{ mime: string; test: (b: Uint8Array) => boolean }> = [
-  { mime: "image/jpeg", test: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
-  {
-    mime: "image/png",
-    test: (b) =>
-      b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 && b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a,
-  },
-  { mime: "image/gif", test: (b) => b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38 },
+  { mime: "image/jpeg", test: (b) => matchesAt(b, 0, [0xff, 0xd8, 0xff]) },
+  { mime: "image/png", test: (b) => matchesAt(b, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) },
+  { mime: "image/gif", test: (b) => matchesAt(b, 0, [0x47, 0x49, 0x46, 0x38]) },
   {
     mime: "image/webp",
-    test: (b) =>
-      b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50,
+    test: (b) => matchesAt(b, 0, [0x52, 0x49, 0x46, 0x46]) && matchesAt(b, 8, [0x57, 0x45, 0x42, 0x50]),
   },
-  { mime: "image/bmp", test: (b) => b[0] === 0x42 && b[1] === 0x4d },
+  { mime: "image/bmp", test: (b) => matchesAt(b, 0, [0x42, 0x4d]) },
   {
     mime: "image/tiff",
-    test: (b) => (b[0] === 0x49 && b[1] === 0x49 && b[2] === 0x2a) || (b[0] === 0x4d && b[1] === 0x4d && b[2] === 0x00),
+    test: (b) => matchesAt(b, 0, [0x49, 0x49, 0x2a]) || matchesAt(b, 0, [0x4d, 0x4d, 0x00]),
   },
 ];
 
@@ -65,6 +65,77 @@ export interface PublishError {
 
 export type LoadImageResult = { ok: true; image: LocalImage } | { ok: false; error: PublishError };
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function loadAborted(path: string): LoadImageResult {
+  return {
+    ok: false,
+    error: { kind: "timeout", message: `读取 ${path} 已取消或超时` },
+  };
+}
+
+function loadAbortedIfNeeded(path: string, signal?: AbortSignal): LoadImageResult | undefined {
+  if (signal?.aborted) return loadAborted(path);
+  return undefined;
+}
+
+function imageFilename(path: string): string {
+  return basename(path) || "image";
+}
+
+type LocalFileResult = { ok: true; stats: Stats } | { ok: false; result: LoadImageResult };
+
+async function statLocalFile(path: string, signal?: AbortSignal): Promise<LocalFileResult> {
+  try {
+    return { ok: true, stats: await stat(path) };
+  } catch (err) {
+    if (signal?.aborted || isAbortLikeError(err)) {
+      return { ok: false, result: loadAborted(path) };
+    }
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        error: { kind: "not_found", message: `无法读取 ${path}：${errorMessage(err)}` },
+      },
+    };
+  }
+}
+
+function validateLocalStats(path: string, stats: Stats, maxBytes: number): LoadImageResult | undefined {
+  if (!stats.isFile()) {
+    return { ok: false, error: { kind: "not_file", message: `${path} 不是常规文件` } };
+  }
+  if (maxBytes > 0 && stats.size > maxBytes) {
+    return {
+      ok: false,
+      error: { kind: "too_large", message: `图片 ${stats.size} 字节，超过上限 ${maxBytes} 字节` },
+    };
+  }
+  return undefined;
+}
+
+type LocalBytesResult = { ok: true; bytes: Buffer } | { ok: false; result: LoadImageResult };
+
+async function readLocalBytes(path: string, signal?: AbortSignal): Promise<LocalBytesResult> {
+  try {
+    return { ok: true, bytes: await readFile(path, { signal }) };
+  } catch (err) {
+    if (signal?.aborted || isAbortLikeError(err)) {
+      return { ok: false, result: loadAborted(path) };
+    }
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        error: { kind: "not_found", message: `读取失败：${errorMessage(err)}` },
+      },
+    };
+  }
+}
+
 /**
  * 读取并校验一张本地图片：必须是**常规文件**、大小在上限内、**magic bytes 是图片**。
  * 三重校验合起来保证不可能把任意本地文件（配置、密钥…）发到公网。
@@ -74,60 +145,118 @@ export async function loadLocalImage(
   maxBytes: number,
   signal?: AbortSignal,
 ): Promise<LoadImageResult> {
-  const aborted = (): LoadImageResult => ({
-    ok: false,
-    error: { kind: "timeout", message: `读取 ${path} 已取消或超时` },
-  });
-  if (signal?.aborted) return aborted();
-  let st;
-  try {
-    st = await stat(path);
-  } catch (err) {
-    if (signal?.aborted || isAbortLikeError(err)) return aborted();
-    return { ok: false, error: { kind: "not_found", message: `无法读取 ${path}：${err instanceof Error ? err.message : String(err)}` } };
-  }
-  if (signal?.aborted) return aborted();
-  if (!st.isFile()) {
-    return { ok: false, error: { kind: "not_file", message: `${path} 不是常规文件` } };
-  }
-  if (maxBytes > 0 && st.size > maxBytes) {
-    return {
-      ok: false,
-      error: { kind: "too_large", message: `图片 ${st.size} 字节，超过上限 ${maxBytes} 字节` },
-    };
-  }
-  let bytes: Buffer;
-  try {
-    bytes = await readFile(path, { signal });
-  } catch (err) {
-    if (signal?.aborted || isAbortLikeError(err)) return aborted();
-    return { ok: false, error: { kind: "not_found", message: `读取失败：${err instanceof Error ? err.message : String(err)}` } };
-  }
+  const initialAbort = loadAbortedIfNeeded(path, signal);
+  if (initialAbort) return initialAbort;
+  const statResult = await statLocalFile(path, signal);
+  if (!statResult.ok) return statResult.result;
+  const afterStatAbort = loadAbortedIfNeeded(path, signal);
+  if (afterStatAbort) return afterStatAbort;
+  const invalid = validateLocalStats(path, statResult.stats, maxBytes);
+  if (invalid) return invalid;
+  const readResult = await readLocalBytes(path, signal);
+  if (!readResult.ok) return readResult.result;
+  const bytes = readResult.bytes;
   const mime = detectImageMime(bytes);
   if (!mime) {
     return { ok: false, error: { kind: "not_image", message: `${path} 不是受支持的图片（jpeg/png/gif/webp/bmp/tiff）` } };
   }
-  return { ok: true, image: { path, filename: basename(path) || "image", mime, size: bytes.byteLength, bytes } };
+  return { ok: true, image: { path, filename: imageFilename(path), mime, size: bytes.byteLength, bytes } };
 }
 
 export type PublishResult = { ok: true; url: string; latencyMs: number } | { ok: false; error: PublishError };
 
-/** 从 uguu/pomf 的上传响应里取第一个文件 URL（形如 `files[0].url`）。 */
-export function extractPublishedUrl(raw: unknown): { url?: string; error?: string } {
-  if (!raw || typeof raw !== "object") return {};
-  const o = raw as Record<string, unknown>;
-  if (typeof o.error === "string" && o.error.length > 0) return { error: o.error };
-  if (o.success === false) {
-    return { error: typeof o.error === "string" ? o.error : "上传被拒（success=false）" };
-  }
-  const files = o.files;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object";
+}
+
+function rejectionReason(error: unknown): string {
+  return typeof error === "string" ? error : "上传被拒（success=false）";
+}
+
+function isHttpUrl(url: unknown): url is string {
+  return typeof url === "string" && /^https?:\/\//i.test(url);
+}
+
+function firstPublishedFileUrl(files: unknown): { url?: string } {
   if (!Array.isArray(files)) return {};
-  for (const f of files) {
-    if (!f || typeof f !== "object") continue;
-    const url = (f as Record<string, unknown>).url;
-    if (typeof url === "string" && /^https?:\/\//i.test(url)) return { url };
+  for (const file of files) {
+    if (!isRecord(file)) continue;
+    if (isHttpUrl(file.url)) return { url: file.url };
   }
   return {};
+}
+
+/** 从 uguu/pomf 的上传响应里取第一个文件 URL（形如 `files[0].url`）。 */
+export function extractPublishedUrl(raw: unknown): { url?: string; error?: string } {
+  if (!isRecord(raw)) return {};
+  if (typeof raw.error === "string" && raw.error.length > 0) return { error: raw.error };
+  if (raw.success === false) return { error: rejectionReason(raw.error) };
+  return firstPublishedFileUrl(raw.files);
+}
+
+interface PublishAbortBinding {
+  controller: AbortController;
+  timedOut: () => boolean;
+  externallyAborted: () => boolean;
+  dispose: () => void;
+}
+
+function bindPublishAbort(timeoutMs: number, externalSignal?: AbortSignal): PublishAbortBinding {
+  const timeout = startTimeout(timeoutMs);
+  const controller = new AbortController();
+  let externallyAborted = false;
+  const abortController = (): void => {
+    if (!controller.signal.aborted) controller.abort();
+  };
+  const onExternalAbort = (): void => {
+    externallyAborted = true;
+    abortController();
+  };
+  if (externalSignal?.aborted) onExternalAbort();
+  else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+  timeout.signal.addEventListener("abort", abortController, { once: true });
+  if (timeout.signal.aborted) abortController();
+  return {
+    controller,
+    timedOut: () => timeout.timedOut(),
+    externallyAborted: () => externallyAborted,
+    dispose: () => {
+      timeout.dispose();
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+      timeout.signal.removeEventListener("abort", abortController);
+    },
+  };
+}
+
+function buildPublishForm(image: LocalImage): FormData {
+  const form = new FormData();
+  form.append("files[]", new Blob([image.bytes as BlobPart], { type: image.mime }), image.filename);
+  return form;
+}
+
+function publishCatchError(err: unknown, binding: PublishAbortBinding, timeoutMs: number): PublishError {
+  if (binding.externallyAborted()) return { kind: "timeout", message: "图床请求已取消/超时" };
+  if (binding.timedOut() || isAbortLikeError(err)) {
+    return { kind: "timeout", message: `图床请求超时 (>${timeoutMs}ms)` };
+  }
+  return { kind: "network", message: errorMessage(err) };
+}
+
+async function parsePublishResponse(res: Response, latencyMs: number): Promise<PublishResult> {
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    return { ok: false, error: { kind: "http", status: res.status, message: `图床 HTTP ${res.status}` } };
+  }
+  const text = await res.text();
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text) as unknown;
+  } catch {
+    return { ok: false, error: { kind: "invalid_json", message: "图床返回非 JSON" } };
+  }
+  const { url, error } = extractPublishedUrl(raw);
+  if (!url) return { ok: false, error: { kind: "api", message: error ?? "图床响应里没有可用 URL" } };
+  return { ok: true, url, latencyMs };
 }
 
 /**
@@ -141,66 +270,23 @@ export async function publishImage(
   externalSignal?: AbortSignal,
 ): Promise<PublishResult> {
   const start = Date.now();
-  const form = new FormData();
-  form.append("files[]", new Blob([image.bytes as BlobPart], { type: image.mime }), image.filename);
-  const timeout = startTimeout(timeoutMs);
-  const controller = new AbortController();
-  let externallyAborted = false;
-  const onExternalAbort = (): void => {
-    externallyAborted = true;
-    if (!controller.signal.aborted) controller.abort();
-  };
-  if (externalSignal?.aborted) onExternalAbort();
-  else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
-  const onTimeoutAbort = (): void => {
-    if (!controller.signal.aborted) controller.abort();
-  };
-  timeout.signal.addEventListener("abort", onTimeoutAbort, { once: true });
-  if (timeout.signal.aborted) onTimeoutAbort();
+  const form = buildPublishForm(image);
+  const binding = bindPublishAbort(timeoutMs, externalSignal);
   try {
-    if (controller.signal.aborted) {
+    if (binding.controller.signal.aborted) {
       return { ok: false, error: { kind: "timeout", message: "图床请求已取消/超时" } };
     }
     const res = await fetch(endpoint, {
       method: "POST",
       body: form,
-      signal: controller.signal,
+      signal: binding.controller.signal,
       redirect: "follow",
     });
     const latencyMs = Date.now() - start;
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return { ok: false, error: { kind: "http", status: res.status, message: `图床 HTTP ${res.status}` } };
-    }
-    const text = await res.text();
-    let raw: unknown;
-    try {
-      raw = JSON.parse(text) as unknown;
-    } catch {
-      return { ok: false, error: { kind: "invalid_json", message: "图床返回非 JSON" } };
-    }
-    const { url, error } = extractPublishedUrl(raw);
-    if (!url) {
-      return { ok: false, error: { kind: "api", message: error ?? "图床响应里没有可用 URL" } };
-    }
-    return { ok: true, url, latencyMs };
+    return await parsePublishResponse(res, latencyMs);
   } catch (err) {
-    const aborted =
-      timeout.timedOut() || externallyAborted || isAbortLikeError(err);
-    return {
-      ok: false,
-      error: aborted
-        ? {
-            kind: "timeout",
-            message: externallyAborted
-              ? "图床请求已取消/超时"
-              : `图床请求超时 (>${timeoutMs}ms)`,
-          }
-        : { kind: "network", message: err instanceof Error ? err.message : String(err) },
-    };
+    return { ok: false, error: publishCatchError(err, binding, timeoutMs) };
   } finally {
-    timeout.dispose();
-    externalSignal?.removeEventListener("abort", onExternalAbort);
-    timeout.signal.removeEventListener("abort", onTimeoutAbort);
+    binding.dispose();
   }
 }

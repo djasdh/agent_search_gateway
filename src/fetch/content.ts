@@ -49,6 +49,47 @@ function countMatches(html: string, re: RegExp): number {
   return (html.match(re) ?? []).length;
 }
 
+function hasCfChallenge(html: string, contentChars: number): boolean {
+  // 只认真正的挑战页特征；`challenge-platform` 会被普通 Cloudflare 站点注入，
+  // 不能单独作为判据。正文较长的页面里出现 “just a moment” 也不应误判。
+  return (
+    contentChars < 1000 &&
+    /cf-challenge|just a moment|cf-browser-verification|__cf_chl|_cf_chl_opt/i.test(html)
+  );
+}
+
+interface JsShellSignals {
+  hasCfChallenge: boolean;
+  hasScripts: boolean;
+  hasExternalScripts: boolean;
+  hasSpaMarkers: boolean;
+  hasJsNoscript: boolean;
+  meaningfulNodes: number;
+  density: number;
+}
+
+function isSparseShell(contentChars: number, signals: JsShellSignals): boolean {
+  if (!(contentChars < MIN_CONTENT_CHARS)) return false;
+  if (signals.hasJsNoscript) return true;
+  if (!signals.hasExternalScripts) return false;
+  return (
+    signals.hasSpaMarkers ||
+    signals.meaningfulNodes === 0 ||
+    signals.density < MIN_CONTENT_DENSITY
+  );
+}
+
+function detectJsShellReason(
+  contentChars: number,
+  signals: JsShellSignals,
+): JsShellReason | undefined {
+  if (signals.hasCfChallenge) return "cf";
+  if (contentChars === 0) {
+    return signals.hasScripts || signals.hasJsNoscript ? "empty" : undefined;
+  }
+  return isSparseShell(contentChars, signals) ? "sparse" : undefined;
+}
+
 /**
  * 结合正文长度与 HTML 特征判断是否疑似 JS 空壳。
  *
@@ -69,30 +110,20 @@ export function analyzeJsShell(html: string, contentChars: number): JsShellAnaly
     );
   const hasJsNoscript =
     /<noscript\b[^>]*>[\s\S]{0,500}?(?:javascript|enable\s+js|requires?\s+javascript)/i.test(html);
-
-  // 只认真正的挑战页特征；`challenge-platform` 会被普通 Cloudflare 站点注入，
-  // 不能单独作为判据。正文较长的页面里出现 “just a moment” 也不应误判。
-  const hasCfChallenge =
-    contentChars < 1000 &&
-    /cf-challenge|just a moment|cf-browser-verification|__cf_chl|_cf_chl_opt/i.test(html);
-
+  const hasChallenge = hasCfChallenge(html, contentChars);
   const meaningfulNodes = countMatches(html, /<(?:p|article|h[1-6]|li|blockquote|pre)\b/gi);
   const htmlBytes = Buffer.byteLength(html, "utf8");
   const density = contentChars / Math.max(htmlBytes / 1024, 1);
-
-  let reason: JsShellReason | undefined;
-  if (hasCfChallenge) {
-    reason = "cf";
-  } else if (contentChars === 0) {
-    if (hasScripts || hasJsNoscript) reason = "empty";
-  } else if (
-    contentChars < MIN_CONTENT_CHARS &&
-    (hasJsNoscript ||
-      (hasExternalScripts &&
-        (hasSpaMarkers || meaningfulNodes === 0 || density < MIN_CONTENT_DENSITY)))
-  ) {
-    reason = "sparse";
-  }
+  const signals: JsShellSignals = {
+    hasCfChallenge: hasChallenge,
+    hasScripts,
+    hasExternalScripts,
+    hasSpaMarkers,
+    hasJsNoscript,
+    meaningfulNodes,
+    density,
+  };
+  const reason = detectJsShellReason(contentChars, signals);
 
   return {
     likely: reason !== undefined,
@@ -103,7 +134,7 @@ export function analyzeJsShell(html: string, contentChars: number): JsShellAnaly
     hasExternalScripts,
     hasSpaMarkers,
     hasJsNoscript,
-    hasCfChallenge,
+    hasCfChallenge: hasChallenge,
     meaningfulNodes,
   };
 }

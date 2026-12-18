@@ -11,6 +11,21 @@ const hasCategory = (categories, name) =>
     .map((item) => item.trim().toLowerCase())
     .some((item) => item === name.toLowerCase());
 
+const resolveCategories = (options) => (Array.isArray(options.categories) ? options.categories : []);
+const resolveLimit = (options) => options.recallLimit ?? 10;
+const resolvePrefix = (ctx, fallback) => ctx.pluginConfig?.prefix ?? fallback;
+const formatSecretState = (ctx) => (ctx.pluginSecrets?.token ? "present" : "absent");
+
+function buildContent(query, hot, limit, ctx) {
+  return [
+    `query=${query}`,
+    `hot=${hot}`,
+    `limit=${limit}`,
+    `prefix=${resolvePrefix(ctx, "none")}`,
+    `secret=${formatSecretState(ctx)}`,
+  ].join(" ");
+}
+
 export const engine = {
   id: "gateway.search:bbdemo",
   group: "gateway.search",
@@ -27,18 +42,12 @@ export const engine = {
   runtime: {
     kind: "search",
     search: async (query, options, ctx) => {
-      const categories = Array.isArray(options.categories) ? options.categories : [];
+      const categories = resolveCategories(options);
       const hot = hasCategory(categories.join(","), "bbdemo_hot");
-      const limit = options.recallLimit ?? 10;
+      const limit = resolveLimit(options);
       const url = `https://bbdemo.example/${hot ? "hot" : "search"}`;
-      const title = `${ctx.pluginConfig?.prefix ?? "demo"} ${hot ? "热榜" : "结果"}`;
-      const content = [
-        `query=${query}`,
-        `hot=${hot}`,
-        `limit=${limit}`,
-        `prefix=${ctx.pluginConfig?.prefix ?? "none"}`,
-        `secret=${ctx.pluginSecrets?.token ? "present" : "absent"}`,
-      ].join(" ");
+      const title = `${resolvePrefix(ctx, "demo")} ${hot ? "热榜" : "结果"}`;
+      const content = buildContent(query, hot, limit, ctx);
       return {
         ok: true,
         latencyMs: 1,

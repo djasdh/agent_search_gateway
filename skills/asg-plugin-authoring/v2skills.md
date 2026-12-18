@@ -9,6 +9,8 @@
   `secrets.yaml → extensions.<manifest id>.<name>`；配置键、密钥键都按 manifest id，不是 engineId。
 - `search_engines` 可选，仅用于展示；运行时以入口导出的 `engine` 为准。
 - `objects` 可选声明业务对象；非空时入口需导出 `resolve(address, { version?, signal }, ctx)`，`provides` 可为 `[]`；对象按 `manifest.id@address` 寻址。
+- `services` 可选，元素限 `cache` / `index` / `http` / `fetch` / `browser` / `files`（允许缺省或 `[]`，拒绝重复与未知项；不改变 `provides`）。仅 `runtime.search` / `fetch.fetch` / 对象 `resolve` 实际调用且已声明、可用时获得对应 `ctx.*`；元数据钩子（`capabilities` / `enabled` / `available` / `timeoutMs`）、`match` 与 `setup` 不注入任何服务。可用性：`cache` 需 `plugin_cache.enabled` 与内置 `node:sqlite`；`index` 需 `plugin_index.enabled=true`（默认 `false`）、embedding 启用且启动探针成功、`node:sqlite` 与 `sqlite-vec`；`http` / `fetch` / `files` 声明后沿用现有 fetch 配置；`browser` 需 `browser.enabled` 开启（已装配浏览器池；启用后的启动/渲染失败是调用错误，不会使字段缺省）。未满足时字段缺省，完整规则见 `docs/extension-v2-contract.md` 3.6–3.8。
+- 第三方 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消与顶层 `fetch.timeout_ms` 整次总期限合并），自有请求/子进程应协作取消；元数据钩子、`setup` 与 `match` 不注入 `signal` 或任何服务（`match` 只读 URL）。`fetch.timeout_ms` 同样约束 `web@` 与第三方对象读取：`web@` 超时 `FETCH_TIMEOUT`，第三方对象宿主超时 `OBJECT_TIMEOUT`，`resolve` 仅真正调用方取消 `OBJECT_ABORTED`，插件自身异常仍按原契约。
 - 安装、setup、卸载不会自动重启网关；`asg extensions config` / `secret` 会整栈重启一次。
 
 ---
@@ -79,6 +81,7 @@ export async function setup(ctx) { ... }
       "description": "示例搜索源"
     }
   ],
+  "services": ["cache", "http"],
   "config_schema": {
     "type": "object",
     "additionalProperties": false,
@@ -89,9 +92,9 @@ export async function setup(ctx) { ... }
         "description": "是否启用"
       },
       "timeout_ms": {
-        "type": "number",
+        "type": "integer",
         "default": 15000,
-        "description": "单次请求超时"
+        "description": "插件私有上游超时（毫秒）；不替代宿主 fetch.timeout_ms 总期限"
       }
     }
   }
@@ -106,26 +109,65 @@ export async function setup(ctx) { ... }
 - `search_engines` 可省略；声明时仅用于展示，`id` 只能是 `gateway.search:<name>` 或
   `gateway.reverse_image:<name>`。
 - `objects` 可省略；非空时 `manifest.id` 不能是 `web` / `file`，`type` 必填且插件内唯一，`schema` 必填且仅作发现元数据（不走 `config_schema` 校验；数组类型须声明 `items`；当前不用于 Catalog/CLI 展示），入口需导出 `resolve`。
+- `services` 可省略或为 `[]`；元素只能是 `"cache"` / `"index"` / `"http"` / `"fetch"` / `"browser"` / `"files"`，重复元素或未知服务名会被拒绝；按需声明，不用的服务不要声明。
 - `backends[].id` / `aliases` 只描述身份，不写下载地址或版本。
-- 本版本不做严格字段校验，未知字段会被忽略；当前解析器实际强制校验范围见 `docs/extension-v2-contract.md` 2.7 节，上面列出的格式、唯一性等属于作者规范约束，当前不阻断加载。
+- 当前解析器强制校验范围见 `docs/extension-v2-contract.md` 2.7 节；未知字段会被忽略，其余格式/唯一性约束按契约作为作者规范。
 
 ---
 
 ## 3. 运行期上下文
 
-fetch 和 search 插件只获得自身信息：
+fetch、search 与对象 `resolve` 插件只获得自身信息：
 
 ```ts
 ctx.pluginConfig?: Readonly<Record<string, unknown>>;
 ctx.pluginSecrets?: Record<string, string>;
 ctx.pluginBackends?: PluginBackends;
+// 以下服务仅在实际调用且 manifest.services 声明、可用性满足时注入（契约 3.6–3.8）：
+ctx.cache?: PluginCache;
+ctx.index?: PluginIndex;
+ctx.http?: PluginHttp;
+ctx.fetch?: PluginFetch;
+ctx.browser?: PluginBrowser;
+ctx.files?: PluginFiles;
 ```
 
 - `pluginConfig` / `pluginSecrets` 分别来自 `extensions.<manifest id>.config` 与
   `extensions.<manifest id>.<name>`（按 manifest id，不是 engineId）。
 - 不注入宿主 `settings` / `secrets` / `getSecret`。第三方搜索插件的 `ctx.config` /
-  `ctx.secrets` 为空对象，`ctx.logger` 可选；fetch 不提供 `logger`，上下文只含上述三个字段。
-- 反图搜索需要读取 `file@...` 时使用 `ctx.files`，该能力仅对本次请求有效。
+  `ctx.secrets` 为空对象，`ctx.logger` 可选；fetch 与对象 `resolve` 不提供 `logger`。
+- 第三方 `fetch` 实际调用总能获得只读 `ctx.signal`（合并调用方取消与顶层 `fetch.timeout_ms` 整次总期限），
+  插件自有 HTTP / CLI 请求应传入或监听它协作取消；`enabled` / `available` 等元数据钩子与 `setup` 不注入
+  `signal` 或任何服务，`match(url)` 不接收上下文。`resolve` 的 `signal` 通过 `options` 传入，`ctx` 本身不含 `signal`。
+- 六种服务句柄按 manifest `services` 与可用性只在 `runtime.search` / `fetch.fetch` / `resolve` 实际调用注入，
+  仅在当次调用有效、不得跨调用保存；未声明或未满足条件时字段缺省，其它服务与功能照常。各服务互相独立
+  （如 `plugin_cache` 关闭不影响 `ctx.http` / `ctx.fetch` / `ctx.files`）。完整 API、可用性、作用域、安全限制与
+  生命周期见 `docs/extension-v2-contract.md` 3.6–3.8，下文只列速查。
+- 缓存操作均为异步、只缓存 JSON 值；`get` 未命中返回 `undefined`。同一网关进程内相同作用域和键（`scope + key`）的 `remember` 冷加载共享首次 `loader`，等待者独立取消，仅全部等待者取消、本进程成功对同键 `set` / `delete` 或运行期关闭会取消共享任务（`AbortError`）；共享 `loader` 必须使用传入的 `sharedSignal`，不要使用某个等待者的 signal。共享 `loader` 内调用其它服务句柄默认跟随共享任务生命周期；普通调用的服务受本次请求生命周期与运行期关闭约束。`loader` 内注册的异步回调若由外部上下文触发，之后还要调用缓存/服务时须在注册时用 `AsyncResource.bind(callback)` 保留上下文（或只让回调通知并回到 loader 异步链），否则会抛 `CacheError`／按失效句柄处理。跨进程只共享已提交 SQLite 数据，不做在途任务合并、取消或失效；失败、取消或抛错不缓存，成功后无需再 `set` / `delete`。
+
+```js
+// signal 来自调用方：fetch 用只读 ctx.signal，search / resolve 用 options.signal
+async function getExampleItem(ctx, id, signal) {
+  const http = ctx.http;
+  if (!http) throw new Error("缺少 http 服务：请在 manifest 声明 services: [\"http\"]");
+
+  const load = async (loadSignal) => {
+    const res = await http.request(`https://example.com/items/${encodeURIComponent(id)}`, {
+      signal: loadSignal,
+    });
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw new Error(`example 请求失败：${res.status}`); // 非成功抛错，不缓存
+    }
+    return res.json(); // 只返回可 JSON 序列化的值
+  };
+
+  if (!ctx.cache) return load(signal); // 无缓存服务时沿用调用方 signal 正常读取
+  return ctx.cache.remember(`item:${id}`, 60_000, (sharedSignal) => load(sharedSignal));
+}
+```
+
+- 反图 `runtime.search` 仅在输入为 `file@...` 或 `image_path`（网关转为 `file@...`）时获得当次只读 `ctx.files`（`get` / `openReadStream`，仅授权本次查询引用，结束即失效且不随共享缓存 loader 延长）；URL 输入不建立额外文件授权（未声明 `files` 时 `ctx.files` 缺省）。声明 `"files"` 时始终获得完整文件服务；存在临时引用时优先匹配它，其余只读自身持久作用域。
 - `pluginBackends` 只在 manifest 声明了非空 `backends` 时存在：
 
 ```ts
@@ -147,6 +189,69 @@ interface PluginBackendState {
 - `state(id)` 读取 `backends.json`，并结合目录是否存在判断 `installed`。
 - 不要自己拼 `data/extension-data` 路径。
 - 不要读 `ctx.settings`；第三方搜索的 `ctx.config` / `ctx.secrets` 为空对象，配置、密钥、后端只用 `pluginConfig` / `pluginSecrets` / `pluginBackends`。
+
+### 3.1 其他基础设施服务速查
+
+全部为可选：实际调用前先判空，句柄不跨调用保存；`timeoutMs`（若支持）必须为正安全整数且只能缩短宿主 `fetch.timeout_ms`，`signal` 与当前生命周期合并。
+
+```js
+async function findSimilar(ctx, query) {
+  if (!ctx.index) return [];
+  // 主动 put 成功后即可查；delete 的身份是 key ?? ref。
+  const hits = await ctx.index.search(query, 10);
+  // IndexHit 含 ref / key? / version? / text / range / similarity，没有 score。
+  // 可直接 return hits 作为候选（来源分缺省，宿主读取候选时会剥掉额外的 similarity 字段）；
+  // 仅当想把语义相似度作为来源分时显式转换：
+  return hits.map(({ similarity, ...hit }) => ({ ...hit, score: similarity }));
+}
+
+async function fetchAndStore(ctx) {
+  // 基础 HTTP：返回有界读取后的标准 Response；拒绝 URL 凭据/私网/危险头，跨域重定向不带凭据和正文。
+  // 同源重定向若需保留请求体而 body 是一次性 ReadableStream，不能重放，会报 FETCH_NETWORK 并取消重定向响应体。
+  if (ctx.http) {
+    const res = await ctx.http.request("https://example.com/api", {
+      headers: { accept: "application/json" },
+      timeoutMs: 5_000,
+    });
+    if (!res.ok) await res.body?.cancel();
+  }
+
+  // 通用抓取：不递归进入 fetch 插件；extract 纯本地提取；page 默认 render="auto"。
+  if (ctx.fetch) {
+    const page = await ctx.fetch.page("https://example.com/article", {
+      render: "auto",
+      maxChars: 8_000,
+    });
+    const extracted = await ctx.fetch.extract("<h1>标题</h1><p>正文</p>", "https://example.com/");
+  }
+
+  // 浏览器渲染：返回隔离 context 中的 HTML；仅声明 browser 且 browser.enabled 开启时存在。
+  // 启用后的浏览器启动/渲染失败是调用错误，不会使 ctx.browser 缺省。
+  if (ctx.browser) {
+    const html = await ctx.browser.render("https://example.com/spa", { timeoutMs: 8_000 });
+  }
+
+  // 网络文件：私有读写限当前插件 + 账户作用域；get / openReadStream 同步，不暴露本地路径。
+  // 返回的 url（仅 fetch.files_route 开启时存在）是公开 /files/<sha256> 链接，不按账号鉴权，持 URL 可访问。
+  if (ctx.files?.put && ctx.files.download) {
+    const file = await ctx.files.put(Buffer.from("正文"), {
+      name: "note.txt",
+      contentType: "text/plain",
+    });
+    const downloaded = await ctx.files.download("https://example.com/a.png", { name: "a.png" });
+    const meta = ctx.files.get(file.ref);
+    const stream = ctx.files.openReadStream(downloaded.ref);
+    if (stream) {
+      for await (const chunk of stream) {
+        // 在当前调用内处理每块字节。
+      }
+    }
+    return meta;
+  }
+}
+```
+
+索引详细了解见契约 3.7（含空文本/空分段会整体替换为空、显式 `search` 才触发按需重建）；HTTP/抓取/浏览器/文件与共享 loader 生命周期见契约 3.8。
 
 ---
 
@@ -173,14 +278,18 @@ export const fetch = {
 
   async fetch(url, ctx) {
     const dir = ctx.pluginBackends.dir("example-cli");
-    const timeout = Number(ctx.pluginConfig?.timeout_ms ?? 15000);
+    // ctx.signal 总是只读且存在：已合并调用方取消与宿主 fetch.timeout_ms 整次总期限。
+    // 自有 HTTP / CLI 请求请传入或监听它协作取消；不要另设覆盖宿主总期限的计时器。
+    if (ctx.signal.aborted) {
+      return { ok: false, errorCode: "EXAMPLE_ABORTED", errorMessage: "抓取已取消" };
+    }
 
     // 用 dir 里的 CLI / 资源完成抓取。
     // 返回 { ok: true, bytes } 或 { ok: true, html }。
     return {
       ok: true,
       contentType: "text/html",
-      bytes: Buffer.from(`<html><body>${dir}:${url.href}:${timeout}</body></html>`),
+      bytes: Buffer.from(`<html><body>${dir}:${url.href}</body></html>`),
     };
   },
 
@@ -206,8 +315,12 @@ platform 派生优先级：
 
 V2 manifest 不写 `platform` 字段。
 
-插件已接管该 URL 后，失败结果（包括 HTTP 403 / 429）直接返回，不再回退通用抓取或升级浏览器渲染；
+插件已接管该 URL 后，自身失败结果（包括 HTTP 403 / 429）直接返回，不再回退通用抓取或升级浏览器渲染；
 插件结果也不写入通用抓取缓存。只有未匹配或 `enabled(ctx)` 返回 false 时才走通用抓取链路。
+`enabled(ctx)` / `available(ctx)` 只收到私有上下文（不注入 `signal` 或任何服务），`match(url)` 只读 URL。
+`fetch.timeout_ms`（默认 15000 ms）是 `fetch` / `web@` / 第三方对象读取共用的整次总期限；接管后的
+`fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消 + 总期限），插件应协作取消自有 HTTP / CLI 请求。
+宿主超时或调用方取消返回 `FETCH_TIMEOUT`，插件自身异常仍走原契约（错误码透传或不回退的失败结果）。
 
 ---
 
@@ -299,9 +412,10 @@ export const engine = {
 `${group}:${name}`，`runtime.kind` 只允许 `"search"` / `"reverse_image"`。
 
 没有 `routing()`，也没有 `runtime.plan()`。反图源同样使用 `runtime.kind: "reverse_image"` 与
-`search(query, options, ctx)`：`query` 是图片 URL 或 `file@...` 引用；需要本地图片时用
-`ctx.files.get(ref)` 同步取得 `{ ref, name, contentType, size }`，用 `ctx.files.openReadStream(ref)` 读流；
-`ctx.files` 仅对本次请求有效。
+`search(query, options, ctx)`：`query` 是图片 URL 或 `file@...` 引用。仅输入为 `file@...` 或 `image_path`
+（网关转为 `file@...`）时获得当次只读 `ctx.files` 视图：用 `ctx.files.get(ref)` 同步取得
+`{ ref, name, contentType, size }`，用 `ctx.files.openReadStream(ref)` 读流；仅授权本次查询引用，结束即失效且不随共享缓存 loader 延长。
+URL 输入不建立额外文件授权（未声明 `"files"` 时 `ctx.files` 缺省）；声明 `"files"` 时始终获得完整文件服务，并叠加该临时引用。
 
 成功返回的 `results` 必须是 `SearchCandidate[]`，不再使用旧网页数据项（`url` / `title` / `content` /
 `engine`）；展示字段只能放可选的 `display`（`items` 按 `results` 原始下标对齐），仅用于渲染，不参与
@@ -335,8 +449,9 @@ manifest 可声明 `objects`；非空时入口导出 `resolve`（不要求 `prov
 ```js
 // index.mjs：对象按 <manifest.id>@<address> 寻址
 export async function resolve(address, { version, signal }, ctx) {
-  // ctx 只含 pluginConfig / pluginSecrets / pluginBackends；address 原样传入。
-  // type 必须在 manifest.objects 中声明，data 必须存在；抛出异常即失败，不回退其它读取。
+  // options.signal 总是传入，用于协作取消，自有请求应响应它；宿主另行强制总期限并区分错误码。
+  // ctx 含 pluginConfig / pluginSecrets / pluginBackends，以及声明且可用的服务句柄（cache/index/http/fetch/browser/files），不含 signal。
+  // address 原样传入。type 必须在 manifest.objects 中声明，data 必须存在；抛出异常即失败，不回退其它读取。
   return { type: "example.item", data: { id: address }, version: "1" };
 }
 ```
@@ -344,7 +459,8 @@ export async function resolve(address, { version, signal }, ctx) {
 - `type`、`schema` 必填，`type` 插件内唯一；`schema` 仅作发现元数据，不走 `config_schema` 校验，数组类型须声明 `items`，当前不用于 Catalog/CLI 展示。
 - 网关保留 `web` / `file` 对象命名空间，声明 `objects` 的 `manifest.id` 不能是 `web` / `file`。
 - 返回 `{ type, data, version? }`；请求了 `version` 时返回版本必须一致，否则 `OBJECT_VERSION_MISMATCH`。失败不转交 URL 抓取或其它插件，网关不猜测地址类型。
-- `address` 不能包含 NUL（`\u0000`），否则返回 `OBJECT_INVALID_REF`；插件抛错可带非空字符串 `code`（建议 `OBJECT_*` 形式，如 `OBJECT_DENIED` / `OBJECT_DISABLED`）并去除首尾空白后作为失败码透传，否则返回 `OBJECT_RESOLVE_FAILED`。仅调用方 `signal` 中止返回 `OBJECT_ABORTED`，插件内部超时/中止错误不会伪装成调用方取消。
+- `fetch.timeout_ms` 是 `fetch` / `web@` / 第三方对象读取共用的整次总期限；第三方对象宿主总期限到期返回 `OBJECT_TIMEOUT`，`web@` 超时沿用 `FETCH_TIMEOUT`。只有真正调用方 `signal` 取消才返回 `OBJECT_ABORTED`；插件内部超时/中止/抛错仍按原契约透传非空 `code` 或返回 `OBJECT_RESOLVE_FAILED`，不会伪装成宿主超时或调用方取消。
+- `address` 不能包含 NUL（`\u0000`），否则返回 `OBJECT_INVALID_REF`；插件抛错可带非空字符串 `code`（建议 `OBJECT_*` 形式，如 `OBJECT_DENIED` / `OBJECT_DISABLED`）并去除首尾空白后作为失败码透传，否则返回 `OBJECT_RESOLVE_FAILED`。
 
 ---
 
@@ -408,6 +524,7 @@ if (!state?.installed) {
 - setup 只写 `ctx.paths.backendDir(id)` / `ctx.paths.tempDir`。
 - 下载只允许 https；强烈建议同时给 `sha256`。
 - `backendState.write` 不是必须，但建议写，否则 `state(id).enabled` 可能是 false。
+- `setup` 上下文不含 `signal` 或任何基础设施服务（`cache` / `index` / `http` / `fetch` / `browser` / `files` 都不注入 `setup`）；需要网络或命令时使用上面提供的 setup RPC API 并设置合适的超时。
 
 ---
 
@@ -443,8 +560,11 @@ extensions:
 ```
 
 配置键与密钥键都按 manifest id（不是 engineId）读写。运行期只读 `ctx.pluginConfig` /
-`ctx.pluginSecrets`；搜索端可选使用 `ctx.logger`，fetch 不提供 `logger`。配置与密钥不写进
-`gateway.yaml` 顶层。
+`ctx.pluginSecrets`；搜索端可选使用 `ctx.logger`，fetch 不提供 `logger`。插件私有 `config.timeout_ms`
+只约束自身上游请求；宿主顶层 `fetch.timeout_ms` 仍是 `fetch` / `web@` / 第三方对象读取的整次总期限，
+不能被私有配置替代。配置与密钥不写进 `gateway.yaml` 顶层。
+
+基础设施宿主配置（`gateway.yaml → plugin_cache`、`plugin_index`、`embedding`、`extensions.<manifest id>.storage_account`）及存储、作用域、可用性与 API 规则见 `docs/extension-v2-contract.md` 3.6–3.8。`plugin_index.enabled` 默认关闭，复用 `embedding` 配置且需启动探针成功与 `sqlite-vec`。`storage_account` 是宿主可选的稳定非敏感账户别名，独立于 `.config` / secret 与 `engine.account`，仅用于插件 + 账户的持久作用域隔离（缓存、向量索引与文件授权/元数据共用）；多账户插件仍应将业务用户维度纳入缓存 key / 索引身份，换账号必须换别名。`ctx.files` 的私有授权不约束 HTTP 下载路由：`fetch.files_route` 开启时返回的 `url` 是公开 `/files/<sha256>` 链接，不按账号鉴权，持有 URL 即可访问；关闭路由时没有 `url`。
 
 ---
 
@@ -498,9 +618,18 @@ Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
 - [ ] `engine` 必填 `capabilities(ctx)` 与 `runtime.search`，`id` 为 `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`
 - [ ] 没有 `routing()` / `runtime.plan()`；`options` 只用 `categories` / `recallLimit` / `signal`
 - [ ] 外部元数据只写 `requiresV2`（限 `secret:<name>` 或 `config:extensions.<manifest id>.config.<path>`）/ `enabledPathV2`（指向 `extensions.<manifest id>.config.<path>`）
-- [ ] 运行期只用 `pluginConfig` / `pluginSecrets` / `pluginBackends`，配置、密钥按 manifest id 注入
+- [ ] `services` 只声明实际使用的六种服务之一或多个（`cache` / `index` / `http` / `fetch` / `browser` / `files`，无重复/未知项）；代码对每个 `ctx.*` 缺省判空，仅在 `runtime.search` / `fetch` / `resolve` 实际调用中使用、不跨调用保存句柄；元数据钩子、`match` 与 `setup` 不依赖任何服务
+- [ ] 使用缓存时 `remember` 使用传入的 `sharedSignal`，失败/取消/抛错不缓存且不重复 `set` / `delete`；共享 loader 内其他服务默认跟随共享任务，普通调用受请求生命周期与关闭约束；loader 内外部触发的异步回调若继续调用缓存/服务，已用 `AsyncResource.bind` 保留上下文（或回到 loader 异步链）
+- [ ] 使用索引时 `ctx.index` 判空（`plugin_index.enabled` 默认 `false`，需 embedding 启用且探针成功与 `sqlite-vec`）；`delete` 用 `key ?? ref` 身份；命中保留 `ref/key?/version?/text/range/similarity`，可直接作为候选返回（不设 `score`，宿主按候选结构读取会剥掉 `similarity`），仅当把语义相似度作为来源分时才显式设 `score`；插件自行决定写入内容，不依赖自动写入或召回
+- [ ] 使用 `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files` 时遵循契约 3.8 的协议/凭据/SSRF/跨域重定向/大小限制与取消；一次性 `ReadableStream` 请求体在需保留请求体的重定向处不可重放（`FETCH_NETWORK`）；`ctx.fetch.page` 不再分发 fetch 插件；`ctx.files` 的 `get` / `openReadStream` 为同步且不跨作用域读取
+- [ ] `ctx.browser` 缺失只代表未声明或 `browser.enabled` 未开启/未装配浏览器池；启用后的浏览器启动/渲染失败是调用错误，`ctx.browser` 仍存在
+- [ ] 区分 `ctx.files` 私有授权与 `/files` 路由：私有读写仅自身插件 + 账户作用域；`fetch.files_route` 开启时返回的 `url` 是公开 `/files/<sha256>` 链接（不按账号鉴权，持 URL 可访问），关闭时无 `url`
+- [ ] 同一份配置内管理多个业务用户时，缓存键/索引身份必须包含业务用户维度；`extensions.<id>.storage_account` 是宿主持久作用域别名（缓存/索引/文件授权共用），不能替代键内用户隔离，切换账户必须更换该别名；不把密钥/登录态写入别名
+- [ ] 运行期只用 `pluginConfig` / `pluginSecrets` / `pluginBackends`（及声明且可用的服务句柄），配置、密钥按 manifest id 注入
 - [ ] 第三方搜索 `ctx.config` / `ctx.secrets` 为空对象，搜索端 `ctx.logger` 可选；fetch 与对象 `resolve` 无 `logger`
-- [ ] 反图需要本地图片时用 `ctx.files`，且只用于当次请求
+- [ ] 第三方 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消 + `fetch.timeout_ms` 整次总期限），自有 HTTP / CLI 请求协作取消；元数据钩子、`match` 与 `setup` 不注入 `signal` 或任何服务
+- [ ] `fetch.timeout_ms` 是 `fetch` / `web@` / 第三方对象读取的整次总期限，服务请求的 `timeoutMs` 只能缩短它；`web@` 超时 `FETCH_TIMEOUT`、第三方对象宿主超时 `OBJECT_TIMEOUT`、`resolve` 仅真正调用方取消 `OBJECT_ABORTED`，插件自身异常仍按原契约
+- [ ] 反图仅 `file@...` / `image_path`（转 `file@...`）输入获得当次只读 `ctx.files`（仅查询引用，不随共享 loader 延长）；URL 输入不获额外授权；声明 `"files"` 时始终有完整服务（含 `put` / `download`）且不与临时授权混淆
 - [ ] 使用后端时读 `pluginBackends.dir(id)` / `state(id)`
 - [ ] `match` 只读 URL，不读配置
 - [ ] `npm run typecheck` / `npm test` 通过
@@ -518,3 +647,15 @@ Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
 | 后端目录拿不到 | manifest 没声明 `backends`，`pluginBackends` 为 `undefined` |
 | 后端显示已安装但不可用 | 只复制了文件，没写 `backendState`，`enabled` 为 false |
 | 安装成功但运行时报缺配置 | 代码还在读 `ctx.settings`，没使用 `ctx.pluginConfig` / `ctx.pluginSecrets` |
+| `ctx.cache` 是 `undefined` | 未声明 `services` 含 `"cache"`、在元数据钩子/`match`/`setup` 中访问、`plugin_cache.enabled` 关闭，或运行环境缺少内置 `node:sqlite` |
+| `ctx.index` 是 `undefined` | 未声明 `services` 含 `"index"`、`plugin_index.enabled` 为默认的 `false`、embedding 未启用或启动探针失败，或缺少内置 `node:sqlite` / `sqlite-vec` |
+| 想把索引相似度当来源分却未设置 `score` | `IndexHit` 可直接作候选返回（不设 `score`，宿主按候选结构读取会剥掉额外的 `similarity`）；只有想把 `similarity` 作为来源分时才显式转换 `{ ...hit, score: similarity }`（并去掉 `similarity`）；`delete` 用 `key ?? ref` |
+| `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files` 是 `undefined` | 未在 manifest 声明对应 `services`；`browser` 仅 `browser.enabled` 未开启/未装配池时缺省（启用后的启动/渲染失败是调用错误）；或在元数据钩子/`match`/`setup` 中访问；服务句柄跨调用保存后失效 |
+| `ctx.browser.render` 调用失败 | 浏览器已启用但未安装/启动失败或渲染失败；这是调用错误（带稳定错误码），`ctx.browser` 仍存在，可按失败降级 |
+| 同源重定向 307/308 后报 `FETCH_NETWORK`（重放） | `ctx.http.request` 使用一次性 `ReadableStream` 请求体且重定向需保留请求体，不可重放；改用可重放 `BodyInit` 或接受跨域/方法改写丢弃请求体 |
+| 缓存/索引/文件跨密钥轮换复用失败或串账号 | 未配置 `extensions.<id>.storage_account`，或换账号没换别名；多账户键/索引身份未包含业务用户维度 |
+| 缓存 `remember` 被单个等待者取消误伤 / 回调报 `CacheError` | 共享加载使用了某个等待者的 signal（应使用 `sharedSignal`）；或 loader 内外部异步回调未用 `AsyncResource.bind` 保留上下文就调用缓存/服务 |
+| 文件读取跨账户、反图读到其它文件或 URL 越权 | `ctx.files.get/openReadStream` 只读自身作用域；反图临时只读仅 `file@...`/`image_path` 输入授权当次引用且不随共享 loader 延长；`fetch.files_route` 返回的 `url` 是公开 `/files/<sha256>` 链接，持 URL 可访问、不按账号鉴权 |
+| fetch 插件未及时取消上游请求 | 没把只读 `ctx.signal` 传给自有 HTTP / CLI 请求；宿主仍会在总期限返回 `FETCH_TIMEOUT`，插件应协作释放资源 |
+| 对象读取超时被误判为调用方取消 | 只有真正调用方 `signal` 取消才返回 `OBJECT_ABORTED`；宿主总期限是 `OBJECT_TIMEOUT`，`web@` 超时沿用 `FETCH_TIMEOUT` |
+| 插件私有 `timeout_ms` 与宿主总期限混淆 | 顶层 `fetch.timeout_ms` 约束整次 `fetch` / `web@` / 第三方对象请求；私有 `timeout_ms` 只是更短的上游超时 |

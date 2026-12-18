@@ -56,8 +56,42 @@ const USAGE = `用法: node scripts/install/cli.mjs --install-root <目录> [选
   -h, --help              显示帮助
 `;
 
-export function parseArgs(argv) {
-  const opts = {
+const FLAG_OPTIONS = new Map([
+  ['-h', 'help'],
+  ['--help', 'help'],
+  ['--no-deps', 'noDeps'],
+  ['--no-browser', 'noBrowser'],
+  ['--no-service', 'noService'],
+  ['--no-start', 'noStart'],
+  ['--no-python-install', 'noPythonInstall'],
+  ['--deps-only', 'depsOnly'],
+  ['--launch-only', 'launchOnly'],
+  ['--switch-current', 'switchCurrent'],
+  ['--force', 'force'],
+  ['--check', 'check'],
+]);
+
+const VALUE_OPTIONS = new Map([
+  ['--install-root', { key: 'installRoot', parse: (value) => path.resolve(value) }],
+  ['--port', { key: 'port', parse: (value) => Number.parseInt(value, 10) }],
+  ['--searxng-port', { key: 'searxngPort', parse: (value) => Number.parseInt(value, 10) }],
+  [
+    '--flaresolverr-port',
+    { key: 'flaresolverrPort', parse: (value) => Number.parseInt(value, 10) },
+  ],
+  ['--searxng-mode', { key: 'searxngMode', parse: (value) => value }],
+  ['--searxng-url', { key: 'searxngUrl', parse: (value) => value }],
+  ['--flaresolverr-url', { key: 'flaresolverrUrl', parse: (value) => value }],
+]);
+
+const PORT_OPTIONS = [
+  ['--port', 'port'],
+  ['--searxng-port', 'searxngPort'],
+  ['--flaresolverr-port', 'flaresolverrPort'],
+];
+
+function defaultOptions() {
+  return {
     installRoot: process.cwd(),
     port: 3000,
     searxngPort: 8888,
@@ -77,87 +111,49 @@ export function parseArgs(argv) {
     check: false,
     help: false,
   };
-  const next = (i, name) => {
-    const value = argv[i];
-    if (!value || value.startsWith('-')) throw new Error(`${name} 需要一个值`);
-    return value;
-  };
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    switch (arg) {
-      case '-h':
-      case '--help':
-        opts.help = true;
-        break;
-      case '--install-root':
-        opts.installRoot = path.resolve(next(++i, arg));
-        break;
-      case '--port':
-        opts.port = Number.parseInt(next(++i, arg), 10);
-        break;
-      case '--searxng-port':
-        opts.searxngPort = Number.parseInt(next(++i, arg), 10);
-        break;
-      case '--flaresolverr-port':
-        opts.flaresolverrPort = Number.parseInt(next(++i, arg), 10);
-        break;
-      case '--searxng-mode':
-        opts.searxngMode = next(++i, arg);
-        break;
-      case '--searxng-url':
-        opts.searxngUrl = next(++i, arg);
-        break;
-      case '--flaresolverr-url':
-        opts.flaresolverrUrl = next(++i, arg);
-        break;
-      case '--no-deps':
-        opts.noDeps = true;
-        break;
-      case '--no-browser':
-        opts.noBrowser = true;
-        break;
-      case '--no-service':
-        opts.noService = true;
-        break;
-      case '--no-start':
-        opts.noStart = true;
-        break;
-      case '--no-python-install':
-        opts.noPythonInstall = true;
-        break;
-      case '--deps-only':
-        opts.depsOnly = true;
-        break;
-      case '--launch-only':
-        opts.launchOnly = true;
-        break;
-      case '--switch-current':
-        opts.switchCurrent = true;
-        break;
-      case '--force':
-        opts.force = true;
-        break;
-      case '--check':
-        opts.check = true;
-        break;
-      default:
-        throw new Error(`未知参数: ${arg}\n\n${USAGE}`);
-    }
-  }
-  for (const [key, value] of [
-    ['--port', opts.port],
-    ['--searxng-port', opts.searxngPort],
-    ['--flaresolverr-port', opts.flaresolverrPort],
-  ]) {
+}
+
+function takeOptionValue(argv, index, name) {
+  const value = argv[index];
+  if (!value || value.startsWith('-')) throw new Error(`${name} 需要一个值`);
+  return value;
+}
+
+function validatePorts(opts) {
+  for (const [key, field] of PORT_OPTIONS) {
+    const value = opts[field];
     if (!Number.isInteger(value) || value < 1 || value > 65535) {
       throw new Error(`${key} 不是合法端口: ${value}`);
     }
   }
+}
+
+function validateSearxngMode(opts) {
   if (!['auto', 'native', 'external'].includes(opts.searxngMode)) {
     throw new Error(
       `--searxng-mode 只支持 auto | native | external（0.3.4 起不再支持 Docker）: ${opts.searxngMode}`,
     );
   }
+}
+
+export function parseArgs(argv) {
+  const opts = defaultOptions();
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    const flagKey = FLAG_OPTIONS.get(arg);
+    if (flagKey) {
+      opts[flagKey] = true;
+      continue;
+    }
+    const spec = VALUE_OPTIONS.get(arg);
+    if (spec) {
+      opts[spec.key] = spec.parse(takeOptionValue(argv, ++i, arg));
+      continue;
+    }
+    throw new Error(`未知参数: ${arg}\n\n${USAGE}`);
+  }
+  validatePorts(opts);
+  validateSearxngMode(opts);
   return opts;
 }
 
@@ -241,6 +237,23 @@ async function writeDepsState({ installRoot, pins }) {
   );
 }
 
+async function readPreviousInstalled(file, version) {
+  try {
+    const existing = JSON.parse(await fs.readFile(file, 'utf8'));
+    const old = existing?.current;
+    if (old && typeof old.version === 'string' && old.version !== version) {
+      return {
+        version: old.version,
+        dir: old.dir,
+        installedAt: old.installedAt || null,
+      };
+    }
+  } catch {
+    // 首次安装或旧文件损坏：不阻塞安装。
+  }
+  return null;
+}
+
 /**
  * data/installed.json：自更新引擎唯一认的安装状态。
  *
@@ -250,21 +263,7 @@ async function writeDepsState({ installRoot, pins }) {
 async function writeInstalledState({ installRoot, version, platform, currentDir }) {
   const file = path.join(installRoot, 'data', 'installed.json');
   await fs.mkdir(path.dirname(file), { recursive: true });
-
-  let previous = null;
-  try {
-    const existing = JSON.parse(await fs.readFile(file, 'utf8'));
-    const old = existing?.current;
-    if (old && typeof old.version === 'string' && old.version !== version) {
-      previous = {
-        version: old.version,
-        dir: old.dir,
-        installedAt: old.installedAt || null,
-      };
-    }
-  } catch {
-    // 首次安装或旧文件损坏：不阻塞安装。
-  }
+  const previous = await readPreviousInstalled(file, version);
 
   const repo = (process.env.ASG_REPO || '').trim() || 'djasdh/agent_search_gateway';
   const payload = {
@@ -286,68 +285,108 @@ async function writeInstalledState({ installRoot, version, platform, currentDir 
   return payload;
 }
 
+function pickOldSwitchState(state) {
+  if (state.installedCurrent) return state.installedCurrent;
+  if (state.current?.version) {
+    return { version: state.current.version, dir: state.current.dir };
+  }
+  return null;
+}
+
+function optionalField(value, key) {
+  return value ? value[key] : undefined;
+}
+
+function firstDefined(values, fallback) {
+  for (const value of values) {
+    if (value !== undefined && value !== null) return value;
+  }
+  return fallback;
+}
+
+function sameVersionPrevious(state) {
+  const installed = state.installedPrevious;
+  const current = state.current;
+  return {
+    previousDir: firstDefined(
+      [optionalField(installed, 'dir'), optionalField(current, 'previousDir')],
+      null,
+    ),
+    previousVersion: firstDefined(
+      [optionalField(installed, 'version'), optionalField(current, 'previousVersion')],
+      null,
+    ),
+  };
+}
+
 /** 计算切换 current 时的 previous：优先沿用 installed.json，缺失时回退 current.json。 */
 async function previousForSwitch(installRoot, version) {
   const state = await readCurrentSwitchState(installRoot);
-  const old =
-    state.installedCurrent ??
-    (state.current?.version
-      ? { version: state.current.version, dir: state.current.dir }
-      : null);
+  const old = pickOldSwitchState(state);
 
   if (old?.version && old.version !== version) {
     return { previousDir: old.dir ?? null, previousVersion: old.version };
   }
   if (old?.version === version) {
-    return {
-      previousDir: state.installedPrevious?.dir ?? state.current?.previousDir ?? null,
-      previousVersion: state.installedPrevious?.version ?? state.current?.previousVersion ?? null,
-    };
+    return sameVersionPrevious(state);
   }
   return { previousDir: null, previousVersion: null };
 }
 
-async function installDeps({ installRoot, platform, pins, opts, logger }) {
-  let searxngResult = {
+async function resolveSearxng({ installRoot, platform, pins, opts, logger }) {
+  let result = {
     mode: 'external',
     url: opts.searxngUrl || `http://127.0.0.1:${opts.searxngPort}`,
     version: 'external',
     launch: null,
   };
-  if (!opts.noDeps && !opts.searxngUrl) {
-    logger(`安装 searxng（模式: ${opts.searxngMode}）...`);
-    searxngResult = await installSearxng({
-      root: installRoot,
-      platform,
-      pins,
-      logger,
-      options: {
-        mode: opts.searxngMode,
-        port: opts.searxngPort,
-        pythonPath: '',
-        noPythonInstall: opts.noPythonInstall,
-      },
-    });
-  }
-  const searxngUrl = searxngResult.url || `http://127.0.0.1:${opts.searxngPort}`;
+  if (opts.noDeps || opts.searxngUrl) return result;
+  logger(`安装 searxng（模式: ${opts.searxngMode}）...`);
+  result = await installSearxng({
+    root: installRoot,
+    platform,
+    pins,
+    logger,
+    options: {
+      mode: opts.searxngMode,
+      port: opts.searxngPort,
+      pythonPath: '',
+      noPythonInstall: opts.noPythonInstall,
+    },
+  });
+  return result;
+}
 
-  let flaresolverrResult = { enabled: true, launch: null, version: 'external' };
-  let flaresolverrUrl = opts.flaresolverrUrl || `http://127.0.0.1:${opts.flaresolverrPort}`;
+async function resolveFlareSolverr({ installRoot, platform, pins, opts, logger }) {
+  let result = { enabled: true, launch: null, version: 'external' };
+  let url = opts.flaresolverrUrl || `http://127.0.0.1:${opts.flaresolverrPort}`;
   if (!opts.noDeps && !opts.flaresolverrUrl) {
     logger('安装 FlareSolverr ...');
-    flaresolverrResult = await installFlareSolverr({
+    result = await installFlareSolverr({
       root: installRoot,
       platform,
       pins,
       logger,
       port: opts.flaresolverrPort,
     });
-    flaresolverrUrl = `http://127.0.0.1:${opts.flaresolverrPort}`;
+    url = `http://127.0.0.1:${opts.flaresolverrPort}`;
   }
-  if (!flaresolverrResult.enabled) {
-    warn(flaresolverrResult.reason || 'FlareSolverr 未启用');
+  if (!result.enabled) {
+    warn(result.reason || 'FlareSolverr 未启用');
   }
+  return { result, url };
+}
 
+async function installDeps({ installRoot, platform, pins, opts, logger }) {
+  const searxngResult = await resolveSearxng({ installRoot, platform, pins, opts, logger });
+  const searxngUrl = searxngResult.url || `http://127.0.0.1:${opts.searxngPort}`;
+  const { result: flaresolverrResult, url: flaresolverrUrl } = await resolveFlareSolverr({
+    installRoot,
+    platform,
+    pins,
+    opts,
+    logger,
+  });
   return { searxngResult, searxngUrl, flaresolverrResult, flaresolverrUrl };
 }
 
@@ -384,42 +423,14 @@ export async function refreshLaunchWithGateway({ installRoot, gatewayLaunch }) {
   return writeLaunchJson({ installRoot, services });
 }
 
-async function main(argv = process.argv.slice(2)) {
-  const opts = parseArgs(argv);
-  if (opts.help) {
-    process.stdout.write(USAGE);
-    return 0;
-  }
+function logCheckSummary(opts) {
+  log(`searxng: ${opts.searxngUrl || `http://127.0.0.1:${opts.searxngPort}`}（${opts.searxngMode}）`);
+  log(`flaresolverr: ${opts.flaresolverrUrl || `http://127.0.0.1:${opts.flaresolverrPort}`}`);
+  log('检查完成（未做任何修改）');
+}
 
-  const installRoot = path.resolve(opts.installRoot);
-  const platform = platformTag();
-  const pins = await readPins();
-  const version = await readVersion();
-  const node = await nodePath(installRoot);
-
-  log(`安装根: ${installRoot}`);
-  log(`版本: ${version}（${platform}）`);
-
-  if (opts.check) {
-    log(`searxng: ${opts.searxngUrl || `http://127.0.0.1:${opts.searxngPort}`}（${opts.searxngMode}）`);
-    log(`flaresolverr: ${opts.flaresolverrUrl || `http://127.0.0.1:${opts.flaresolverrPort}`}`);
-    log('检查完成（未做任何修改）');
-    return 0;
-  }
-
-  // ---- 旧配置守卫 ----
-  // 0.4.x 移除了旧平台段与旧搜索路由字段；在安装依赖、重写配置与切换 current 前 fail fast。
-  // --launch-only / --deps-only 不重写配置，行为不变。
-  if (!opts.launchOnly && !opts.depsOnly) {
-    await assertNoLegacyConfig(installRoot);
-  }
-
-  await fs.mkdir(path.join(installRoot, 'data'), { recursive: true });
-  await ensureLauncher({ installRoot, currentDir: CURRENT_DIR });
-
-  // --launch-only / --deps-only 不会重写配置，端口应沿用已有 gateway.yaml。
-  const configuredPort = await readGatewayPort(installRoot, opts.port);
-  const gatewayLaunch = {
+function buildGatewayLaunch({ installRoot, node, port }) {
+  return {
     name: 'gateway',
     command: [node, path.join(CURRENT_DIR, 'dist', 'index.js')],
     cwd: installRoot,
@@ -427,34 +438,63 @@ async function main(argv = process.argv.slice(2)) {
       GATEWAY_CONFIG_FILE: path.join(installRoot, 'gateway.yaml'),
       GATEWAY_SECRETS_FILE: path.join(installRoot, 'secrets.yaml'),
     },
-    health: `http://127.0.0.1:${configuredPort}/health`,
+    health: `http://127.0.0.1:${port}/health`,
   };
+}
 
-  if (opts.launchOnly) {
-    const launchFile = await refreshLaunchWithGateway({ installRoot, gatewayLaunch });
-    log(`已刷新启动清单: ${launchFile}`);
-    return 0;
-  }
+function buildLaunchServices(deps, gatewayLaunch) {
+  return [
+    deps.searxngResult.launch ? { ...deps.searxngResult.launch, name: 'searxng' } : null,
+    deps.flaresolverrResult.launch
+      ? { ...deps.flaresolverrResult.launch, name: 'flaresolverr' }
+      : null,
+    gatewayLaunch,
+  ];
+}
 
-  const deps = await installDeps({ installRoot, platform, pins, opts, logger: log });
-  log(`searxng: ${deps.searxngUrl}（${deps.searxngResult.mode}）`);
+async function guardLegacyConfig(opts, installRoot) {
+  // ---- 旧配置守卫 ----
+  // 0.4.x 移除了旧平台段与旧搜索路由字段；在安装依赖、重写配置与切换 current 前 fail fast。
+  // --launch-only / --deps-only 不重写配置，行为不变。
+  if (opts.launchOnly || opts.depsOnly) return;
+  await assertNoLegacyConfig(installRoot);
+}
 
-  if (opts.depsOnly) {
-    const launchFile = await writeLaunchJson({
-      installRoot,
-      services: [
-        deps.searxngResult.launch ? { ...deps.searxngResult.launch, name: 'searxng' } : null,
-        deps.flaresolverrResult.launch
-          ? { ...deps.flaresolverrResult.launch, name: 'flaresolverr' }
-          : null,
-        gatewayLaunch,
-      ],
-    });
-    await writeDepsState({ installRoot, pins });
-    log(`依赖更新完成，启动清单: ${launchFile}`);
-    return 0;
-  }
+async function refreshLaunchOnly({ installRoot, gatewayLaunch }) {
+  const launchFile = await refreshLaunchWithGateway({ installRoot, gatewayLaunch });
+  log(`已刷新启动清单: ${launchFile}`);
+  return 0;
+}
 
+async function updateDepsOnly({ installRoot, pins, deps, gatewayLaunch }) {
+  const launchFile = await writeLaunchJson({
+    installRoot,
+    services: buildLaunchServices(deps, gatewayLaunch),
+  });
+  await writeDepsState({ installRoot, pins });
+  log(`依赖更新完成，启动清单: ${launchFile}`);
+  return 0;
+}
+
+async function switchToCurrent({ installRoot, version }) {
+  const previous = await previousForSwitch(installRoot, version);
+  await switchCurrent({
+    root: installRoot,
+    dir: CURRENT_DIR,
+    version,
+    ...previous,
+  });
+  log(`已切换 data/current: ${version}`);
+}
+
+async function prepareAndWriteConfig({
+  installRoot,
+  opts,
+  deps,
+  gatewayLaunch,
+  pins,
+  version,
+}) {
   // ---- 配置 ----
   const config = await prepareConfig({
     installRoot,
@@ -478,13 +518,7 @@ async function main(argv = process.argv.slice(2)) {
   // ---- launch.json ----
   const launchFile = await writeLaunchJson({
     installRoot,
-    services: [
-      deps.searxngResult.launch ? { ...deps.searxngResult.launch, name: 'searxng' } : null,
-      deps.flaresolverrResult.launch
-        ? { ...deps.flaresolverrResult.launch, name: 'flaresolverr' }
-        : null,
-      gatewayLaunch,
-    ],
+    services: buildLaunchServices(deps, gatewayLaunch),
   });
   await writeDepsState({ installRoot, pins });
   log(`启动清单: ${launchFile}`);
@@ -492,16 +526,13 @@ async function main(argv = process.argv.slice(2)) {
   // ---- 切换 current ----
   // 配置/deps/launch 都成功后才切换；随后的服务启动会使用新版本。
   if (opts.switchCurrent) {
-    const previous = await previousForSwitch(installRoot, version);
-    await switchCurrent({
-      root: installRoot,
-      dir: CURRENT_DIR,
-      version,
-      ...previous,
-    });
-    log(`已切换 data/current: ${version}`);
+    await switchToCurrent({ installRoot, version });
   }
 
+  return { config, gatewayPort };
+}
+
+async function registerService({ installRoot, platform, node, opts }) {
   // ---- 自启 ----
   let service = null;
   if (!opts.noService) {
@@ -512,30 +543,73 @@ async function main(argv = process.argv.slice(2)) {
       warn(`注册自启失败（不影响网关本体）: ${error.message}`);
     }
   }
+  return service;
+}
 
+function initialServiceStarted(service) {
+  if (!service) return false;
+  return Boolean(service.active || service.loaded);
+}
+
+function hasRegisteredTask(service) {
+  if (!service) return false;
+  return Boolean(service.registered && service.taskName);
+}
+
+function taskFailureDetail(result) {
+  return (result.stderr || result.stdout || '').trim();
+}
+
+function startWindowsTask(service) {
   // Windows 计划任务是 onlogon，需要显式 run 才会立即启动。
-  let serviceStarted = Boolean(service && (service.active || service.loaded));
-  if (service?.registered && service?.taskName) {
-    const result = spawnSync('schtasks', ['/run', '/tn', service.taskName], { encoding: 'utf8' });
-    if (result.status === 0) {
-      log('登录计划任务已启动');
-      serviceStarted = true;
-    } else {
-      warn(`计划任务启动失败: ${(result.stderr || result.stdout || '').trim()}`);
-    }
+  const serviceStarted = initialServiceStarted(service);
+  if (!hasRegisteredTask(service)) return serviceStarted;
+  const result = spawnSync('schtasks', ['/run', '/tn', service.taskName], { encoding: 'utf8' });
+  if (result.status === 0) {
+    log('登录计划任务已启动');
+    return true;
   }
+  warn(`计划任务启动失败: ${taskFailureDetail(result)}`);
+  return serviceStarted;
+}
 
+async function ensureGatewayRunning({ opts, serviceStarted, installRoot, gatewayPort }) {
   // ---- 启动与健康检查 ----
-  if (!opts.noStart) {
-    if (serviceStarted) {
-      log('等待网关健康检查 ...');
-      const ok = await waitHealth(`http://127.0.0.1:${gatewayPort}/health`, 90_000);
-      if (!ok) throw new Error('网关启动后健康检查超时');
-      log('网关已就绪');
-    } else {
-      log(`未注册自启或未自动启动；手动启动：node ${path.join(installRoot, 'bin', 'asg.mjs')} start`);
-    }
+  if (opts.noStart) return;
+  if (serviceStarted) {
+    log('等待网关健康检查 ...');
+    const ok = await waitHealth(`http://127.0.0.1:${gatewayPort}/health`, 90_000);
+    if (!ok) throw new Error('网关启动后健康检查超时');
+    log('网关已就绪');
+    return;
   }
+  log(`未注册自启或未自动启动；手动启动：node ${path.join(installRoot, 'bin', 'asg.mjs')} start`);
+}
+
+function logCompletion({ gatewayPort, deps, config }) {
+  log('');
+  log('安装完成');
+  log(`  网关: http://127.0.0.1:${gatewayPort}/mcp`);
+  log(`  searxng: ${deps.searxngUrl}`);
+  log(`  FlareSolverr: ${deps.flaresolverrUrl}${deps.flaresolverrResult.enabled ? '' : '（已关闭）'}`);
+  log(`  配置: ${config.configPath}`);
+  log(`  密钥: ${config.secretsPath}`);
+  if (config.token) log('  gateway.token 已写入 secrets.yaml');
+}
+
+async function finishInstall({
+  installRoot,
+  platform,
+  node,
+  opts,
+  version,
+  gatewayPort,
+  deps,
+  config,
+}) {
+  const service = await registerService({ installRoot, platform, node, opts });
+  const serviceStarted = startWindowsTask(service);
+  await ensureGatewayRunning({ opts, serviceStarted, installRoot, gatewayPort });
 
   // ---- 记录安装状态（自更新引擎读取 data/installed.json）----
   // install.sh 在 cli 成功后才切换 data/current；这里必须写本次安装目录，
@@ -546,16 +620,74 @@ async function main(argv = process.argv.slice(2)) {
     platform,
     currentDir: CURRENT_DIR,
   });
+  logCompletion({ gatewayPort, deps, config });
+}
 
-  log('');
-  log('安装完成');
-  log(`  网关: http://127.0.0.1:${gatewayPort}/mcp`);
-  log(`  searxng: ${deps.searxngUrl}`);
-  log(`  FlareSolverr: ${deps.flaresolverrUrl}${deps.flaresolverrResult.enabled ? '' : '（已关闭）'}`);
-  log(`  配置: ${config.configPath}`);
-  log(`  密钥: ${config.secretsPath}`);
-  if (config.token) log('  gateway.token 已写入 secrets.yaml');
+async function runInstall({ opts, installRoot, platform, pins, version, node }) {
+  await guardLegacyConfig(opts, installRoot);
+
+  await fs.mkdir(path.join(installRoot, 'data'), { recursive: true });
+  await ensureLauncher({ installRoot, currentDir: CURRENT_DIR });
+
+  // --launch-only / --deps-only 不会重写配置，端口应沿用已有 gateway.yaml。
+  const configuredPort = await readGatewayPort(installRoot, opts.port);
+  const gatewayLaunch = buildGatewayLaunch({ installRoot, node, port: configuredPort });
+
+  if (opts.launchOnly) {
+    return refreshLaunchOnly({ installRoot, gatewayLaunch });
+  }
+
+  const deps = await installDeps({ installRoot, platform, pins, opts, logger: log });
+  log(`searxng: ${deps.searxngUrl}（${deps.searxngResult.mode}）`);
+
+  if (opts.depsOnly) {
+    return updateDepsOnly({ installRoot, pins, deps, gatewayLaunch });
+  }
+
+  const { config, gatewayPort } = await prepareAndWriteConfig({
+    installRoot,
+    opts,
+    deps,
+    gatewayLaunch,
+    pins,
+    version,
+  });
+
+  await finishInstall({
+    installRoot,
+    platform,
+    node,
+    opts,
+    version,
+    gatewayPort,
+    deps,
+    config,
+  });
   return 0;
+}
+
+async function main(argv = process.argv.slice(2)) {
+  const opts = parseArgs(argv);
+  if (opts.help) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+
+  const installRoot = path.resolve(opts.installRoot);
+  const platform = platformTag();
+  const pins = await readPins();
+  const version = await readVersion();
+  const node = await nodePath(installRoot);
+
+  log(`安装根: ${installRoot}`);
+  log(`版本: ${version}（${platform}）`);
+
+  if (opts.check) {
+    logCheckSummary(opts);
+    return 0;
+  }
+
+  return runInstall({ opts, installRoot, platform, pins, version, node });
 }
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : '';

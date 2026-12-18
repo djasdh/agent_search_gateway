@@ -24,69 +24,93 @@ function makeConfig(overrides: DeepPartial<Settings> = {}): DirectFetchDeps {
   return directDeps(makeSettings(deepMerge(base, overrides)));
 }
 
+const directRoutes: Record<string, (req: IncomingMessage, res: ServerResponse) => void> = {
+  "/html": (_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end("<html><head><title>T</title></head><body><p>你好</p></body></html>");
+  },
+  "/redirect": (_req, res) => {
+    res.writeHead(302, { Location: "/html" });
+    res.end();
+  },
+  "/pdf": (_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/pdf" });
+    res.end("%PDF-1.4 fake");
+  },
+  "/plain": (_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("纯文本");
+  },
+  "/no-type": (_req, res) => {
+    // 服务端不声明 Content-Type
+    res.writeHead(200);
+    res.end("没有 content-type 的纯文本");
+  },
+  "/octet-text": (_req, res) => {
+    // 错误声明为 octet-stream，但实际是文本
+    res.writeHead(200, { "Content-Type": "application/octet-stream" });
+    res.end("octet-stream 但其实是文本");
+  },
+  "/png": (_req, res) => {
+    res.writeHead(200, { "Content-Type": "image/png" });
+    res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]));
+  },
+  "/bigbin": (_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/octet-stream" });
+    res.end(Buffer.alloc(4096, 1));
+  },
+  "/declared-big": (_req, res) => {
+    // 声明超大 Content-Length 但只发少量字节且不结束：验证预检不读 body、不阻塞
+    res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": "999999999" });
+    res.write(Buffer.alloc(64, 1));
+  },
+  "/large": (_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end("<html><body>" + "x".repeat(200000) + "</body></html>");
+  },
+  "/error": (_req, res) => {
+    res.writeHead(500, { "Content-Type": "text/html" });
+    res.end("<html>error</html>");
+  },
+  "/not-found": (_req, res) => {
+    res.writeHead(404, { "Content-Type": "text/html" });
+    res.end("<html>not found</html>");
+  },
+  "/not-modified": (_req, res) => {
+    res.writeHead(304);
+    res.end();
+  },
+  "/empty-204": (_req, res) => {
+    res.writeHead(204);
+    res.end();
+  },
+  "/gbk": (_req, res) => {
+    // header 不带 charset，只在 <meta> 声明 GBK（老中文站常见）
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end(Buffer.from(GBK_HTML_HEX, "hex"));
+  },
+  "/ua": (req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end(`<html><body>UA=${req.headers["user-agent"] ?? "none"}</body></html>`);
+  },
+};
+
+const notFoundDirectRoute = (_req: IncomingMessage, res: ServerResponse): void => {
+  res.writeHead(404);
+  res.end();
+};
+
+function handleDirectRequest(req: IncomingMessage, res: ServerResponse): void {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const handler = directRoutes[url.pathname] ?? notFoundDirectRoute;
+  handler(req, res);
+}
+
 let server: ReturnType<typeof createHttpServer>;
 let base = "";
 
 beforeAll(async () => {
-  server = createHttpServer((req, res) => {
-    const url = new URL(req.url ?? "/", "http://localhost");
-    if (url.pathname === "/html") {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end("<html><head><title>T</title></head><body><p>你好</p></body></html>");
-    } else if (url.pathname === "/redirect") {
-      res.writeHead(302, { Location: "/html" });
-      res.end();
-    } else if (url.pathname === "/pdf") {
-      res.writeHead(200, { "Content-Type": "application/pdf" });
-      res.end("%PDF-1.4 fake");
-    } else if (url.pathname === "/plain") {
-      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("纯文本");
-    } else if (url.pathname === "/no-type") {
-      // 服务端不声明 Content-Type
-      res.writeHead(200);
-      res.end("没有 content-type 的纯文本");
-    } else if (url.pathname === "/octet-text") {
-      // 错误声明为 octet-stream，但实际是文本
-      res.writeHead(200, { "Content-Type": "application/octet-stream" });
-      res.end("octet-stream 但其实是文本");
-    } else if (url.pathname === "/png") {
-      res.writeHead(200, { "Content-Type": "image/png" });
-      res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]));
-    } else if (url.pathname === "/bigbin") {
-      res.writeHead(200, { "Content-Type": "application/octet-stream" });
-      res.end(Buffer.alloc(4096, 1));
-    } else if (url.pathname === "/declared-big") {
-      // 声明超大 Content-Length 但只发少量字节且不结束：验证预检不读 body、不阻塞
-      res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": "999999999" });
-      res.write(Buffer.alloc(64, 1));
-    } else if (url.pathname === "/large") {
-      res.writeHead(200, { "Content-Type": "text/html" });
-      res.end("<html><body>" + "x".repeat(200000) + "</body></html>");
-    } else if (url.pathname === "/error") {
-      res.writeHead(500, { "Content-Type": "text/html" });
-      res.end("<html>error</html>");
-    } else if (url.pathname === "/not-found") {
-      res.writeHead(404, { "Content-Type": "text/html" });
-      res.end("<html>not found</html>");
-    } else if (url.pathname === "/not-modified") {
-      res.writeHead(304);
-      res.end();
-    } else if (url.pathname === "/empty-204") {
-      res.writeHead(204);
-      res.end();
-    } else if (url.pathname === "/gbk") {
-      // header 不带 charset，只在 <meta> 声明 GBK（老中文站常见）
-      res.writeHead(200, { "Content-Type": "text/html" });
-      res.end(Buffer.from(GBK_HTML_HEX, "hex"));
-    } else if (url.pathname === "/ua") {
-      res.writeHead(200, { "Content-Type": "text/html" });
-      res.end(`<html><body>UA=${req.headers["user-agent"] ?? "none"}</body></html>`);
-    } else {
-      res.writeHead(404);
-      res.end();
-    }
-  });
+  server = createHttpServer(handleDirectRequest);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });

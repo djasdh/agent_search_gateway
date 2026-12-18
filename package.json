@@ -16,6 +16,8 @@
     "dev": "tsx src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
+    "check:complexity": "oxlint src bin bench scripts __tests__ examples skills",
+    "check:types": "tsc -p tsconfig.check.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:fuzz": "node scripts/fuzz.mjs"
@@ -34,6 +36,7 @@
     "@types/node": "^26.1.2",
     "@types/turndown": "^5.0.6",
     "fast-check": "^4.11.0",
+    "oxlint": "1.98.0",
     "tsx": "^4.23.7",
     "typescript": "^7.0.2",
     "vitest": "^4.1.10"

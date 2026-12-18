@@ -1,6 +1,9 @@
+import { createServer, type RequestListener } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Logger } from "../src/logger.js";
 import { createEmbeddingProvider, type EmbeddingProviderOptions } from "../src/search/embedding/provider.js";
 import { profileFor, resolvePrefixes } from "../src/search/embedding/profiles.js";
+import { registerDeadlineCheck } from "../src/utils/timeout.js";
 
 function jsonResponse(body: unknown, status = 200) {
   const text = JSON.stringify(body);
@@ -23,6 +26,29 @@ const openaiOpts: EmbeddingProviderOptions = {
   maxInputChars: 1000,
 };
 
+const embeddingEndpoints: {
+  name: string;
+  opts: EmbeddingProviderOptions;
+  response: (embeddingJson: string) => string;
+}[] = [
+  {
+    name: "openai",
+    opts: openaiOpts,
+    response: (embeddingJson) => `{"data":[{"index":0,"embedding":${embeddingJson}}]}`,
+  },
+  {
+    name: "ollama",
+    opts: { ...openaiOpts, provider: "ollama", baseUrl: "http://embed.local" },
+    response: (embeddingJson) => `{"embeddings":[${embeddingJson}]}`,
+  },
+];
+
+const zeroVectors = [
+  { name: "全零", json: "[0,0]" },
+  { name: "负零", json: "[-0,-0]" },
+  { name: "Float32 下溢", json: "[1e-50,-1e-50]" },
+];
+
 interface Captured {
   url: string;
   body: { model?: string; input?: string[] };
@@ -43,7 +69,27 @@ function stubEchoFetch(): Captured[] {
   return calls;
 }
 
-afterEach(() => vi.unstubAllGlobals());
+/** 在 127.0.0.1 动态端口启动回环测试服务。 */
+async function startLoopback(handler: RequestListener): Promise<{
+  server: ReturnType<typeof createServer>;
+  baseUrl: string;
+}> {
+  const server = createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("回环服务缺少端口");
+  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
+}
+
+async function stopLoopback(server: ReturnType<typeof createServer>): Promise<void> {
+  server.closeAllConnections();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 describe("EmbeddingProvider (openai)", () => {
   it("取消后中断当前向量请求，不发起后续批次", async () => {
@@ -184,7 +230,7 @@ describe("EmbeddingProvider 批次并发", () => {
         calls++;
         if (calls === 2) return jsonResponse({}, 500);
         const inputs: string[] = JSON.parse(init.body).input;
-        return jsonResponse({ data: inputs.map((t, i) => ({ index: i, embedding: [1, 0] })) });
+        return jsonResponse({ data: inputs.map((_, i) => ({ index: i, embedding: [1, 0] })) });
       }),
     );
     const p = createEmbeddingProvider({ ...openaiOpts, batchSize: 1, concurrency: 3 });
@@ -255,6 +301,273 @@ describe("EmbeddingProvider 错误处理", () => {
     const ok = await createEmbeddingProvider({ ...openaiOpts, dim: 2 }).probe();
     expect(ok.ok).toBe(true);
     expect(ok.dim).toBe(2);
+  });
+});
+
+describe("EmbeddingProvider 响应校验与取消边界", () => {
+  it("兼容完全无 index 且按输入顺序返回的响应", async () => {
+    vi.stubGlobal("fetch", async () => jsonResponse({
+      data: [{ embedding: [3, 0] }, { embedding: [0, 2] }],
+    }));
+    const r = await createEmbeddingProvider(openaiOpts).embed(["a", "b"], "passage");
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.vectors.map((v) => Array.from(v))).toEqual([[1, 0], [0, 1]]);
+  });
+
+  it.each([
+    { name: "重复 index", data: [{ index: 0, embedding: [1, 0] }, { index: 0, embedding: [0, 1] }] },
+    { name: "负数 index", data: [{ index: -1, embedding: [1, 0] }, { index: 0, embedding: [0, 1] }] },
+    { name: "越界 index", data: [{ index: 0, embedding: [1, 0] }, { index: 2, embedding: [0, 1] }] },
+    { name: "非整数 index", data: [{ index: 0.5, embedding: [1, 0] }, { index: 1, embedding: [0, 1] }] },
+    { name: "混用缺失 index", data: [{ index: 0, embedding: [1, 0] }, { embedding: [0, 1] }] },
+    { name: "字符串 index", data: [{ index: "0", embedding: [1, 0] }, { index: 1, embedding: [0, 1] }] },
+  ])("openai 非法 index（$name）→ invalid", async ({ data }) => {
+    vi.stubGlobal("fetch", async () => jsonResponse({ data }));
+    const r = await createEmbeddingProvider(openaiOpts).embed(["a", "b"], "passage");
+    expect(r).toMatchObject({ ok: false, error: { kind: "invalid" } });
+  });
+
+  it.each([
+    { name: "字符串元素", embedding: [1, "2"] },
+    { name: "null 元素", embedding: [1, null] },
+    { name: "布尔元素", embedding: [true, 1] },
+    { name: "零维向量", embedding: [] },
+    { name: "Float32 溢出", embedding: [1, 1e300] },
+  ])("openai 拒绝非法向量值（$name）", async ({ embedding }) => {
+    vi.stubGlobal("fetch", async () => jsonResponse({ data: [{ index: 0, embedding }] }));
+    const r = await createEmbeddingProvider(openaiOpts).embed(["a"], "passage");
+    expect(r).toMatchObject({ ok: false, error: { kind: "invalid" } });
+  });
+
+  it("openai data 项为空对象/null 时返回 invalid 而不抛异常", async () => {
+    vi.stubGlobal("fetch", async () => jsonResponse({ data: [null] }));
+    const r = await createEmbeddingProvider(openaiOpts).embed(["a"], "passage");
+    expect(r).toMatchObject({ ok: false, error: { kind: "invalid" } });
+  });
+
+  it.each([
+    { name: "null 项", embeddings: [null] },
+    { name: "字符串元素", embeddings: [[1, "2"]] },
+    { name: "布尔元素", embeddings: [[true, 1]] },
+    { name: "零维向量", embeddings: [[]] },
+    { name: "Float32 溢出", embeddings: [[1, 1e300]] },
+  ])("ollama 非法向量（$name）返回 invalid 而不抛异常", async ({ embeddings }) => {
+    vi.stubGlobal("fetch", async () => jsonResponse({ embeddings }));
+    const p = createEmbeddingProvider({ ...openaiOpts, provider: "ollama", baseUrl: "http://embed.local" });
+    await expect(p.embed(["a"], "passage")).resolves.toMatchObject({
+      ok: false,
+      error: { kind: "invalid" },
+    });
+  });
+
+  it("probe 拒绝零维响应", async () => {
+    vi.stubGlobal("fetch", async () => jsonResponse({ data: [{ index: 0, embedding: [] }] }));
+    const r = await createEmbeddingProvider(openaiOpts).probe();
+    expect(r.ok).toBe(false);
+    expect(r.dim).toBeUndefined();
+    expect(r.detail).toContain("invalid");
+  });
+
+  describe.each(embeddingEndpoints)("$name 全零向量识别", ({ opts, response }) => {
+    it.each(zeroVectors)("probe 拒绝$name", async ({ json }) => {
+      vi.stubGlobal("fetch", async () => new Response(response(json), { status: 200 }));
+      const r = await createEmbeddingProvider(opts).probe();
+      expect(r).toMatchObject({ ok: false });
+      expect(r.dim).toBeUndefined();
+      expect(r.detail).toContain("invalid");
+    });
+
+    it.each(zeroVectors)("批量 embed 拒绝$name且不泄漏内容", async ({ json }) => {
+      vi.stubGlobal("fetch", async () => new Response(response(json), { status: 200 }));
+      const r = await createEmbeddingProvider(opts).embed(["secret-zero-input"], "passage");
+      expect(r).toMatchObject({ ok: false, error: { kind: "invalid" } });
+      expect(JSON.stringify(r)).not.toContain("secret-zero-input");
+    });
+
+    it("保留有正有负与单一非零有效向量", async () => {
+      const p = createEmbeddingProvider(opts);
+      vi.stubGlobal("fetch", async () => new Response(response("[3,-4,-0]"), { status: 200 }));
+      const mixed = await p.embed(["a"], "passage");
+      expect(mixed.ok).toBe(true);
+      if (!mixed.ok) return;
+      expect(mixed.dim).toBe(3);
+      expect(mixed.vectors[0]![0]).toBeCloseTo(0.6, 6);
+      expect(mixed.vectors[0]![1]).toBeCloseTo(-0.8, 6);
+      expect(mixed.vectors[0]![2] === 0).toBe(true);
+
+      vi.stubGlobal("fetch", async () => new Response(response("[-0,0,2]"), { status: 200 }));
+      const single = await p.embed(["b"], "passage");
+      expect(single.ok).toBe(true);
+      if (!single.ok) return;
+      expect(single.vectors[0]![0] === 0 && single.vectors[0]![1] === 0).toBe(true);
+      expect(single.vectors[0]![2]).toBe(1);
+    });
+  });
+
+  it("跨批维度不一致返回 dim_mismatch", async () => {
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls++;
+      const embedding = calls === 1 ? [1, 0] : [1, 0, 0];
+      return jsonResponse({ data: [{ index: 0, embedding }] });
+    });
+    const p = createEmbeddingProvider({ ...openaiOpts, batchSize: 1, concurrency: 1 });
+    const r = await p.embed(["a", "b"], "passage");
+    expect(r).toMatchObject({ ok: false, error: { kind: "dim_mismatch" } });
+  });
+
+  it("取消后上游忽略 signal 仍立即失败、清理超时器且不发起后续批次", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn(() => new Promise<Response>(() => {}));
+    vi.stubGlobal("fetch", request);
+    const controller = new AbortController();
+    const p = createEmbeddingProvider({ ...openaiOpts, timeoutMs: 5000, concurrency: 1, batchSize: 1 });
+    const result = p.embed(["first", "second"], "passage", controller.signal);
+    controller.abort();
+    await expect(result).resolves.toMatchObject({ ok: false, error: { kind: "timeout" } });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("超时后上游忽略 signal 仍结束并清理超时器", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn(() => new Promise<Response>(() => {}));
+    vi.stubGlobal("fetch", request);
+    const p = createEmbeddingProvider({ ...openaiOpts, timeoutMs: 100 });
+    const result = p.embed(["a"], "passage");
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(result).resolves.toMatchObject({ ok: false, error: { kind: "timeout" } });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("取消后迟到的响应被拦截，取消 body 且不解析正文", async () => {
+    vi.useFakeTimers();
+    let resolveFetch!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { resolveFetch = resolve; })));
+    const controller = new AbortController();
+    const p = createEmbeddingProvider({ ...openaiOpts, timeoutMs: 5000 });
+    const result = p.embed(["secret query"], "passage", controller.signal);
+    controller.abort();
+    await expect(result).resolves.toMatchObject({ ok: false, error: { kind: "timeout" } });
+    expect(vi.getTimerCount()).toBe(0);
+    const cancel = vi.fn(async () => {});
+    const text = vi.fn(async () => JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
+    resolveFetch({ ok: true, status: 200, text, body: { cancel } } as unknown as Response);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(text).not.toHaveBeenCalled();
+  });
+
+  it("取消后真实悬挂 ReadableStream 被 reader 取消、释放锁并清理超时器", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"data":['));
+      },
+      cancel,
+    });
+    const res = new Response(stream, { status: 200 });
+    vi.stubGlobal("fetch", vi.fn(async () => res));
+    const controller = new AbortController();
+    const p = createEmbeddingProvider({ ...openaiOpts, timeoutMs: 5000 });
+    const result = p.embed(["a"], "passage", controller.signal);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(res.body?.locked).toBe(true);
+    controller.abort();
+    await expect(result).resolves.toMatchObject({ ok: false, error: { kind: "timeout" } });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(res.body?.locked).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("超时后真实悬挂 ReadableStream 被 reader 取消并清理", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    const res = new Response(new ReadableStream<Uint8Array>({
+      start() {},
+      cancel,
+    }), { status: 200 });
+    vi.stubGlobal("fetch", vi.fn(async () => res));
+    const p = createEmbeddingProvider({ ...openaiOpts, timeoutMs: 100 });
+    const result = p.embed(["a"], "passage");
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(result).resolves.toMatchObject({ ok: false, error: { kind: "timeout" } });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(res.body?.locked).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("每批开始前刷新外部期限检查，到点后不再发起下一批", async () => {
+    const controller = new AbortController();
+    let armed = false;
+    registerDeadlineCheck(controller.signal, () => {
+      if (armed) controller.abort();
+    });
+    const request = vi.fn(async () => {
+      armed = true;
+      return jsonResponse({ data: [{ index: 0, embedding: [1, 0] }] });
+    });
+    vi.stubGlobal("fetch", request);
+    const p = createEmbeddingProvider({ ...openaiOpts, batchSize: 1, concurrency: 1 });
+    const r = await p.embed(["a", "b"], "passage", controller.signal);
+    expect(r).toMatchObject({ ok: false, error: { kind: "timeout" } });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("请求显式设置 redirect 策略", async () => {
+    const inits: RequestInit[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      inits.push(init);
+      return jsonResponse({ data: [{ index: 0, embedding: [1, 0] }] });
+    }));
+    await createEmbeddingProvider(openaiOpts).embed(["a"], "passage");
+    expect(inits[0]?.redirect).toBe("error");
+  });
+
+  it("拒绝重定向，不把授权文本发往重定向目标（回环）", async () => {
+    let leaked = 0;
+    let requested = 0;
+    const target = await startLoopback((_req, res) => {
+      leaked++;
+      res.end("{}");
+    });
+    const source = await startLoopback((_req, res) => {
+      requested++;
+      res.writeHead(307, { Location: `${target.baseUrl}/steal` });
+      res.end();
+    });
+    try {
+      const p = createEmbeddingProvider({ ...openaiOpts, baseUrl: `${source.baseUrl}/v1`, timeoutMs: 1000 });
+      const r = await p.embed(["authorized text"], "query");
+      expect(r).toMatchObject({ ok: false, error: { kind: "network" } });
+      expect(requested).toBe(1);
+      expect(leaked).toBe(0);
+    } finally {
+      await stopLoopback(source.server);
+      await stopLoopback(target.server);
+    }
+  });
+
+  it("网络异常不向 logger 或探针泄漏路径、密钥、查询与向量正文", async () => {
+    const logs: string[] = [];
+    const logger = { debug: (msg: string) => logs.push(msg) } as unknown as Logger;
+    const apiKey = "sk-embed-secret-N03";
+    const baseUrl = "http://secret-host.internal/private/embedding";
+    const query = "top-secret-query-text";
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      throw new Error(`connect ${baseUrl}?key=${apiKey}&q=${query} vector=[1,2,3]`);
+    }));
+    const p = createEmbeddingProvider({ ...openaiOpts, baseUrl, apiKey }, logger);
+    const result = await p.embed([query], "query");
+    expect(result).toMatchObject({ ok: false, error: { kind: "network" } });
+    const probe = await p.probe();
+    expect(probe.ok).toBe(false);
+    const output = JSON.stringify({ result, probe, logs });
+    for (const secret of [apiKey, "secret-host", "private/embedding", query, "[1,2,3]"]) {
+      expect(output).not.toContain(secret);
+    }
   });
 });
 

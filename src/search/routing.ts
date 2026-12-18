@@ -8,8 +8,10 @@
 import {
   lookupSource,
   sourceSupportsCategories,
+  type CategoryDefinitionEntry,
   type SourceCatalog,
   type SourceDescriptor,
+  type SourceLookupResult,
 } from "../engines/source-catalog.js";
 import { isNativeCategory, normalizeCategory } from "./categories.js";
 
@@ -98,220 +100,6 @@ export interface RoutePlan {
   signature: string;
 }
 
-function asArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
-
-function resolveRefs(
-  refs: readonly string[],
-  catalog: SourceCatalog,
-  category: string,
-  field: string,
-  issues: RoutingIssue[],
-): Array<{ ref: string; id: string; index: number }> {
-  const out: Array<{ ref: string; id: string; index: number }> = [];
-  for (let i = 0; i < refs.length; i += 1) {
-    const ref = refs[i]!;
-    const found = lookupSource(catalog, ref);
-    if (!found.ok) {
-      issues.push({
-        path: `search.routing.categories.${category}.${field}[${i}]`,
-        category,
-        source: ref,
-        reason: found.reason === "ambiguous" ? "ambiguous_source" : "unknown_source",
-        message:
-          found.reason === "ambiguous"
-            ? `路由配置 ${category}.${field}[${i}] 源标识 ${ref} 有歧义：${found.matches.join(", ")}`
-            : `路由配置 ${category}.${field}[${i}] 引用了未知源 ${ref}`,
-      });
-      continue;
-    }
-    out.push({ ref, id: found.source.id, index: i });
-  }
-  return out;
-}
-
-/** 校验某个类别的路由策略，返回带配置路径的冲突/错误列表。 */
-export function validateCategoryPolicy(
-  categoryRaw: string,
-  policy: CategoryRoutingPolicy | undefined,
-  catalog: SourceCatalog,
-): RoutingIssue[] {
-  const category = normalizeCategory(categoryRaw);
-  const issues: RoutingIssue[] = [];
-  if (!category) return issues;
-  const p = policy ?? {};
-  const roleEntries: Record<RoutingRole, Array<{ ref: string; id: string; index: number }>> = {
-    resident: resolveRefs(asArray(p.resident), catalog, category, "resident", issues),
-    rotating: resolveRefs(asArray(p.rotating), catalog, category, "rotating", issues),
-    fallback: resolveRefs(asArray(p.fallback), catalog, category, "fallback", issues),
-  };
-  const excludeEntries = resolveRefs(asArray(p.exclude), catalog, category, "exclude", issues);
-  const orderEntries = resolveRefs(asArray(p.order), catalog, category, "order", issues);
-
-  const searxngCategoryAllowed = (source: SourceDescriptor): boolean =>
-    Boolean(source.isSearxng) &&
-    (source.searxngEngine !== undefined || !catalog.categoryByName.has(category));
-
-  // 已知源不支持的类别：报告位置和原因。
-  for (const role of ["resident", "rotating", "fallback"] as const) {
-    roleEntries[role].forEach((entry) => {
-      const source = catalog.byId.get(entry.id)!;
-      if (!sourceSupportsCategories(source, [category]) && !searxngCategoryAllowed(source)) {
-        issues.push({
-          path: `search.routing.categories.${category}.${role}[${entry.index}]`,
-          category,
-          source: entry.id,
-          reason: "unsupported_category",
-          message: `路由配置 ${category}.${role} 要求源 ${entry.id} 执行其不支持的类别 ${category}`,
-        });
-      }
-    });
-  }
-  for (const entry of orderEntries) {
-    const source = catalog.byId.get(entry.id)!;
-    if (!sourceSupportsCategories(source, [category]) && !searxngCategoryAllowed(source)) {
-      issues.push({
-        path: `search.routing.categories.${category}.order[${entry.index}]`,
-        category,
-        source: entry.id,
-        reason: "unsupported_category",
-        message: `路由配置 ${category}.order 要求源 ${entry.id} 执行其不支持的类别 ${category}`,
-      });
-    }
-  }
-
-  const seenOrder = new Set<string>();
-  orderEntries.forEach((entry) => {
-    if (seenOrder.has(entry.id)) {
-      issues.push({
-        path: `search.routing.categories.${category}.order[${entry.index}]`,
-        category,
-        source: entry.id,
-        reason: "duplicate_order",
-        message: `路由配置 ${category}.order 重复列出源 ${entry.id}`,
-      });
-    }
-    seenOrder.add(entry.id);
-  });
-
-  // 同一源同时被分配多个角色 / 纳入与排除冲突。
-  const assignments = new Map<string, Array<{ role: CategoryRole; path: string }>>();
-  const addAssignment = (id: string, role: CategoryRole, path: string): void => {
-    const list = assignments.get(id) ?? [];
-    list.push({ role, path });
-    assignments.set(id, list);
-  };
-  for (const role of ["resident", "rotating", "fallback", "exclude"] as const) {
-    const entries = role === "exclude" ? excludeEntries : roleEntries[role];
-    entries.forEach((entry) => {
-      addAssignment(entry.id, role, `search.routing.categories.${category}.${role}[${entry.index}]`);
-    });
-  }
-  for (const [sourceId, list] of assignments) {
-    const roleAssignments = list.filter((item) => item.role !== "exclude");
-    const distinctRoles = [...new Set(roleAssignments.map((item) => item.role))];
-    if (distinctRoles.length > 1) {
-      issues.push({
-        path: roleAssignments.map((item) => item.path).join(","),
-        category,
-        source: sourceId,
-        reason: "multiple_roles",
-        message: `路由配置 ${category} 将源 ${sourceId} 同时分配给多个角色：${list
-          .map((item) => `${item.role}@${item.path}`)
-          .join("; ")}`,
-      });
-    }
-    const excluded = list.some((item) => item.role === "exclude");
-    if (excluded && roleAssignments.length > 0) {
-      issues.push({
-        path: list.map((item) => item.path).join(","),
-        category,
-        source: sourceId,
-        reason: "include_and_exclude",
-        message: `路由配置 ${category} 同时纳入并排除源 ${sourceId}：${list
-          .map((item) => `${item.role}@${item.path}`)
-          .join("; ")}`,
-      });
-    }
-  }
-
-  return issues;
-}
-
-/** 校验全部 routing 配置（按 category 顺序稳定输出）。 */
-export function validateRoutingConfig(
-  routing: SearchRoutingConfig | undefined,
-  catalog: SourceCatalog,
-): RoutingIssue[] {
-  const issues: RoutingIssue[] = [];
-  const categories = routing?.categories ?? {};
-  for (const category of Object.keys(categories).sort()) {
-    issues.push(...validateCategoryPolicy(category, categories[category], catalog));
-  }
-  // 未配置 categories 时也校验 searxng_role 合法性（schema 已约束，防御原始配置）。
-  const raw = routing as Record<string, unknown> | undefined;
-  if (raw && typeof raw === "object") {
-    for (const key of ["default_role", "searxng_role"]) {
-      const value = (raw as Record<string, unknown>)[key];
-      if (
-        value !== undefined &&
-        !["resident", "rotating", "fallback", "exclude"].includes(String(value))
-      ) {
-        issues.push({
-          path: `search.routing.${key}`,
-          reason: "multiple_roles",
-          message: `路由配置 search.routing.${key} 使用了非法角色：${String(value)}`,
-        });
-      }
-    }
-  }
-  return issues;
-}
-
-export function resolvePolicy(
-  categoryRaw: string,
-  routing: SearchRoutingConfig | undefined,
-  catalog: SourceCatalog,
-): ResolvedPolicy {
-  const category = normalizeCategory(categoryRaw);
-  const rawPolicies = routing?.categories ?? {};
-  const rawKey = Object.keys(rawPolicies).find((key) => normalizeCategory(key) === category);
-  const p = rawKey ? rawPolicies[rawKey]! : {};
-  const roles: Record<string, RoutingRole> = {};
-  for (const role of ["resident", "rotating", "fallback"] as const) {
-    for (const ref of asArray(p[role])) {
-      const found = lookupSource(catalog, ref);
-      if (found.ok) roles[found.source.id] = role;
-    }
-  }
-  const exclude = new Set<string>();
-  for (const ref of asArray(p.exclude)) {
-    const found = lookupSource(catalog, ref);
-    if (found.ok) exclude.add(found.source.id);
-  }
-  const order: string[] = [];
-  for (const ref of asArray(p.order)) {
-    const found = lookupSource(catalog, ref);
-    if (found.ok && !order.includes(found.source.id)) order.push(found.source.id);
-  }
-  const mode: "auto" | "explicit" = p.mode === "explicit" ? "explicit" : "auto";
-  const defaultRole: RoutingRole =
-    p.default_role ?? routing?.default_role ?? "rotating";
-  const searxngRole: RoutingRole | "exclude" =
-    routing?.searxng_role ?? "fallback";
-  return {
-    category,
-    mode,
-    defaultRole,
-    searxngRole,
-    roles,
-    exclude,
-    order,
-    ...(typeof p.fanout === "number" ? { fanout: p.fanout } : {}),
-  };
-}
-
 export interface PlanRouteInput {
   categories: string[];
   query: string;
@@ -329,22 +117,374 @@ export interface PlanRouteInput {
   allowUnknownPassthrough?: boolean;
 }
 
-export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
-  const catalog = input.catalog;
+interface ResolvedRef {
+  ref: string;
+  id: string;
+  index: number;
+}
+
+type RoleRefEntries = Record<RoutingRole, ResolvedRef[]>;
+
+interface RoleAssignment {
+  role: CategoryRole;
+  path: string;
+}
+
+type AutoResolution =
+  | { kind: "skipped"; role: RoutingRole; reason: string; skipReason: string }
+  | { kind: "scheduled"; role: RoutingRole };
+
+interface ExplicitRefResolution {
+  refs: string[];
+  searxngEngines: string[];
+}
+
+interface PlanScope {
+  input: PlanRouteInput;
+  categories: string[];
+  primaryCategory: string;
+  policy: ResolvedPolicy;
+  issues: RoutingIssue[];
+  ownedInvolved: CategoryDefinitionEntry[];
+}
+
+function asArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+function categoryIssuePath(category: string, field: string, index: number): string {
+  return `search.routing.categories.${category}.${field}[${index}]`;
+}
+
+function categoryIssue(
+  category: string,
+  field: string,
+  index: number,
+  source: string,
+  reason: RoutingIssue["reason"],
+  message: string,
+): RoutingIssue {
+  return {
+    path: categoryIssuePath(category, field, index),
+    category,
+    source,
+    reason,
+    message,
+  };
+}
+
+function resolveRefs(
+  refs: readonly string[],
+  catalog: SourceCatalog,
+  category: string,
+  field: string,
+  issues: RoutingIssue[],
+): ResolvedRef[] {
+  const out: ResolvedRef[] = [];
+  for (let i = 0; i < refs.length; i += 1) {
+    const ref = refs[i]!;
+    const found = lookupSource(catalog, ref);
+    if (!found.ok) {
+      const ambiguous = found.reason === "ambiguous";
+      issues.push(
+        categoryIssue(
+          category,
+          field,
+          i,
+          ref,
+          ambiguous ? "ambiguous_source" : "unknown_source",
+          ambiguous
+            ? `路由配置 ${category}.${field}[${i}] 源标识 ${ref} 有歧义：${found.matches.join(", ")}`
+            : `路由配置 ${category}.${field}[${i}] 引用了未知源 ${ref}`,
+        ),
+      );
+      continue;
+    }
+    out.push({ ref, id: found.source.id, index: i });
+  }
+  return out;
+}
+
+function isSearxngPolicyAllowed(
+  source: SourceDescriptor,
+  category: string,
+  catalog: SourceCatalog,
+): boolean {
+  if (!source.isSearxng) return false;
+  const definition = catalog.categoryByName.get(category);
+  if (definition?.kind === "owned") return definition.owner === source.id;
+  return source.searxngEngine !== undefined || definition === undefined;
+}
+
+function pushOwnedCategoryIssue(
+  category: string,
+  field: string,
+  entry: ResolvedRef,
+  source: SourceDescriptor,
+  definition: CategoryDefinitionEntry | undefined,
+  issues: RoutingIssue[],
+): boolean {
+  if (definition?.kind !== "owned" || definition.owner === source.id) return false;
+  const owner = definition.owner;
+  const ownerPart = owner ? `属于源 ${owner}` : "没有生效所有者";
+  const targetPart = owner ? "非所有者源" : "源";
+  issues.push(
+    categoryIssue(
+      category,
+      field,
+      entry.index,
+      source.id,
+      "unsupported_category",
+      `类别 ${category} ${ownerPart}，路由配置 ${category}.${field} 不能将其分配给${targetPart} ${source.id}`,
+    ),
+  );
+  return true;
+}
+
+function checkPolicySource(
+  category: string,
+  field: string,
+  entry: ResolvedRef,
+  catalog: SourceCatalog,
+  issues: RoutingIssue[],
+): void {
+  const source = catalog.byId.get(entry.id)!;
+  const definition = catalog.categoryByName.get(category);
+  if (pushOwnedCategoryIssue(category, field, entry, source, definition, issues)) return;
+  if (sourceSupportsCategories(source, [category])) return;
+  if (isSearxngPolicyAllowed(source, category, catalog)) return;
+  issues.push(
+    categoryIssue(
+      category,
+      field,
+      entry.index,
+      source.id,
+      "unsupported_category",
+      `路由配置 ${category}.${field} 要求源 ${source.id} 执行其不支持的类别 ${category}`,
+    ),
+  );
+}
+
+function pushSourceAssignmentIssues(
+  category: string,
+  sourceId: string,
+  list: readonly RoleAssignment[],
+  issues: RoutingIssue[],
+): void {
+  const roleAssignments = list.filter((item) => item.role !== "exclude");
+  const distinctRoles = new Set(roleAssignments.map((item) => item.role));
+  const refsText = list.map((item) => `${item.role}@${item.path}`).join("; ");
+  if (distinctRoles.size > 1) {
+    issues.push({
+      path: roleAssignments.map((item) => item.path).join(","),
+      category,
+      source: sourceId,
+      reason: "multiple_roles",
+      message: `路由配置 ${category} 将源 ${sourceId} 同时分配给多个角色：${refsText}`,
+    });
+  }
+  const excluded = list.some((item) => item.role === "exclude");
+  if (excluded && roleAssignments.length > 0) {
+    issues.push({
+      path: list.map((item) => item.path).join(","),
+      category,
+      source: sourceId,
+      reason: "include_and_exclude",
+      message: `路由配置 ${category} 同时纳入并排除源 ${sourceId}：${refsText}`,
+    });
+  }
+}
+
+function validateRoleAssignments(
+  category: string,
+  roleEntries: RoleRefEntries,
+  excludeEntries: readonly ResolvedRef[],
+  issues: RoutingIssue[],
+): void {
+  const assignments = new Map<string, RoleAssignment[]>();
+  const groups: Array<[CategoryRole, readonly ResolvedRef[]]> = [
+    ["resident", roleEntries.resident],
+    ["rotating", roleEntries.rotating],
+    ["fallback", roleEntries.fallback],
+    ["exclude", excludeEntries],
+  ];
+  for (const [role, entries] of groups) {
+    for (const entry of entries) {
+      const list = assignments.get(entry.id) ?? [];
+      list.push({ role, path: categoryIssuePath(category, role, entry.index) });
+      assignments.set(entry.id, list);
+    }
+  }
+  for (const [sourceId, list] of assignments) {
+    pushSourceAssignmentIssues(category, sourceId, list, issues);
+  }
+}
+
+/** 校验某个类别的路由策略，返回带配置路径的冲突/错误列表。 */
+export function validateCategoryPolicy(
+  categoryRaw: string,
+  policy: CategoryRoutingPolicy | undefined,
+  catalog: SourceCatalog,
+): RoutingIssue[] {
+  const category = normalizeCategory(categoryRaw);
+  const issues: RoutingIssue[] = [];
+  if (!category) return issues;
+  const p = policy ?? {};
+  const roleEntries: RoleRefEntries = {
+    resident: resolveRefs(asArray(p.resident), catalog, category, "resident", issues),
+    rotating: resolveRefs(asArray(p.rotating), catalog, category, "rotating", issues),
+    fallback: resolveRefs(asArray(p.fallback), catalog, category, "fallback", issues),
+  };
+  const excludeEntries = resolveRefs(asArray(p.exclude), catalog, category, "exclude", issues);
+  const orderEntries = resolveRefs(asArray(p.order), catalog, category, "order", issues);
+  const sourceFields: Array<[string, readonly ResolvedRef[]]> = [
+    ["resident", roleEntries.resident],
+    ["rotating", roleEntries.rotating],
+    ["fallback", roleEntries.fallback],
+    ["order", orderEntries],
+  ];
+  for (const [field, entries] of sourceFields) {
+    for (const entry of entries) checkPolicySource(category, field, entry, catalog, issues);
+  }
+  const seenOrder = new Set<string>();
+  for (const entry of orderEntries) {
+    if (seenOrder.has(entry.id)) {
+      issues.push(
+        categoryIssue(
+          category,
+          "order",
+          entry.index,
+          entry.id,
+          "duplicate_order",
+          `路由配置 ${category}.order 重复列出源 ${entry.id}`,
+        ),
+      );
+    }
+    seenOrder.add(entry.id);
+  }
+  validateRoleAssignments(category, roleEntries, excludeEntries, issues);
+  return issues;
+}
+
+function validateRoutingRoleKeys(
+  routing: SearchRoutingConfig | undefined,
+): RoutingIssue[] {
+  const raw = routing as Record<string, unknown> | undefined;
+  if (!raw || typeof raw !== "object") return [];
+  const valid = new Set(["resident", "rotating", "fallback", "exclude"]);
+  const issues: RoutingIssue[] = [];
+  for (const key of ["default_role", "searxng_role"]) {
+    const value = raw[key];
+    if (value !== undefined && !valid.has(String(value))) {
+      issues.push({
+        path: `search.routing.${key}`,
+        reason: "multiple_roles",
+        message: `路由配置 search.routing.${key} 使用了非法角色：${String(value)}`,
+      });
+    }
+  }
+  return issues;
+}
+
+/** 校验全部 routing 配置（按 category 顺序稳定输出）。 */
+export function validateRoutingConfig(
+  routing: SearchRoutingConfig | undefined,
+  catalog: SourceCatalog,
+): RoutingIssue[] {
+  const issues: RoutingIssue[] = [];
+  const categories = routing?.categories ?? {};
+  for (const category of Object.keys(categories).sort()) {
+    issues.push(...validateCategoryPolicy(category, categories[category], catalog));
+  }
+  issues.push(...validateRoutingRoleKeys(routing));
+  return issues;
+}
+
+function rawPolicyForCategory(
+  routing: SearchRoutingConfig | undefined,
+  category: string,
+): CategoryRoutingPolicy | undefined {
+  const rawPolicies = routing?.categories ?? {};
+  const rawKey = Object.keys(rawPolicies).find((key) => normalizeCategory(key) === category);
+  if (!rawKey) return undefined;
+  return rawPolicies[rawKey];
+}
+
+function resolvePolicyRoles(
+  policy: CategoryRoutingPolicy,
+  catalog: SourceCatalog,
+): Record<string, RoutingRole> {
+  const roles: Record<string, RoutingRole> = {};
+  for (const role of ["resident", "rotating", "fallback"] as const) {
+    for (const ref of asArray(policy[role])) {
+      const found = lookupSource(catalog, ref);
+      if (found.ok) roles[found.source.id] = role;
+    }
+  }
+  return roles;
+}
+
+function resolveUniqueRefs(
+  policy: CategoryRoutingPolicy,
+  field: "exclude" | "order",
+  catalog: SourceCatalog,
+): string[] {
+  const out: string[] = [];
+  for (const ref of asArray(policy[field])) {
+    const found = lookupSource(catalog, ref);
+    if (found.ok && !out.includes(found.source.id)) out.push(found.source.id);
+  }
+  return out;
+}
+
+function resolvePolicyDefaults(
+  policy: CategoryRoutingPolicy,
+  routing: SearchRoutingConfig | undefined,
+): Pick<ResolvedPolicy, "mode" | "defaultRole" | "searxngRole" | "fanout"> {
+  const route = routing ?? {};
+  const defaults: Pick<ResolvedPolicy, "mode" | "defaultRole" | "searxngRole" | "fanout"> = {
+    mode: "auto",
+    defaultRole: "rotating",
+    searxngRole: "fallback",
+  };
+  if (policy.mode === "explicit") defaults.mode = "explicit";
+  if (policy.default_role !== undefined) defaults.defaultRole = policy.default_role;
+  else if (route.default_role !== undefined) defaults.defaultRole = route.default_role;
+  if (route.searxng_role !== undefined) defaults.searxngRole = route.searxng_role;
+  if (typeof policy.fanout === "number") defaults.fanout = policy.fanout;
+  return defaults;
+}
+
+export function resolvePolicy(
+  categoryRaw: string,
+  routing: SearchRoutingConfig | undefined,
+  catalog: SourceCatalog,
+): ResolvedPolicy {
+  const category = normalizeCategory(categoryRaw);
+  const p = rawPolicyForCategory(routing, category) ?? {};
+  return {
+    category,
+    ...resolvePolicyDefaults(p, routing),
+    roles: resolvePolicyRoles(p, catalog),
+    exclude: new Set(resolveUniqueRefs(p, "exclude", catalog)),
+    order: resolveUniqueRefs(p, "order", catalog),
+  };
+}
+
+function createPlanScope(input: PlanRouteInput): PlanScope {
+  const { catalog, routing } = input;
   const categories = input.categories.map(normalizeCategory).filter(Boolean);
   const primaryCategory = categories[0] ?? "general";
-  const routing = input.routing;
   const policy = resolvePolicy(primaryCategory, routing, catalog);
   const issues: RoutingIssue[] = [];
   for (const category of categories) {
-    const rawPolicies = routing?.categories ?? {};
-    const rawKey = Object.keys(rawPolicies).find((key) => normalizeCategory(key) === category);
-    issues.push(...validateCategoryPolicy(category, rawKey ? rawPolicies[rawKey] : undefined, catalog));
+    issues.push(
+      ...validateCategoryPolicy(category, rawPolicyForCategory(routing, category), catalog),
+    );
   }
-  // 多类别请求仅选择能一次满足全部类别的源（D-03）；自有类别不可与其它类别混用。
   const ownedInvolved = categories
     .map((category) => catalog.categoryByName.get(category))
-    .filter((entry): entry is NonNullable<typeof entry> => entry?.kind === "owned");
+    .filter((entry): entry is CategoryDefinitionEntry => entry?.kind === "owned");
   if (categories.length > 1 && ownedInvolved.length > 0) {
     issues.push({
       path: "search.categories",
@@ -353,289 +493,510 @@ export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
       message: `自有类别 ${ownedInvolved.map((entry) => entry.name).join(", ")} 不能与其它类别组合请求`,
     });
   }
+  return { input, categories, primaryCategory, policy, issues, ownedInvolved };
+}
 
-  const supports = (source: SourceDescriptor, categoryList: readonly string[]): boolean => {
-    if (categoryList.length === 0) return false;
-    if (ownedInvolved.some((entry) => entry.owner !== source.id)) return false;
-    if (sourceSupportsCategories(source, categoryList)) return true;
-    if (!source.isSearxng || source.searxngEngine) return false;
-    if (!input.allowUnknownPassthrough) return false;
-    // 未知类别/未被源认领的类别可透传给 SearXNG；不得抢占已注册自有类别。
-    return categoryList.every((category) => {
-      const entry = catalog.categoryByName.get(category);
-      if (!entry) return true;
-      if (entry.kind === "native") return true;
-      return false;
-    });
+function isPassthroughCategory(category: string, catalog: SourceCatalog): boolean {
+  const entry = catalog.categoryByName.get(category);
+  return !entry || entry.kind === "native";
+}
+
+function sourceSupportsPlanCategories(
+  source: SourceDescriptor,
+  categoryList: readonly string[],
+  scope: PlanScope,
+): boolean {
+  if (categoryList.length === 0) return false;
+  if (scope.ownedInvolved.some((entry) => entry.owner !== source.id)) return false;
+  if (sourceSupportsCategories(source, categoryList)) return true;
+  const passthrough =
+    source.isSearxng && !source.searxngEngine && scope.input.allowUnknownPassthrough === true;
+  if (!passthrough) return false;
+  return categoryList.every((category) => isPassthroughCategory(category, scope.input.catalog));
+}
+
+function makePlanCandidate(
+  source: SourceDescriptor,
+  role: RoutingRole | "explicit",
+  batch: number,
+  priority: number,
+  reason: string,
+  explicitSourceIds: readonly string[] | undefined,
+): PlanCandidate {
+  const skipReason =
+    explicitSourceIds?.includes(source.id) === true && !source.enabled
+      ? "disabled"
+      : source.skipReason;
+  return {
+    sourceId: source.id,
+    displayName: source.displayName,
+    role,
+    batch,
+    priority,
+    enabled: source.enabled,
+    available: source.available,
+    ...(skipReason ? { skipReason } : {}),
+    account: source.account,
+    isSearxng: Boolean(source.isSearxng),
+    reason,
   };
+}
 
-  const makeCandidate = (
-    source: SourceDescriptor,
-    role: RoutingRole | "explicit",
-    batch: number,
-    priority: number,
-    reason: string,
-  ): PlanCandidate => {
-    const sourceMissing = input.explicit?.sourceIds.includes(source.id) && !source.enabled;
-    const skipReason = sourceMissing ? "disabled" : source.skipReason;
-    return {
-      sourceId: source.id,
-      displayName: source.displayName,
-      role,
-      batch,
-      priority,
-      enabled: source.enabled,
-      available: source.available,
-      ...(skipReason ? { skipReason } : {}),
-      account: source.account,
-      isSearxng: Boolean(source.isSearxng),
-      reason,
-    };
-  };
-
-  // ---- 显式路由：engines 或限定类别 ----
-  const explicitSourceIds = input.explicit?.sourceIds ?? [];
-  const sourceFilters = input.sourceFilters ?? [];
-  const explicitEngines = input.explicit?.searxngEngines ?? [];
-  const filterRef = sourceFilters.length === 1 ? sourceFilters[0]! : undefined;
-  const explicitHasSearxng =
+function pushFilterMismatchIssue(
+  scope: PlanScope,
+  explicitSourceIds: readonly string[],
+  explicitEngines: readonly string[],
+  filterRef: string,
+): void {
+  const hasSearxng =
     explicitEngines.length > 0 ||
-    explicitSourceIds.some((id) => catalog.byId.get(id)?.isSearxng === true);
-  if (input.explicit && filterRef !== undefined &&
-      (filterRef === "searxng" ? !explicitHasSearxng : !explicitSourceIds.includes(filterRef))) {
-    issues.push({
-      path: "engines",
-      category: primaryCategory,
-      reason: "multiple_sources",
-      message: `限定类别的源 ${filterRef} 不在显式选源集合中`,
-    });
+    explicitSourceIds.some((id) => scope.input.catalog.byId.get(id)?.isSearxng === true);
+  const included = filterRef === "searxng" ? hasSearxng : explicitSourceIds.includes(filterRef);
+  if (included) return;
+  scope.issues.push({
+    path: "engines",
+    category: scope.primaryCategory,
+    reason: "multiple_sources",
+    message: `限定类别的源 ${filterRef} 不在显式选源集合中`,
+  });
+}
+
+function pushExplicitFilterIssues(scope: PlanScope): void {
+  const { explicit, sourceFilters = [] } = scope.input;
+  if (explicit && sourceFilters.length === 1) {
+    pushFilterMismatchIssue(
+      scope,
+      explicit.sourceIds,
+      explicit.searxngEngines ?? [],
+      sourceFilters[0]!,
+    );
   }
   if (sourceFilters.length > 1) {
-    issues.push({
+    scope.issues.push({
       path: "categories",
-      category: primaryCategory,
+      category: scope.primaryCategory,
       reason: "multiple_sources",
       message: `限定类别同时指向多个源：${sourceFilters.join(", ")}`,
     });
   }
-  const explicitMode =
-    explicitSourceIds.length > 0 ||
-    explicitEngines.length > 0 ||
-    sourceFilters.length > 0;
+}
 
-  if (explicitMode) {
-    const candidates: PlanCandidate[] = [];
-    const requestedIds = new Set<string>();
-    const searxngEngines = sourceFilters.length && !sourceFilters.includes("searxng") ? [] : explicitEngines;
-    const namedSearxngIds = (ids: readonly string[]): string[] =>
-      ids.filter((id) => catalog.byId.get(id)?.searxngEngine !== undefined);
-    let refs: string[];
-    if (filterRef === "searxng") {
-      if (!input.explicit) {
-        refs = ["searxng"];
-      } else {
-        const named = namedSearxngIds(explicitSourceIds);
-        refs = [...named];
-        if (
-          searxngEngines.length > 0 ||
-          (named.length === 0 && explicitSourceIds.includes("searxng"))
-        ) {
-          refs.push("searxng");
-        }
-      }
-    } else if (sourceFilters.length > 0) {
-      refs = [...sourceFilters];
-    } else {
-      refs = explicitSourceIds.filter((id) => id !== "searxng");
-      if (
-        searxngEngines.length > 0 ||
-        (namedSearxngIds(explicitSourceIds).length === 0 && explicitSourceIds.includes("searxng"))
-      ) {
-        refs.push("searxng");
-      }
+function namedSearxngIds(ids: readonly string[], catalog: SourceCatalog): string[] {
+  return ids.filter((id) => catalog.byId.get(id)?.searxngEngine !== undefined);
+}
+
+function shouldAppendVirtualSearxng(
+  namedIds: readonly string[],
+  explicitSourceIds: readonly string[],
+  searxngEngines: readonly string[],
+): boolean {
+  return (
+    searxngEngines.length > 0 ||
+    (namedIds.length === 0 && explicitSourceIds.includes("searxng"))
+  );
+}
+
+function resolveFilterSearxngRefs(
+  scope: PlanScope,
+  explicitSourceIds: readonly string[],
+  searxngEngines: string[],
+): ExplicitRefResolution {
+  if (!scope.input.explicit) return { refs: ["searxng"], searxngEngines };
+  const named = namedSearxngIds(explicitSourceIds, scope.input.catalog);
+  const refs = [...named];
+  if (shouldAppendVirtualSearxng(named, explicitSourceIds, searxngEngines)) refs.push("searxng");
+  return { refs, searxngEngines };
+}
+
+function resolveDefaultExplicitRefs(
+  scope: PlanScope,
+  explicitSourceIds: readonly string[],
+  searxngEngines: string[],
+): ExplicitRefResolution {
+  const named = namedSearxngIds(explicitSourceIds, scope.input.catalog);
+  const refs = explicitSourceIds.filter((id) => id !== "searxng");
+  if (shouldAppendVirtualSearxng(named, explicitSourceIds, searxngEngines)) refs.push("searxng");
+  return { refs, searxngEngines };
+}
+
+function explicitSearxngEngines(
+  scope: PlanScope,
+  sourceFilters: readonly string[],
+): string[] {
+  if (sourceFilters.length > 0 && !sourceFilters.includes("searxng")) return [];
+  return scope.input.explicit?.searxngEngines ?? [];
+}
+
+function resolveExplicitRefs(scope: PlanScope): ExplicitRefResolution {
+  const sourceFilters = scope.input.sourceFilters ?? [];
+  const explicitSourceIds = scope.input.explicit?.sourceIds ?? [];
+  const searxngEngines = explicitSearxngEngines(scope, sourceFilters);
+  if (sourceFilters.length === 1 && sourceFilters[0] === "searxng") {
+    return resolveFilterSearxngRefs(scope, explicitSourceIds, searxngEngines);
+  }
+  if (sourceFilters.length > 0) return { refs: [...sourceFilters], searxngEngines };
+  return resolveDefaultExplicitRefs(scope, explicitSourceIds, searxngEngines);
+}
+
+function explicitLookupIssue(
+  category: string,
+  ref: string,
+  found: Extract<SourceLookupResult, { ok: false }>,
+): RoutingIssue {
+  const ambiguous = found.reason === "ambiguous";
+  return {
+    path: "engines",
+    category,
+    source: ref,
+    reason: ambiguous ? "ambiguous_source" : "unknown_source",
+    message: ambiguous
+      ? `显式指定的源 ${ref} 有歧义：${found.matches.join(", ")}`
+      : `显式指定了未知源 ${ref}`,
+  };
+}
+
+function explicitSearxngCategoryAllowedOne(
+  source: SourceDescriptor,
+  category: string,
+  entry: CategoryDefinitionEntry | undefined,
+  scope: PlanScope,
+): boolean {
+  if (entry?.kind === "native") return true;
+  if (entry) return false;
+  return (
+    resolvePolicy(category, scope.input.routing, scope.input.catalog).roles[source.id] !==
+    undefined
+  );
+}
+
+function explicitPlanSourceAllowed(source: SourceDescriptor, scope: PlanScope): boolean {
+  if (!source.isSearxng) {
+    return sourceSupportsPlanCategories(source, scope.categories, scope);
+  }
+  const entries = scope.categories.map((category) =>
+    scope.input.catalog.categoryByName.get(category),
+  );
+  if (entries.some((entry) => entry?.kind === "owned")) return false;
+  if (sourceSupportsPlanCategories(source, scope.categories, scope)) return true;
+  if (!source.searxngEngine) return false;
+  return scope.categories.every((category, index) =>
+    explicitSearxngCategoryAllowedOne(source, category, entries[index], scope),
+  );
+}
+
+function collectExplicitCandidates(scope: PlanScope, refs: readonly string[]): PlanCandidate[] {
+  const candidates: PlanCandidate[] = [];
+  const requestedIds = new Set<string>();
+  for (const ref of refs) {
+    const found = lookupSource(scope.input.catalog, ref);
+    if (!found.ok) {
+      scope.issues.push(explicitLookupIssue(scope.primaryCategory, ref, found));
+      continue;
     }
-    for (const ref of refs) {
-      const found = lookupSource(catalog, ref);
-      if (!found.ok) {
-        issues.push({
-          path: "engines",
-          category: primaryCategory,
-          source: ref,
-          reason: found.reason === "ambiguous" ? "ambiguous_source" : "unknown_source",
-          message:
-            found.reason === "ambiguous"
-              ? `显式指定的源 ${ref} 有歧义：${found.matches.join(", ")}`
-              : `显式指定了未知源 ${ref}`,
-        });
-        continue;
-      }
-      if (requestedIds.has(found.source.id)) continue;
-      requestedIds.add(found.source.id);
-      const source = found.source;
-      // SearXNG（虚拟或具名）不得抢占已注册的插件自有类别；具名源只放行原生类别或当前类别策略明确分配给它的类别。
-      const explicitCategoryAllowed = ((): boolean => {
-        if (!source.isSearxng) return supports(source, categories);
-        const entries = categories.map((category) => catalog.categoryByName.get(category));
-        if (entries.some((entry) => entry?.kind === "owned")) return false;
-        if (supports(source, categories)) return true;
-        if (!source.searxngEngine) return false;
-        return categories.every((category, index) => {
-          const entry = entries[index];
-          if (entry?.kind === "native") return true;
-          if (entry) return false;
-          return resolvePolicy(category, routing, catalog).roles[source.id] !== undefined;
-        });
-      })();
-      if (!explicitCategoryAllowed) {
-        issues.push({
-          path: "engines",
-          category: primaryCategory,
-          source: source.id,
-          reason: "unsupported_category",
-          message: `源 ${source.id} 不支持请求类别 ${categories.join(",")}`,
-        });
-        continue;
-      }
-      candidates.push(makeCandidate(source, "explicit", 1, candidates.length, "显式指定"));
+    if (requestedIds.has(found.source.id)) continue;
+    requestedIds.add(found.source.id);
+    const source = found.source;
+    if (!explicitPlanSourceAllowed(source, scope)) {
+      scope.issues.push({
+        path: "engines",
+        category: scope.primaryCategory,
+        source: source.id,
+        reason: "unsupported_category",
+        message: `源 ${source.id} 不支持请求类别 ${scope.categories.join(",")}`,
+      });
+      continue;
     }
-    const plan: RoutePlan = {
-      category: primaryCategory,
-      categories,
-      mode: "explicit",
-      policy,
-      issues,
-      candidates,
-      resident: [],
-      rotatingBatches: [],
-      fallback: [],
-      ...(searxngEngines.length > 0 ? { searxngEngines } : {}),
-      signature: "",
+    candidates.push(
+      makePlanCandidate(
+        source,
+        "explicit",
+        1,
+        candidates.length,
+        "显式指定",
+        scope.input.explicit?.sourceIds,
+      ),
+    );
+  }
+  return candidates;
+}
+
+function buildExplicitRoutePlan(scope: PlanScope): RoutePlan {
+  const resolved = resolveExplicitRefs(scope);
+  const plan: RoutePlan = {
+    category: scope.primaryCategory,
+    categories: scope.categories,
+    mode: "explicit",
+    policy: scope.policy,
+    issues: scope.issues,
+    candidates: collectExplicitCandidates(scope, resolved.refs),
+    resident: [],
+    rotatingBatches: [],
+    fallback: [],
+    ...(resolved.searxngEngines.length > 0 ? { searxngEngines: resolved.searxngEngines } : {}),
+    signature: "",
+  };
+  plan.signature = routeSignature(plan, scope.input.catalog);
+  return plan;
+}
+
+function sourceAllowedByOwner(
+  source: SourceDescriptor,
+  ownedEntry: CategoryDefinitionEntry | undefined,
+  restrictToOwner: string | undefined,
+): boolean {
+  if (ownedEntry?.kind !== "owned") return true;
+  return restrictToOwner !== undefined && source.id === restrictToOwner;
+}
+
+function autoSourceSupportsCategories(source: SourceDescriptor, scope: PlanScope): boolean {
+  if (source.searxngEngine) return scope.policy.roles[source.id] !== undefined;
+  return sourceSupportsPlanCategories(source, scope.categories, scope);
+}
+
+function isAutoSourceEligible(
+  source: SourceDescriptor,
+  scope: PlanScope,
+  ownedEntry: CategoryDefinitionEntry | undefined,
+  restrictToOwner: string | undefined,
+): boolean {
+  if (
+    source.group === "gateway.reverse_image" &&
+    !scope.input.reverseImageSources?.includes(source.id)
+  ) {
+    return false;
+  }
+  if (!sourceAllowedByOwner(source, ownedEntry, restrictToOwner)) return false;
+  return autoSourceSupportsCategories(source, scope);
+}
+
+function usesReverseDefaults(scope: PlanScope): boolean {
+  if (!scope.input.reverseImageSources?.length) return false;
+  const rawCategories = scope.input.routing?.categories ?? {};
+  return !Object.keys(rawCategories).some(
+    (key) => normalizeCategory(key) === scope.primaryCategory,
+  );
+}
+
+function indexMap(ids: readonly string[]): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const [index, id] of ids.entries()) map.set(id, index);
+  return map;
+}
+
+function comparePlanSources(
+  a: SourceDescriptor,
+  b: SourceDescriptor,
+  orderIndex: Map<string, number>,
+  catalogIndex: Map<string, number>,
+): number {
+  const oa = orderIndex.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+  const ob = orderIndex.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+  if (oa !== ob) return oa - ob;
+  return (catalogIndex.get(a.id) ?? 0) - (catalogIndex.get(b.id) ?? 0);
+}
+
+function sortRoleBucket(
+  list: readonly SourceDescriptor[],
+  orderIndex: Map<string, number>,
+  catalogIndex: Map<string, number>,
+): SourceDescriptor[] {
+  return [...list].sort((a, b) => comparePlanSources(a, b, orderIndex, catalogIndex));
+}
+
+function defaultAutoRole(
+  source: SourceDescriptor,
+  scope: PlanScope,
+  reverseDefaults: boolean,
+  isVirtualSearxng: boolean,
+): RoutingRole {
+  const policy = scope.policy;
+  const defaultResident =
+    reverseDefaults && (isVirtualSearxng || source.group === "gateway.reverse_image");
+  if (defaultResident) return "resident";
+  if (isVirtualSearxng) return policy.searxngRole as RoutingRole;
+  return policy.defaultRole;
+}
+
+function autoModeResolution(
+  source: SourceDescriptor,
+  scope: PlanScope,
+  reverseDefaults: boolean,
+  assigned: RoutingRole | undefined,
+): AutoResolution {
+  if (assigned) return { kind: "scheduled", role: assigned };
+  const isVirtualSearxng = Boolean(source.isSearxng && !source.searxngEngine);
+  if (isVirtualSearxng && scope.policy.searxngRole === "exclude") {
+    return {
+      kind: "skipped",
+      role: "fallback",
+      reason: "SearXNG 角色配置为排除",
+      skipReason: "excluded",
     };
-    plan.signature = routeSignature(plan, catalog);
-    return plan;
   }
+  return {
+    kind: "scheduled",
+    role: defaultAutoRole(source, scope, reverseDefaults, isVirtualSearxng),
+  };
+}
 
-  // ---- 自动/显式策略路由 ----
-  const ownedEntry = catalog.categoryByName.get(primaryCategory);
-  const restrictToOwner = ownedEntry?.kind === "owned" && ownedEntry.owner;
-  const eligibleSources: SourceDescriptor[] = [];
-  for (const source of catalog.sources) {
-    if (source.group === "gateway.reverse_image" && !input.reverseImageSources?.includes(source.id)) continue;
-    if (restrictToOwner && source.id !== restrictToOwner) continue;
-    if (ownedEntry?.kind === "owned" && !restrictToOwner) continue;
-    if (source.searxngEngine ? !policy.roles[source.id] : !supports(source, categories)) continue;
-    eligibleSources.push(source);
+function resolveAutoSource(
+  source: SourceDescriptor,
+  scope: PlanScope,
+  reverseDefaults: boolean,
+): AutoResolution {
+  const assigned = scope.policy.roles[source.id];
+  if (scope.policy.exclude.has(source.id)) {
+    return {
+      kind: "skipped",
+      role: assigned ?? scope.policy.defaultRole,
+      reason: "被路由策略排除",
+      skipReason: "excluded",
+    };
   }
+  if (scope.policy.mode !== "explicit") {
+    return autoModeResolution(source, scope, reverseDefaults, assigned);
+  }
+  if (!assigned) {
+    return {
+      kind: "skipped",
+      role: scope.policy.defaultRole,
+      reason: "显式模式下未列入允许源",
+      skipReason: "not_allowed",
+    };
+  }
+  return { kind: "scheduled", role: assigned };
+}
 
-  // 未指定反图策略时沿用 SearXNG 与配置源并发的默认行为，显式角色仍由统一调度器执行。
-  const reverseDefaults = input.reverseImageSources?.length &&
-    !Object.keys(routing?.categories ?? {}).some((key) => normalizeCategory(key) === primaryCategory);
-  const order = reverseDefaults ? ["searxng", ...input.reverseImageSources!] : policy.order;
-  const orderIndex = new Map(order.map((id, index) => [id, index]));
-  const catalogIndex = new Map(catalog.sources.map((source, index) => [source.id, index]));
-  const rolesById = policy.roles;
+function effectiveFanoutValue(scope: PlanScope): number {
+  const raw = scope.input.fanout ?? scope.policy.fanout ?? scope.input.defaultFanout ?? 1;
+  return Math.max(1, Math.min(8, Math.floor(raw)));
+}
 
+function buildRotatingBatches(
+  sources: readonly SourceDescriptor[],
+  fanout: number,
+): RoutePlanBatch[] {
+  const batches: RoutePlanBatch[] = [];
+  for (let i = 0; i < sources.length; i += fanout) {
+    batches.push({
+      index: batches.length + 1,
+      sources: sources.slice(i, i + fanout).map((source) => source.id),
+    });
+  }
+  return batches;
+}
+
+function roleCandidateReason(
+  source: SourceDescriptor,
+  role: RoutingRole,
+  scope: PlanScope,
+): string {
+  if (scope.policy.roles[source.id]) {
+    return `类别策略 ${scope.primaryCategory} 显式指定角色 ${role}`;
+  }
+  if (scope.policy.mode === "explicit") return `显式模式允许源，角色 ${role}`;
+  if (source.isSearxng) {
+    return `SearXNG 默认兜底（routing.searxng_role=${scope.policy.searxngRole}）`;
+  }
+  return `自动发现，默认角色 ${role}（${scope.primaryCategory}）`;
+}
+
+function collectRoleCandidates(
+  sources: readonly SourceDescriptor[],
+  role: RoutingRole,
+  batches: readonly RoutePlanBatch[] | undefined,
+  scope: PlanScope,
+): PlanCandidate[] {
+  return sources.map((source, index) =>
+    makePlanCandidate(
+      source,
+      role,
+      batches?.find((item) => item.sources.includes(source.id))?.index ?? 0,
+      index,
+      roleCandidateReason(source, role, scope),
+      scope.input.explicit?.sourceIds,
+    ),
+  );
+}
+
+function categoryOrder(scope: PlanScope, reverseDefaults: boolean): string[] {
+  if (!reverseDefaults) return scope.policy.order;
+  return ["searxng", ...(scope.input.reverseImageSources ?? [])];
+}
+
+function buildAutoRoutePlan(scope: PlanScope): RoutePlan {
+  const ownedEntry = scope.input.catalog.categoryByName.get(scope.primaryCategory);
+  const restrictToOwner = ownedEntry?.kind === "owned" ? ownedEntry.owner : undefined;
+  const eligibleSources = scope.input.catalog.sources.filter((source) =>
+    isAutoSourceEligible(source, scope, ownedEntry, restrictToOwner),
+  );
+  const reverseDefaults = usesReverseDefaults(scope);
+  const order = categoryOrder(scope, reverseDefaults);
+  const orderIndex = indexMap(order);
+  const catalogIndex = indexMap(scope.input.catalog.sources.map((source) => source.id));
   const roleBuckets: Record<RoutingRole, SourceDescriptor[]> = {
     resident: [],
     rotating: [],
     fallback: [],
   };
-  const candidates: PlanCandidate[] = [];
-
+  const skippedCandidates: PlanCandidate[] = [];
   for (const source of eligibleSources) {
-    const assigned: RoutingRole | undefined = rolesById[source.id];
-    let role: RoutingRole;
-    if (policy.exclude.has(source.id)) {
-      candidates.push({
-        ...makeCandidate(source, assigned ?? policy.defaultRole, 0, 0, "被路由策略排除"),
-        skipReason: "excluded",
+    const resolution = resolveAutoSource(source, scope, reverseDefaults);
+    if (resolution.kind === "skipped") {
+      skippedCandidates.push({
+        ...makePlanCandidate(
+          source,
+          resolution.role,
+          0,
+          0,
+          resolution.reason,
+          scope.input.explicit?.sourceIds,
+        ),
+        skipReason: resolution.skipReason,
       });
       continue;
     }
-    if (policy.mode === "explicit") {
-      if (!assigned) {
-        candidates.push({
-          ...makeCandidate(source, policy.defaultRole, 0, 0, "显式模式下未列入允许源"),
-          skipReason: "not_allowed",
-        });
-        continue;
-      }
-      role = assigned;
-    } else {
-      const searxngAutoRole: RoutingRole | "exclude" = policy.searxngRole;
-      const isVirtualSearxng = Boolean(source.isSearxng && !source.searxngEngine);
-      if (!assigned && isVirtualSearxng && searxngAutoRole === "exclude") {
-        candidates.push({
-          ...makeCandidate(source, "fallback", 0, 0, "SearXNG 角色配置为排除"),
-          skipReason: "excluded",
-        });
-        continue;
-      }
-      const defaultResident = reverseDefaults && (isVirtualSearxng || source.group === "gateway.reverse_image");
-      role = assigned ?? (defaultResident ? "resident" : isVirtualSearxng ? (searxngAutoRole as RoutingRole) : policy.defaultRole);
-    }
-    roleBuckets[role].push(source);
+    roleBuckets[resolution.role].push(source);
   }
-
-  const sortBucket = (list: SourceDescriptor[]): SourceDescriptor[] =>
-    [...list].sort((a, b) => {
-      const oa = orderIndex.get(a.id) ?? Number.MAX_SAFE_INTEGER;
-      const ob = orderIndex.get(b.id) ?? Number.MAX_SAFE_INTEGER;
-      if (oa !== ob) return oa - ob;
-      return (catalogIndex.get(a.id) ?? 0) - (catalogIndex.get(b.id) ?? 0);
-    });
-
-  const residentOrdered = sortBucket(roleBuckets.resident);
-  const rotatingOrdered = sortBucket(roleBuckets.rotating);
-  const fallbackOrdered = sortBucket(roleBuckets.fallback);
-
-  const effectiveFanout = Math.max(
-    1,
-    Math.min(8, Math.floor(input.fanout ?? policy.fanout ?? input.defaultFanout ?? 1)),
-  );
-  const rotatingBatches: RoutePlanBatch[] = [];
-  for (let i = 0; i < rotatingOrdered.length; i += effectiveFanout) {
-    rotatingBatches.push({
-      index: rotatingBatches.length + 1,
-      sources: rotatingOrdered.slice(i, i + effectiveFanout).map((s) => s.id),
-    });
-  }
-
-  const addRoleCandidates = (
-    list: SourceDescriptor[],
-    role: RoutingRole,
-    batches?: RoutePlanBatch[],
-  ): void => {
-    list.forEach((source, index) => {
-      const batch = batches?.find((b) => b.sources.includes(source.id))?.index ?? 0;
-      const explicitReason = rolesById[source.id]
-        ? `类别策略 ${primaryCategory} 显式指定角色 ${role}`
-        : policy.mode === "explicit"
-          ? `显式模式允许源，角色 ${role}`
-          : source.isSearxng
-            ? `SearXNG 默认兜底（routing.searxng_role=${policy.searxngRole}）`
-            : `自动发现，默认角色 ${role}（${primaryCategory}）`;
-      candidates.push(makeCandidate(source, role, batch, index, explicitReason));
-    });
-  };
-  addRoleCandidates(residentOrdered, "resident");
-  addRoleCandidates(rotatingOrdered, "rotating", rotatingBatches);
-  addRoleCandidates(fallbackOrdered, "fallback");
-
+  const residentOrdered = sortRoleBucket(roleBuckets.resident, orderIndex, catalogIndex);
+  const rotatingOrdered = sortRoleBucket(roleBuckets.rotating, orderIndex, catalogIndex);
+  const fallbackOrdered = sortRoleBucket(roleBuckets.fallback, orderIndex, catalogIndex);
+  const rotatingBatches = buildRotatingBatches(rotatingOrdered, effectiveFanoutValue(scope));
   const plan: RoutePlan = {
-    category: primaryCategory,
-    categories,
-    mode: policy.mode,
-    policy,
-    issues,
-    candidates,
-    resident: residentOrdered.map((s) => s.id),
+    category: scope.primaryCategory,
+    categories: scope.categories,
+    mode: scope.policy.mode,
+    policy: scope.policy,
+    issues: scope.issues,
+    candidates: [
+      ...skippedCandidates,
+      ...collectRoleCandidates(residentOrdered, "resident", undefined, scope),
+      ...collectRoleCandidates(rotatingOrdered, "rotating", rotatingBatches, scope),
+      ...collectRoleCandidates(fallbackOrdered, "fallback", undefined, scope),
+    ],
+    resident: residentOrdered.map((source) => source.id),
     rotatingBatches,
-    fallback: fallbackOrdered.map((s) => s.id),
+    fallback: fallbackOrdered.map((source) => source.id),
     signature: "",
   };
-  plan.signature = routeSignature(plan, catalog);
+  plan.signature = routeSignature(plan, scope.input.catalog);
   return plan;
+}
+
+function hasExplicitRoute(input: PlanRouteInput): boolean {
+  const sourceFilters = input.sourceFilters ?? [];
+  const explicit = input.explicit;
+  if (explicit === undefined) return sourceFilters.length > 0;
+  if (explicit.sourceIds.length > 0) return true;
+  return (explicit.searxngEngines?.length ?? 0) > 0 || sourceFilters.length > 0;
+}
+
+export function buildRoutePlan(input: PlanRouteInput): RoutePlan {
+  const scope = createPlanScope(input);
+  pushExplicitFilterIssues(scope);
+  return hasExplicitRoute(input)
+    ? buildExplicitRoutePlan(scope)
+    : buildAutoRoutePlan(scope);
 }
 
 function routeSignature(plan: RoutePlan, catalog: SourceCatalog): string {

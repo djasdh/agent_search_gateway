@@ -33,11 +33,7 @@ function parseRender(value: string | undefined): RenderMode | undefined {
   return value as RenderMode;
 }
 
-export const run: CommandFn = async ({ root, rest }) => {
-  const { values, positionals } = parseOptions(rest, VALUE_FLAGS);
-  if (positionals.length !== 1) usage(`fetch 需要一个 URL\n${USAGE}`);
-
-  const url = positionals[0]!;
+function validateFetchUrl(url: string): void {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -47,6 +43,24 @@ export const run: CommandFn = async ({ root, rest }) => {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     usage(`fetch 只支持 http/https URL（当前：${parsed.protocol}）`);
   }
+}
+
+function attachRender(
+  outcome: ReturnType<typeof toolSuccess>,
+  render: RenderMode | undefined,
+): ReturnType<typeof toolSuccess> {
+  if (outcome.data && typeof outcome.data === "object" && !Array.isArray(outcome.data)) {
+    (outcome.data as Record<string, unknown>).render = render ?? "auto";
+  }
+  return outcome;
+}
+
+export const run: CommandFn = async ({ root, rest }) => {
+  const { values, positionals } = parseOptions(rest, VALUE_FLAGS);
+  if (positionals.length !== 1) usage(`fetch 需要一个 URL\n${USAGE}`);
+
+  const url = positionals[0]!;
+  validateFetchUrl(url);
 
   const maxChars = optionInteger(values, "--max-chars", 1, 200000);
   const render = parseRender(optionString(values, "--render"));
@@ -60,8 +74,5 @@ export const run: CommandFn = async ({ root, rest }) => {
   const outcome = result.isError
     ? toolFailure(result, "FETCH_FAILED")
     : toolSuccess(result);
-  if (outcome.data && typeof outcome.data === "object" && !Array.isArray(outcome.data)) {
-    (outcome.data as Record<string, unknown>).render = render ?? "auto";
-  }
-  return outcome;
+  return attachRender(outcome, render);
 };

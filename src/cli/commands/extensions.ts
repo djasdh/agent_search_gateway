@@ -279,20 +279,37 @@ export function parseInstallTarget(value: string): { repo: string; version?: str
   return { repo, version };
 }
 
-async function runSearch(args: string[]): Promise<CommandResult> {
-  const limit = takeNumber(args, "--limit");
-  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
+function validateSearchLimit(limit: number | undefined): void {
+  if (limit === undefined) return;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw usageError("--limit 必须是 1..100 的整数");
   }
-  if (args.some((arg) => arg.startsWith("-"))) {
-    throw usageError(`未知选项：${args.find((arg) => arg.startsWith("-"))}\n\n${USAGE}`);
-  }
+}
 
-  const query = args.join(" ").trim();
-  const results = await api.search({
+function assertNoUnknownSearchFlags(args: string[]): void {
+  const bad = args.find((arg) => arg.startsWith("-"));
+  if (bad !== undefined) {
+    throw usageError(`未知选项：${bad}\n\n${USAGE}`);
+  }
+}
+
+function searchRequestParams(
+  query: string,
+  limit: number | undefined,
+): { query?: string; limit?: number } {
+  return {
     ...(query ? { query } : {}),
     ...(limit === undefined ? {} : { limit }),
-  });
+  };
+}
+
+async function runSearch(args: string[]): Promise<CommandResult> {
+  const limit = takeNumber(args, "--limit");
+  validateSearchLimit(limit);
+  assertNoUnknownSearchFlags(args);
+
+  const query = args.join(" ").trim();
+  const results = await api.search(searchRequestParams(query, limit));
   return {
     data: { query: query || null, results },
     human: renderSearch(results),
@@ -413,11 +430,14 @@ function formatSetupResult(value: unknown): string {
   }
 }
 
-async function runInstall(
-  root: string,
-  reporter: Reporter,
-  args: string[],
-): Promise<CommandResult> {
+interface InstallArgs {
+  noSetup: boolean;
+  requested: string[];
+  repo: string;
+  version: string | undefined;
+}
+
+function parseInstallArgs(args: string[]): InstallArgs {
   const noSetup = takeFlag(args, "--no-setup");
   const requested = takeRepeated(args, "--backend");
   const positional = withoutGlobals(args);
@@ -425,28 +445,23 @@ async function runInstall(
     throw usageError(INSTALL_USAGE);
   }
 
-  const target = positional[0]!;
-  const { repo, version } = parseInstallTarget(target);
+  const { repo, version } = parseInstallTarget(positional[0]!);
   if (!isValidRepo(repo)) {
     throw usageError(`仓库格式应为 owner/name：${repo}`);
   }
+  return { noSetup, requested, repo, version };
+}
 
-  const result = await api.install({
-    root,
-    repo,
-    ...(version === undefined ? {} : { version }),
-    logger: makeLogger(reporter),
-  });
-
-  const { backends: installedBackends, ...installData } = result;
-  const declared = installedBackends ?? [];
-  const backendIds = declared.map((backend) => backend.id);
-
-  // 安装 API 不返回 manifest，无法在下载前校验 --backend；这里包装错误，
-  // 明确告知插件已落盘以及可用的后端 id。
-  let selected: string[];
+// 安装 API 不返回 manifest，无法在下载前校验 --backend；这里包装错误，
+// 明确告知插件已落盘以及可用的后端 id。
+function selectInstalledBackends(
+  result: { id: string; path: string },
+  declared: ExtensionBackend[],
+  backendIds: string[],
+  requested: string[],
+): string[] {
   try {
-    selected = selectBackends(result.id, declared, requested);
+    return selectBackends(result.id, declared, requested);
   } catch (error) {
     if (!(error instanceof CliError)) throw error;
     const wrapped = new CliError(
@@ -465,36 +480,70 @@ async function runInstall(
     wrapped.cause = error;
     throw wrapped;
   }
+}
 
-  let setupReport: SetupReport;
-  if (selected.length === 0) {
-    setupReport = skippedSetup("install", []);
-  } else if (noSetup) {
-    setupReport = skippedSetup("install", selected);
-  } else {
-    const manifest = api.loadManifest(root, result.id);
-    setupReport = await runManifestSetup(root, reporter, manifest, "install", selected);
-    if (!setupReport.ok) {
-      throw new CliError(
-        "PLUGIN_FAILED",
-        EXIT.FAIL,
-        `插件 ${result.id} 的后端 setup 失败：${setupReport.error ?? "未知错误"}\n` +
-          `插件已保留在 ${result.path}；可运行 \`asg extensions setup ${result.id}\` 重试。`,
-        {
-          plugin_id: result.id,
-          backend_ids: backendIds,
-          backends: selected,
-          path: result.path,
-          error: setupReport.error,
-          restarted: false,
-        },
-      );
-    }
+async function runInstallSetup(
+  root: string,
+  reporter: Reporter,
+  result: { id: string; path: string },
+  backendIds: string[],
+  selected: string[],
+  noSetup: boolean,
+): Promise<SetupReport> {
+  if (selected.length === 0 || noSetup) return skippedSetup("install", selected);
+  const manifest = api.loadManifest(root, result.id);
+  const setupReport = await runManifestSetup(root, reporter, manifest, "install", selected);
+  if (setupReport.ok) return setupReport;
+  throw new CliError(
+    "PLUGIN_FAILED",
+    EXIT.FAIL,
+    `插件 ${result.id} 的后端 setup 失败：${setupReport.error ?? "未知错误"}\n` +
+      `插件已保留在 ${result.path}；可运行 \`asg extensions setup ${result.id}\` 重试。`,
+    {
+      plugin_id: result.id,
+      backend_ids: backendIds,
+      backends: selected,
+      path: result.path,
+      error: setupReport.error,
+      restarted: false,
+    },
+  );
+}
+
+function formatInstallSetupLine(setupReport: SetupReport, noSetup: boolean): string {
+  if (setupReport.attempted) {
+    return `setup: 已完成（action=install，后端 ${setupReport.backends.join(", ")}）`;
   }
+  return `setup: 已跳过${noSetup ? "（--no-setup）" : ""}`;
+}
 
-  const setupLine = setupReport.attempted
-    ? `setup: 已完成（action=install，后端 ${setupReport.backends.join(", ")}）`
-    : `setup: 已跳过${noSetup ? "（--no-setup）" : ""}`;
+async function runInstall(
+  root: string,
+  reporter: Reporter,
+  args: string[],
+): Promise<CommandResult> {
+  const { noSetup, requested, repo, version } = parseInstallArgs(args);
+
+  const result = await api.install({
+    root,
+    repo,
+    ...(version === undefined ? {} : { version }),
+    logger: makeLogger(reporter),
+  });
+
+  const { backends: installedBackends, ...installData } = result;
+  const declared = installedBackends ?? [];
+  const backendIds = declared.map((backend) => backend.id);
+  const selected = selectInstalledBackends(result, declared, backendIds, requested);
+  const setupReport = await runInstallSetup(
+    root,
+    reporter,
+    result,
+    backendIds,
+    selected,
+    noSetup,
+  );
+  const setupLine = formatInstallSetupLine(setupReport, noSetup);
 
   return {
     data: {
@@ -529,11 +578,14 @@ function runList(root: string, reporter: Reporter, args: string[]): CommandResul
   };
 }
 
-async function runSetup(
-  root: string,
-  reporter: Reporter,
-  args: string[],
-): Promise<CommandResult> {
+interface SetupArgs {
+  status: boolean;
+  uninstall: boolean;
+  requested: string[];
+  id: string;
+}
+
+function parseSetupArgs(args: string[]): SetupArgs {
   const status = takeFlag(args, "--status");
   const uninstall = takeFlag(args, "--uninstall");
   const requested = takeRepeated(args, "--backend");
@@ -541,27 +593,51 @@ async function runSetup(
 
   if (status && uninstall) usage("--status 与 --uninstall 只能二选一");
   if (positional.length !== 1) usage(SETUP_USAGE);
+  return { status, uninstall, requested, id: positional[0]! };
+}
 
-  const id = positional[0]!;
-  const manifest = api.loadManifest(root, id);
+function requireDeclaredBackends(id: string, manifest: ExtensionManifest): ExtensionBackend[] {
   const declared = declaredBackends(manifest);
   if (declared.length === 0) {
     throw new CliError("CONFIG_INVALID", EXIT.INVALID, `该插件没有声明后端：${id}`);
   }
+  return declared;
+}
 
+function setupActionFor(status: boolean, uninstall: boolean): SetupAction {
+  if (status) return "status";
+  if (uninstall) return "uninstall";
+  return "install";
+}
+
+function assertSetupReportOk(
+  id: string,
+  action: SetupAction,
+  selected: string[],
+  report: SetupReport,
+): void {
+  if (report.ok) return;
+  throw new CliError(
+    "PLUGIN_FAILED",
+    EXIT.FAIL,
+    `插件 ${id} 的 setup 失败（action=${action}）：${report.error ?? "未知错误"}\n` +
+      `可修复后重试 \`asg extensions setup ${id}\`。`,
+    { id, action, backends: selected, error: report.error },
+  );
+}
+
+async function runSetup(
+  root: string,
+  reporter: Reporter,
+  args: string[],
+): Promise<CommandResult> {
+  const { status, uninstall, requested, id } = parseSetupArgs(args);
+  const manifest = api.loadManifest(root, id);
+  const declared = requireDeclaredBackends(id, manifest);
   const selected = selectBackends(id, declared, requested);
-  const action: SetupAction = status ? "status" : uninstall ? "uninstall" : "install";
+  const action = setupActionFor(status, uninstall);
   const report = await runManifestSetup(root, reporter, manifest, action, selected);
-
-  if (!report.ok) {
-    throw new CliError(
-      "PLUGIN_FAILED",
-      EXIT.FAIL,
-      `插件 ${id} 的 setup 失败（action=${action}）：${report.error ?? "未知错误"}\n` +
-        `可修复后重试 \`asg extensions setup ${id}\`。`,
-      { id, action, backends: selected, error: report.error },
-    );
-  }
+  assertSetupReportOk(id, action, selected, report);
 
   return {
     data: {
@@ -583,95 +659,151 @@ async function runSetup(
   };
 }
 
-async function runRemove(
-  root: string,
-  reporter: Reporter,
-  args: string[],
-): Promise<CommandResult> {
+interface RemoveArgs {
+  keepData: boolean;
+  force: boolean;
+  id: string;
+}
+
+function parseRemoveArgs(args: string[]): RemoveArgs {
   const keepData = takeFlag(args, "--keep-data");
   const force = takeFlag(args, "--force");
   const positional = withoutGlobals(args);
   if (positional.length !== 1) {
     throw usageError(REMOVE_USAGE);
   }
+  return { keepData, force, id: positional[0]! };
+}
 
-  const id = positional[0]!;
-  let manifest: ExtensionManifest | undefined;
+function toRemoveCliError(error: unknown): CliError {
+  if (error instanceof CliError) return error;
+  return new CliError(
+    "PLUGIN_FAILED",
+    EXIT.FAIL,
+    error instanceof Error ? error.message : String(error),
+  );
+}
+
+function handleRemoveManifestError(
+  force: boolean,
+  cliError: CliError,
+  reporter: Reporter,
+): undefined {
+  if (!force) {
+    throw new CliError(
+      "PLUGIN_FAILED",
+      EXIT.INVALID,
+      `无法读取插件 manifest：${cliError.message}\n处理：确认后可加 --force 跳过卸载 setup 直接删除。`,
+    );
+  }
+  reporter.info(`警告: 无法读取插件 manifest，已跳过卸载 setup：${cliError.message}`);
+  return undefined;
+}
+
+function loadRemoveManifest(
+  root: string,
+  id: string,
+  force: boolean,
+  reporter: Reporter,
+): ExtensionManifest | undefined {
   try {
-    manifest = api.loadManifest(root, id);
+    return api.loadManifest(root, id);
   } catch (error) {
-    const cliError =
-      error instanceof CliError
-        ? error
-        : new CliError("PLUGIN_FAILED", EXIT.FAIL, error instanceof Error ? error.message : String(error));
-
-    if (cliError.code === "PLUGIN_UNKNOWN") {
-      // 未安装：交给 remove 输出标准的 PLUGIN_UNKNOWN（退出码 4）。
-    } else if (!force) {
-      throw new CliError(
-        "PLUGIN_FAILED",
-        EXIT.INVALID,
-        `无法读取插件 manifest：${cliError.message}\n处理：确认后可加 --force 跳过卸载 setup 直接删除。`,
-      );
-    } else {
-      reporter.info(`警告: 无法读取插件 manifest，已跳过卸载 setup：${cliError.message}`);
-    }
+    const cliError = toRemoveCliError(error);
+    // 未安装：交给 remove 输出标准的 PLUGIN_UNKNOWN（退出码 4）。
+    if (cliError.code === "PLUGIN_UNKNOWN") return undefined;
+    return handleRemoveManifestError(force, cliError, reporter);
   }
+}
 
-  const declared = declaredBackends(manifest);
-  const backendIds = declared.map((backend) => backend.id);
+async function runRemoveSetup(
+  root: string,
+  reporter: Reporter,
+  id: string,
+  manifest: ExtensionManifest | undefined,
+  backendIds: string[],
+  force: boolean,
+): Promise<SetupReport | null> {
+  if (force || !manifest || backendIds.length === 0) return null;
+  const setupReport = await runManifestSetup(root, reporter, manifest, "uninstall", backendIds);
+  if (setupReport.ok) return setupReport;
+  throw new CliError(
+    "PLUGIN_FAILED",
+    EXIT.FAIL,
+    `插件 ${id} 的卸载 setup 失败：${setupReport.error ?? "未知错误"}\n` +
+      `插件目录未删除；可运行 \`asg extensions setup ${id} --uninstall\` 重试，或使用 --force 直接删除。`,
+    { id, backends: backendIds, error: setupReport.error },
+  );
+}
 
-  let setupReport: SetupReport | null = null;
-  if (!force && manifest && backendIds.length > 0) {
-    setupReport = await runManifestSetup(root, reporter, manifest, "uninstall", backendIds);
-    if (!setupReport.ok) {
-      throw new CliError(
-        "PLUGIN_FAILED",
-        EXIT.FAIL,
-        `插件 ${id} 的卸载 setup 失败：${setupReport.error ?? "未知错误"}\n` +
-          `插件目录未删除；可运行 \`asg extensions setup ${id} --uninstall\` 重试，或使用 --force 直接删除。`,
-        { id, backends: backendIds, error: setupReport.error },
-      );
-    }
-  }
+function dataRemovalError(id: string, dataDir: string, error: unknown): CliError {
+  const reason = error instanceof Error ? error.message : String(error);
+  const message =
+    `插件已卸载，但数据目录删除失败：${dataDir}（id=${id}）\n` +
+    `原因：${reason}\n` +
+    "插件目录已删除；可手动删除该数据目录，或忽略（下次安装会沿用）。";
+  const cliError = new CliError("PLUGIN_FAILED", EXIT.FAIL, message, {
+    plugin_id: id,
+    id,
+    path: dataDir,
+    error,
+    restarted: false,
+  });
+  cliError.cause = error;
+  return cliError;
+}
 
-  const result = await api.remove(root, id);
-
+function cleanupExtensionData(
+  root: string,
+  id: string,
+  dataOwnerId: string,
+  keepData: boolean,
+): { hadData: boolean; dataRemoved: boolean } {
   const dataDir = extensionDataDir(root, id);
   const hadData = existsSync(dataDir);
-  if (!keepData && hadData) {
-    try {
-      rmSync(dataDir, { recursive: true, force: true });
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      const message =
-        `插件已卸载，但数据目录删除失败：${dataDir}（id=${result.id}）\n` +
-        `原因：${reason}\n` +
-        "插件目录已删除；可手动删除该数据目录，或忽略（下次安装会沿用）。";
-      const cliError = new CliError("PLUGIN_FAILED", EXIT.FAIL, message, {
-        plugin_id: result.id,
-        id: result.id,
-        path: dataDir,
-        error,
-        restarted: false,
-      });
-      cliError.cause = error;
-      throw cliError;
-    }
+  if (keepData || !hadData) return { hadData, dataRemoved: false };
+  try {
+    rmSync(dataDir, { recursive: true, force: true });
+  } catch (error) {
+    throw dataRemovalError(dataOwnerId, dataDir, error);
   }
+  return { hadData, dataRemoved: true };
+}
 
-  const lines = [`${result.id} 已卸载。`];
+function buildRemoveHuman(
+  id: string,
+  keepData: boolean,
+  hadData: boolean,
+  setupReport: SetupReport | null,
+): string {
+  const lines = [`${id} 已卸载。`];
   lines.push(
     keepData
       ? "已保留插件数据（--keep-data）。"
       : hadData
-        ? `已删除数据目录：data/extension-data/${result.id}`
+        ? `已删除数据目录：data/extension-data/${id}`
         : "没有需要删除的插件数据。",
   );
   if (setupReport?.attempted) {
     lines.push(`后端卸载 setup: 已完成（${setupReport.backends.join(", ")}）`);
   }
   lines.push("重启网关后生效。");
+  return lines.join("\n");
+}
+
+async function runRemove(
+  root: string,
+  reporter: Reporter,
+  args: string[],
+): Promise<CommandResult> {
+  const { keepData, force, id } = parseRemoveArgs(args);
+  const manifest = loadRemoveManifest(root, id, force, reporter);
+  const declared = declaredBackends(manifest);
+  const backendIds = declared.map((backend) => backend.id);
+  const setupReport = await runRemoveSetup(root, reporter, id, manifest, backendIds, force);
+
+  const result = await api.remove(root, id);
+  const { hadData, dataRemoved } = cleanupExtensionData(root, id, result.id, keepData);
 
   return {
     data: {
@@ -679,10 +811,10 @@ async function runRemove(
       plugin_id: result.id,
       backend_ids: backendIds,
       setup: setupReport,
-      data_removed: !keepData && hadData,
+      data_removed: dataRemoved,
       restarted: false,
     },
-    human: lines.join("\n"),
+    human: buildRemoveHuman(result.id, keepData, hadData, setupReport),
   };
 }
 
@@ -723,12 +855,103 @@ function parseSetOp(raw: string): SetOp {
   return { kind: "set", key, value: parseConfigValue(raw.slice(eq + 1)) };
 }
 
+interface ConfigOptionHandler {
+  matches(arg: string): boolean;
+  apply(arg: string, rest: string[], index: number, state: ConfigOptions): number;
+}
+
+function parseInlineGet(arg: string, state: ConfigOptions): number {
+  const key = arg.slice("--get=".length);
+  if (key.length === 0) usage("--get 的键不能为空");
+  state.get.key = key;
+  parseKeyPath(key, "--get");
+  return 0;
+}
+
+function parseSeparateGet(rest: string[], index: number, state: ConfigOptions): number {
+  const next = rest[index + 1];
+  if (next === undefined || next.startsWith("-")) return 0;
+  state.get.key = next;
+  parseKeyPath(next, "--get");
+  return 1;
+}
+
+function parseGetOption(
+  arg: string,
+  rest: string[],
+  index: number,
+  state: ConfigOptions,
+): number {
+  if (state.get.present) usage("--get 只能使用一次");
+  state.get.present = true;
+  return arg.startsWith("--get=")
+    ? parseInlineGet(arg, state)
+    : parseSeparateGet(rest, index, state);
+}
+
+function parseSetOption(
+  arg: string,
+  rest: string[],
+  index: number,
+  state: ConfigOptions,
+): number {
+  const inline = arg.startsWith("--set=");
+  const raw = inline ? arg.slice("--set=".length) : rest[index + 1];
+  if (raw === undefined) usage("--set 需要 key=value 形式");
+  state.ops.push(parseSetOp(raw));
+  return inline ? 0 : 1;
+}
+
+function parseUnsetOption(
+  arg: string,
+  rest: string[],
+  index: number,
+  state: ConfigOptions,
+): number {
+  const inline = arg.startsWith("--unset=");
+  const raw = inline ? arg.slice("--unset=".length) : rest[index + 1];
+  if (raw === undefined) usage("--unset 需要一个配置键");
+  parseKeyPath(raw, "--unset");
+  state.ops.push({ kind: "unset", key: raw });
+  return inline ? 0 : 1;
+}
+
+function parseFileOption(
+  arg: string,
+  rest: string[],
+  index: number,
+  state: ConfigOptions,
+): number {
+  if (state.file !== undefined) usage("--file 只能使用一次");
+  const inline = arg.startsWith("--file=");
+  const raw = inline ? arg.slice("--file=".length) : rest[index + 1];
+  if (raw === undefined || raw.length === 0) usage("--file 需要一个文件路径");
+  state.file = raw;
+  return inline ? 0 : 1;
+}
+
+const CONFIG_OPTION_HANDLERS: ConfigOptionHandler[] = [
+  {
+    matches: (arg) => arg === "--get" || arg.startsWith("--get="),
+    apply: parseGetOption,
+  },
+  {
+    matches: (arg) => arg === "--set" || arg.startsWith("--set="),
+    apply: parseSetOption,
+  },
+  {
+    matches: (arg) => arg === "--unset" || arg.startsWith("--unset="),
+    apply: parseUnsetOption,
+  },
+  {
+    matches: (arg) => arg === "--file" || arg.startsWith("--file="),
+    apply: parseFileOption,
+  },
+];
+
 /** 解析 config 子命令的选项；支持重复的 --set / --unset，并保持书写顺序。 */
 function parseConfigOptions(rest: string[]): ConfigOptions {
-  const get: { present: boolean; key?: string } = { present: false };
-  const ops: ConfigOp[] = [];
-  let file: string | undefined;
-  let describe = false;
+  const state: ConfigOptions = { get: { present: false }, ops: [], describe: false };
 
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index]!;
@@ -737,70 +960,45 @@ function parseConfigOptions(rest: string[]): ConfigOptions {
     if (arg === "--json") continue;
 
     if (arg === "--describe") {
-      describe = true;
+      state.describe = true;
       continue;
     }
 
-    if (arg === "--get" || arg.startsWith("--get=")) {
-      if (get.present) usage("--get 只能使用一次");
-      get.present = true;
-      if (arg.startsWith("--get=")) {
-        get.key = arg.slice("--get=".length);
-        if (get.key.length === 0) usage("--get 的键不能为空");
-      } else {
-        const next = rest[index + 1];
-        if (next !== undefined && !next.startsWith("-")) {
-          get.key = next;
-          index += 1;
-        }
-      }
-      if (get.key !== undefined) parseKeyPath(get.key, "--get");
-      continue;
-    }
-
-    if (arg === "--set" || arg.startsWith("--set=")) {
-      const raw = arg === "--set" ? rest[index + 1] : arg.slice("--set=".length);
-      if (raw === undefined) usage("--set 需要 key=value 形式");
-      if (arg === "--set") index += 1;
-      ops.push(parseSetOp(raw));
-      continue;
-    }
-
-    if (arg === "--unset" || arg.startsWith("--unset=")) {
-      const raw = arg === "--unset" ? rest[index + 1] : arg.slice("--unset=".length);
-      if (raw === undefined) usage("--unset 需要一个配置键");
-      if (arg === "--unset") index += 1;
-      parseKeyPath(raw, "--unset");
-      ops.push({ kind: "unset", key: raw });
-      continue;
-    }
-
-    if (arg === "--file" || arg.startsWith("--file=")) {
-      if (file !== undefined) usage("--file 只能使用一次");
-      const raw = arg === "--file" ? rest[index + 1] : arg.slice("--file=".length);
-      if (raw === undefined || raw.length === 0) usage("--file 需要一个文件路径");
-      if (arg === "--file") index += 1;
-      file = raw;
-      continue;
-    }
-
-    usage(`未知选项：${arg}\n\n${CONFIG_USAGE}`);
+    const handler = CONFIG_OPTION_HANDLERS.find((entry) => entry.matches(arg));
+    if (handler === undefined) usage(`未知选项：${arg}\n\n${CONFIG_USAGE}`);
+    index += handler.apply(arg, rest, index, state);
   }
 
-  return { get, ops, ...(file === undefined ? {} : { file }), describe };
+  return {
+    get: state.get,
+    ops: state.ops,
+    ...(state.file === undefined ? {} : { file: state.file }),
+    describe: state.describe,
+  };
 }
 
-function assertConfigModes(options: ConfigOptions): void {
-  const writing = options.ops.length > 0 || options.file !== undefined;
+function hasConfigWrite(options: ConfigOptions): boolean {
+  return options.ops.length > 0 || options.file !== undefined;
+}
+
+function assertNoConfigFileAndOps(options: ConfigOptions): void {
   if (options.file !== undefined && options.ops.length > 0) {
     usage("--file 不能与 --set / --unset 同时使用");
   }
-  if (writing && options.get.present) {
+}
+
+function assertWritingExclusive(options: ConfigOptions): void {
+  if (options.get.present) {
     usage("--get 不能与 --set / --unset / --file 同时使用");
   }
-  if (writing && options.describe) {
+  if (options.describe) {
     usage("--describe 不能与 --set / --unset / --file 同时使用");
   }
+}
+
+function assertConfigModes(options: ConfigOptions): void {
+  assertNoConfigFileAndOps(options);
+  if (hasConfigWrite(options)) assertWritingExclusive(options);
   if (options.get.present && options.describe) {
     usage("--describe 不能与 --get 同时使用");
   }
@@ -970,57 +1168,93 @@ function runConfigRead(
   };
 }
 
-async function runConfigWrite(
-  root: string,
-  reporter: Reporter,
+function loadConfigCandidateFile(
+  file: string,
   id: string,
-  manifest: ExtensionManifest,
-  paths: ConfigPaths,
-  config: LoadedDocument,
+  changed: Set<string>,
+): Record<string, unknown> {
+  if (!existsSync(file)) {
+    throw new CliError("CONFIG_INVALID", EXIT.INVALID, `未找到配置文件：${file}`);
+  }
+  // YAML 解析器同时接受 JSON（JSON 是 YAML 的子集）；根必须是对象。
+  const candidate = documentToPlain(readYamlDocument(file).doc);
+  changed.add(`extensions.${id}.config`);
+  return candidate;
+}
+
+function applyConfigSetOp(
+  candidate: Record<string, unknown>,
+  id: string,
+  op: SetOp,
+  changed: Set<string>,
+): void {
+  const keyPath = op.key.split(".");
+  const before = digPlain(candidate, keyPath);
+  setDeep(candidate, keyPath, op.value);
+  // 只有值真正变化才算 changed，方便脚本判断是否需要后续动作。
+  if (JSON.stringify(before) !== JSON.stringify(op.value)) {
+    changed.add(`extensions.${id}.config.${op.key}`);
+  }
+}
+
+function applyConfigOp(
+  candidate: Record<string, unknown>,
+  id: string,
+  op: ConfigOp,
+  changed: Set<string>,
+): void {
+  if (op.kind === "set") {
+    applyConfigSetOp(candidate, id, op, changed);
+    return;
+  }
+  if (unsetDeep(candidate, op.key.split("."))) {
+    changed.add(`extensions.${id}.config.${op.key}`);
+  }
+}
+
+function mutateConfigCandidate(
   raw: Record<string, unknown> | undefined,
+  id: string,
+  ops: ConfigOp[],
+  changed: Set<string>,
+): Record<string, unknown> {
+  const candidate = structuredClone(raw ?? {});
+  for (const op of ops) applyConfigOp(candidate, id, op, changed);
+  return candidate;
+}
+
+function resolveConfigCandidate(
   options: ConfigOptions,
-): Promise<CommandResult> {
-  let candidate: Record<string, unknown>;
-  const changed = new Set<string>();
-
+  raw: Record<string, unknown> | undefined,
+  id: string,
+  changed: Set<string>,
+): Record<string, unknown> {
   if (options.file !== undefined) {
-    if (!existsSync(options.file)) {
-      throw new CliError("CONFIG_INVALID", EXIT.INVALID, `未找到配置文件：${options.file}`);
-    }
-    // YAML 解析器同时接受 JSON（JSON 是 YAML 的子集）；根必须是对象。
-    candidate = documentToPlain(readYamlDocument(options.file).doc);
-    changed.add(`extensions.${id}.config`);
-  } else {
-    candidate = structuredClone(raw ?? {});
-    for (const op of options.ops) {
-      if (op.kind === "set") {
-        const keyPath = op.key.split(".");
-        const before = digPlain(candidate, keyPath);
-        setDeep(candidate, keyPath, op.value);
-        // 只有值真正变化才算 changed，方便脚本判断是否需要后续动作。
-        if (JSON.stringify(before) !== JSON.stringify(op.value)) {
-          changed.add(`extensions.${id}.config.${op.key}`);
-        }
-      } else if (unsetDeep(candidate, op.key.split("."))) {
-        changed.add(`extensions.${id}.config.${op.key}`);
-      }
-    }
+    return loadConfigCandidateFile(options.file, id, changed);
   }
+  return mutateConfigCandidate(raw, id, options.ops, changed);
+}
 
-  // 校验失败 → CONFIG_INVALID，目标文件保持原样。
-  const resolved = resolvePluginConfig(manifest.config_schema, candidate);
-  if (!resolved.ok) {
-    throw new CliError("CONFIG_INVALID", EXIT.INVALID, resolved.error);
-  }
-
+function writeCandidateConfig(
+  config: LoadedDocument,
+  id: string,
+  candidate: Record<string, unknown>,
+): void {
   const configPath = ["extensions", id, "config"] as const;
   if (Object.keys(candidate).length === 0) {
     // deleteYamlPath 会继续清理空的 extensions.<id>，但保留顶层 extensions。
     deleteYamlPath(config.doc, configPath);
-  } else {
-    setYamlPath(config.doc, configPath, candidate);
+    return;
   }
+  setYamlPath(config.doc, configPath, candidate);
+}
 
+async function persistConfigDocument(
+  root: string,
+  reporter: Reporter,
+  paths: ConfigPaths,
+  config: LoadedDocument,
+): Promise<void> {
   const configText = documentToText(config.doc);
   const secrets = readYamlDocument(paths.secrets);
   const { warnings } = validateConfigTexts({
@@ -1031,6 +1265,29 @@ async function runConfigWrite(
 
   writeConfigFile(paths.config, configText);
   await restart(root, reporter);
+}
+
+async function runConfigWrite(
+  root: string,
+  reporter: Reporter,
+  id: string,
+  manifest: ExtensionManifest,
+  paths: ConfigPaths,
+  config: LoadedDocument,
+  raw: Record<string, unknown> | undefined,
+  options: ConfigOptions,
+): Promise<CommandResult> {
+  const changed = new Set<string>();
+  const candidate = resolveConfigCandidate(options, raw, id, changed);
+
+  // 校验失败 → CONFIG_INVALID，目标文件保持原样。
+  const resolved = resolvePluginConfig(manifest.config_schema, candidate);
+  if (!resolved.ok) {
+    throw new CliError("CONFIG_INVALID", EXIT.INVALID, resolved.error);
+  }
+
+  writeCandidateConfig(config, id, candidate);
+  await persistConfigDocument(root, reporter, paths, config);
 
   return {
     data: {
@@ -1071,63 +1328,85 @@ async function runConfig(
   return runConfigRead(id, manifest, raw, options.get);
 }
 
+interface ExtensionSecretArgs {
+  id: string;
+  clear: boolean;
+  name: string;
+}
+
+function validateExtensionSecretModes(stdin: boolean, clear: boolean): void {
+  if (stdin && clear) usage("--stdin 与 --clear 只能二选一");
+  if (!stdin && !clear) usage("需要 --stdin（从标准输入读取密钥）或 --clear");
+}
+
+function requireExtensionSecretName(name: string | undefined): string {
+  if (name === undefined) usage("必须用 --name 指定密钥名");
+  if (!EXTENSION_SECRET_NAME.test(name)) {
+    usage(`密钥名不合法：${name}（要求 [a-z][a-z0-9_-]*）`);
+  }
+  return name;
+}
+
+function parseExtensionSecretArgs(args: string[]): ExtensionSecretArgs {
+  const [idRaw, ...rest] = args;
+  if (idRaw === undefined || idRaw.startsWith("-")) usage(SECRET_USAGE);
+
+  const stdin = takeFlag(rest, "--stdin");
+  const clear = takeFlag(rest, "--clear");
+  validateExtensionSecretModes(stdin, clear);
+  const name = requireExtensionSecretName(takeValue(rest, "--name"));
+  if (rest.length > 0) usage(SECRET_USAGE);
+  return { id: idRaw, clear, name };
+}
+
+async function applyExtensionSecretChange(
+  secretsDoc: LoadedDocument,
+  secretPath: readonly string[],
+  clear: boolean,
+): Promise<string | undefined> {
+  if (clear) {
+    if (!deleteYamlPath(secretsDoc.doc, secretPath)) return undefined;
+    return documentToText(secretsDoc.doc);
+  }
+  const value = (await stdinReader()).replace(/\r?\n$/, "");
+  if (value.trim().length === 0) {
+    usage("密钥不能为空；如需删除请使用 --clear");
+  }
+  setYamlPath(secretsDoc.doc, secretPath, value);
+  return documentToText(secretsDoc.doc);
+}
+
+function writeExtensionSecretFile(
+  reporter: Reporter,
+  paths: ConfigPaths,
+  config: LoadedDocument,
+  text: string,
+): void {
+  // secrets.yaml 一律 0600，避免密钥对 group/other 可读。
+  const { warnings } = validateConfigTexts({
+    configText: documentToText(config.doc),
+    secretsText: text,
+  });
+  for (const warning of warnings) reporter.info(`警告: ${warning}`);
+  writeConfigFile(paths.secrets, text, 0o600);
+}
+
 async function runSecret(
   root: string,
   reporter: Reporter,
   args: string[],
 ): Promise<CommandResult> {
-  const [idRaw, ...rest] = args;
-  if (idRaw === undefined || idRaw.startsWith("-")) usage(SECRET_USAGE);
-
-  const id = idRaw;
-  const stdin = takeFlag(rest, "--stdin");
-  const clear = takeFlag(rest, "--clear");
-  const name = takeValue(rest, "--name");
-
-  if (stdin && clear) usage("--stdin 与 --clear 只能二选一");
-  if (!stdin && !clear) usage("需要 --stdin（从标准输入读取密钥）或 --clear");
-  if (name === undefined) usage("必须用 --name 指定密钥名");
-  if (!EXTENSION_SECRET_NAME.test(name)) {
-    usage(`密钥名不合法：${name}（要求 [a-z][a-z0-9_-]*）`);
-  }
-  if (rest.length > 0) usage(SECRET_USAGE);
+  const { id, clear, name } = parseExtensionSecretArgs(args);
 
   // 与 config 一致：id 必须指向已安装插件（manifest 损坏也算插件错误）。
   loadInstalledManifest(root, id);
-
-  const paths = configPaths(root);
-  if (!existsSync(paths.config)) {
-    throw new CliError("NOT_INSTALLED", EXIT.MISSING, `未找到配置文件：${paths.config}`);
-  }
-  const config = readYamlDocument(paths.config);
+  const { paths, config } = loadGatewayDocument(root);
   const secrets = readYamlDocument(paths.secrets);
 
   const display = `secrets.extensions.${id}.${name}`;
   const secretPath = ["extensions", id, name] as const;
-
-  let text: string | undefined;
-  if (clear) {
-    if (deleteYamlPath(secrets.doc, secretPath)) {
-      text = documentToText(secrets.doc);
-    }
-  } else {
-    const value = (await stdinReader()).replace(/\r?\n$/, "");
-    if (value.trim().length === 0) {
-      usage("密钥不能为空；如需删除请使用 --clear");
-    }
-    setYamlPath(secrets.doc, secretPath, value);
-    text = documentToText(secrets.doc);
-  }
-
-  if (text !== undefined) {
-    // secrets.yaml 一律 0600，避免密钥对 group/other 可读。
-    const { warnings } = validateConfigTexts({
-      configText: documentToText(config.doc),
-      secretsText: text,
-    });
-    for (const warning of warnings) reporter.info(`警告: ${warning}`);
-    writeConfigFile(paths.secrets, text, 0o600);
-  }
+  const text = await applyExtensionSecretChange(secrets, secretPath, clear);
+  if (text !== undefined) writeExtensionSecretFile(reporter, paths, config, text);
 
   await restart(root, reporter);
 
@@ -1143,32 +1422,34 @@ async function runSecret(
   };
 }
 
+type ExtensionsSubcommandHandler = (
+  root: string,
+  reporter: Reporter,
+  args: string[],
+) => Promise<CommandResult> | CommandResult;
+
+const EXTENSION_SUBCOMMANDS = new Map<string, ExtensionsSubcommandHandler>([
+  ["search", (_root, _reporter, args) => runSearch(args)],
+  ["install", (root, reporter, args) => runInstall(root, reporter, args)],
+  ["setup", (root, reporter, args) => runSetup(root, reporter, args)],
+  ["list", (root, reporter, args) => runList(root, reporter, args)],
+  ["remove", (root, reporter, args) => runRemove(root, reporter, args)],
+  ["config", (root, reporter, args) => runConfig(root, reporter, args)],
+  ["secret", (root, reporter, args) => runSecret(root, reporter, args)],
+]);
+
 export const run: CommandFn = async ({ root, reporter, rest }) => {
   const [subcommand, ...args] = rest;
-
-  switch (subcommand) {
-    case "search":
-      return runSearch(args);
-    case "install":
-      return runInstall(root, reporter, args);
-    case "setup":
-      return runSetup(root, reporter, args);
-    case "list":
-      return runList(root, reporter, args);
-    case "remove":
-      return runRemove(root, reporter, args);
-    case "config":
-      return runConfig(root, reporter, args);
-    case "secret":
-      return runSecret(root, reporter, args);
-    case "-h":
-    case "--help":
+  if (subcommand !== undefined) {
+    const handler = EXTENSION_SUBCOMMANDS.get(subcommand);
+    if (handler !== undefined) return handler(root, reporter, args);
+    if (subcommand === "-h" || subcommand === "--help") {
       return { data: { usage: USAGE }, human: USAGE };
-    case undefined:
-      throw usageError(USAGE);
-    default:
-      throw usageError(
-        `未知 extensions 子命令：${subcommand}（可用: search | install | setup | list | remove | config | secret）`,
-      );
+    }
   }
+  const message =
+    subcommand === undefined
+      ? USAGE
+      : `未知 extensions 子命令：${subcommand}（可用: search | install | setup | list | remove | config | secret）`;
+  throw usageError(message);
 };

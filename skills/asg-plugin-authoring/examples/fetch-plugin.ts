@@ -1,39 +1,25 @@
-/**
- * 最小可复制的 fetch 插件示例。
- *
- * 放到插件仓库的 `src/plugin.ts`，再由 `src/index.ts` 做：
- *
- *   import { examplePlugin } from "./plugin.js";
- *   export const fetch = examplePlugin;
- *
- * 注意：入口模块一旦 `export const fetch`，该模块内的 `fetch(...)` 会解析到这个绑定，
- * 因此实现里统一用 `globalThis.fetch`（或把实现留在 plugin.ts）。
- *
- * 依赖的类型来自 `src/sdk/`（从网关复制的契约类型），不要 import 网关包。
- * 私有配置由 `asg-extension.json` 的 `config_schema` 声明，存在
- * `gateway.yaml → extensions.<manifest id>.config`，运行期读 `ctx.pluginConfig`。
- */
-import type { FetchProvider, FetchProviderContext, FetchProviderResult } from "./sdk/fetch-provider.js";
+/** 最小可复制的 fetch 插件模板（V2）；manifest 需声明 `services: ["http"]`。 */
+interface ExampleHttp {
+  request(url: string, options?: { headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal }): Promise<Response>;
+}
+interface ExampleContext {
+  pluginConfig?: Readonly<Record<string, unknown>>;
+  pluginSecrets?: Record<string, string>;
+  http?: ExampleHttp;
+  readonly signal?: AbortSignal;
+}
+interface ExampleResult {
+  ok: boolean; status?: number; contentType?: string; html?: string;
+  finalUrl?: string; errorCode?: string; errorMessage?: string;
+}
+interface ExampleConfig { enabled: boolean; timeoutMs: number; userAgent: string; }
 
 const ARTICLE_PATH = /^\/article\/(\d+)(?:\/|$)/;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-interface ExampleConfig {
-  enabled: boolean;
-  timeoutMs: number;
-  userAgent: string;
-}
-
-/**
- * 读取插件自己的配置。
- *
- * 宿主已按 manifest 的 `config_schema` 校验并补默认值；这里再给一层默认值，
- * 方便单测直接构造不完整的 `pluginConfig`。不要读 `ctx.settings`：那是核心内置
- * 实现的配置切片，外部插件不再依赖。
- */
-function exampleConfig(ctx: FetchProviderContext): ExampleConfig {
+function exampleConfig(ctx: ExampleContext): ExampleConfig {
   const conf = ctx.pluginConfig ?? {};
   return {
     enabled: conf.enabled !== false,
@@ -48,72 +34,98 @@ function exampleConfig(ctx: FetchProviderContext): ExampleConfig {
   };
 }
 
-async function fetchArticle(url: URL, ctx: FetchProviderContext): Promise<FetchProviderResult> {
-  const { enabled, timeoutMs, userAgent } = exampleConfig(ctx);
-  if (!enabled) {
-    return {
-      ok: false,
-      finalUrl: url.toString(),
-      errorCode: "EXAMPLE_DISABLED",
-      errorMessage: "example 插件未启用（extensions.example.config.enabled=false）",
-    };
-  }
+function requestHeaders(userAgent: string, cookie: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = {
+    "user-agent": userAgent,
+    accept: "text/html,application/xhtml+xml",
+  };
+  if (cookie) headers.cookie = cookie;
+  return headers;
+}
 
-  // 可选：密钥来自 `secrets.yaml → extensions.<manifest id>.<name>`，用
-  // `asg extensions secret example --name cookie --stdin` 写入。
-  const cookie = ctx.pluginSecrets?.cookie;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+/** 去掉 URL 凭据，避免错误或失败结果回显。 */
+function safeUrl(value: string | URL): string {
   try {
-    // 插件自管 headers / 重定向 / 超时；这里只接受同域跳转。
-    // 定时器在 finally 清理，同时约束响应头与响应体读取。
-    const res = await globalThis.fetch(url, {
-      redirect: "follow",
-      headers: {
-        "user-agent": userAgent,
-        accept: "text/html,application/xhtml+xml",
-        ...(cookie ? { cookie } : {}),
-      },
-      signal: controller.signal,
-    });
-
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => undefined);
-      return {
-        ok: false,
-        status: res.status,
-        finalUrl: res.url || url.toString(),
-        errorCode: "EXAMPLE_HTTP",
-        errorMessage: `example.com 返回 HTTP ${res.status}`,
-      };
-    }
-
-    // 纯 HTML 交给宿主转 Markdown；需要结构化输出时改成 bytes + application/json。
-    const html = await res.text();
-    ctx.logger?.debug(`example: ${url.pathname} → ${html.length} chars`);
-    return {
-      ok: true,
-      status: res.status,
-      contentType: "text/html",
-      finalUrl: res.url || url.toString(),
-      html,
-    };
-  } catch (err) {
-    const timeoutName = (err as Error)?.name;
-    const timeout = timeoutName === "TimeoutError" || timeoutName === "AbortError";
-    return {
-      ok: false,
-      finalUrl: url.toString(),
-      errorCode: timeout ? "EXAMPLE_TIMEOUT" : "EXAMPLE_NETWORK",
-      errorMessage: timeout ? `请求超时（>${timeoutMs}ms）` : `请求失败：${(err as Error).message}`,
-    };
-  } finally {
-    clearTimeout(timer);
+    const url = new URL(value);
+    url.username = "";
+    url.password = "";
+    return url.href;
+  } catch {
+    return "";
   }
 }
 
-export const examplePlugin: FetchProvider = {
+function resolvedUrl(res: Response, url: URL): string {
+  return safeUrl(res.url) || safeUrl(url);
+}
+
+function failResult(
+  url: URL, code: string, message: string, status?: number, finalUrl?: string,
+): ExampleResult {
+  return { ok: false, status, finalUrl: finalUrl ?? safeUrl(url), errorCode: code, errorMessage: message };
+}
+
+function errorName(err: unknown): string | undefined {
+  const name = (err as { name?: unknown } | null | undefined)?.name;
+  return typeof name === "string" ? name : undefined;
+}
+
+function failedResult(
+  url: URL, signal: AbortSignal | undefined, err: unknown, timeoutMs: number,
+): ExampleResult {
+  if (signal?.aborted) return failResult(url, "EXAMPLE_ABORTED", "请求已取消");
+  const name = errorName(err);
+  if (name === "TimeoutError" || name === "AbortError") {
+    return failResult(url, "EXAMPLE_TIMEOUT", `请求超时（>${timeoutMs}ms）`);
+  }
+  return failResult(url, "EXAMPLE_NETWORK", "请求失败（网络或服务异常）");
+}
+
+async function httpFailure(url: URL, res: Response): Promise<ExampleResult> {
+  if (res.body) await res.body.cancel().catch(() => undefined);
+  return failResult(url, "EXAMPLE_HTTP", `example.com 返回 HTTP ${res.status}`, res.status, resolvedUrl(res, url));
+}
+
+async function requestArticle(
+  url: URL, http: ExampleHttp, ctx: ExampleContext, config: ExampleConfig,
+): Promise<ExampleResult> {
+  try {
+    const res = await http.request(url.href, {
+      headers: requestHeaders(config.userAgent, ctx.pluginSecrets?.cookie),
+      timeoutMs: config.timeoutMs,
+      signal: ctx.signal,
+    });
+    if (!res.ok) return await httpFailure(url, res);
+    return {
+      ok: true,
+      status: res.status,
+      contentType: res.headers.get("content-type") ?? "text/html",
+      finalUrl: resolvedUrl(res, url),
+      html: await res.text(),
+    };
+  } catch (err) {
+    return failedResult(url, ctx.signal, err, config.timeoutMs);
+  }
+}
+
+async function fetchArticle(url: URL, ctx: ExampleContext): Promise<ExampleResult> {
+  const config = exampleConfig(ctx);
+  if (!config.enabled) {
+    return failResult(url, "EXAMPLE_DISABLED", "example 插件未启用（extensions.example.config.enabled=false）");
+  }
+  const http = ctx.http;
+  if (!http) {
+    return failResult(
+      url,
+      "EXAMPLE_HTTP_UNAVAILABLE",
+      "example 插件缺少 http 服务：请在 asg-extension.json 声明 services: [\"http\"]，并确保实际 fetch 调用注入 ctx.http",
+    );
+  }
+  if (ctx.signal?.aborted) return failResult(url, "EXAMPLE_ABORTED", "请求已取消");
+  return requestArticle(url, http, ctx, config);
+}
+
+export const examplePlugin = {
   id: "example",
   platform: "example",
   name: "example",
@@ -128,11 +140,8 @@ export const examplePlugin: FetchProvider = {
     return onHost && ARTICLE_PATH.test(url.pathname);
   },
 
-  /** 统一开关：false 时宿主回退通用抓取。 */
-  enabled: (ctx) => exampleConfig(ctx).enabled,
-
-  /** 维护面可用性：这里没有额外依赖；有密钥依赖时可读 ctx.pluginSecrets。 */
-  available: () => true,
-
+  /** 元数据钩子不注入服务或 signal。 */
+  enabled: (ctx: ExampleContext): boolean => exampleConfig(ctx).enabled,
+  available: (): boolean => true,
   fetch: fetchArticle,
 };

@@ -1,16 +1,10 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { startAdListScheduler } from "../src/filter/adlist.js";
-import type { Logger } from "../src/logger.js";
+import { createSilentLogger } from "./helpers/logger.js";
 import type { AdFilterSettings } from "../src/settings/index.js";
 import { makeSettings } from "./helpers/settings.js";
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = createSilentLogger();
 
 function makeConfig(overrides: { hostsFile?: string; intervalMs?: number } = {}): AdFilterSettings {
   return makeSettings({

@@ -1,20 +1,27 @@
 /**
- * 最小可复制的 search engine 示例（`gateway.search` 文本源）。
- *
- * 放到插件仓库的 `src/engine.ts`，入口 `src/index.ts` 里：
- *
- *   import { exampleProvider } from "./engine.js";
- *   export const engine = exampleProvider;
- *
- * `asg-extension.json` 需要 `provides: ["search"]`（与 fetch 同时存在时写
- * `["search", "fetch"]`），并用 `config_schema` 声明下面的字段。
- * 成功返回 `results` 为 `SearchCandidate[]`，展示信息放可选 `display.items`（按 `results` 原始下标对齐）。
- * 约定 manifest id 为 `example`：配置存在 `extensions.example.config`。
+ * 最小可复制的 search engine 模板（V2，`gateway.search` 文本源）。
+ * manifest 需声明 `provides: ["search"]` 与 `services: ["http"]`；入口在 `index.ts` 导出 `engine`。
  */
-import type {
-  EngineProvider, EngineProviderContext, GatewaySearchResult, SearchCandidate, SearchDisplayItem,
-} from "./sdk/engine.js";
-import { asObject, nonEmptyString, numberOr } from "./sdk/values.js";
+interface ExampleHttp {
+  request(url: string, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<Response>;
+}
+interface ExampleContext {
+  pluginConfig?: Readonly<Record<string, unknown>>;
+  http?: ExampleHttp;
+}
+interface SearchOptions {
+  recallLimit?: number;
+  categories: readonly string[];
+  signal: AbortSignal;
+}
+interface SearchCandidate { ref: string; text: string; score: number; }
+interface DisplayItem { title: string; content: string; engines: string[]; }
+type SearchErrorKind = "timeout" | "network" | "api" | "invalid";
+interface SearchError { kind: SearchErrorKind; message: string; status?: number; }
+type SearchResult =
+  | { ok: true; results: SearchCandidate[]; latencyMs: number; display: { items: DisplayItem[] } }
+  | { ok: false; latencyMs: number; error: SearchError };
+interface Row { url: string; title: string; snippet: string; rank: number; }
 
 const DEFAULT_BASE_URL = "https://api.example.com";
 const DEFAULT_CATEGORY = "example";
@@ -23,163 +30,162 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_RECALL_LIMIT = 10;
 const MAX_RECALL_LIMIT = 50;
 
-/**
- * 插件私有配置。
- *
- * `ctx.pluginConfig` 已由宿主按 manifest 的 config_schema 校验并补齐默认值，
- * 这里再做一层防御式读取，方便单测直接构造不完整对象。
- */
-function pluginConfig(ctx: EngineProviderContext): Readonly<Record<string, unknown>> {
+function config(ctx: ExampleContext): Readonly<Record<string, unknown>> {
   return ctx.pluginConfig ?? {};
 }
 
-function baseUrlOf(ctx: EngineProviderContext): string {
-  return nonEmptyString(pluginConfig(ctx).base_url) ?? DEFAULT_BASE_URL;
+function stringField(value: unknown): string {
+  return typeof value === "string" ? value : "";
 }
 
-function categoryOf(ctx: EngineProviderContext): string {
-  return nonEmptyString(pluginConfig(ctx).category) ?? DEFAULT_CATEGORY;
+function textOr(value: unknown, fallback: string): string {
+  return typeof value === "string" && value.trim().length > 0 ? value : fallback;
 }
 
-function hotCategoryOf(ctx: EngineProviderContext): string {
-  return nonEmptyString(pluginConfig(ctx).hot_category) ?? DEFAULT_HOT_CATEGORY;
+function numberOr(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-function timeoutMsOf(ctx: EngineProviderContext): number {
-  return numberOr(pluginConfig(ctx).timeout_ms, DEFAULT_TIMEOUT_MS);
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-interface Row {
-  url?: unknown;
-  title?: unknown;
-  snippet?: unknown;
-  rank?: unknown;
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password;
+  } catch {
+    return false;
+  }
 }
 
-/** 上游 JSON → 通用检索候选 + 按原始下标对齐的展示项；字段不全的行直接丢弃。 */
-function mapRows(
-  raw: unknown,
-  limit: number,
-): { results: SearchCandidate[]; items: SearchDisplayItem[] } {
+function rowOf(raw: unknown, index: number): Row | undefined {
+  if (!isRecord(raw)) return undefined;
+  const url = stringField(raw.url);
+  const title = stringField(raw.title);
+  if (!url || !title) return undefined;
+  if (!isHttpUrl(url)) return undefined;
+  return {
+    url,
+    title,
+    snippet: stringField(raw.snippet),
+    rank: typeof raw.rank === "number" ? raw.rank : index + 1,
+  };
+}
+
+/** 上游 JSON → 通用候选 + 展示项；字段不全的行直接丢弃。 */
+function mapRows(raw: unknown, limit: number): { results: SearchCandidate[]; items: DisplayItem[] } {
   const results: SearchCandidate[] = [];
-  const items: SearchDisplayItem[] = [];
+  const items: DisplayItem[] = [];
   if (!Array.isArray(raw)) return { results, items };
-  for (let i = 0; i < raw.length && results.length < limit; i++) {
-    const row = raw[i] as Row | null;
-    if (!row || typeof row !== "object") continue;
-    const url = typeof row.url === "string" ? row.url : "";
-    const title = typeof row.title === "string" ? row.title : "";
-    if (!url || !title || !URL.canParse(url) || !/^https?:$/i.test(new URL(url).protocol)) continue;
-    const content = typeof row.snippet === "string" ? row.snippet : "";
-    const rank = typeof row.rank === "number" ? row.rank : i + 1;
-    results.push({
-      ref: `web@${url}`,
-      text: [title, content].filter(Boolean).join(" "),
-      // 排名越靠前分越高；这是来源原始 score。
-      score: Math.max(0.5, 1 - (rank - 1) * 0.02),
-    });
-    // 展示项只用于渲染，不参与身份、去重、排序或 engine_boost；缺失时不补造。
-    items.push({ title, content, engines: [DEFAULT_CATEGORY] });
+  for (let i = 0; i < raw.length; i++) {
+    if (results.length >= limit) break;
+    const row = rowOf(raw[i], i);
+    if (!row) continue;
+    const score = Math.max(0.5, 1 - (row.rank - 1) * 0.02);
+    results.push({ ref: `web@${row.url}`, text: [row.title, row.snippet].filter(Boolean).join(" "), score });
+    items.push({ title: row.title, content: row.snippet, engines: [DEFAULT_CATEGORY] });
   }
   return { results, items };
 }
 
-/** 调上游；所有失败都收敛成结构化错误，不抛裸异常。 */
-async function callUpstream(
-  query: string,
-  hot: boolean,
-  limit: number,
-  signal: AbortSignal,
-  ctx: EngineProviderContext,
-): Promise<GatewaySearchResult> {
-  const started = Date.now();
-  const timeoutMs = timeoutMsOf(ctx);
-  const url = new URL(hot ? "/hot" : "/search", baseUrlOf(ctx));
-  if (!hot) url.searchParams.set("q", query);
-  url.searchParams.set("limit", String(limit));
-
-  const controller = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-  const onAbort = () => controller.abort();
-  if (signal.aborted) controller.abort();
-  else signal.addEventListener("abort", onAbort, { once: true });
+function upstreamUrl(query: string, hot: boolean, limit: number, conf: Readonly<Record<string, unknown>>): URL | undefined {
   try {
-    // 定时器在 finally 清理，同时约束响应头与响应体读取；signal 用于协作取消。
-    const res = await globalThis.fetch(url, { signal: controller.signal });
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => undefined);
-      return {
-        ok: false,
-        latencyMs: Date.now() - started,
-        error: { kind: "api", message: `上游 HTTP ${res.status}` },
-      };
-    }
-    const data = await res.json();
-    const rows = asObject(data).results ?? data;
-    const { results, items } = mapRows(rows, limit);
-    return {
-      ok: true,
-      results,
-      latencyMs: Date.now() - started,
-      display: { items },
-    };
-  } catch (err) {
-    const timeoutName = (err as Error)?.name;
-    const timeout =
-      timedOut || timeoutName === "TimeoutError" || timeoutName === "AbortError";
-    return {
-      ok: false,
-      latencyMs: Date.now() - started,
-      error: {
-        kind: timeout ? "timeout" : "network",
-        message: timeout ? `请求超时（>${timeoutMs}ms）` : (err as Error).message,
-      },
-    };
-  } finally {
-    clearTimeout(timer);
-    signal.removeEventListener("abort", onAbort);
+    const url = new URL(hot ? "/hot" : "/search", textOr(conf.base_url, DEFAULT_BASE_URL));
+    if (!hot) url.searchParams.set("q", query);
+    url.searchParams.set("limit", String(limit));
+    return url;
+  } catch {
+    return undefined;
   }
 }
 
-export const exampleProvider: EngineProvider = {
+function errorName(err: unknown): string | undefined {
+  const name = (err as { name?: unknown } | null | undefined)?.name;
+  return typeof name === "string" ? name : undefined;
+}
+
+function failure(error: SearchError, started: number): SearchResult {
+  return { ok: false, error, latencyMs: Date.now() - started };
+}
+
+function failedSearch(signal: AbortSignal, err: unknown, timeoutMs: number, started: number): SearchResult {
+  const name = errorName(err);
+  if (signal.aborted || name === "AbortError") {
+    return failure({ kind: "timeout", message: "请求已取消" }, started);
+  }
+  if (name === "TimeoutError") {
+    return failure({ kind: "timeout", message: `请求超时（>${timeoutMs}ms）` }, started);
+  }
+  return failure({ kind: "network", message: "请求失败（网络或服务异常）" }, started);
+}
+
+async function parseSearchResponse(res: Response, limit: number, started: number): Promise<SearchResult> {
+  if (!res.ok) {
+    if (res.body) await res.body.cancel().catch(() => undefined);
+    return failure({ kind: "api", status: res.status, message: `上游 HTTP ${res.status}` }, started);
+  }
+  const data: unknown = await res.json();
+  const rows = isRecord(data) ? (data.results ?? data) : data;
+  const { results, items } = mapRows(rows, limit);
+  return { ok: true, results, latencyMs: Date.now() - started, display: { items } };
+}
+
+/** 调上游；失败收敛成结构化结果，不回显异常文本、URL 或凭据。 */
+async function callUpstream(
+  query: string, hot: boolean, limit: number, signal: AbortSignal, ctx: ExampleContext,
+): Promise<SearchResult> {
+  const started = Date.now();
+  const conf = config(ctx);
+  const timeoutMs = numberOr(conf.timeout_ms, DEFAULT_TIMEOUT_MS);
+  const http = ctx.http;
+  if (!http) {
+    return failure(
+      {
+        kind: "api",
+        message: "缺少 http 服务：请在 asg-extension.json 声明 services: [\"http\"]，并确保实际 search 调用注入 ctx.http",
+      },
+      started,
+    );
+  }
+  if (signal.aborted) return failure({ kind: "timeout", message: "请求已取消" }, started);
+  const url = upstreamUrl(query, hot, limit, conf);
+  if (!url) return failure({ kind: "invalid", message: "base_url 配置不合法" }, started);
+  try {
+    const res = await http.request(url.href, { timeoutMs, signal });
+    return await parseSearchResponse(res, limit, started);
+  } catch (err) {
+    return failedSearch(signal, err, timeoutMs, started);
+  }
+}
+
+export const exampleProvider = {
   id: "gateway.search:example",
-  group: "gateway.search",
+  group: "gateway.search" as const,
   name: "example",
-  kind: "gateway",
+  kind: "gateway" as const,
   displayName: "Example",
   authHint: "检查 extensions.example.config.base_url 与网络连通性。",
 
-  // 必填：显式声明本引擎负责的类别与召回能力（字段为 camelCase，没有 options）。
-  capabilities(ctx) {
+  /** 元数据钩子不注入服务或 signal。 */
+  capabilities(ctx: ExampleContext) {
+    const conf = config(ctx);
     const recall = { mode: "count" as const, defaultLimit: DEFAULT_RECALL_LIMIT, maxLimit: MAX_RECALL_LIMIT };
     return [
-      { category: categoryOf(ctx), own: true, requiresQuery: true, recall },
-      { category: hotCategoryOf(ctx), own: true, requiresQuery: false, recall },
+      { category: textOr(conf.category, DEFAULT_CATEGORY), own: true, requiresQuery: true, recall },
+      { category: textOr(conf.hot_category, DEFAULT_HOT_CATEGORY), own: true, requiresQuery: false, recall },
     ];
   },
 
-  // 私有配置由 manifest 的 config_schema 声明，不需要核心 settings/schema.ts。
-  // 外部元数据只写 enabledPathV2 / requiresV2；loader 加载时归一化为内部 enabledPath / requires。
   enabledPathV2: ["extensions", "example", "config", "enabled"],
-
-  // 前置条件：没有额外密钥/上游开关；用户关闭后由 enabled 处理。
-  available: () => true,
-
-  // 引擎自身开关：缺省视为启用。
-  enabled: (ctx) => pluginConfig(ctx).enabled !== false,
+  available: (): boolean => true,
+  enabled: (ctx: ExampleContext): boolean => config(ctx).enabled !== false,
 
   runtime: {
-    kind: "search",
-
-    // 统一签名；options 只有 categories / recallLimit? / signal，没有 limit / hot / timeoutMs。
-    search(query, options, ctx) {
-      const hot = options.categories.some(
-        (item) => item.trim().toLowerCase() === hotCategoryOf(ctx).toLowerCase(),
-      );
+    kind: "search" as const,
+    search(query: string, options: SearchOptions, ctx: ExampleContext) {
+      const hotCategory = textOr(config(ctx).hot_category, DEFAULT_HOT_CATEGORY).toLowerCase();
+      const hot = options.categories.some((item) => item.trim().toLowerCase() === hotCategory);
       const limit = options.recallLimit ?? DEFAULT_RECALL_LIMIT;
       return callUpstream(query, hot, limit, options.signal, ctx);
     },

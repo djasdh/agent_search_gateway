@@ -5,15 +5,9 @@ import { BrowserPool } from "../src/browser/pool.js";
 import { createFetchService } from "../src/fetch/service.js";
 import type { Settings } from "../src/settings/index.js";
 import { browserPoolDeps, deepMerge, fetchServiceDeps, makeSettings, type DeepPartial } from "./helpers/settings.js";
-import type { Logger } from "../src/logger.js";
+import { createSilentLogger } from "./helpers/logger.js";
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = createSilentLogger();
 
 function makeConfig(overrides: DeepPartial<Settings> = {}): Settings {
   const base: DeepPartial<Settings> = {

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { extensionsDir, loadExtensions } from "../../src/extensions/loader.js";
 
 const tempRoots: string[] = [];
+const probeKey = "__asgFetchOptionsProbe";
 
 function tempRoot(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "asg-fetch-options-"));
@@ -40,18 +41,24 @@ function writeFetchExtension(root: string, entry: string): void {
 
 afterEach(() => {
   for (const dir of tempRoots.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  delete (globalThis as Record<string, unknown>)[probeKey];
 });
 
-describe("fetch 插件 V2 上下文只含自身配置/密钥/后端", () => {
-  it("宿主传入完整 settings/secrets/getSecret/logger 也不会透传给插件", async () => {
+describe("fetch 插件 V2 上下文只含自身配置/密钥/后端与请求级 signal", () => {
+  it("宿主传入完整 settings/secrets/getSecret/logger/cache 也不会透传；元数据钩子无 signal/cache", async () => {
     const root = tempRoot();
+    const probe: {
+      enabled?: { keys: string[]; hasSignal: boolean; hasCache: boolean };
+      available?: { keys: string[]; hasSignal: boolean; hasCache: boolean };
+    } = {};
+    (globalThis as Record<string, unknown>)[probeKey] = probe;
     writeFetchExtension(
       root,
       [
         "export const fetch = {",
         "  match: () => true,",
-        "  enabled: (ctx) => ctx.pluginConfig?.enabled !== false,",
-        "  available: () => true,",
+        `  enabled: (ctx) => { globalThis[${JSON.stringify(probeKey)}].enabled = { keys: Object.keys(ctx).sort(), hasSignal: 'signal' in ctx, hasCache: 'cache' in ctx }; return ctx.pluginConfig?.enabled !== false; },`,
+        `  available: (ctx) => { globalThis[${JSON.stringify(probeKey)}].available = { keys: Object.keys(ctx).sort(), hasSignal: 'signal' in ctx, hasCache: 'cache' in ctx }; return true; },`,
         "  async fetch(url, ctx) {",
         "    const payload = {",
         "      keys: Object.keys(ctx).sort(),",
@@ -59,7 +66,9 @@ describe("fetch 插件 V2 上下文只含自身配置/密钥/后端", () => {
         "      configFrozen: ctx.pluginConfig ? Object.isFrozen(ctx.pluginConfig) : null,",
         "      secrets: ctx.pluginSecrets ?? null,",
         "      backends: ctx.pluginBackends?.ids ?? null,",
-        "      hasHost: ['settings', 'secrets', 'getSecret', 'logger'].some((k) => k in ctx),",
+        "      signalIsAbortSignal: ctx.signal instanceof AbortSignal,",
+        "      hasCache: 'cache' in ctx,",
+        "      hasHost: ['settings', 'secrets', 'getSecret', 'logger', 'cache'].some((k) => k in ctx),",
         "    };",
         "    return { ok: true, status: 200, contentType: 'application/json', bytes: Buffer.from(JSON.stringify(payload)) };",
         "  },",
@@ -77,17 +86,19 @@ describe("fetch 插件 V2 上下文只含自身配置/密钥/后端", () => {
     expect(plugin.available).toBeTypeOf("function");
 
     const hostCtx = {
+      signal: new AbortController().signal,
       settings: { fetch: { timeout_ms: 1 } },
       secrets: { demo: "host-secret" },
       getSecret: () => "host-secret",
       logger: { debug: () => {} },
+      cache: { get: async () => "spoof-cache", set: async () => {}, delete: async () => {}, remember: async () => "spoof-cache" },
       pluginConfig: { enabled: false, marker: "spoof" },
       pluginSecrets: { cookie: "spoof-cookie" },
     };
 
-    expect(plugin.enabled!(hostCtx as never)).toBe(true);
-    expect(plugin.available!(hostCtx as never)).toBe(true);
-    const result = await plugin.fetch(new URL("https://example.com/a"), hostCtx as never);
+    expect(plugin.enabled!(hostCtx)).toBe(true);
+    expect(plugin.available!(hostCtx)).toBe(true);
+    const result = await plugin.fetch(new URL("https://example.com/a"), hostCtx);
     expect(result.ok).toBe(true);
     const payload = JSON.parse(result.bytes!.toString("utf8")) as {
       keys: string[];
@@ -95,13 +106,24 @@ describe("fetch 插件 V2 上下文只含自身配置/密钥/后端", () => {
       configFrozen: boolean;
       secrets: Record<string, string>;
       backends: string[];
+      signalIsAbortSignal: boolean;
+      hasCache: boolean;
       hasHost: boolean;
     };
-    expect(payload.keys).toEqual(["pluginBackends", "pluginConfig", "pluginSecrets"]);
+    expect(payload.keys).toEqual(["pluginBackends", "pluginConfig", "pluginSecrets", "signal"]);
     expect(payload.config).toEqual({ enabled: true, marker: "own-marker" });
     expect(payload.configFrozen).toBe(true);
     expect(payload.secrets).toEqual({ cookie: "own-cookie" });
     expect(payload.backends).toEqual(["demo-api"]);
+    expect(payload.signalIsAbortSignal).toBe(true);
+    expect(payload.hasCache).toBe(false);
     expect(payload.hasHost).toBe(false);
+    for (const metadata of [probe.enabled, probe.available]) {
+      expect(metadata).toEqual({
+        keys: ["pluginBackends", "pluginConfig", "pluginSecrets"],
+        hasSignal: false,
+        hasCache: false,
+      });
+    }
   });
 });

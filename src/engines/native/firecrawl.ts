@@ -12,6 +12,7 @@ import {
   parseRetryAfter,
   requestJson,
   sanitizeDetail,
+  type NativeSearchError,
   type NativeSearchFailure,
   type NativeSearchOptions,
   type NativeSearchResult,
@@ -26,12 +27,77 @@ interface FirecrawlErrorInfo {
   detail?: string;
 }
 
+type FirecrawlFailureFields = Pick<NativeSearchError, "kind" | "message" | "retryable"> & {
+  quotaExhausted?: boolean;
+};
+
+type FirecrawlItemsResult =
+  | { ok: true; items: unknown[] }
+  | { ok: false; failure: NativeSearchFailure };
+
+type FirecrawlPayloadResult =
+  | { ok: true; payload: Record<string, unknown> }
+  | { ok: false; failure: NativeSearchFailure };
+
 function parseFirecrawlErrorText(text: string): FirecrawlErrorInfo {
   const parsed = parseJsonObject(text);
   if (!parsed) return { detail: optionalString(text) };
   return {
     code: optionalString(parsed.code),
     detail: optionalString(parsed.error) ?? optionalString(parsed.message) ?? optionalString(text),
+  };
+}
+
+function isQuotaErrorCode(code: string | undefined): boolean {
+  return code !== undefined && /(?:quota|credit|payment|billing)/i.test(code);
+}
+
+function isFirecrawlTimeoutStatus(status: number): boolean {
+  return status === 408 || status === 504;
+}
+
+function firecrawlDefaultRetryable(status: number, code: string | undefined): boolean {
+  return status >= 500 || code === "UNKNOWN_ERROR";
+}
+
+function firecrawlStatusFields(
+  status: number,
+  code: string | undefined,
+  suffix: string,
+): FirecrawlFailureFields {
+  if (status === 401 || status === 403) {
+    return {
+      kind: "auth",
+      message: `${LABEL} 鉴权失败（HTTP ${status}）${suffix}`,
+      retryable: false,
+    };
+  }
+  if (status === 429) {
+    return {
+      kind: "api",
+      message: `${LABEL} 请求限流（HTTP 429）${suffix}`,
+      retryable: true,
+    };
+  }
+  if (status === 402 || isQuotaErrorCode(code)) {
+    return {
+      kind: "api",
+      message: `${LABEL} 额度受限（HTTP ${status}）${suffix}`,
+      retryable: false,
+      quotaExhausted: true,
+    };
+  }
+  if (isFirecrawlTimeoutStatus(status)) {
+    return {
+      kind: "timeout",
+      message: `${LABEL} 请求超时（HTTP ${status}）${suffix}`,
+      retryable: true,
+    };
+  }
+  return {
+    kind: "api",
+    message: `${LABEL} HTTP ${status}${suffix}`,
+    retryable: firecrawlDefaultRetryable(status, code),
   };
 }
 
@@ -44,53 +110,144 @@ function firecrawlFailure(
 ): NativeSearchFailure {
   const suffix = info.detail ? `：${sanitizeDetail(info.detail, apiKey)}` : "";
   const retryAfterMs = parseRetryAfter(headers);
-  const base = {
+  return failure("firecrawl", started, {
     status,
     upstreamCode: info.code,
     retryAfterMs,
-  };
-  const codeSaysQuota =
-    info.code !== undefined && /(?:quota|credit|payment|billing)/i.test(info.code);
-
-  if (status === 401 || status === 403) {
-    return failure("firecrawl", started, {
-      ...base,
-      kind: "auth",
-      message: `${LABEL} 鉴权失败（HTTP ${status}）${suffix}`,
-      retryable: false,
-    });
-  }
-  if (status === 429) {
-    return failure("firecrawl", started, {
-      ...base,
-      kind: "api",
-      message: `${LABEL} 请求限流（HTTP 429）${suffix}`,
-      retryable: true,
-    });
-  }
-  if (status === 402 || codeSaysQuota) {
-    return failure("firecrawl", started, {
-      ...base,
-      kind: "api",
-      message: `${LABEL} 额度受限（HTTP ${status}）${suffix}`,
-      retryable: false,
-      quotaExhausted: true,
-    });
-  }
-  if (status === 408 || status === 504) {
-    return failure("firecrawl", started, {
-      ...base,
-      kind: "timeout",
-      message: `${LABEL} 请求超时（HTTP ${status}）${suffix}`,
-      retryable: true,
-    });
-  }
-  return failure("firecrawl", started, {
-    ...base,
-    kind: "api",
-    message: `${LABEL} HTTP ${status}${suffix}`,
-    retryable: status >= 500 || info.code === "UNKNOWN_ERROR",
+    ...firecrawlStatusFields(status, info.code, suffix),
   });
+}
+
+function buildFirecrawlBody(
+  query: string,
+  options: NativeSearchOptions,
+  category: string,
+  limit: number,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    query,
+    limit,
+    sources: [category === "news" ? "news" : "web"],
+  };
+  const safeSearch = normalizeSafeSearch(options.safeSearch);
+  if (safeSearch !== undefined) body.safe = safeSearch !== "0";
+  return body;
+}
+
+function firecrawlPayloadResult(
+  data: unknown,
+  status: number,
+  headers: Headers,
+  apiKey: string,
+  started: number,
+): FirecrawlPayloadResult {
+  if (!isRecord(data)) {
+    return {
+      ok: false,
+      failure: failure("firecrawl", started, {
+        kind: "invalid",
+        message: `${LABEL} 返回格式异常`,
+        status,
+        retryable: false,
+      }),
+    };
+  }
+  if (data.success === false) {
+    const info: FirecrawlErrorInfo = {
+      code: optionalString(data.code),
+      detail: optionalString(data.error) ?? optionalString(data.message),
+    };
+    return {
+      ok: false,
+      failure: firecrawlFailure(status, headers, info, apiKey, started),
+    };
+  }
+  return { ok: true, payload: data };
+}
+
+function firecrawlItems(
+  payload: Record<string, unknown>,
+  status: number,
+  started: number,
+  resultKey: string,
+): FirecrawlItemsResult {
+  const data = payload.data;
+  if (!isRecord(data)) {
+    return {
+      ok: false,
+      failure: failure("firecrawl", started, {
+        kind: "invalid",
+        message: `${LABEL} 返回格式异常：data 不是对象`,
+        status,
+        retryable: false,
+      }),
+    };
+  }
+  const rawList = data[resultKey];
+  if (rawList === undefined) return { ok: true, items: [] };
+  if (!Array.isArray(rawList)) {
+    return {
+      ok: false,
+      failure: failure("firecrawl", started, {
+        kind: "invalid",
+        message: `${LABEL} 返回格式异常：data.${resultKey} 不是数组`,
+        status,
+        retryable: false,
+      }),
+    };
+  }
+  return { ok: true, items: rawList };
+}
+
+function firecrawlTitle(
+  raw: Record<string, unknown>,
+  metadata: Record<string, unknown>,
+  url: string,
+): string {
+  return optionalString(raw.title) ?? optionalString(metadata.title) ?? hostnameOf(url) ?? url;
+}
+
+function firecrawlContent(
+  raw: Record<string, unknown>,
+  metadata: Record<string, unknown>,
+): string {
+  return (
+    optionalString(raw.description) ??
+    optionalString(raw.snippet) ??
+    optionalString(raw.markdown) ??
+    optionalString(metadata.description) ??
+    ""
+  );
+}
+
+function firecrawlDate(raw: Record<string, unknown>): string | undefined {
+  return optionalString(raw.date) ?? optionalString(raw.publishedDate);
+}
+
+function firecrawlHit(raw: unknown): WebHit | undefined {
+  if (!isRecord(raw)) return undefined;
+  const metadata = isRecord(raw.metadata) ? raw.metadata : {};
+  const url = optionalString(raw.url) ?? optionalString(metadata.sourceURL);
+  if (!url) return undefined;
+
+  const hit: WebHit = {
+    url,
+    title: firecrawlTitle(raw, metadata, url),
+    content: firecrawlContent(raw, metadata),
+    engine: "firecrawl",
+  };
+  const publishedDate = firecrawlDate(raw);
+  if (publishedDate) hit.publishedDate = publishedDate;
+  return hit;
+}
+
+function collectFirecrawlHits(rawItems: unknown[]): WebHit[] {
+  const hits: WebHit[] = [];
+  for (const raw of rawItems) {
+    const hit = firecrawlHit(raw);
+    if (hit) hits.push(hit);
+  }
+  return hits;
 }
 
 export async function searchFirecrawl(
@@ -101,13 +258,7 @@ export async function searchFirecrawl(
 ): Promise<NativeSearchResult> {
   const category = options.category.trim().toLowerCase();
   const limit = clampLimit(options.limit, 1, MAX_RESULTS);
-  const body: Record<string, unknown> = {
-    query,
-    limit,
-    sources: [category === "news" ? "news" : "web"],
-  };
-  const safeSearch = normalizeSafeSearch(options.safeSearch);
-  if (safeSearch !== undefined) body.safe = safeSearch !== "0";
+  const body = buildFirecrawlBody(query, options, category, limit);
 
   const outcome = await requestJson({
     source: "firecrawl",
@@ -137,69 +288,19 @@ export async function searchFirecrawl(
     );
   }
 
-  const payload = outcome.data;
-  if (!isRecord(payload)) {
-    return failure("firecrawl", started, {
-      kind: "invalid",
-      message: `${LABEL} 返回格式异常`,
-      status: outcome.status,
-      retryable: false,
-    });
-  }
-  if (payload.success === false) {
-    const info: FirecrawlErrorInfo = {
-      code: optionalString(payload.code),
-      detail: optionalString(payload.error) ?? optionalString(payload.message),
-    };
-    return firecrawlFailure(outcome.status, outcome.headers, info, options.apiKey, started);
-  }
-
-  const data = payload.data;
-  if (!isRecord(data)) {
-    return failure("firecrawl", started, {
-      kind: "invalid",
-      message: `${LABEL} 返回格式异常：data 不是对象`,
-      status: outcome.status,
-      retryable: false,
-    });
-  }
+  const parsedPayload = firecrawlPayloadResult(
+    outcome.data,
+    outcome.status,
+    outcome.headers,
+    options.apiKey,
+    started,
+  );
+  if (!parsedPayload.ok) return parsedPayload.failure;
 
   const resultKey = category === "news" ? "news" : "web";
-  const rawList = data[resultKey];
-  let rawItems: unknown[];
-  if (rawList === undefined) {
-    rawItems = [];
-  } else if (!Array.isArray(rawList)) {
-    return failure("firecrawl", started, {
-      kind: "invalid",
-      message: `${LABEL} 返回格式异常：data.${resultKey} 不是数组`,
-      status: outcome.status,
-      retryable: false,
-    });
-  } else {
-    rawItems = rawList;
-  }
+  const parsedItems = firecrawlItems(parsedPayload.payload, outcome.status, started, resultKey);
+  if (!parsedItems.ok) return parsedItems.failure;
 
-  const hits: WebHit[] = [];
-  for (const raw of rawItems) {
-    if (!isRecord(raw)) continue;
-    const metadata = isRecord(raw.metadata) ? raw.metadata : {};
-    const url = optionalString(raw.url) ?? optionalString(metadata.sourceURL);
-    if (!url) continue;
-
-    const title =
-      optionalString(raw.title) ?? optionalString(metadata.title) ?? hostnameOf(url) ?? url;
-    const content =
-      optionalString(raw.description) ??
-      optionalString(raw.snippet) ??
-      optionalString(raw.markdown) ??
-      optionalString(metadata.description) ??
-      "";
-    const hit: WebHit = { url, title, content, engine: "firecrawl" };
-    const publishedDate = optionalString(raw.date) ?? optionalString(raw.publishedDate);
-    if (publishedDate) hit.publishedDate = publishedDate;
-    hits.push(hit);
-  }
-
+  const hits = collectFirecrawlHits(parsedItems.items);
   return webSearchResult(hits.slice(0, limit), Math.max(0, Date.now() - started));
 }

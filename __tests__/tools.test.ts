@@ -3,18 +3,12 @@ import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BrowserPool } from "../src/browser/pool.js";
 import { BrowserTools } from "../src/browser/tools.js";
-import type { Logger } from "../src/logger.js";
+import { createSilentLogger } from "./helpers/logger.js";
 import { mcpSessionContext } from "../src/utils/session-context.js";
 import type { Settings } from "../src/settings/index.js";
 import { browserPoolDeps, browserToolDeps, deepMerge, makeSettings, type DeepPartial } from "./helpers/settings.js";
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = createSilentLogger();
 
 function makeConfig(overrides: DeepPartial<Settings> = {}): Settings {
   const base: DeepPartial<Settings> = {
@@ -28,7 +22,7 @@ let server: ReturnType<typeof createHttpServer>;
 let base = "";
 
 beforeAll(async () => {
-  server = createHttpServer((req, res) => {
+  server = createHttpServer((_req, res) => {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(`<!DOCTYPE html>
 <html><head><title>测试 SPA</title></head>

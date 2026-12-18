@@ -11,6 +11,7 @@ import { GATEWAY_SOURCES } from "../../../settings/gateway-sources.js";
 import { engineProvider } from "../../../engines/registry.js";
 import { buildSourceCatalog } from "../../../engines/source-catalog.js";
 import type { EngineProviderContext } from "../../../engines/provider.js";
+import type { SourceDescriptor } from "../../../engines/source-catalog.js";
 import { asObject, stringArray } from "../shared.js";
 import type { EngineChange, EngineContext, EngineGroup, EnginePlan, EngineRecord, EngineStore } from "../types.js";
 
@@ -25,6 +26,82 @@ function missingProvider(id: string): never {
   throw new Error(`缺少内置引擎 provider：${id}`);
 }
 
+function toEngineRecord(
+  source: SourceDescriptor,
+  provider: NonNullable<SourceDescriptor["provider"]>,
+): EngineRecord {
+  const { capabilities, pluginId, requires } = source;
+  return {
+    id: source.id,
+    group: provider.group,
+    name: source.name,
+    kind: source.kind,
+    enabled: source.enabled,
+    available: source.available,
+    routing: capabilities.map(({ category }) => (pluginId ? `category:${category}` : category)),
+    capabilities: capabilities.map(({ category, own, requiresQuery }) => ({
+      category,
+      own,
+      requiresQuery,
+    })),
+    ...(pluginId ? { pluginId } : {}),
+    ...(requires?.length ? { requires: [...requires] } : {}),
+    ...(provider.account ? { account: provider.account } : {}),
+    ...(source.aliases.length ? { aliases: [...source.aliases] } : {}),
+  };
+}
+
+function applyReverseImageChange(
+  next: string[],
+  change: EngineChange,
+  changed: string[],
+): void {
+  const index = next.indexOf(change.name);
+  if (change.enabled) {
+    if (index === -1) {
+      next.push(change.name);
+      changed.push(`gateway.reverse_image:${change.name}`);
+    }
+    return;
+  }
+  if (index !== -1) {
+    next.splice(index, 1);
+    changed.push(`gateway.reverse_image:${change.name}`);
+  }
+}
+
+function applyReverseImageChanges(
+  changes: readonly EngineChange[],
+  ctx: EngineContext,
+  changed: string[],
+): void {
+  const base = currentSources(ctx);
+  const next = [...base];
+  for (const change of changes) applyReverseImageChange(next, change, changed);
+
+  const same = next.length === base.length && next.every((name, index) => name === base[index]);
+  if (!same) setYamlPath(ctx.config.doc, ["search", "reverse_image", "sources"], next);
+}
+
+function applyGatewayProviderChange(
+  change: EngineChange,
+  ctx: EngineContext,
+  providerCtx: EngineProviderContext,
+  changed: string[],
+): void {
+  const provider =
+    engineProvider(change.group, change.name) ?? missingProvider(`${change.group}:${change.name}`);
+  // 扩展插件加载边界已把 enabledPathV2 归一化为内部 enabledPath；内置 provider 直接声明它。
+  const enabledPath = provider.enabledPath;
+  if (!enabledPath) {
+    throw new Error(`引擎 provider 缺少 enabledPath：${provider.id}`);
+  }
+  const current = provider.enabled?.(providerCtx) ?? true;
+  if (current === change.enabled) return;
+  setYamlPath(ctx.config.doc, [...enabledPath], change.enabled);
+  changed.push(provider.id);
+}
+
 export class GatewayStore implements EngineStore {
   readonly id = "gateway.yaml";
   readonly groups: readonly EngineGroup[] = [
@@ -37,22 +114,8 @@ export class GatewayStore implements EngineStore {
     const catalog = buildSourceCatalog({ config: ctx.configPlain, secrets: ctx.secrets });
     const records: EngineRecord[] = [];
     for (const source of catalog.sources) {
-      const { provider, capabilities, pluginId, requires } = source;
-      if (!provider) continue;
-      records.push({
-        id: source.id,
-        group: provider.group,
-        name: source.name,
-        kind: source.kind,
-        enabled: source.enabled,
-        available: source.available,
-        routing: capabilities.map(({ category }) => pluginId ? `category:${category}` : category),
-        capabilities: capabilities.map(({ category, own, requiresQuery }) => ({ category, own, requiresQuery })),
-        ...(pluginId ? { pluginId } : {}),
-        ...(requires?.length ? { requires: [...requires] } : {}),
-        ...(provider.account ? { account: provider.account } : {}),
-        ...(source.aliases.length ? { aliases: [...source.aliases] } : {}),
-      });
+      if (!source.provider) continue;
+      records.push(toEngineRecord(source, source.provider));
     }
     return records;
   }
@@ -62,23 +125,7 @@ export class GatewayStore implements EngineStore {
 
     const reverseChanges = changes.filter((change) => change.group === "gateway.reverse_image");
     if (reverseChanges.length > 0) {
-      const base = currentSources(ctx);
-      const next = [...base];
-      for (const change of reverseChanges) {
-        const index = next.indexOf(change.name);
-        if (change.enabled) {
-          if (index === -1) {
-            next.push(change.name);
-            changed.push(`gateway.reverse_image:${change.name}`);
-          }
-        } else if (index !== -1) {
-          next.splice(index, 1);
-          changed.push(`gateway.reverse_image:${change.name}`);
-        }
-      }
-
-      const same = next.length === base.length && next.every((name, index) => name === base[index]);
-      if (!same) setYamlPath(ctx.config.doc, ["search", "reverse_image", "sources"], next);
+      applyReverseImageChanges(reverseChanges, ctx, changed);
     }
 
     const providerCtx: EngineProviderContext = { config: ctx.configPlain, secrets: ctx.secrets };
@@ -86,18 +133,7 @@ export class GatewayStore implements EngineStore {
       (change) => change.group === "gateway.search" || change.group === "gateway.upstream",
     );
     for (const change of gatewayChanges) {
-      const provider =
-        engineProvider(change.group, change.name) ??
-        missingProvider(`${change.group}:${change.name}`);
-      // 扩展插件加载边界已把 enabledPathV2 归一化为内部 enabledPath；内置 provider 直接声明它。
-      const enabledPath = provider.enabledPath;
-      if (!enabledPath) {
-        throw new Error(`引擎 provider 缺少 enabledPath：${provider.id}`);
-      }
-      const current = provider.enabled?.(providerCtx) ?? true;
-      if (current === change.enabled) continue;
-      setYamlPath(ctx.config.doc, [...enabledPath], change.enabled);
-      changed.push(provider.id);
+      applyGatewayProviderChange(change, ctx, providerCtx, changed);
     }
 
     if (changed.length === 0) return { changed: [], writes: [] };

@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "api_version": 2,
   "provides": ["fetch"],
+  "services": ["http"],
   "entry": "index.mjs",
   "description": "示例 asg V2 扩展：接管 example.com 的抓取",
   "fetch_channels": [

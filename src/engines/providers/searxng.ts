@@ -1,6 +1,12 @@
 /** SearXNG 运行适配器：调用原生 HTTP 客户端，并把响应转换为网关搜索协议。 */
 
-import type { EngineRuntime, GatewaySearchError, SearchDisplay } from "../provider.js";
+import type {
+  EngineProviderContext,
+  EngineRuntime,
+  GatewaySearchError,
+  SearchDisplay,
+  SearchPage,
+} from "../provider.js";
 import type { SearchCallError, SearchRequest, SearxngResult } from "../../search/searxng.js";
 import { searchSearxng } from "../../search/searxng.js";
 import { isRetiredCommercialSearxngEngine } from "../searxng-policy.js";
@@ -16,20 +22,32 @@ export interface SearxngRuntimeInput {
   onEngines: (labels: string[][]) => void;
 }
 
+function failureMessage(err: SearchCallError): string {
+  return /searxng/i.test(err.message) ? err.message : `SearXNG：${err.message}`;
+}
+
+function retryableHttpStatus(status: number | undefined): boolean {
+  return status === 429 || (status ?? 500) >= 500;
+}
+
+function httpFailure(err: SearchCallError, message: string): GatewaySearchError {
+  return {
+    kind: "api",
+    message,
+    ...(err.status !== undefined ? { status: err.status } : {}),
+    retryable: retryableHttpStatus(err.status),
+  };
+}
+
+function isInvalidFailure(kind: SearchCallError["kind"]): boolean {
+  return kind === "invalid_json" || kind === "invalid";
+}
+
 function mapSearxngFailure(err: SearchCallError): GatewaySearchError {
-  const message = /searxng/i.test(err.message) ? err.message : `SearXNG：${err.message}`;
+  const message = failureMessage(err);
   if (err.kind === "timeout") return { kind: "timeout", message, retryable: true };
-  if (err.kind === "invalid_json" || err.kind === "invalid") {
-    return { kind: "invalid", message, retryable: false };
-  }
-  if (err.kind === "http") {
-    return {
-      kind: "api",
-      message,
-      ...(err.status !== undefined ? { status: err.status } : {}),
-      retryable: err.status === 429 || (err.status ?? 500) >= 500,
-    };
-  }
+  if (isInvalidFailure(err.kind)) return { kind: "invalid", message, retryable: false };
+  if (err.kind === "http") return httpFailure(err, message);
   return { kind: "network", message, retryable: true };
 }
 
@@ -39,8 +57,12 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
 function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
+  return isNonEmptyString(value) ? value : undefined;
 }
 
 /** 部分图片引擎只给 width/height 数字，不给 resolution 字符串。 */
@@ -63,38 +85,118 @@ function rawEngineLabels(r: Record<string, unknown>): string[] {
   return out;
 }
 
-/** 原生 SearXNG 结果 → WebHit（snake_case 转 camelCase，图片字段按原格式兜底）。 */
-function resultToHit(item: Record<string, unknown>): WebHit {
+function itemEngines(item: Record<string, unknown>): string[] {
+  if (Array.isArray(item.engines)) return item.engines.filter(isNonEmptyString);
+  const engine = nonEmptyString(item.engine);
+  return engine ? [engine] : [];
+}
+
+function scoreOf(value: unknown): number | undefined {
+  if (typeof value !== "number") return undefined;
+  return Number.isFinite(value) ? value : undefined;
+}
+
+function publishedDateOf(value: unknown): string | null | undefined {
+  if (typeof value === "string") return value;
+  if (value === null) return null;
+  return undefined;
+}
+
+function hitResolution(item: Record<string, unknown>, isImage: boolean): string | undefined {
+  const explicit = nonEmptyString(item.resolution);
+  if (explicit !== undefined) return explicit;
+  if (!isImage) return undefined;
+  return resolutionFrom(item.width, item.height);
+}
+
+function hitImageFormat(item: Record<string, unknown>, isImage: boolean): string | undefined {
+  const explicit = nonEmptyString(item.img_format);
+  if (explicit !== undefined) return explicit;
+  if (!isImage) return undefined;
+  return nonEmptyString(item.format);
+}
+
+function applyImageMetadata(hit: WebHit, item: Record<string, unknown>, isImage: boolean): void {
+  const resolution = hitResolution(item, isImage);
+  if (resolution !== undefined) hit.resolution = resolution;
+  const imgFormat = hitImageFormat(item, isImage);
+  if (imgFormat !== undefined) hit.imgFormat = imgFormat;
+  const imgSource = nonEmptyString(item.source);
+  if (imgSource !== undefined) hit.imgSource = imgSource;
+}
+
+function applyImageFields(hit: WebHit, item: Record<string, unknown>): void {
   const imgSrc = nonEmptyString(item.img_src);
   const thumbnailSrc = nonEmptyString(item.thumbnail_src);
   const isImage = imgSrc !== undefined || thumbnailSrc !== undefined;
-  const engine = nonEmptyString(item.engine);
-  const engines = Array.isArray(item.engines)
-    ? item.engines.filter((label): label is string => typeof label === "string" && label.length > 0)
-    : engine
-      ? [engine]
-      : [];
+  if (imgSrc !== undefined) hit.imgSrc = imgSrc;
+  if (thumbnailSrc !== undefined) hit.thumbnailSrc = thumbnailSrc;
+  applyImageMetadata(hit, item, isImage);
+}
+
+function normalizedToken(value: unknown): string | undefined {
+  const token = nonEmptyString(value)?.trim().toLowerCase();
+  return token ? token : undefined;
+}
+
+function hasImageCategory(category: string | undefined, imageCategories: ReadonlySet<string>): boolean {
+  if (!category) return false;
+  return category
+    .split(/[\s,]+/)
+    .some((part) => imageCategories.has(part));
+}
+
+function isImageTemplate(template: string | undefined): boolean {
+  if (!template) return false;
+  return /(^|\/)images(\.html)?$/.test(template);
+}
+
+function rawImageMarker(
+  item: Record<string, unknown>,
+  imageCategories: ReadonlySet<string>,
+): boolean | undefined {
+  const template = normalizedToken(item.template);
+  const category = normalizedToken(item.category);
+  if (isImageTemplate(template) || hasImageCategory(category, imageCategories)) return true;
+  if (template !== undefined || category !== undefined) return false;
+  return undefined;
+}
+
+function configuredReverseCategory(ctx: EngineProviderContext | undefined): string | undefined {
+  const config = asRecord(ctx?.config);
+  const search = asRecord(config?.search);
+  const reverse = asRecord(search?.reverse_image);
+  return normalizedToken(reverse?.category);
+}
+
+function imageSearchCategories(ctx: EngineProviderContext | undefined): Set<string> {
+  const categories = new Set(["images", "search_by_image"]);
+  const custom = configuredReverseCategory(ctx);
+  if (custom) categories.add(custom);
+  return categories;
+}
+
+function isImageSearchRequest(
+  categories: readonly string[],
+  imageCategories: ReadonlySet<string>,
+): boolean {
+  return categories.some((category) => imageCategories.has(category.trim().toLowerCase()));
+}
+
+/** 原生 SearXNG 结果 → WebHit（snake_case 转 camelCase，仅图片结果写入图片字段）。 */
+function resultToHit(
+  item: Record<string, unknown>,
+  imageResult: boolean,
+): WebHit {
   const hit: WebHit = {
     url: nonEmptyString(item.url),
     title: nonEmptyString(item.title),
     content: nonEmptyString(item.content),
-    engines,
-    score: typeof item.score === "number" && Number.isFinite(item.score) ? item.score : undefined,
-    publishedDate:
-      typeof item.publishedDate === "string" || item.publishedDate === null
-        ? item.publishedDate
-        : undefined,
+    engines: itemEngines(item),
+    score: scoreOf(item.score),
+    publishedDate: publishedDateOf(item.publishedDate),
   };
-  if (imgSrc !== undefined) hit.imgSrc = imgSrc;
-  if (thumbnailSrc !== undefined) hit.thumbnailSrc = thumbnailSrc;
-  const resolution =
-    nonEmptyString(item.resolution) ?? (isImage ? resolutionFrom(item.width, item.height) : undefined);
-  if (resolution !== undefined) hit.resolution = resolution;
-  const imgFormat =
-    nonEmptyString(item.img_format) ?? (isImage ? nonEmptyString(item.format) : undefined);
-  if (imgFormat !== undefined) hit.imgFormat = imgFormat;
-  const imgSource = nonEmptyString(item.source);
-  if (imgSource !== undefined) hit.imgSource = imgSource;
+  if (imageResult) applyImageFields(hit, item);
   return hit;
 }
 
@@ -119,43 +221,68 @@ function responseDisplay(
   return display;
 }
 
+function buildSearchRequest(
+  query: string,
+  options: { recallLimit?: number },
+  input: SearxngRuntimeInput,
+): SearchRequest {
+  const req: SearchRequest = { query };
+  if (input.language !== undefined) req.language = input.language;
+  if (input.safeSearch !== undefined) req.safeSearch = input.safeSearch;
+  if (input.engines !== undefined) req.engines = input.engines;
+  if (input.categories !== undefined) req.categories = input.categories;
+  if (options.recallLimit !== undefined) req.recallLimit = options.recallLimit;
+  return req;
+}
+
+function hasRetiredEngine(record: Record<string, unknown>): boolean {
+  return rawEngineLabels(record).some(isRetiredCommercialSearxngEngine);
+}
+
+function filterSearxngResults(rawResults: unknown[]): {
+  kept: SearxngResult[];
+  droppedRetired: boolean;
+} {
+  const kept: SearxngResult[] = [];
+  let droppedRetired = false;
+  for (const item of rawResults) {
+    const record = asRecord(item);
+    if (!record) continue;
+    if (hasRetiredEngine(record)) {
+      droppedRetired = true;
+      continue;
+    }
+    kept.push(record as SearxngResult);
+  }
+  return { kept, droppedRetired };
+}
+
+function rawResultsOf(data: Record<string, unknown>): unknown[] {
+  return Array.isArray(data.results) ? data.results : [];
+}
+
 export function createSearxngRuntime(input: SearxngRuntimeInput): EngineRuntime {
   return {
     kind: "search",
     async search(query, options, ctx) {
-      const req: SearchRequest = { query };
-      if (input.language !== undefined) req.language = input.language;
-      if (input.safeSearch !== undefined) req.safeSearch = input.safeSearch;
-      if (input.engines !== undefined) req.engines = input.engines;
-      if (input.categories !== undefined) req.categories = input.categories;
-      if (options.recallLimit !== undefined) req.recallLimit = options.recallLimit;
-
+      const req = buildSearchRequest(query, options, input);
       const res = await searchSearxng(input.url, input.timeoutMs, req, options.signal);
       if (!res.ok) {
         return { ok: false, error: mapSearxngFailure(res.error), latencyMs: 0 };
       }
 
       const data = asRecord(res.data) ?? {};
-      const rawResults: unknown[] = Array.isArray(data.results) ? data.results : [];
-      const kept: SearxngResult[] = [];
-      let droppedRetired = false;
-      for (const item of rawResults) {
-        const record = asRecord(item);
-        if (!record) continue;
-        if (rawEngineLabels(record).some(isRetiredCommercialSearxngEngine)) {
-          droppedRetired = true;
-          continue;
-        }
-        kept.push(record as SearxngResult);
-      }
-      if (droppedRetired) {
-        ctx?.logger?.warn("SearXNG 返回了已退出的商业引擎结果，请检查实例配置。");
-      }
-
-      const page = webSearchResult(kept.map((item) => resultToHit(item)), res.latencyMs);
-      const result = { ...page, display: responseDisplay(data, page.display?.items) };
-      input.onEngines(result.display?.items?.map((item) => item?.engines ?? []) ?? []);
-      return result;
+      const { kept, droppedRetired } = filterSearxngResults(rawResultsOf(data));
+      if (droppedRetired) ctx.logger?.warn("SearXNG 返回了已退出的商业引擎结果，请检查实例配置。");
+      const imageCategories = imageSearchCategories(ctx);
+      const imageRequest = isImageSearchRequest(options.categories, imageCategories);
+      const hits = kept.map((item) => resultToHit(item, rawImageMarker(item, imageCategories) ?? imageRequest));
+      const reported: string[][] = [];
+      const page = webSearchResult(hits, res.latencyMs, (hit) => {
+        reported.push(hit.engines ?? []);
+      });
+      input.onEngines(reported);
+      return { ...page, display: responseDisplay(data, page.display?.items) };
     },
   };
 }

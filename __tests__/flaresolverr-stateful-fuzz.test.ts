@@ -6,48 +6,15 @@ import {
   type FlareSolverrResult,
 } from "../src/fetch/flaresolverr.js";
 import { Semaphore } from "../src/utils/semaphore.js";
-import { isFuzzPropertyEnabled } from "./helpers/fuzz.js";
+import { isFuzzPropertyEnabled, loadFuzzConfig } from "./helpers/fuzz.js";
 import { delayWithSignal, hangUntilAbort, makeFetchStub, responseWithStream } from "./helpers/network.js";
 import { flareSolverrDeps, makeSettings } from "./helpers/settings.js";
 
 const PROPERTY_ID = "flaresolverr.stateful";
 const ACTIVE = isFuzzPropertyEnabled(PROPERTY_ID);
 
-function parseEnvInt(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (!raw) return fallback;
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value < 0) {
-    throw new Error(`${name} 必须是非负整数，收到：${raw}`);
-  }
-  return value;
-}
-
-const FUZZ_SEED = parseEnvInt("FUZZ_SEED", Math.floor(Math.random() * 0xffffffff));
-const FUZZ_RUNS = parseEnvInt("FUZZ_RUNS", 50);
-const FUZZ_PATH = process.env.FUZZ_PATH;
-const FUZZ_REPLAY_PATH = process.env.FUZZ_REPLAY_PATH;
-if (ACTIVE && FUZZ_PATH && !process.env.FUZZ_SEED) {
-  throw new Error("设置 FUZZ_PATH 重放时必须同时设置 FUZZ_SEED");
-}
-if (ACTIVE && FUZZ_REPLAY_PATH && !FUZZ_PATH) {
-  throw new Error("设置 FUZZ_REPLAY_PATH 重放时必须同时设置 FUZZ_PATH 与 FUZZ_SEED");
-}
-if (ACTIVE && FUZZ_RUNS <= 0) {
-  throw new Error("FUZZ_RUNS 必须大于 0");
-}
-
-const fuzzOptions = {
-  seed: FUZZ_SEED,
-  numRuns: FUZZ_RUNS,
-  ...(FUZZ_PATH ? { path: FUZZ_PATH } : {}),
-};
-
-if (ACTIVE) {
-  console.log(
-    `[fuzz] property=${PROPERTY_ID} seed=${FUZZ_SEED} numRuns=${FUZZ_RUNS}${FUZZ_PATH ? ` path=${FUZZ_PATH}` : ""}${FUZZ_REPLAY_PATH ? ` replayPath=${FUZZ_REPLAY_PATH}` : ""}`,
-  );
-}
+const FUZZ = loadFuzzConfig(PROPERTY_ID, ACTIVE);
+const fuzzOptions = FUZZ.options;
 
 const FLARE_URL = "http://flare.test";
 const FLARE_TIMEOUT_MS = 20;
@@ -243,39 +210,111 @@ async function advanceWorld(model: FlareModel, world: FlareWorld, ms: number): P
   assertWorldMatchesModel(model, world);
 }
 
-function modeResponse(mode: FlareMode, signal: AbortSignal | null): Response | Promise<Response> {
-  switch (mode) {
-    case "ok":
-      return delayWithSignal(8, () => new Response(OK_FLARE_BODY, { status: 200, headers: JSON_HEADERS }), signal);
-    case "http500":
-      return delayWithSignal(4, () => new Response("flare failure", { status: 500, headers: JSON_HEADERS }), signal);
-    case "not_ok":
-      return delayWithSignal(
-        3,
-        () => new Response(JSON.stringify({ status: "error", message: "challenge failed" }), { status: 200, headers: JSON_HEADERS }),
-        signal,
-      );
-    case "invalid_json":
-      return delayWithSignal(5, () => new Response("<not-json>", { status: 200, headers: JSON_HEADERS }), signal);
-    case "network":
-      return delayWithSignal(
-        6,
-        () => {
-          throw new Error("flare network down");
-        },
-        signal,
-      );
-    case "timeout":
-      return hangUntilAbort(signal);
-    case "body_hang":
-      return Promise.resolve(
-        responseWithStream(signal, {
+type FlareModeHandler = (signal: AbortSignal | null) => Response | Promise<Response>;
+
+const MODE_RESPONSE_HANDLERS: Record<FlareMode, FlareModeHandler> = {
+  ok: (signal) =>
+    delayWithSignal(8, () => new Response(OK_FLARE_BODY, { status: 200, headers: JSON_HEADERS }), signal),
+  http500: (signal) =>
+    delayWithSignal(4, () => new Response("flare failure", { status: 500, headers: JSON_HEADERS }), signal),
+  not_ok: (signal) =>
+    delayWithSignal(
+      3,
+      () =>
+        new Response(JSON.stringify({ status: "error", message: "challenge failed" }), {
+          status: 200,
           headers: JSON_HEADERS,
-          chunks: [{ text: '{"status":"ok"' }],
-          hang: true,
         }),
-      );
+      signal,
+    ),
+  invalid_json: (signal) =>
+    delayWithSignal(5, () => new Response("<not-json>", { status: 200, headers: JSON_HEADERS }), signal),
+  network: (signal) =>
+    delayWithSignal(
+      6,
+      () => {
+        throw new Error("flare network down");
+      },
+      signal,
+    ),
+  timeout: (signal) => hangUntilAbort(signal),
+  body_hang: (signal) =>
+    Promise.resolve(
+      responseWithStream(signal, {
+        headers: JSON_HEADERS,
+        chunks: [{ text: '{"status":"ok"' }],
+        hang: true,
+      }),
+    ),
+};
+
+function modeResponse(mode: FlareMode, signal: AbortSignal | null): Response | Promise<Response> {
+  return MODE_RESPONSE_HANDLERS[mode](signal);
+}
+
+interface FlareRequestPayload {
+  cmd?: string;
+  url?: string;
+  returnOnlyCookies?: boolean;
+}
+
+function parseFlareRequestPayload(init: RequestInit): FlareRequestPayload {
+  const payload = JSON.parse(String(init.body ?? "{}")) as FlareRequestPayload;
+  return payload;
+}
+
+function assertFlareEnvelope(payload: FlareRequestPayload, init: RequestInit): void {
+  if (payload.cmd !== "request.get" || payload.returnOnlyCookies !== false) {
+    throw new Error(`意外的 FlareSolverr 请求体：${String(init.body)}`);
   }
+}
+
+function flareRequestId(payload: FlareRequestPayload): number {
+  const match = /\/r(\d+)$/.exec(payload.url ?? "");
+  if (!match) throw new Error(`无法识别目标 URL：${String(payload.url)}`);
+  return Number(match[1]);
+}
+
+function flareRecordFor(
+  world: FlareWorld,
+  id: number,
+  url: string | undefined,
+): RealRequestRecord {
+  const rec = world.records.get(id);
+  if (!rec || rec.target !== url) {
+    throw new Error(`未知或错配的目标请求：${String(url)}`);
+  }
+  return rec;
+}
+
+function startFlareRequest(
+  world: FlareWorld,
+  rec: RealRequestRecord,
+  id: number,
+  init: RequestInit,
+): Response | Promise<Response> {
+  if (rec.started) throw new Error(`请求 #${id} 被重复发起`);
+  const mode = world.state.mode;
+  rec.started = true;
+  rec.startedAt = Date.now();
+  rec.modeAtStart = mode;
+  return modeResponse(mode, init.signal ?? null);
+}
+
+function routeFlareFetch(
+  world: FlareWorld,
+  url: string,
+  init: RequestInit,
+): Response | Promise<Response> {
+  if (url !== `${FLARE_URL}/v1`) {
+    throw new Error(`意外网络请求：${url}`);
+  }
+  world.calls += 1;
+  const payload = parseFlareRequestPayload(init);
+  assertFlareEnvelope(payload, init);
+  const id = flareRequestId(payload);
+  const rec = flareRecordFor(world, id, payload.url);
+  return startFlareRequest(world, rec, id, init);
 }
 
 function createWorld(): FlareWorld {
@@ -288,32 +327,7 @@ function createWorld(): FlareWorld {
     calls: 0,
   };
 
-  const stub = makeFetchStub((url, init) => {
-    if (url !== `${FLARE_URL}/v1`) {
-      throw new Error(`意外网络请求：${url}`);
-    }
-    world.calls += 1;
-    const payload = JSON.parse(String(init.body ?? "{}")) as {
-      cmd?: string;
-      url?: string;
-      returnOnlyCookies?: boolean;
-    };
-    if (payload.cmd !== "request.get" || payload.returnOnlyCookies !== false) {
-      throw new Error(`意外的 FlareSolverr 请求体：${String(init.body)}`);
-    }
-    const match = /\/r(\d+)$/.exec(payload.url ?? "");
-    if (!match) throw new Error(`无法识别目标 URL：${String(payload.url)}`);
-    const id = Number(match[1]);
-    const rec = world.records.get(id);
-    if (!rec || rec.target !== payload.url) {
-      throw new Error(`未知或错配的目标请求：${String(payload.url)}`);
-    }
-    if (rec.started) throw new Error(`请求 #${id} 被重复发起`);
-    rec.started = true;
-    rec.startedAt = Date.now();
-    rec.modeAtStart = world.state.mode;
-    return modeResponse(rec.modeAtStart, init.signal ?? null);
-  });
+  const stub = makeFetchStub((url, init) => routeFlareFetch(world, url, init));
   vi.stubGlobal("fetch", stub.fetch);
 
   const settings = makeSettings({
@@ -384,7 +398,7 @@ const commandsArb = fc.commands(
   {
     maxCommands: 18,
     size: "max",
-    ...(FUZZ_REPLAY_PATH ? { replayPath: FUZZ_REPLAY_PATH } : {}),
+    ...(FUZZ.replayPath ? { replayPath: FUZZ.replayPath } : {}),
   },
 );
 

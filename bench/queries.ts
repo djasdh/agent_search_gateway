@@ -67,33 +67,47 @@ export interface BenchmarkDataset {
   digest: string;
 }
 
-export function buildStandardDataset(rounds = STANDARD_ROUNDS): BenchmarkDataset {
+function validateStandardRounds(rounds: number): void {
   if (!Number.isSafeInteger(rounds) || rounds < 1 || rounds > STANDARD_ROUNDS) {
     throw new Error(`轮数须为 1..${STANDARD_ROUNDS} 的整数`);
   }
+}
+
+function buildDatasetQuery(roundIndex: number, slot: number): DatasetQuery {
+  const column = (roundIndex + slot) % QUERIES_PER_ROUND;
+  const base = QUERIES[column]!;
+  const query = roundIndex === 0 ? base.query : EXTRA_QUERIES[roundIndex - 1]![column]!;
+  const queryId = `${base.id}#${roundIndex + 1}`;
+  return {
+    id: base.id,
+    queryId,
+    requestId: `${queryId}@slot${slot}`,
+    round: roundIndex + 1,
+    slot,
+    column,
+    columnId: base.id,
+    query,
+    ...(base.language !== undefined ? { language: base.language } : {}),
+    ...(base.categories !== undefined ? { categories: base.categories } : {}),
+  };
+}
+
+function buildStandardQueries(rounds: number): DatasetQuery[] {
   const queries: DatasetQuery[] = [];
   for (let r = 0; r < rounds; r++) {
     for (let slot = 0; slot < QUERIES_PER_ROUND; slot++) {
-      const column = (r + slot) % QUERIES_PER_ROUND;
-      const base = QUERIES[column]!;
-      const query = r === 0 ? base.query : EXTRA_QUERIES[r - 1]![column]!;
-      const queryId = `${base.id}#${r + 1}`;
-      queries.push({
-        id: base.id,
-        queryId,
-        requestId: `${queryId}@slot${slot}`,
-        round: r + 1,
-        slot,
-        column,
-        columnId: base.id,
-        query,
-        ...(base.language !== undefined ? { language: base.language } : {}),
-        ...(base.categories !== undefined ? { categories: base.categories } : {}),
-      });
+      queries.push(buildDatasetQuery(r, slot));
     }
   }
-  const version = rounds === STANDARD_ROUNDS ? STANDARD_DATASET_VERSION : `${STANDARD_DATASET_VERSION}:${rounds}rounds`;
-  const digest = sha256Hex(
+  return queries;
+}
+
+function standardDatasetDigest(
+  version: string,
+  rounds: number,
+  queries: readonly DatasetQuery[],
+): string {
+  return sha256Hex(
     JSON.stringify({
       version,
       rounds,
@@ -110,6 +124,13 @@ export function buildStandardDataset(rounds = STANDARD_ROUNDS): BenchmarkDataset
       })),
     }),
   );
+}
+
+export function buildStandardDataset(rounds = STANDARD_ROUNDS): BenchmarkDataset {
+  validateStandardRounds(rounds);
+  const queries = buildStandardQueries(rounds);
+  const version = rounds === STANDARD_ROUNDS ? STANDARD_DATASET_VERSION : `${STANDARD_DATASET_VERSION}:${rounds}rounds`;
+  const digest = standardDatasetDigest(version, rounds, queries);
   return { version, rounds, queriesPerRound: QUERIES_PER_ROUND, queries, digest };
 }
 

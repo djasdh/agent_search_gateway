@@ -56,41 +56,65 @@ export function unwrapV4Mapped(ip: string): string {
   return ip;
 }
 
+function parseIpv4(ip: string): bigint | null {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return null;
+  return (
+    (BigInt(parts[0]) << 24n) |
+    (BigInt(parts[1]) << 16n) |
+    (BigInt(parts[2]) << 8n) |
+    BigInt(parts[3])
+  );
+}
+
+function groupsToBigInt(groups: string[]): bigint | null {
+  let n = 0n;
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    n = (n << 16n) | BigInt(parseInt(g, 16));
+  }
+  return n;
+}
+
+function parseIpv6(ip: string): bigint | null {
+  const addr = ip.replace(/^\[|\]$/g, "").split("%")[0].toLowerCase();
+  const groups = addr.split("::");
+  const left = groups[0] ? groups[0].split(":") : [];
+  const right = groups.length > 1 && groups[1] ? groups[1].split(":") : [];
+  const missing = 8 - left.length - right.length;
+  if (missing < 0) return null;
+  const full = [...left, ...Array(missing).fill("0"), ...right];
+  if (full.length !== 8) return null;
+  return groupsToBigInt(full);
+}
+
 function ipToBigInt(ip: string): bigint | null {
   // 支持 IPv4 和 IPv6
-  if (ip.includes(".") && !ip.includes(":")) {
-    const parts = ip.split(".").map(Number);
-    if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return null;
-    return (
-      (BigInt(parts[0]) << 24n) |
-      (BigInt(parts[1]) << 16n) |
-      (BigInt(parts[2]) << 8n) |
-      BigInt(parts[3])
-    );
-  }
-  if (ip.includes(":")) {
-    const addr = ip.replace(/^\[|\]$/g, "").split("%")[0].toLowerCase();
-    const groups = addr.split("::");
-    const left = groups[0] ? groups[0].split(":") : [];
-    const right = groups.length > 1 && groups[1] ? groups[1].split(":") : [];
-    const missing = 8 - left.length - right.length;
-    if (missing < 0) return null;
-    const full = [...left, ...Array(missing).fill("0"), ...right];
-    if (full.length !== 8) return null;
-    let n = 0n;
-    for (const g of full) {
-      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
-      n = (n << 16n) | BigInt(parseInt(g, 16));
-    }
-    return n;
-  }
+  if (ip.includes(".") && !ip.includes(":")) return parseIpv4(ip);
+  if (ip.includes(":")) return parseIpv6(ip);
   return null;
+}
+
+function parseCidrBits(bitsStr: string): number | null {
+  const bits = Number(bitsStr);
+  if (Number.isNaN(bits) || bits < 0 || bits > 128) return null;
+  return bits;
+}
+
+function isV4Address(ip: string): boolean {
+  return ip.includes(".") && !ip.includes(":");
+}
+
+function cidrMask(bits: number, maxBits: number, netIsV4: boolean): bigint {
+  if (bits === 0) return 0n;
+  const fullMask = BigInt(netIsV4 ? "0xffffffff" : "0xffffffffffffffffffffffffffffffff");
+  return (BigInt("0xffffffffffffffffffffffffffffffff") << BigInt(maxBits - bits)) & fullMask;
 }
 
 function ipInCidr(ip: string, cidr: string): boolean {
   const [net, bitsStr] = cidr.split("/");
-  const bits = Number(bitsStr);
-  if (Number.isNaN(bits) || bits < 0 || bits > 128) return false;
+  const bits = parseCidrBits(bitsStr);
+  if (bits === null) return false;
   const addr = ipToBigInt(ip);
   const netAddr = ipToBigInt(net);
   if (addr === null || netAddr === null) return false;
@@ -98,18 +122,14 @@ function ipInCidr(ip: string, cidr: string): boolean {
   // 地址族一致性：IPv6 地址只跟 IPv6 网段比，IPv4 同理。
   // 否则 128 位 IPv6 数值与 32 位 IPv4 mask 跨族位运算会误命中
   // （实测公网 240d:c010::… 会撞上 0.0.0.0/8）。
-  const ipIsV4 = ip.includes(".") && !ip.includes(":");
-  const netIsV4 = net.includes(".") && !net.includes(":");
+  const ipIsV4 = isV4Address(ip);
+  const netIsV4 = isV4Address(net);
   if (ipIsV4 !== netIsV4) return false;
 
   const maxBits = netIsV4 ? 32 : 128;
   if (bits > maxBits) return false;
 
-  const mask =
-    bits === 0
-      ? 0n
-      : (BigInt("0xffffffffffffffffffffffffffffffff") << BigInt(maxBits - bits)) &
-        BigInt(netIsV4 ? "0xffffffff" : "0xffffffffffffffffffffffffffffffff");
+  const mask = cidrMask(bits, maxBits, netIsV4);
   return (addr & mask) === (netAddr & mask);
 }
 
@@ -162,23 +182,15 @@ function embeddedIpv4Candidates(host: string): string[] {
   return candidates;
 }
 
-/** 解析 hostname 的所有 A/AAAA 记录，任一为私网 IP 即视为私有（SSRF 防护）。 */
-export async function isPrivateHost(
-  hostname: string,
-  opts: { exemptCidrs?: string[] } = {},
-): Promise<boolean> {
-  const exemptCidrs = opts.exemptCidrs ?? DEFAULT_EXEMPT_CIDRS;
-  // URL.hostname 对 IPv6 字面量保留方括号（"[::1]"），先归一化再判断/解析
-  const host = normalizeHostname(hostname);
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  // IP 字面量直接判定，不走 DNS：否则带括号/带点段的形式会让 lookup 抛错，
-  // 落进下面的 catch 被当成"非私有"放行
-  if (isIpLiteral(host)) return isPrivateIp(host, exemptCidrs);
-  // 已知回环域名（localtest.me 等）直接判私有，避免依赖 DNS 结果
-  if (isLoopbackDomain(host)) return true;
-  // 主机名侧的内嵌 IPv4 检测：Clash fake-ip 下所有域名（含 127.0.0.1.nip.io）
-  // 都解析到豁免段，只看 DNS 结果等于放行，因此先按字面编码判一次
-  if (embeddedIpv4Candidates(host).some((ip) => isPrivateIp(ip, exemptCidrs))) return true;
+function isLocalhostName(host: string): boolean {
+  return host === "localhost" || host.endsWith(".localhost");
+}
+
+function hasPrivateEmbeddedIpv4(host: string, exemptCidrs: string[]): boolean {
+  return embeddedIpv4Candidates(host).some((ip) => isPrivateIp(ip, exemptCidrs));
+}
+
+async function resolvesToPrivateIp(host: string, exemptCidrs: string[]): Promise<boolean> {
   try {
     const records = await lookup(host, { all: true });
     return records.some((r) => isPrivateIp(r.address, exemptCidrs));
@@ -187,6 +199,26 @@ export async function isPrivateHost(
     // 真正的绕过入口（IP 字面量）已在上方直接判定。
     return false;
   }
+}
+
+/** 解析 hostname 的所有 A/AAAA 记录，任一为私网 IP 即视为私有（SSRF 防护）。 */
+export async function isPrivateHost(
+  hostname: string,
+  opts: { exemptCidrs?: string[] } = {},
+): Promise<boolean> {
+  const exemptCidrs = opts.exemptCidrs ?? DEFAULT_EXEMPT_CIDRS;
+  // URL.hostname 对 IPv6 字面量保留方括号（"[::1]"），先归一化再判断/解析
+  const host = normalizeHostname(hostname);
+  if (isLocalhostName(host)) return true;
+  // IP 字面量直接判定，不走 DNS：否则带括号/带点段的形式会让 lookup 抛错，
+  // 落进下面的 catch 被当成"非私有"放行
+  if (isIpLiteral(host)) return isPrivateIp(host, exemptCidrs);
+  // 已知回环域名（localtest.me 等）直接判私有，避免依赖 DNS 结果
+  if (isLoopbackDomain(host)) return true;
+  // 主机名侧的内嵌 IPv4 检测：Clash fake-ip 下所有域名（含 127.0.0.1.nip.io）
+  // 都解析到豁免段，只看 DNS 结果等于放行，因此先按字面编码判一次
+  if (hasPrivateEmbeddedIpv4(host, exemptCidrs)) return true;
+  return resolvesToPrivateIp(host, exemptCidrs);
 }
 
 export interface UrlCheckResult {

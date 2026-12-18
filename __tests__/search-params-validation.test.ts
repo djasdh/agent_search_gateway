@@ -1,4 +1,4 @@
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { EngineProvider } from "../src/engines/provider.js";
@@ -71,43 +71,54 @@ function makeConfig(overrides: DeepPartial<Settings> = {}): SearchSettingsDeps {
   return searchServiceDeps(makeSettings(deepMerge(base, overrides)), makeSecrets());
 }
 
+function configEnginesResponse(): Array<{ name: string; enabled: boolean }> | undefined {
+  if (configEnginesMode === "no-engines") return undefined;
+  if (configEnginesMode === "all-disabled") {
+    return [
+      { name: "google", enabled: false },
+      { name: "bing", enabled: false },
+    ];
+  }
+  return [
+    { name: "google", enabled: false },
+    ...[...AVAILABLE_ENGINES, ...extraConfigEngines].map((name) => ({ name, enabled: true })),
+  ];
+}
+
+function sendConfigResponse(res: ServerResponse): void {
+  configCalls += 1;
+  if (configStatus !== 200) {
+    res.statusCode = configStatus;
+    res.end("{}");
+    return;
+  }
+  const categories = ["general", "news", "images", "science", "it", "videos", "other"];
+  const engines = configEnginesResponse();
+  res.end(JSON.stringify({ categories, ...(engines ? { engines } : {}) }));
+}
+
+function sendSearchResponse(url: URL, res: ServerResponse): void {
+  searchCalls.push({
+    engines: url.searchParams.get("engines") ?? "",
+    categories: url.searchParams.get("categories") ?? "",
+  });
+  const q = url.searchParams.get("q") ?? "";
+  const results =
+    q === "empty"
+      ? []
+      : [{ url: "https://ok.example/1", title: "Hit", content: "hit", engine: "bing", score: 0.9 }];
+  res.end(JSON.stringify({ results, unresponsive_engines: [] }));
+}
+
 beforeAll(async () => {
   mockServer = createHttpServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     res.setHeader("Content-Type", "application/json");
     if (url.pathname === "/config") {
-      configCalls += 1;
-      if (configStatus !== 200) {
-        res.statusCode = configStatus;
-        res.end("{}");
-        return;
-      }
-      const categories = ["general", "news", "images", "science", "it", "videos", "other"];
-      const engines =
-        configEnginesMode === "no-engines"
-          ? undefined
-          : configEnginesMode === "all-disabled"
-            ? [
-                { name: "google", enabled: false },
-                { name: "bing", enabled: false },
-              ]
-            : [
-                { name: "google", enabled: false },
-                ...[...AVAILABLE_ENGINES, ...extraConfigEngines].map((name) => ({ name, enabled: true })),
-              ];
-      res.end(JSON.stringify({ categories, ...(engines ? { engines } : {}) }));
+      sendConfigResponse(res);
       return;
     }
-    searchCalls.push({
-      engines: url.searchParams.get("engines") ?? "",
-      categories: url.searchParams.get("categories") ?? "",
-    });
-    const q = url.searchParams.get("q") ?? "";
-    const results =
-      q === "empty"
-        ? []
-        : [{ url: "https://ok.example/1", title: "Hit", content: "hit", engine: "bing", score: 0.9 }];
-    res.end(JSON.stringify({ results, unresponsive_engines: [] }));
+    sendSearchResponse(url, res);
   });
   await new Promise<void>((r) => mockServer.listen(0, "127.0.0.1", r));
   mockPort = (mockServer.address() as AddressInfo).port;

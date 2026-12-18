@@ -13,7 +13,7 @@ import {
 import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { Logger } from "../src/logger.js";
 import type { SearxngResult } from "../src/search/searxng.js";
-import { createSearchService, type SearchMetrics } from "../src/search/service.js";
+import { createSearchService, type SearchMetrics, type SearchOutcome } from "../src/search/service.js";
 import { settingsSchema } from "../src/settings/schema.js";
 import type { Settings } from "../src/settings/index.js";
 import { webSearchResult } from "../src/engines/web.js";
@@ -130,11 +130,48 @@ function webResult(results: SearxngResult[], latencyMs = 1) {
   return webSearchResult(results.map(candidateToWebHit), latencyMs);
 }
 
+function reversePluginCandidate(
+  prefix: string,
+  title: string,
+  index: number,
+  score?: number,
+): SearxngResult {
+  const base = `https://${prefix}.example`;
+  return imageCandidate({
+    url: `${base}/${index}`,
+    title,
+    engine: `${prefix}-engine`,
+    score,
+    category: "search_by_image",
+    img_src: `${base}/${index}.jpg`,
+  });
+}
+
 function expectImageRendered(text: string, candidate: SearxngResult): void {
   expect(text).toContain(`![${candidate.title}](${candidate.img_src})`);
   if (candidate.resolution) expect(text).toContain(candidate.resolution);
   if (candidate.img_format) expect(text).toContain(candidate.img_format);
   if (candidate.source) expect(text).toContain(candidate.source);
+}
+
+function expectSourceMetric(
+  metrics: SearchMetrics | undefined,
+  sourceId: string,
+  expected: Record<string, unknown>,
+): void {
+  expect(metrics).toBeDefined();
+  const metric = metrics!.sourceMetrics?.find((item) => item.sourceId === sourceId);
+  expect(metric).toMatchObject(expected);
+}
+
+function expectOriginOf(
+  res: SearchOutcome,
+  ref: string,
+  expected: Record<string, unknown>,
+): void {
+  expect(res.results).toBeDefined();
+  const origins = res.results!.flatMap((item) => item.origins);
+  expect(origins.find((origin) => origin.ref === ref)).toMatchObject(expected);
 }
 
 function fixedReverseProvider(
@@ -554,6 +591,7 @@ describe("images 类别：统一 EngineProvider 抽象（内置 SearXNG / 插件
               engine: "mock",
               score: 0.4,
               category: "images",
+              img_src: "https://dup.example/photo.jpg",
             },
           ],
         },
@@ -587,13 +625,293 @@ describe("images 类别：统一 EngineProvider 抽象（内置 SearXNG / 插件
     try {
       const res = await fixture.search();
       expect(res.ok).toBe(true);
-      // 去重后任一来源提供的图片元数据都应被保留且不被后续同 URL 候选覆盖。
+      // 同一图片身份跨源合并，保留任一来源提供的图片元数据与双方原始引用。
+      expect(res.results).toHaveLength(1);
+      const merged = res.results![0]!;
+      expect(merged.key).toBe("web@image:https://dup.example/photo.jpg");
+      expect(merged.ref).toBe("web@https://dup.example/page?utm_source=searx");
+      expect(merged.origins).toHaveLength(2);
+      expect(merged.origins.map((origin) => origin.ref)).toEqual(
+        expect.arrayContaining([
+          "web@https://dup.example/page?utm_source=searx",
+          "web@https://dup.example/page",
+        ]),
+      );
       expect(res.text).toContain("https://dup.example/photo.jpg");
       expect(res.text).toContain("640 x 480");
       expect(res.text).toContain("jpg");
       expect(res.text).toContain("PluginSite");
       expect(res.text).toContain("mock");
       expect(res.text).toContain("plugeng");
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  it("SearXNG 同页不同 img_src 在 raw=2 时保留为两个独立单元并记录来源", async () => {
+    const first = imageCandidate({
+      url: "https://gallery.example/page",
+      title: "Gallery One",
+      engine: "mock",
+      score: 0.9,
+      category: "images",
+      img_src: "https://img.example/one.jpg",
+      thumbnail_src: "https://img.example/one-thumb.jpg",
+    });
+    const second = imageCandidate({
+      url: "https://gallery.example/page",
+      title: "Gallery Two",
+      engine: "mock",
+      score: 0.4,
+      category: "images",
+      img_src: "https://img.example/two.jpg",
+      thumbnail_src: "https://img.example/two-thumb.jpg",
+    });
+    const fixture = await createSourceRerankFixture({
+      sources: [{ name: "searxng", via: "searxng", categories: ["images"], results: [first, second] }],
+      category: "images",
+      query: "cat",
+      numResults: 10,
+      rerank: { enabled: false, engine_boost: {} },
+    });
+    try {
+      const res = await fixture.search();
+      expect(res.ok, res.text).toBe(true);
+      expect(parseRenderedResults(res.text).map((item) => item.title)).toEqual([
+        "Gallery One",
+        "Gallery Two",
+      ]);
+      expectImageRendered(res.text, first);
+      expectImageRendered(res.text, second);
+      const results = res.results!;
+      expect(results).toHaveLength(2);
+      expect(results.map((item) => item.ref)).toEqual([
+        "web@https://gallery.example/page",
+        "web@https://gallery.example/page",
+      ]);
+      expect(results.map((item) => item.key)).toEqual([
+        "web@image:https://img.example/one.jpg",
+        "web@image:https://img.example/two.jpg",
+      ]);
+      expect(results[0]!.origins).toMatchObject([
+        { sourceId: "searxng", rank: 1, ref: "web@https://gallery.example/page", score: 0.9 },
+      ]);
+      expect(results[1]!.origins).toMatchObject([
+        { sourceId: "searxng", rank: 2, ref: "web@https://gallery.example/page", score: 0.4 },
+      ]);
+      const metrics = fixture.lastMetrics();
+      expect(metrics?.finalCount).toBe(2);
+      expect(metrics?.resultSources).toEqual(["searxng"]);
+      expectSourceMetric(metrics, "searxng", {
+        rawCount: 2,
+        cleanedCount: 2,
+        independentContribution: 2,
+        sharedCandidates: 0,
+      });
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  it("图片身份跨源一致：同一原图合并保留双方引用，同页不同图片与普通网页独立", async () => {
+    const sharedImg = "https://shared.example/photo.jpg";
+    const searxShared = imageCandidate({
+      url: "https://searx-page.example/shared",
+      title: "Shared Searx",
+      engine: "mock",
+      score: 0.9,
+      category: "images",
+      img_src: `${sharedImg}?utm_source=searx#top`,
+      thumbnail_src: "https://searx-page.example/thumb1.jpg",
+    });
+    const searxGallery = imageCandidate({
+      url: "https://gallery.example/album",
+      title: "Gallery Searx",
+      engine: "mock",
+      score: 0.5,
+      category: "images",
+      img_src: "https://img.example/gallery-a.jpg",
+    });
+    const pluginShared = imageCandidate({
+      url: "https://plugin-page.example/shared",
+      title: "Shared Plugin",
+      engine: "plugeng",
+      score: 0.7,
+      category: "images",
+      img_src: undefined,
+      thumbnail_src: `${sharedImg}#plugin`,
+    });
+    const pluginGallery = imageCandidate({
+      url: "https://gallery.example/album",
+      title: "Gallery Plugin",
+      engine: "plugeng",
+      score: 0.8,
+      category: "images",
+      img_src: "https://img.example/gallery-b.jpg",
+    });
+    const pluginWeb: SearxngResult = {
+      url: "https://gallery.example/album",
+      title: "Plain Web Page",
+      content: "page",
+      engine: "plugeng",
+      score: 0.6,
+      category: "images",
+    };
+    const fixture = await createSourceRerankFixture({
+      sources: [
+        {
+          name: "searxng",
+          via: "searxng",
+          categories: ["images"],
+          results: [searxShared, searxGallery],
+        },
+        {
+          name: "imgplug",
+          via: "plugin",
+          categories: ["images"],
+          results: [pluginShared, pluginGallery, pluginWeb],
+        },
+      ],
+      category: "images",
+      query: "cat",
+      numResults: 10,
+      rerank: { enabled: false, engine_boost: {} },
+    });
+    try {
+      const res = await fixture.search();
+      expect(res.ok, res.text).toBe(true);
+      const results = res.results!;
+      expect(results).toHaveLength(4);
+      expect(parseRenderedResults(res.text)).toHaveLength(4);
+      const merged = results.find((item) => item.key === `web@image:${sharedImg}`);
+      expect(merged).toBeDefined();
+      const origins = merged!.origins;
+      expect(origins).toHaveLength(2);
+      expect(origins.map((origin) => origin.sourceId)).toEqual(
+        expect.arrayContaining(["searxng", "gateway.search:imgplug"]),
+      );
+      expectOriginOf(res, "web@https://searx-page.example/shared", {
+        sourceId: "searxng",
+        rank: 1,
+        score: 0.9,
+      });
+      expectOriginOf(res, "web@https://plugin-page.example/shared", {
+        sourceId: "gateway.search:imgplug",
+        rank: 1,
+        score: 0.7,
+      });
+      const samePage = results.filter((item) => item.ref === "web@https://gallery.example/album");
+      expect(samePage).toHaveLength(3);
+      expect(samePage.map((item) => item.key)).toEqual(
+        expect.arrayContaining([
+          "web@image:https://img.example/gallery-a.jpg",
+          "web@image:https://img.example/gallery-b.jpg",
+          undefined,
+        ]),
+      );
+      expect(res.text).toContain("Plain Web Page");
+      expectImageRendered(res.text, searxGallery);
+      expectImageRendered(res.text, pluginGallery);
+      const metrics = fixture.lastMetrics();
+      expect(metrics?.finalCount).toBe(4);
+      expect(metrics?.resultSources).toEqual(["gateway.search:imgplug", "searxng"]);
+      expectSourceMetric(metrics, "searxng", {
+        rawCount: 2,
+        cleanedCount: 2,
+        independentContribution: 1,
+        sharedCandidates: 1,
+      });
+      expectSourceMetric(metrics, "gateway.search:imgplug", {
+        rawCount: 3,
+        cleanedCount: 3,
+        independentContribution: 2,
+        sharedCandidates: 1,
+      });
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  it("通用/新闻网页配图不改页面身份：与无配图同页去重并按网页链接渲染，两篇新闻共用配图不合并", async () => {
+    const sharedImg = "https://news-img.example/shared.jpg";
+    const newsOne = imageCandidate({
+      url: "https://news.example/one",
+      title: "News One",
+      content: "first body",
+      engine: "mock",
+      score: 0.9,
+      category: "news",
+      img_src: sharedImg,
+      thumbnail_src: "https://news-img.example/shared-thumb.jpg",
+    });
+    const duplicate = imageCandidate({
+      url: "https://news.example/one",
+      title: "News One No Image",
+      content: "duplicate body",
+      engine: "mock",
+      score: 0.4,
+      category: "news",
+      img_src: undefined,
+      thumbnail_src: undefined,
+    });
+    const newsTwo = imageCandidate({
+      url: "https://news.example/two",
+      title: "News Two",
+      content: "second body",
+      engine: "mock",
+      score: 0.7,
+      category: "news",
+      img_src: sharedImg,
+    });
+    const fixture = await createSourceRerankFixture({
+      sources: [
+        {
+          name: "searxng",
+          via: "searxng",
+          categories: ["news"],
+          results: [newsOne, duplicate, newsTwo],
+        },
+      ],
+      category: "news",
+      query: "news",
+      numResults: 10,
+      rerank: { enabled: false, engine_boost: {} },
+    });
+    try {
+      const res = await fixture.search();
+      expect(res.ok, res.text).toBe(true);
+      const results = res.results!;
+      expect(results).toHaveLength(2);
+      expect(results.map((item) => item.ref)).toEqual([
+        "web@https://news.example/one",
+        "web@https://news.example/two",
+      ]);
+      expect(results.map((item) => item.key)).toEqual([undefined, undefined]);
+      expect(results[0]!.display).not.toHaveProperty("imgSrc");
+      expect(results[0]!.display).not.toHaveProperty("thumbnailSrc");
+      expect(results[0]!.origins).toMatchObject([
+        { sourceId: "searxng", rank: 1, ref: "web@https://news.example/one" },
+      ]);
+      expect(results[1]!.origins).toMatchObject([
+        { sourceId: "searxng", rank: 3, ref: "web@https://news.example/two" },
+      ]);
+      expect(parseRenderedResults(res.text).map((item) => [item.title, item.url])).toEqual([
+        ["News One", "https://news.example/one"],
+        ["News Two", "https://news.example/two"],
+      ]);
+      expect(res.text).toContain("[News One](https://news.example/one)");
+      expect(res.text).toContain("[News Two](https://news.example/two)");
+      expect(res.text).not.toContain("https://news-img.example/shared.jpg");
+      expect(res.text).not.toContain("![");
+      const metrics = fixture.lastMetrics();
+      expect(metrics?.finalCount).toBe(2);
+      expect(metrics?.resultSources).toEqual(["searxng"]);
+      expectSourceMetric(metrics, "searxng", {
+        rawCount: 3,
+        cleanedCount: 2,
+        independentContribution: 2,
+        sharedCandidates: 0,
+      });
     } finally {
       fixture.dispose();
     }
@@ -685,9 +1003,10 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
       rerank: { enabled: true, engine_boost: {} },
     }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
     expect(on.ok).toBe(true);
+    // 两源首条名次同为第 1，融合分同为 1；不比较量纲不同的原始分，同分按计划顺序。
     expect(parseRenderedResults(on.text).map((item) => item.title)).toEqual([
-      "点兔 · 第 2 集",
       "TinEye Hit",
+      "点兔 · 第 2 集",
     ]);
   });
 
@@ -785,7 +1104,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     ]);
   });
 
-  it("反向图搜多/混合源：保持 searxng → sources 顺序，rerank 开启后按 score×真实源短名 boost 重排", async () => {
+  it("反向图搜多/混合源：保持 searxng → sources 顺序，rerank 开启后按融合分×真实源短名 boost 重排", async () => {
     const searxHit = imageCandidate({
       url: "https://s.example/s",
       title: "Searx Reverse",
@@ -850,8 +1169,100 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
     expect(on.ok).toBe(true);
     expect(parseRenderedResults(on.text).map((item) => item.title)).toEqual([
       "Other Reverse",
-      "Pixiv Reverse",
       "Searx Reverse",
+      "Pixiv Reverse",
+    ]);
+  });
+
+  it("反向图搜多源不同量纲按名次归一化融合：保留原始分/名次与融合分，同分遵循计划顺序且关闭重排不应用 boost", async () => {
+    const aTop = reversePluginCandidate("a-scale", "A Top", 1, 0.05);
+    const aSecond = reversePluginCandidate("a-scale", "A Second", 2, 0.04);
+    const bTop = reversePluginCandidate("b-scale", "B Top", 1, 99);
+    const bSecond = reversePluginCandidate("b-scale", "B Second", 2, 98);
+    setExternalEngineProviders([
+      fixedReverseProvider("scalea", () => webResult([aTop, aSecond])),
+      fixedReverseProvider("scaleb", () => webResult([bTop, bSecond])),
+    ]);
+    stubSearxng([]);
+    const searchConfig = reverseImageSearchConfig(["scalea", "scaleb"]);
+    const offMetrics: SearchMetrics[] = [];
+    const off = await makeSvc({
+      search: searchConfig,
+      rerank: { enabled: false, engine_boost: { scaleb: 10 } },
+      metricsSink: (metric) => offMetrics.push(metric),
+    }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
+    expect(off.ok, off.text).toBe(true);
+    expect(
+      off.results?.map((item) => [
+        item.display?.title,
+        item.score,
+        item.fusionScore,
+        item.origins.map((origin) => [origin.sourceId, origin.rank, origin.score]),
+        item.rerankScore,
+      ]),
+    ).toEqual([
+      ["A Top", 0.05, 1, [["gateway.reverse_image:scalea", 1, 0.05]], 1],
+      ["B Top", 99, 1, [["gateway.reverse_image:scaleb", 1, 99]], 1],
+      ["A Second", 0.04, 0.5, [["gateway.reverse_image:scalea", 2, 0.04]], 0.5],
+      ["B Second", 98, 0.5, [["gateway.reverse_image:scaleb", 2, 98]], 0.5],
+    ]);
+    expect(parseRenderedResults(off.text).map((item) => item.title)).toEqual([
+      "A Top",
+      "B Top",
+      "A Second",
+      "B Second",
+    ]);
+    expect(offMetrics.at(-1)?.resultSources).toEqual([
+      "gateway.reverse_image:scalea",
+      "gateway.reverse_image:scaleb",
+    ]);
+
+    const on = await makeSvc({
+      search: searchConfig,
+      rerank: { enabled: true, engine_boost: { scaleb: 10 } },
+    }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
+    expect(on.ok, on.text).toBe(true);
+    expect(parseRenderedResults(on.text).map((item) => item.title)).toEqual([
+      "B Top",
+      "B Second",
+      "A Top",
+      "A Second",
+    ]);
+  });
+
+  it("反向图搜只有一个有效源不归一化：保留原始分与顺序，缺分位置不动", async () => {
+    const low = reversePluginCandidate("only", "Only Low", 1, 0.2);
+    const unscored = reversePluginCandidate("only", "Only Unscored", 2);
+    const high = reversePluginCandidate("only", "Only High", 3, 0.8);
+    setExternalEngineProviders([
+      fixedReverseProvider("onlyrev", () => webResult([low, unscored, high])),
+      fixedReverseProvider("emptyrev", () => webResult([])),
+    ]);
+    stubSearxng([]);
+
+    const res = await makeSvc({
+      search: reverseImageSearchConfig(["onlyrev", "emptyrev"]),
+      rerank: { enabled: true, engine_boost: { onlyrev: 5 } },
+    }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
+    expect(res.ok, res.text).toBe(true);
+    expect(
+      res.results?.map((item) => [
+        item.display?.title,
+        item.score,
+        item.fusionScore,
+        item.origins.map((origin) => [origin.rank, origin.score]),
+      ]),
+    ).toEqual([
+      ["Only High", 0.8, undefined, [[3, 0.8]]],
+      ["Only Unscored", undefined, undefined, [[2, undefined]]],
+      ["Only Low", 0.2, undefined, [[1, 0.2]]],
+    ]);
+    expect(
+      parseRenderedResults(res.text).map((item) => [item.title, item.score]),
+    ).toEqual([
+      ["Only High", 0.8],
+      ["Only Unscored", undefined],
+      ["Only Low", 0.2],
     ]);
   });
 
@@ -864,6 +1275,7 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
         engine: "tineye",
         score: 0.4,
         category: "search_by_image",
+        img_src: "https://dup-rev.example/pic.jpg",
       },
     ]);
     setExternalEngineProviders([
@@ -890,7 +1302,16 @@ describe("反向图搜：统一 EngineProvider 抽象（内置/插件、URL/字�
       rerank: { enabled: false, engine_boost: {} },
     }).search({ query: IMG, categories: "search_by_image", numResults: 10 });
     expect(res.ok).toBe(true);
-    // 重复 URL 合并应保留并补齐后续来源提供的图片元数据。
+    // 同一图片身份跨源合并，保留并补齐后续来源提供的图片元数据与双方原始引用。
+    expect(res.results).toHaveLength(1);
+    expect(res.results?.[0]?.key).toBe("web@image:https://dup-rev.example/pic.jpg");
+    expect(res.results?.[0]?.origins).toHaveLength(2);
+    expect(res.results?.[0]?.origins.map((origin) => origin.ref)).toEqual(
+      expect.arrayContaining([
+        "web@https://dup-rev.example/page?utm_source=searx",
+        "web@https://dup-rev.example/page",
+      ]),
+    );
     expect(res.text).toContain("https://dup-rev.example/pic.jpg");
     expect(res.text).toContain("1024 x 768");
     expect(res.text).toContain("png");

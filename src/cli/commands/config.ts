@@ -70,37 +70,38 @@ function requireConfig(configPath: string): void {
   }
 }
 
-async function runGet(root: string, args: string[]): Promise<CommandResult> {
-  const all = takeFlag(args, "--all");
+function validateGetArgs(all: boolean, args: string[]): void {
   if (all && args.length > 0) usage("config get --all 不接受额外参数");
   if (!all && args.length !== 1) usage("用法: asg config get <path> | --all");
+}
 
-  const paths = configPaths(root);
-  requireConfig(paths.config);
-  const config = readYamlDocument(paths.config);
-  const secrets = readYamlDocument(paths.secrets);
-  const secretsPlain = secrets.exists ? documentToPlain(secrets.doc) : defaultSecrets();
+function allConfigResult(config: ReturnType<typeof readYamlDocument>, secretsPlain: unknown): CommandResult {
+  const data = {
+    ...documentToPlain(config.doc),
+    secrets: maskSecretsTree(secretsPlain),
+  };
+  return { data, human: JSON.stringify(data, null, 2) };
+}
 
-  if (all) {
-    const data = {
-      ...documentToPlain(config.doc),
-      secrets: maskSecretsTree(secretsPlain),
-    };
-    return { data, human: JSON.stringify(data, null, 2) };
-  }
+function secretsGetResult(
+  resolved: ReturnType<typeof resolveConfigPath>,
+  secrets: ReturnType<typeof readYamlDocument>,
+  secretsPlain: unknown,
+): CommandResult {
+  const value =
+    resolved.path.length === 0
+      ? maskSecretsTree(secretsPlain)
+      : maskSecretValue(getYamlPath(secrets.doc, resolved.path));
+  return {
+    data: { path: resolved.display, value },
+    human: `${resolved.display}: ${formatValue(value)}`,
+  };
+}
 
-  const resolved = resolveConfigPath(args[0]!);
-  if (resolved.target === "secrets") {
-    const value =
-      resolved.path.length === 0
-        ? maskSecretsTree(secretsPlain)
-        : maskSecretValue(getYamlPath(secrets.doc, resolved.path));
-    return {
-      data: { path: resolved.display, value },
-      human: `${resolved.display}: ${formatValue(value)}`,
-    };
-  }
-
+function configGetResult(
+  resolved: ReturnType<typeof resolveConfigPath>,
+  config: ReturnType<typeof readYamlDocument>,
+): CommandResult {
   const value = getYamlPath(config.doc, resolved.path);
   if (value === undefined) {
     throw new CliError("CONFIG_INVALID", EXIT.INVALID, `配置中没有该路径：${resolved.display}`);
@@ -111,30 +112,51 @@ async function runGet(root: string, args: string[]): Promise<CommandResult> {
   };
 }
 
-async function runSet(root: string, reporter: Reporter, args: string[]): Promise<CommandResult> {
-  const stdin = takeFlag(args, "--stdin");
-  const forceString = takeFlag(args, "--string");
-
-  if (args.length < 1) usage("用法: asg config set <path> <value> [--string] | <path> --stdin");
-  const resolved = resolveConfigPath(args[0]!);
-
-  let value: unknown;
-  if (resolved.target === "secrets") {
-    if (!stdin) usage("secrets 只能通过 --stdin 设置（避免密钥进入 argv）");
-    if (args.length !== 1) usage("config set secrets.<path> --stdin 不接受额外参数");
-    value = (await stdinReader()).replace(/\r?\n$/, "");
-  } else {
-    if (stdin) usage("--stdin 只能用于 secrets.<path>");
-    if (args.length !== 2) usage("用法: asg config set <path> <value> [--string]");
-    value = parseConfigValue(args[1]!, forceString);
-  }
+async function runGet(root: string, args: string[]): Promise<CommandResult> {
+  const all = takeFlag(args, "--all");
+  validateGetArgs(all, args);
 
   const paths = configPaths(root);
   requireConfig(paths.config);
-
   const config = readYamlDocument(paths.config);
   const secrets = readYamlDocument(paths.secrets);
+  const secretsPlain = secrets.exists ? documentToPlain(secrets.doc) : defaultSecrets();
 
+  if (all) return allConfigResult(config, secretsPlain);
+
+  const resolved = resolveConfigPath(args[0]!);
+  if (resolved.target === "secrets") return secretsGetResult(resolved, secrets, secretsPlain);
+  return configGetResult(resolved, config);
+}
+
+async function parseSecretsSetValue(args: string[], stdin: boolean): Promise<unknown> {
+  if (!stdin) usage("secrets 只能通过 --stdin 设置（避免密钥进入 argv）");
+  if (args.length !== 1) usage("config set secrets.<path> --stdin 不接受额外参数");
+  return (await stdinReader()).replace(/\r?\n$/, "");
+}
+
+function parseConfigSetValue(args: string[], stdin: boolean, forceString: boolean): unknown {
+  if (stdin) usage("--stdin 只能用于 secrets.<path>");
+  if (args.length !== 2) usage("用法: asg config set <path> <value> [--string]");
+  return parseConfigValue(args[1]!, forceString);
+}
+
+async function resolveSetValue(
+  resolved: ReturnType<typeof resolveConfigPath>,
+  args: string[],
+  stdin: boolean,
+  forceString: boolean,
+): Promise<unknown> {
+  if (resolved.target === "secrets") return parseSecretsSetValue(args, stdin);
+  return parseConfigSetValue(args, stdin, forceString);
+}
+
+function applySetDocuments(
+  resolved: ReturnType<typeof resolveConfigPath>,
+  value: unknown,
+  config: ReturnType<typeof readYamlDocument>,
+  secrets: ReturnType<typeof readYamlDocument>,
+): { configText: string; secretsText: string | undefined } {
   if (resolved.target === "secrets") {
     setYamlPath(secrets.doc, resolved.path, value);
   } else {
@@ -144,14 +166,40 @@ async function runSet(root: string, reporter: Reporter, args: string[]): Promise
   const configText = resolved.target === "config" ? documentToText(config.doc) : config.text;
   const secretsText =
     resolved.target === "secrets" ? documentToText(secrets.doc) : secrets.exists ? secrets.text : undefined;
+  return { configText, secretsText };
+}
+
+function writeSetTarget(
+  paths: ReturnType<typeof configPaths>,
+  resolved: ReturnType<typeof resolveConfigPath>,
+  configText: string,
+  secretsText: string | undefined,
+): void {
+  const targetFile = resolved.target === "secrets" ? paths.secrets : paths.config;
+  const targetText = resolved.target === "secrets" ? (secretsText as string) : configText;
+  writeConfigFile(targetFile, targetText, resolved.target === "secrets" ? 0o600 : undefined);
+}
+
+async function runSet(root: string, reporter: Reporter, args: string[]): Promise<CommandResult> {
+  const stdin = takeFlag(args, "--stdin");
+  const forceString = takeFlag(args, "--string");
+
+  if (args.length < 1) usage("用法: asg config set <path> <value> [--string] | <path> --stdin");
+  const resolved = resolveConfigPath(args[0]!);
+  const value = await resolveSetValue(resolved, args, stdin, forceString);
+
+  const paths = configPaths(root);
+  requireConfig(paths.config);
+
+  const config = readYamlDocument(paths.config);
+  const secrets = readYamlDocument(paths.secrets);
+  const { configText, secretsText } = applySetDocuments(resolved, value, config, secrets);
 
   // 校验失败 → CONFIG_INVALID，目标文件保持原样（临时目录已清理）。
   const { warnings } = validateConfigTexts({ configText, secretsText });
   for (const warning of warnings) reporter.info(`警告: ${warning}`);
 
-  const targetFile = resolved.target === "secrets" ? paths.secrets : paths.config;
-  const targetText = resolved.target === "secrets" ? (secretsText as string) : configText;
-  writeConfigFile(targetFile, targetText, resolved.target === "secrets" ? 0o600 : undefined);
+  writeSetTarget(paths, resolved, configText, secretsText);
 
   await restart(root, reporter);
 

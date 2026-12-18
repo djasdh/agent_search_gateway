@@ -104,33 +104,94 @@ function normalizeRecallLimit(value: unknown): number | undefined | null {
   return typeof value === "number" ? normalizeRecallCount(value) ?? null : null;
 }
 
-/** 校验并归一化召回量声明；非法声明只返回警告，由调用方隔离。 */
-function normalizeRecallCapability(raw: unknown): { recall?: RecallCapability; warning?: string } {
-  if (raw === undefined) return {};
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { warning: "recall 声明必须是对象" };
-  }
-  const declaration = raw as Record<string, unknown>;
-  if (declaration.mode === "page" || declaration.mode === "source") {
-    return { recall: { mode: declaration.mode } };
-  }
-  if (declaration.mode !== "count") {
-    return { warning: "recall.mode 必须是 count、page 或 source" };
-  }
-  const defaultLimit = normalizeRecallLimit(declaration.defaultLimit);
-  if (defaultLimit === null) return { warning: "recall.defaultLimit 必须是正整数" };
-  const maxLimit = normalizeRecallLimit(declaration.maxLimit);
-  if (maxLimit === null) return { warning: "recall.maxLimit 必须是正整数" };
-  if (declaration.adjustable !== undefined && typeof declaration.adjustable !== "boolean") {
-    return { warning: "recall.adjustable 必须是布尔值" };
-  }
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function buildCountRecall(
+  adjustable: boolean | undefined,
+  defaultLimit: number | undefined,
+  maxLimit: number | undefined,
+): RecallCapability {
   const recall: RecallCapability = { mode: "count" };
   if (defaultLimit !== undefined) {
     recall.defaultLimit = maxLimit !== undefined ? Math.min(defaultLimit, maxLimit) : defaultLimit;
   }
   if (maxLimit !== undefined) recall.maxLimit = maxLimit;
-  if (declaration.adjustable !== undefined) recall.adjustable = declaration.adjustable;
-  return { recall };
+  if (adjustable !== undefined) recall.adjustable = adjustable;
+  return recall;
+}
+
+function normalizeCountRecall(declaration: Record<string, unknown>): { recall?: RecallCapability; warning?: string } {
+  const defaultLimit = normalizeRecallLimit(declaration.defaultLimit);
+  if (defaultLimit === null) return { warning: "recall.defaultLimit 必须是正整数" };
+  const maxLimit = normalizeRecallLimit(declaration.maxLimit);
+  if (maxLimit === null) return { warning: "recall.maxLimit 必须是正整数" };
+  const adjustable = declaration.adjustable;
+  if (adjustable !== undefined && typeof adjustable !== "boolean") {
+    return { warning: "recall.adjustable 必须是布尔值" };
+  }
+  return { recall: buildCountRecall(adjustable, defaultLimit, maxLimit) };
+}
+
+/** 校验并归一化召回量声明；非法声明只返回警告，由调用方隔离。 */
+function normalizeRecallCapability(raw: unknown): { recall?: RecallCapability; warning?: string } {
+  if (raw === undefined) return {};
+  if (!isRecord(raw)) return { warning: "recall 声明必须是对象" };
+  if (raw.mode === "page" || raw.mode === "source") {
+    return { recall: { mode: raw.mode } };
+  }
+  if (raw.mode !== "count") {
+    return { warning: "recall.mode 必须是 count、page 或 source" };
+  }
+  return normalizeCountRecall(raw);
+}
+
+function optionalCapabilityFields(
+  item: SourceCapability,
+  recall: RecallCapability | undefined,
+): Partial<Pick<ResolvedSourceCapability, "description" | "examples" | "recall">> {
+  const fields: Partial<Pick<ResolvedSourceCapability, "description" | "examples" | "recall">> = {};
+  if (typeof item.description === "string") fields.description = item.description;
+  if (Array.isArray(item.examples) && item.examples.every((value) => typeof value === "string")) {
+    fields.examples = [...item.examples];
+  }
+  if (recall) fields.recall = recall;
+  return fields;
+}
+
+function createDeclaredCapability(
+  item: SourceCapability,
+  category: string,
+  reverseCategory: string,
+  recall: RecallCapability | undefined,
+): ResolvedSourceCapability {
+  const nativeDef = nativeCategoryDefinition(category);
+  const isReverseCategory = category === reverseCategory;
+  return {
+    category,
+    own: item.own ?? !(isNativeCategory(category) || isReverseCategory),
+    requiresQuery: item.requiresQuery ?? nativeDef?.requiresQuery ?? !isReverseCategory,
+    multiCategory: item.multiCategory === true,
+    ...optionalCapabilityFields(item, recall),
+  };
+}
+
+function resolveDeclaredCapability(
+  item: SourceCapability,
+  providerId: string,
+  reverseCategory: string,
+  capabilities: Map<string, ResolvedSourceCapability>,
+  warnings: string[],
+): void {
+  if (!item || typeof item.category !== "string") return;
+  const category = normalizeCategory(item.category);
+  if (!category || capabilities.has(category)) return;
+  const recallResult = normalizeRecallCapability(item.recall);
+  if (recallResult.warning) {
+    warnings.push(`provider ${providerId} 类别 ${category} 的 ${recallResult.warning}，已忽略该召回声明`);
+  }
+  capabilities.set(category, createDeclaredCapability(item, category, reverseCategory, recallResult.recall));
 }
 
 function resolveProviderCapabilities(
@@ -139,10 +200,7 @@ function resolveProviderCapabilities(
   reverseCategory: string,
 ): { capabilities: ResolvedSourceCapability[]; warnings: string[] } {
   if (typeof provider.capabilities !== "function") {
-    return {
-      capabilities: [],
-      warnings: [`provider ${provider.id} 缺少 capabilities 声明`],
-    };
+    return { capabilities: [], warnings: [`provider ${provider.id} 缺少 capabilities 声明`] };
   }
   let declared: readonly SourceCapability[];
   try {
@@ -157,41 +215,38 @@ function resolveProviderCapabilities(
   } catch (err) {
     return { capabilities: [], warnings: [`provider ${provider.id} capabilities 抛错：${messageOf(err)}`] };
   }
-
-  const seen = new Set<string>();
-  const capabilities: ResolvedSourceCapability[] = [];
+  const capabilities = new Map<string, ResolvedSourceCapability>();
   const warnings: string[] = [];
   for (const item of declared) {
-    if (!item || typeof item.category !== "string") continue;
-    const category = normalizeCategory(item.category);
-    if (!category || seen.has(category)) continue;
-    seen.add(category);
-    const nativeDef = nativeCategoryDefinition(category);
-    const isReverseCategory = category === reverseCategory;
-    const own = item.own ?? !(isNativeCategory(category) || isReverseCategory);
-    const recallResult = normalizeRecallCapability(item.recall);
-    if (recallResult.warning) {
-      warnings.push(
-        `provider ${provider.id} 类别 ${category} 的 ${recallResult.warning}，已忽略该召回声明`,
-      );
-    }
-    capabilities.push({
-      category,
-      own,
-      requiresQuery: item.requiresQuery ?? nativeDef?.requiresQuery ?? (isReverseCategory ? false : true),
-      multiCategory: item.multiCategory === true,
-      ...(typeof item.description === "string" ? { description: item.description } : {}),
-      ...(Array.isArray(item.examples) && item.examples.every((v) => typeof v === "string") ? { examples: [...item.examples] } : {}),
-      ...(recallResult.recall ? { recall: recallResult.recall } : {}),
-    });
+    resolveDeclaredCapability(item, provider.id, reverseCategory, capabilities, warnings);
   }
-  return { capabilities, warnings };
+  return { capabilities: [...capabilities.values()], warnings };
 }
 
-function providerState(
+interface ProviderState {
+  enabled: boolean;
+  available: boolean;
+  skipReason?: string;
+  warning?: string;
+}
+
+function resolveSkipReason(
   provider: EngineProvider,
-  ctx: EngineProviderContext,
-): { enabled: boolean; available: boolean; skipReason?: string; warning?: string } {
+  enabled: boolean,
+  available: boolean,
+): string | undefined {
+  if (!enabled) return "disabled";
+  if (!available) {
+    const requiresSecret = (provider.requires ?? []).some(
+      (item) => item.startsWith("secrets.") || item.startsWith("secret:"),
+    );
+    return requiresSecret ? "missing_credentials" : "unavailable";
+  }
+  if (!provider.runtime) return "no_runtime";
+  return undefined;
+}
+
+function providerState(provider: EngineProvider, ctx: EngineProviderContext): ProviderState {
   let enabled = true;
   let available = true;
   let warning: string | undefined;
@@ -204,19 +259,266 @@ function providerState(
   try {
     available = provider.available(ctx);
   } catch (err) {
-    warning = warning ?? `provider ${provider.id} available 抛错：${messageOf(err)}`;
+    warning ??= `provider ${provider.id} available 抛错：${messageOf(err)}`;
     available = false;
   }
-  let skipReason: string | undefined;
-  if (!enabled) skipReason = "disabled";
-  else if (!available) {
-    const requires = provider.requires ?? [];
-    const hasSecret = requires.some((item) => item.startsWith("secrets.") || item.startsWith("secret:"));
-    skipReason = hasSecret ? "missing_credentials" : "unavailable";
-  } else if (!provider.runtime) {
-    skipReason = "no_runtime";
+  return { enabled, available, warning, skipReason: resolveSkipReason(provider, enabled, available) };
+}
+
+interface ReverseRouteConfig {
+  reverseCategory: string;
+  reverseEnabled: boolean;
+  configuredSources?: string[];
+}
+
+interface CatalogProviderEntry {
+  provider: EngineProvider;
+  state: ProviderState;
+  capabilities: ResolvedSourceCapability[];
+}
+
+function readReverseRouteConfig(
+  ctx: EngineProviderContext,
+  options: BuildCatalogOptions,
+): ReverseRouteConfig {
+  const reverseConfig = asObject(asObject(ctx.config.search).reverse_image);
+  const reverseCategory = normalizeCategory(
+    options.reverseCategory ?? nonEmptyString(reverseConfig.category) ?? "search_by_image",
+  );
+  const configuredSources = Array.isArray(reverseConfig.sources)
+    ? reverseConfig.sources.filter((item): item is string => typeof item === "string")
+    : undefined;
+  return {
+    reverseCategory,
+    reverseEnabled: reverseConfig.enabled !== false,
+    configuredSources,
+  };
+}
+
+function isProtectedNativeCategory(category: string, reverseCategory: string): boolean {
+  return isNativeCategory(category) || category === reverseCategory;
+}
+
+function applyReversePolicy(
+  provider: EngineProvider,
+  state: ProviderState,
+  reverse: ReverseRouteConfig,
+): void {
+  if (provider.group !== "gateway.reverse_image") return;
+  const configured =
+    reverse.configuredSources === undefined
+      ? isGatewaySource(provider.name)
+      : reverse.configuredSources.includes(provider.name);
+  state.enabled = state.enabled && reverse.reverseEnabled && configured;
+  if (!state.enabled) state.skipReason = "disabled";
+}
+
+// 同步登记自有类别归属：只认 own:true 的确认声明，多 owner 先到先得；原生与配置反图类别不可认领。
+function registerOwnedCategories(
+  entry: CatalogProviderEntry,
+  reverseCategory: string,
+  conflicts: CategoryConflict[],
+  ownedBy: Map<string, string>,
+): void {
+  for (const cap of entry.capabilities) {
+    if (!cap.own) continue;
+    if (isProtectedNativeCategory(cap.category, reverseCategory)) {
+      conflicts.push({
+        category: cap.category,
+        sources: [entry.provider.id],
+        reason: "native_override",
+        message: `源 ${entry.provider.id} 声明的自有类别 ${cap.category} 与原生类别冲突，已保留原生类别`,
+      });
+      continue;
+    }
+    const existingOwner = ownedBy.get(cap.category);
+    if (existingOwner && existingOwner !== entry.provider.id) {
+      conflicts.push({
+        category: cap.category,
+        sources: [existingOwner, entry.provider.id],
+        reason: "duplicate_owner",
+        message: `自有类别 ${cap.category} 已被 ${existingOwner} 占用，拒绝 ${entry.provider.id} 的冲突声明`,
+      });
+      continue;
+    }
+    ownedBy.set(cap.category, entry.provider.id);
   }
-  return { enabled, available, skipReason, warning };
+}
+
+function collectProviderEntries(
+  ctx: EngineProviderContext,
+  reverse: ReverseRouteConfig,
+  warnings: string[],
+  conflicts: CategoryConflict[],
+  ownedBy: Map<string, string>,
+): CatalogProviderEntry[] {
+  const entries: CatalogProviderEntry[] = [];
+  const providers = allProviders().filter(
+    (provider) =>
+      provider.group === "gateway.search" ||
+      provider.group === "gateway.upstream" ||
+      provider.group === "gateway.reverse_image",
+  );
+  for (const provider of providers) {
+    const capsResult = resolveProviderCapabilities(provider, ctx, reverse.reverseCategory);
+    warnings.push(...capsResult.warnings);
+    const state = providerState(provider, ctx);
+    if (state.warning) warnings.push(state.warning);
+    applyReversePolicy(provider, state, reverse);
+    const entry: CatalogProviderEntry = { provider, state, capabilities: capsResult.capabilities };
+    registerOwnedCategories(entry, reverse.reverseCategory, conflicts, ownedBy);
+    entries.push(entry);
+  }
+  return entries;
+}
+
+function createProviderDescriptor(
+  entry: CatalogProviderEntry,
+  accepted: ResolvedSourceCapability[],
+): SourceDescriptor {
+  const { provider, state } = entry;
+  return {
+    id: provider.id,
+    group: provider.group,
+    name: provider.name,
+    displayName: provider.displayName,
+    kind: provider.kind,
+    ...(provider.pluginId ? { pluginId: provider.pluginId } : {}),
+    provider,
+    account: provider.account ?? provider.id,
+    aliases: Array.isArray(provider.aliases) ? [...provider.aliases] : [],
+    capabilities: accepted,
+    enabled: state.enabled,
+    available: state.available,
+    ...(state.skipReason ? { skipReason: state.skipReason } : {}),
+    requires: provider.requires,
+    ...(provider.authHint ? { authHint: provider.authHint } : {}),
+  };
+}
+
+function appendProviderDescriptors(
+  entries: readonly CatalogProviderEntry[],
+  reverseCategory: string,
+  ownedBy: ReadonlyMap<string, string>,
+  sources: SourceDescriptor[],
+): void {
+  for (const entry of entries) {
+    const { provider, state } = entry;
+    const accepted = entry.capabilities.filter((cap) => {
+      if (isProtectedNativeCategory(cap.category, reverseCategory)) return !cap.own;
+      const owner = ownedBy.get(cap.category);
+      return !owner || owner === provider.id;
+    });
+    if (!accepted.length) {
+      state.available = false;
+      state.skipReason ??= "unavailable";
+    }
+    sources.push(createProviderDescriptor(entry, accepted));
+  }
+}
+
+function addSearxngCapability(
+  capabilities: Map<string, ResolvedSourceCapability>,
+  reverseCategory: string,
+  name: string,
+  own = false,
+): void {
+  const category = normalizeCategory(name);
+  if (!category || capabilities.has(category)) return;
+  const def = nativeCategoryDefinition(category);
+  capabilities.set(category, {
+    category,
+    own,
+    requiresQuery: def?.requiresQuery ?? (category !== reverseCategory),
+    multiCategory: true,
+    recall: { mode: "page" },
+  });
+}
+
+// SearXNG 虚拟聚合源：默认兜底；可发现内部类别，但不抢占已注册自有类别。
+function createSearxngDescriptor(
+  reverseCategory: string,
+  options: BuildCatalogOptions,
+  ownedBy: ReadonlyMap<string, string>,
+): SourceDescriptor {
+  const capabilities = new Map<string, ResolvedSourceCapability>();
+  for (const def of NATIVE_CATEGORIES) {
+    addSearxngCapability(capabilities, reverseCategory, def.name);
+  }
+  addSearxngCapability(capabilities, reverseCategory, reverseCategory);
+  if (options.searxngCategories) {
+    const ownedCategories = new Set(ownedBy.keys());
+    for (const raw of options.searxngCategories) {
+      if (typeof raw !== "string") continue;
+      const category = normalizeCategory(raw);
+      if (!category || ownedCategories.has(category)) continue;
+      addSearxngCapability(capabilities, reverseCategory, category, !isNativeCategory(category));
+    }
+  }
+  return {
+    id: "searxng",
+    group: "searxng",
+    name: "searxng",
+    displayName: "SearXNG",
+    kind: "searxng",
+    account: "searxng",
+    aliases: ["searxng"],
+    capabilities: [...capabilities.values()],
+    enabled: true,
+    available: true,
+    isSearxng: true,
+  };
+}
+
+// 类别定义：原生类别已预置；其余（含自有类别）按源能力归并，非 owner 能力已在源描述阶段过滤。
+function buildCategoryDefinitions(
+  sources: readonly SourceDescriptor[],
+  reverseCategory: string,
+): Map<string, CategoryDefinitionEntry> {
+  const categoryMap = new Map<string, CategoryDefinitionEntry>();
+  for (const def of NATIVE_CATEGORIES) {
+    const entry: CategoryDefinitionEntry = {
+      name: def.name,
+      kind: "native",
+      description: def.description,
+      requiresQuery: def.requiresQuery,
+      ...(def.aliases ? { aliases: def.aliases } : {}),
+      sources: [],
+    };
+    categoryMap.set(entry.name, entry);
+  }
+  if (!categoryMap.has(reverseCategory)) {
+    categoryMap.set(reverseCategory, {
+      name: reverseCategory,
+      kind: "native",
+      description: "以图搜图（配置类别）",
+      requiresQuery: false,
+      sources: [],
+    });
+  }
+  for (const source of sources) mergeSourceCapabilities(categoryMap, source);
+  return categoryMap;
+}
+
+function mergeSourceCapabilities(
+  categoryMap: Map<string, CategoryDefinitionEntry>,
+  source: SourceDescriptor,
+): void {
+  for (const cap of source.capabilities) {
+    let entry = categoryMap.get(cap.category);
+    if (!entry) {
+      entry = {
+        name: cap.category,
+        kind: cap.own ? "owned" : "native",
+        requiresQuery: cap.requiresQuery,
+        ...(cap.own ? { owner: source.id } : {}),
+        sources: [],
+      };
+      categoryMap.set(entry.name, entry);
+    }
+    if (!entry.sources.includes(source.id)) entry.sources.push(source.id);
+    if (!cap.requiresQuery) entry.requiresQuery = false;
+  }
 }
 
 /** 生成生效类别/源目录；纯函数、不缓存，调用方决定刷新边界。 */
@@ -228,200 +530,16 @@ export function buildSourceCatalog(
   const conflicts: CategoryConflict[] = [];
   const sources: SourceDescriptor[] = [];
   const ownedBy = new Map<string, string>();
-  const reverseConfig = asObject(asObject(ctx.config.search).reverse_image);
-  const reverseCategory = normalizeCategory(options.reverseCategory ?? nonEmptyString(reverseConfig.category) ?? "search_by_image");
-  const reverseEnabled = reverseConfig.enabled !== false;
-  const configuredReverseSources = Array.isArray(reverseConfig.sources)
-    ? reverseConfig.sources.filter((item): item is string => typeof item === "string")
-    : undefined;
-
-  const providers = allProviders().filter(
-    (provider) =>
-      provider.group === "gateway.search" ||
-      provider.group === "gateway.upstream" ||
-      provider.group === "gateway.reverse_image",
-  );
-
-  const isProtectedNative = (category: string): boolean =>
-    isNativeCategory(category) || category === reverseCategory;
-
-  const providerEntries: Array<{
-    provider: EngineProvider;
-    state: ReturnType<typeof providerState>;
-    capabilities: ResolvedSourceCapability[];
-  }> = [];
-
-  for (const provider of providers) {
-    const isReverseImage = provider.group === "gateway.reverse_image";
-    const capsResult = resolveProviderCapabilities(provider, ctx, reverseCategory);
-    warnings.push(...capsResult.warnings);
-    const state = providerState(provider, ctx);
-    if (state.warning) warnings.push(state.warning);
-    if (isReverseImage) {
-      const configured =
-        configuredReverseSources === undefined
-          ? isGatewaySource(provider.name)
-          : configuredReverseSources.includes(provider.name);
-      if (!reverseEnabled || !configured) {
-        state.enabled = false;
-        state.skipReason = "disabled";
-      } else if (!state.enabled) {
-        state.skipReason = "disabled";
-      }
-    }
-
-    // 同步登记自有类别归属：只认 own:true 的确认声明，多 owner 先到先得；原生与配置反图类别不可认领。
-    for (const cap of capsResult.capabilities) {
-      if (!cap.own) continue;
-      if (isProtectedNative(cap.category)) {
-        conflicts.push({
-          category: cap.category,
-          sources: [provider.id],
-          reason: "native_override",
-          message: `源 ${provider.id} 声明的自有类别 ${cap.category} 与原生类别冲突，已保留原生类别`,
-        });
-        continue;
-      }
-      const existingOwner = ownedBy.get(cap.category);
-      if (existingOwner && existingOwner !== provider.id) {
-        conflicts.push({
-          category: cap.category,
-          sources: [existingOwner, provider.id],
-          reason: "duplicate_owner",
-          message: `自有类别 ${cap.category} 已被 ${existingOwner} 占用，拒绝 ${provider.id} 的冲突声明`,
-        });
-        continue;
-      }
-      ownedBy.set(cap.category, provider.id);
-    }
-    providerEntries.push({ provider, state, capabilities: capsResult.capabilities });
-  }
-
-  for (const { provider, state, capabilities } of providerEntries) {
-    const accepted = capabilities.filter((cap) => {
-      if (isProtectedNative(cap.category)) return !cap.own;
-      const owner = ownedBy.get(cap.category);
-      return !owner || owner === provider.id;
-    });
-
-    if (!accepted.length) {
-      state.available = false;
-      state.skipReason ??= "unavailable";
-    }
-    const descriptor: SourceDescriptor = {
-      id: provider.id,
-      group: provider.group,
-      name: provider.name,
-      displayName: provider.displayName,
-      kind: provider.kind,
-      ...(provider.pluginId ? { pluginId: provider.pluginId } : {}),
-      provider,
-      account: provider.account ?? provider.id,
-      aliases: Array.isArray(provider.aliases) ? [...provider.aliases] : [],
-      capabilities: accepted,
-      enabled: state.enabled,
-      available: state.available,
-      ...(state.skipReason ? { skipReason: state.skipReason } : {}),
-      requires: provider.requires,
-      ...(provider.authHint ? { authHint: provider.authHint } : {}),
-    };
-    sources.push(descriptor);
-  }
-
-  // SearXNG 虚拟聚合源：默认兜底；可发现内部类别，但不抢占已注册自有类别。
-  const searxngCaps: ResolvedSourceCapability[] = [];
-  const seenSearxng = new Set<string>();
-  const addSearxngCap = (name: string, own = false): void => {
-    const category = normalizeCategory(name);
-    if (!category || seenSearxng.has(category)) return;
-    seenSearxng.add(category);
-    const def = nativeCategoryDefinition(category);
-    searxngCaps.push({
-      category,
-      own,
-      requiresQuery: def?.requiresQuery ?? (category === reverseCategory ? false : true),
-      multiCategory: true,
-      recall: { mode: "page" },
-    });
-  };
-  for (const def of NATIVE_CATEGORIES) addSearxngCap(def.name, false);
-  addSearxngCap(reverseCategory, false);
-  if (options.searxngCategories) {
-    const ownedCategories = new Set(ownedBy.keys());
-    for (const raw of options.searxngCategories) {
-      if (typeof raw !== "string") continue;
-      const category = normalizeCategory(raw);
-      if (!category) continue;
-      if (ownedCategories.has(category)) continue;
-      addSearxngCap(category, !isNativeCategory(category));
-    }
-  }
-  const searxngDescriptor: SourceDescriptor = {
-    id: "searxng",
-    group: "searxng",
-    name: "searxng",
-    displayName: "SearXNG",
-    kind: "searxng",
-    account: "searxng",
-    aliases: ["searxng"],
-    capabilities: searxngCaps,
-    enabled: true,
-    available: true,
-    isSearxng: true,
-  };
-  sources.push(searxngDescriptor);
-
-  // 类别定义：原生 + 被接受的自有类别。
-  const categoryMap = new Map<string, CategoryDefinitionEntry>();
-  const definitions: CategoryDefinitionEntry[] = [];
-  for (const def of NATIVE_CATEGORIES) {
-    const entry: CategoryDefinitionEntry = {
-      name: def.name,
-      kind: "native",
-      description: def.description,
-      requiresQuery: def.requiresQuery,
-      ...(def.aliases ? { aliases: def.aliases } : {}),
-      sources: [],
-    };
-    categoryMap.set(entry.name, entry);
-    definitions.push(entry);
-  }
-  if (!categoryMap.has(reverseCategory)) {
-    const entry: CategoryDefinitionEntry = {
-      name: reverseCategory,
-      kind: "native",
-      description: "以图搜图（配置类别）",
-      requiresQuery: false,
-      sources: [],
-    };
-    categoryMap.set(reverseCategory, entry);
-    definitions.push(entry);
-  }
-  // 类别定义：原生类别已预置；其余（含自有类别）按源能力归并，非 owner 能力已在源描述阶段过滤。
-  for (const source of sources) {
-    for (const cap of source.capabilities) {
-      let entry = categoryMap.get(cap.category);
-      if (!entry) {
-        entry = {
-          name: cap.category,
-          kind: cap.own ? "owned" : "native",
-          requiresQuery: cap.requiresQuery,
-          ...(cap.own ? { owner: source.id } : {}),
-          sources: [],
-        };
-        categoryMap.set(entry.name, entry);
-        definitions.push(entry);
-      }
-      if (!entry.sources.includes(source.id)) entry.sources.push(source.id);
-      if (!cap.requiresQuery) entry.requiresQuery = false;
-    }
-  }
-
+  const reverse = readReverseRouteConfig(ctx, options);
+  const entries = collectProviderEntries(ctx, reverse, warnings, conflicts, ownedBy);
+  appendProviderDescriptors(entries, reverse.reverseCategory, ownedBy, sources);
+  sources.push(createSearxngDescriptor(reverse.reverseCategory, options, ownedBy));
+  const categoryMap = buildCategoryDefinitions(sources, reverse.reverseCategory);
   const byId = new Map(sources.map((source) => [source.id, source]));
-  const catalog = {
+  const catalog: SourceCatalog = {
     sources,
     byId,
-    categories: definitions,
+    categories: [...categoryMap.values()],
     categoryByName: categoryMap,
     conflicts,
     warnings,
@@ -437,36 +555,37 @@ export function sourceSupportsCategories(
 ): boolean {
   if (categories.length === 0) return false;
   const normalized = categories.map(normalizeCategory);
-  const matched: ResolvedSourceCapability[] = [];
   for (const category of normalized) {
     const cap = source.capabilities.find((item) => item.category === category);
-    if (!cap) return false;
-    matched.push(cap);
+    if (!cap || (normalized.length > 1 && !cap.multiCategory)) return false;
   }
-  if (normalized.length > 1) return matched.every((cap) => cap.multiCategory);
-  return matched.length === 1;
+  return true;
 }
 
 export type SourceLookupResult =
   | { ok: true; source: SourceDescriptor }
   | { ok: false; reason: "unknown" | "ambiguous"; matches: string[] };
 
-/** 按稳定源标识解析；完整 id 优先，其次是唯一短名或别名。 */
+function findSourceMatches(catalog: SourceCatalog, lower: string): SourceDescriptor[] {
+  const matches = new Map<string, SourceDescriptor>();
+  for (const source of catalog.sources) {
+    const matchedByName =
+      source.name.toLowerCase() === lower || source.id.toLowerCase() === lower;
+    const matchedByAlias = source.aliases.some((alias) => alias.toLowerCase() === lower);
+    if (!matchedByName && !matchedByAlias) continue;
+    if (!matches.has(source.id)) matches.set(source.id, source);
+  }
+  return [...matches.values()];
+}
+
+/** 按稳定源标识解析；完整 id 精确匹配优先，其余短名与别名统一解析、同源去重。 */
 export function lookupSource(catalog: SourceCatalog, ref: string): SourceLookupResult {
   const raw = ref.trim();
   if (!raw) return { ok: false, reason: "unknown", matches: [] };
   const exact = catalog.byId.get(raw);
   if (exact) return { ok: true, source: exact };
-  const lower = raw.toLowerCase();
-  const byName = catalog.sources.filter(
-    (source) => source.name.toLowerCase() === lower || source.id.toLowerCase() === lower,
-  );
-  const matches = byName.length > 0
-    ? byName
-    : catalog.sources.filter((source) =>
-        source.aliases.some((alias) => alias.toLowerCase() === lower),
-      );
-  if (matches.length === 1) return { ok: true, source: matches[0]! };
+  const matches = findSourceMatches(catalog, raw.toLowerCase());
+  if (matches.length === 1) return { ok: true, source: matches[0] };
   if (matches.length > 1) {
     return { ok: false, reason: "ambiguous", matches: matches.map((source) => source.id) };
   }

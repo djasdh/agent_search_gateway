@@ -105,19 +105,40 @@ function isErrorBody(data: unknown): boolean {
   return !!data && typeof data === "object" && (data as JsonObject).type === "error";
 }
 
+function stringMessage(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return value.length > 0 ? value : undefined;
+}
+
+function errorFieldMessage(err: unknown): string | undefined {
+  const direct = stringMessage(err);
+  if (direct) return direct;
+  if (!err || typeof err !== "object") return undefined;
+  return stringMessage((err as JsonObject).message);
+}
+
+function extractErrorDetail(data: unknown): string | undefined {
+  if (!data || typeof data !== "object") return undefined;
+  const obj = data as JsonObject;
+  const fromError = errorFieldMessage(obj.error);
+  if (fromError) return fromError;
+  return stringMessage(obj.message);
+}
+
 function errorBodyMessage(data: unknown): string {
-  if (data && typeof data === "object") {
-    const obj = data as JsonObject;
-    const err = obj.error;
-    if (typeof err === "string" && err.length > 0) return `DeepSeek 返回错误：${err}`;
-    if (err && typeof err === "object") {
-      const msg = (err as JsonObject).message;
-      if (typeof msg === "string" && msg.length > 0) return `DeepSeek 返回错误：${msg}`;
-    }
-    const msg = obj.message;
-    if (typeof msg === "string" && msg.length > 0) return `DeepSeek 返回错误：${msg}`;
+  const detail = extractErrorDetail(data);
+  return detail ? `DeepSeek 返回错误：${detail}` : "DeepSeek 返回错误响应";
+}
+
+function parseErrorMessage(text: string): string {
+  try {
+    const data: unknown = JSON.parse(text);
+    const detail = extractErrorDetail(data);
+    if (detail) return detail;
+  } catch {
+    /* 非 JSON：退回原文 */
   }
-  return "DeepSeek 返回错误响应";
+  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }
 
 /** 尽量从错误响应 body 里取 `error.message`（兼容纯文本）。 */
@@ -125,27 +146,26 @@ async function readErrorMessage(res: Response, isTimedOut: () => boolean): Promi
   try {
     const text = await res.text();
     if (!text) return undefined;
-    try {
-      const data: unknown = JSON.parse(text);
-      if (data && typeof data === "object") {
-        const obj = data as JsonObject;
-        const err = obj.error;
-        if (typeof err === "string" && err.length > 0) return err;
-        if (err && typeof err === "object") {
-          const msg = (err as JsonObject).message;
-          if (typeof msg === "string" && msg.length > 0) return msg;
-        }
-        const msg = obj.message;
-        if (typeof msg === "string" && msg.length > 0) return msg;
-      }
-    } catch {
-      /* 非 JSON：退回原文 */
-    }
-    return text.length > 200 ? `${text.slice(0, 200)}…` : text;
+    return parseErrorMessage(text);
   } catch (err) {
     if (isTimedOut() || isAbortLikeError(err)) throw err;
     return undefined;
   }
+}
+
+async function cancelBody(res: Response): Promise<void> {
+  await res.body?.cancel().catch(() => {});
+}
+
+function specialHttpFailure(
+  status: number,
+): { kind: GatewaySearchError["kind"]; message: string } | undefined {
+  if (status === 401 || status === 403) {
+    return { kind: "auth", message: `DeepSeek 鉴权失败（HTTP ${status}）` };
+  }
+  if (status === 402) return { kind: "api", message: "DeepSeek 余额不足（HTTP 402）" };
+  if (status === 429) return { kind: "api", message: "DeepSeek 请求限流（HTTP 429）" };
+  return undefined;
 }
 
 async function httpFailure(
@@ -153,17 +173,10 @@ async function httpFailure(
   started: number,
   isTimedOut: () => boolean,
 ): Promise<GatewaySearchResult> {
-  if (res.status === 401 || res.status === 403) {
-    await res.body?.cancel().catch(() => {});
-    return fail("auth", `DeepSeek 鉴权失败（HTTP ${res.status}）`, started);
-  }
-  if (res.status === 402) {
-    await res.body?.cancel().catch(() => {});
-    return fail("api", `DeepSeek 余额不足（HTTP 402）`, started);
-  }
-  if (res.status === 429) {
-    await res.body?.cancel().catch(() => {});
-    return fail("api", `DeepSeek 请求限流（HTTP 429）`, started);
+  const special = specialHttpFailure(res.status);
+  if (special) {
+    await cancelBody(res);
+    return fail(special.kind, special.message, started);
   }
   const detail = await readErrorMessage(res, isTimedOut);
   const suffix = detail ? `：${detail}` : "";
@@ -191,27 +204,38 @@ interface MappedRawItem {
   sortScore: number;
 }
 
+function firstNonEmpty(...values: Array<string | undefined>): string {
+  for (const value of values) {
+    if (value !== undefined) return value;
+  }
+  return "";
+}
+
+function pickContent(item: RawItem, needContent: boolean): string {
+  const content = optionalString(item.content);
+  const summary = optionalString(item.summary);
+  const snippet = optionalString(item.snippet);
+  return needContent
+    ? firstNonEmpty(content, summary, snippet)
+    : firstNonEmpty(summary, snippet, content);
+}
+
+function rawItemScore(item: RawItem): number | undefined {
+  const raw = item.rerank_score;
+  if (typeof raw !== "number") return undefined;
+  if (!Number.isFinite(raw)) return undefined;
+  return clamp(raw / 3, 0, 1);
+}
+
 function mapRawItem(item: RawItem, needContent: boolean): MappedRawItem | undefined {
   const url = optionalString(item.url);
   if (!url) return undefined;
 
   const siteName = optionalString(item.site_name);
-  const title = optionalString(item.title) ?? siteName ?? hostnameOf(url) ?? "";
+  const title = firstNonEmpty(optionalString(item.title), siteName, hostnameOf(url));
   // 默认用 summary（面向模型的定向摘要）；显式 need_content 时优先正文。
-  const content = needContent
-    ? optionalString(item.content) ??
-      optionalString(item.summary) ??
-      optionalString(item.snippet) ??
-      ""
-    : optionalString(item.summary) ??
-      optionalString(item.snippet) ??
-      optionalString(item.content) ??
-      "";
-  const rawScore =
-    typeof item.rerank_score === "number" && Number.isFinite(item.rerank_score)
-      ? item.rerank_score
-      : undefined;
-  const score = rawScore === undefined ? undefined : clamp(rawScore / 3, 0, 1);
+  const content = pickContent(item, needContent);
+  const score = rawItemScore(item);
 
   const hit: WebHit = { url, title, content, engine: "deepseek" };
   if (score !== undefined) hit.score = score;
@@ -219,22 +243,35 @@ function mapRawItem(item: RawItem, needContent: boolean): MappedRawItem | undefi
   return { hit, sortScore: score ?? 0.5 };
 }
 
+function textCitations(block: unknown): unknown[] | undefined {
+  if (!block || typeof block !== "object") return undefined;
+  const obj = block as JsonObject;
+  if (obj.type !== "text") return undefined;
+  return Array.isArray(obj.citations) ? obj.citations : undefined;
+}
+
+function setCitationIfAbsent(map: Map<string, string>, key: string, text: string): void {
+  if (!map.has(key)) map.set(key, text);
+}
+
+function addCitation(map: Map<string, string>, citation: unknown): void {
+  if (!citation || typeof citation !== "object") return;
+  const item = citation as JsonObject;
+  const url = optionalString(item.url);
+  const text = optionalString(item.cited_text);
+  if (!url || !text) return;
+  setCitationIfAbsent(map, url, text);
+  setCitationIfAbsent(map, normalizeUrlKey(url), text);
+}
+
 /** 从所有 text 块的 citations 建 `url -> cited_text`，首次出现优先。 */
 function collectCitations(content: readonly unknown[]): Map<string, string> {
   const map = new Map<string, string>();
   for (const block of content) {
-    if (!block || typeof block !== "object") continue;
-    const obj = block as JsonObject;
-    if (obj.type !== "text" || !Array.isArray(obj.citations)) continue;
-    for (const citation of obj.citations) {
-      if (!citation || typeof citation !== "object") continue;
-      const item = citation as JsonObject;
-      const url = optionalString(item.url);
-      const text = optionalString(item.cited_text);
-      if (!url || !text) continue;
-      if (!map.has(url)) map.set(url, text);
-      const key = normalizeUrlKey(url);
-      if (!map.has(key)) map.set(key, text);
+    const citations = textCitations(block);
+    if (!citations) continue;
+    for (const citation of citations) {
+      addCitation(map, citation);
     }
   }
   return map;
@@ -248,8 +285,12 @@ function mapHarnessResult(
   if (!url) return undefined;
 
   const siteName = optionalString(item.site_name);
-  const title = optionalString(item.title) ?? siteName ?? hostnameOf(url) ?? "";
-  const content = optionalString(item.snippet) ?? citedText.get(url) ?? citedText.get(normalizeUrlKey(url)) ?? "";
+  const title = firstNonEmpty(optionalString(item.title), siteName, hostnameOf(url));
+  const content = firstNonEmpty(
+    optionalString(item.snippet),
+    citedText.get(url),
+    citedText.get(normalizeUrlKey(url)),
+  );
   const hit: WebHit = {
     url,
     title,
@@ -260,6 +301,181 @@ function mapHarnessResult(
   return hit;
 }
 
+type ParsedDeepSeek<T> = { ok: true; data: T } | { ok: false; result: GatewaySearchResult };
+
+async function parseDeepSeekJson<T>(res: Response, started: number): Promise<ParsedDeepSeek<T>> {
+  const text = await res.text();
+  let data: T;
+  try {
+    data = JSON.parse(text) as T;
+  } catch {
+    return { ok: false, result: fail("invalid", "DeepSeek 返回非 JSON", started) };
+  }
+  if (isErrorBody(data)) return { ok: false, result: fail("api", errorBodyMessage(data), started) };
+  return { ok: true, data };
+}
+
+function buildRawPayload(
+  query: string,
+  options: DeepSeekRawOptions,
+  limit: number,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    query: truncateChars(query, 128),
+    count: limit,
+    need_content: options.needContent,
+  };
+  if (options.localization.length > 0) payload.localization = options.localization;
+  return payload;
+}
+
+function mapRawItems(items: unknown, needContent: boolean): MappedRawItem[] {
+  const list = Array.isArray(items) ? items : [];
+  const mapped: MappedRawItem[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const result = mapRawItem(item as RawItem, needContent);
+    if (result) mapped.push(result);
+  }
+  return mapped;
+}
+
+function filterRawResults(
+  mapped: MappedRawItem[],
+  minScore: number | undefined,
+): MappedRawItem[] {
+  if (minScore === undefined) return mapped;
+  const threshold = minScore;
+  return mapped.filter((result) => result.hit.score === undefined || result.hit.score >= threshold);
+}
+
+function buildHarnessPayload(
+  query: string,
+  options: DeepSeekHarnessOptions,
+): Record<string, unknown> {
+  return {
+    model: options.model,
+    max_tokens: options.maxTokens,
+    messages: [{ role: "user", content: `Perform a web search for the query: ${query}` }],
+    tools: [{ type: "deepseek_web_search", name: "deepseek_web_search" }],
+    thinking: { type: "disabled" },
+  };
+}
+
+async function readHarnessResponse(
+  res: Response,
+  started: number,
+): Promise<ParsedDeepSeek<HarnessResponse>> {
+  const parsed = await parseDeepSeekJson<HarnessResponse>(res, started);
+  if (!parsed.ok) return parsed;
+  if (parsed.data.stop_reason === "refusal") {
+    return {
+      ok: false,
+      result: fail("api", "DeepSeek 拒绝执行搜索（stop_reason: refusal）", started),
+    };
+  }
+  return parsed;
+}
+
+interface HarnessCollectState {
+  seen: Set<string>;
+  hits: WebHit[];
+  sawSearchResultBlock: boolean;
+  searchErrorMessage: string | undefined;
+}
+
+function harnessBlocks(data: HarnessResponse): unknown[] {
+  return Array.isArray(data.content) ? data.content : [];
+}
+
+function setSearchErrorMessage(state: HarnessCollectState, errorCode: unknown): void {
+  state.searchErrorMessage = optionalString(errorCode) ?? "搜索失败";
+}
+
+function recordBlockError(content: unknown, state: HarnessCollectState): void {
+  if (!content || typeof content !== "object") return;
+  const error = content as JsonObject;
+  if (error.type !== "web_search_tool_result_error") return;
+  setSearchErrorMessage(state, error.error_code);
+}
+
+function addHarnessHit(
+  item: JsonObject,
+  state: HarnessCollectState,
+  citedText: Map<string, string>,
+): void {
+  const url = optionalString(item.url);
+  if (!url) return;
+  const key = normalizeUrlKey(url);
+  if (state.seen.has(key)) return;
+  state.seen.add(key);
+  const result = mapHarnessResult(item, citedText);
+  if (result) state.hits.push(result);
+}
+
+function processResultItem(
+  rawItem: unknown,
+  state: HarnessCollectState,
+  citedText: Map<string, string>,
+): void {
+  if (!rawItem || typeof rawItem !== "object") return;
+  const item = rawItem as JsonObject;
+  if (item.type === "web_search_tool_result_error") {
+    setSearchErrorMessage(state, item.error_code);
+    return;
+  }
+  if (item.type !== "web_search_result") return;
+  addHarnessHit(item, state, citedText);
+}
+
+function processSearchBlock(
+  blockObj: JsonObject,
+  state: HarnessCollectState,
+  citedText: Map<string, string>,
+): void {
+  state.sawSearchResultBlock = true;
+  const content = blockObj.content;
+  if (!Array.isArray(content)) {
+    recordBlockError(content, state);
+    return;
+  }
+  for (const rawItem of content) {
+    processResultItem(rawItem, state, citedText);
+  }
+}
+
+function collectHarnessHits(
+  blocks: readonly unknown[],
+  citedText: Map<string, string>,
+): HarnessCollectState {
+  const state: HarnessCollectState = {
+    seen: new Set<string>(),
+    hits: [],
+    sawSearchResultBlock: false,
+    searchErrorMessage: undefined,
+  };
+  for (const block of blocks) {
+    if (!block || typeof block !== "object") continue;
+    const blockObj = block as JsonObject;
+    if (blockObj.type !== "web_search_tool_result") continue;
+    processSearchBlock(blockObj, state, citedText);
+  }
+  return state;
+}
+
+function harnessFailureResult(
+  state: HarnessCollectState,
+  started: number,
+): GatewaySearchResult | undefined {
+  if (state.hits.length === 0 && state.searchErrorMessage) {
+    return fail("api", `DeepSeek 搜索失败：${state.searchErrorMessage}`, started);
+  }
+  if (!state.sawSearchResultBlock) {
+    return fail("api", "DeepSeek 未触发服务端搜索（没有 web_search_tool_result）", started);
+  }
+  return undefined;
+}
+
 /** 调用 DeepSeek Search API（raw 模式）。 */
 export async function searchDeepSeekRaw(
   query: string,
@@ -267,12 +483,7 @@ export async function searchDeepSeekRaw(
 ): Promise<GatewaySearchResult> {
   const started = Date.now();
   const limit = resolveDeepSeekLimit(options.limit);
-  const payload: Record<string, unknown> = {
-    query: truncateChars(query, 128),
-    count: limit,
-    need_content: options.needContent,
-  };
-  if (options.localization.length > 0) payload.localization = options.localization;
+  const payload = buildRawPayload(query, options, limit);
 
   const timeout = createDeadline(options.signal, options.timeoutMs);
   try {
@@ -290,30 +501,13 @@ export async function searchDeepSeekRaw(
 
     if (!res.ok) return await httpFailure(res, started, timeout.timedOut);
 
-    const text = await res.text();
-    let data: RawResponse;
-    try {
-      data = JSON.parse(text) as RawResponse;
-    } catch {
-      return fail("invalid", "DeepSeek 返回非 JSON", started);
-    }
-    if (isErrorBody(data)) return fail("api", errorBodyMessage(data), started);
+    const parsed = await parseDeepSeekJson<RawResponse>(res, started);
+    if (!parsed.ok) return parsed.result;
 
-    const items = Array.isArray(data.results) ? data.results : [];
-    const mapped: MappedRawItem[] = [];
-    for (const item of items) {
-      if (!item || typeof item !== "object") continue;
-      const result = mapRawItem(item, options.needContent);
-      if (result) mapped.push(result);
-    }
-
+    const mapped = mapRawItems(parsed.data.results, options.needContent);
     // 稳定降序：Array.prototype.sort 在现代运行时保证稳定。
     mapped.sort((a, b) => b.sortScore - a.sortScore);
-
-    const filtered =
-      options.minScore === undefined
-        ? mapped
-        : mapped.filter((result) => result.hit.score === undefined || result.hit.score >= options.minScore!);
+    const filtered = filterRawResults(mapped, options.minScore);
 
     return webSearchResult(
       filtered.slice(0, limit).map((result) => result.hit),
@@ -333,13 +527,7 @@ export async function searchDeepSeekHarness(
 ): Promise<GatewaySearchResult> {
   const started = Date.now();
   const limit = resolveDeepSeekLimit(options.limit);
-  const payload = {
-    model: options.model,
-    max_tokens: options.maxTokens,
-    messages: [{ role: "user", content: `Perform a web search for the query: ${query}` }],
-    tools: [{ type: "deepseek_web_search", name: "deepseek_web_search" }],
-    thinking: { type: "disabled" },
-  };
+  const payload = buildHarnessPayload(query, options);
 
   const timeout = createDeadline(options.signal, options.timeoutMs);
   try {
@@ -359,64 +547,16 @@ export async function searchDeepSeekHarness(
 
     if (!res.ok) return await httpFailure(res, started, timeout.timedOut);
 
-    const text = await res.text();
-    let data: HarnessResponse;
-    try {
-      data = JSON.parse(text) as HarnessResponse;
-    } catch {
-      return fail("invalid", "DeepSeek 返回非 JSON", started);
-    }
-    if (isErrorBody(data)) return fail("api", errorBodyMessage(data), started);
-    if (data.stop_reason === "refusal") {
-      return fail("api", "DeepSeek 拒绝执行搜索（stop_reason: refusal）", started);
-    }
+    const parsed = await readHarnessResponse(res, started);
+    if (!parsed.ok) return parsed.result;
 
-    const blocks = Array.isArray(data.content) ? data.content : [];
+    const blocks = harnessBlocks(parsed.data);
     const citedText = collectCitations(blocks);
-    const seen = new Set<string>();
-    const hits: WebHit[] = [];
-    let sawSearchResultBlock = false;
-    let searchErrorMessage: string | undefined;
+    const state = collectHarnessHits(blocks, citedText);
+    const failure = harnessFailureResult(state, started);
+    if (failure) return failure;
 
-    for (const block of blocks) {
-      if (!block || typeof block !== "object") continue;
-      const blockObj = block as JsonObject;
-      if (blockObj.type !== "web_search_tool_result") continue;
-      sawSearchResultBlock = true;
-      if (!Array.isArray(blockObj.content)) {
-        const error = blockObj.content as JsonObject | undefined;
-        if (error && error.type === "web_search_tool_result_error") {
-          searchErrorMessage = optionalString(error.error_code) ?? "搜索失败";
-        }
-        continue;
-      }
-
-      for (const rawItem of blockObj.content) {
-        if (!rawItem || typeof rawItem !== "object") continue;
-        const item = rawItem as JsonObject;
-        if (item.type === "web_search_tool_result_error") {
-          searchErrorMessage = optionalString(item.error_code) ?? "搜索失败";
-          continue;
-        }
-        if (item.type !== "web_search_result") continue;
-        const url = optionalString(item.url);
-        if (!url) continue;
-        const key = normalizeUrlKey(url);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const result = mapHarnessResult(item, citedText);
-        if (result) hits.push(result);
-      }
-    }
-
-    if (hits.length === 0 && searchErrorMessage) {
-      return fail("api", `DeepSeek 搜索失败：${searchErrorMessage}`, started);
-    }
-    if (!sawSearchResultBlock) {
-      return fail("api", "DeepSeek 未触发服务端搜索（没有 web_search_tool_result）", started);
-    }
-
-    return webSearchResult(hits.slice(0, limit), Date.now() - started);
+    return webSearchResult(state.hits.slice(0, limit), Date.now() - started);
   } catch (err) {
     return thrownFailure(err, options.timeoutMs, started, timeout.timedOut());
   } finally {

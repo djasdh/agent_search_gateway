@@ -125,16 +125,25 @@ export function redactSecrets(text: string, secret?: string): string {
   return out;
 }
 
-/** 错误详情只保留单行、有限长度，并脱敏可能回显的密钥。 */
-export function sanitizeDetail(value: unknown, secret?: string, maxLength = 200): string | undefined {
-  if (value === undefined || value === null) return undefined;
-  const raw = typeof value === "string" ? value : String(value);
-  if (raw.length === 0) return undefined;
-  const clean = redactSecrets(raw, secret)
+function cleanDetail(raw: string, secret?: string): string {
+  return redactSecrets(raw, secret)
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function detailInput(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  const raw = typeof value === "string" ? value : String(value);
+  return raw.length === 0 ? undefined : raw;
+}
+
+/** 错误详情只保留单行、有限长度，并脱敏可能回显的密钥。 */
+export function sanitizeDetail(value: unknown, secret?: string, maxLength = 200): string | undefined {
+  const raw = detailInput(value);
+  if (raw === undefined) return undefined;
+  const clean = cleanDetail(raw, secret);
   if (clean.length === 0) return undefined;
   return clean.length > maxLength ? `${clean.slice(0, maxLength)}…` : clean;
 }
@@ -312,6 +321,78 @@ function abortedFailure(
   });
 }
 
+function initialAbortFailure(
+  spec: JsonRequestSpec,
+  deadline: Deadline,
+): JsonRequestOutcome | undefined {
+  if (spec.externalSignal?.aborted || deadline.canceled() || deadline.signal.aborted) {
+    return {
+      type: "error",
+      result: abortedFailure(spec, deadline, abortError()),
+    };
+  }
+  return undefined;
+}
+
+async function fetchWithDeadline(
+  spec: JsonRequestSpec,
+  deadline: Deadline,
+): Promise<
+  | { type: "response"; res: Response }
+  | { type: "error"; result: NativeSearchFailure }
+> {
+  const init: RequestInit = {
+    method: spec.method,
+    headers: spec.headers,
+    redirect: "error",
+    signal: deadline.signal,
+  };
+  if (spec.body !== undefined) init.body = JSON.stringify(spec.body);
+  try {
+    const res = await withAbortSignal(fetch(spec.url, init), deadline.signal);
+    return { type: "response", res };
+  } catch (err) {
+    return { type: "error", result: abortedFailure(spec, deadline, err) };
+  }
+}
+
+async function readTextWithDeadline(
+  spec: JsonRequestSpec,
+  res: Response,
+  deadline: Deadline,
+): Promise<
+  { type: "text"; text: string } | { type: "error"; result: NativeSearchFailure }
+> {
+  try {
+    const text = await withAbortSignal(res.text(), deadline.signal);
+    return { type: "text", text };
+  } catch (err) {
+    return { type: "error", result: abortedFailure(spec, deadline, err) };
+  }
+}
+
+function parseSuccessJson(
+  spec: JsonRequestSpec,
+  res: Response,
+  text: string,
+): JsonRequestOutcome {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return {
+      type: "error",
+      result: failure(spec.source, spec.started, {
+        kind: "invalid",
+        message: `${spec.label} 返回非 JSON`,
+        status: res.status,
+        retryable: false,
+      }),
+    };
+  }
+  return { type: "json", status: res.status, headers: res.headers, data };
+}
+
 /**
  * 执行一次 JSON API 请求：统一 redirect:"error"、超时/取消、响应体读取和 JSON 解析。
  * 非 2xx 返回原始文本，由各源按自己的错误体结构解析。
@@ -319,54 +400,23 @@ function abortedFailure(
 export async function requestJson(spec: JsonRequestSpec): Promise<JsonRequestOutcome> {
   const deadline = createDeadline(spec.externalSignal, spec.timeoutMs);
   try {
-    if (spec.externalSignal?.aborted || deadline.canceled() || deadline.signal.aborted) {
+    const initial = initialAbortFailure(spec, deadline);
+    if (initial) return initial;
+
+    const fetched = await fetchWithDeadline(spec, deadline);
+    if (fetched.type === "error") return fetched;
+
+    const read = await readTextWithDeadline(spec, fetched.res, deadline);
+    if (read.type === "error") return read;
+    if (!fetched.res.ok) {
       return {
-        type: "error",
-        result: abortedFailure(spec, deadline, abortError()),
+        type: "http",
+        status: fetched.res.status,
+        headers: fetched.res.headers,
+        text: read.text,
       };
     }
-
-    const init: RequestInit = {
-      method: spec.method,
-      headers: spec.headers,
-      redirect: "error",
-      signal: deadline.signal,
-    };
-    if (spec.body !== undefined) init.body = JSON.stringify(spec.body);
-
-    let res: Response;
-    try {
-      res = await withAbortSignal(fetch(spec.url, init), deadline.signal);
-    } catch (err) {
-      return { type: "error", result: abortedFailure(spec, deadline, err) };
-    }
-
-    let text: string;
-    try {
-      text = await withAbortSignal(res.text(), deadline.signal);
-    } catch (err) {
-      return { type: "error", result: abortedFailure(spec, deadline, err) };
-    }
-
-    if (!res.ok) {
-      return { type: "http", status: res.status, headers: res.headers, text };
-    }
-
-    let data: unknown;
-    try {
-      data = JSON.parse(text);
-    } catch {
-      return {
-        type: "error",
-        result: failure(spec.source, spec.started, {
-          kind: "invalid",
-          message: `${spec.label} 返回非 JSON`,
-          status: res.status,
-          retryable: false,
-        }),
-      };
-    }
-    return { type: "json", status: res.status, headers: res.headers, data };
+    return parseSuccessJson(spec, fetched.res, read.text);
   } finally {
     deadline.dispose();
   }

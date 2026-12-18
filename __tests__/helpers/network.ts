@@ -106,6 +106,34 @@ export function responseWithStream(
     timers.add(timer);
   };
 
+  const enqueueChunk = (c: ReadableStreamDefaultController<Uint8Array>, text: string): void => {
+    if (done) return;
+    try {
+      c.enqueue(encoder.encode(text));
+    } catch {
+      /* 流已关闭或出错 */
+    }
+  };
+  const scheduleChunks = (c: ReadableStreamDefaultController<Uint8Array>): number => {
+    let elapsed = 0;
+    for (const chunk of options.chunks ?? []) {
+      elapsed += chunk.delayMs ?? 0;
+      schedule(elapsed, () => enqueueChunk(c, chunk.text));
+    }
+    return elapsed;
+  };
+  const scheduleCompletion = (elapsed: number): void => {
+    if (options.hang) return;
+    if (options.error) {
+      const err = options.error;
+      schedule(elapsed + (err.delayMs ?? 0), () =>
+        finishError(err.error ?? new TypeError("terminated")),
+      );
+      return;
+    }
+    schedule(elapsed + (options.closeDelayMs ?? 0), finishClose);
+  };
+
   const stream = new ReadableStream<Uint8Array>({
     start(c) {
       controller = c;
@@ -114,29 +142,7 @@ export function responseWithStream(
         return;
       }
       signal?.addEventListener("abort", onAbort, { once: true });
-
-      let elapsed = 0;
-      for (const chunk of options.chunks ?? []) {
-        elapsed += chunk.delayMs ?? 0;
-        schedule(elapsed, () => {
-          if (done) return;
-          try {
-            c.enqueue(encoder.encode(chunk.text));
-          } catch {
-            /* 流已关闭或出错 */
-          }
-        });
-      }
-
-      if (options.hang) return;
-      if (options.error) {
-        const err = options.error;
-        schedule(elapsed + (err.delayMs ?? 0), () =>
-          finishError(err.error ?? new TypeError("terminated")),
-        );
-        return;
-      }
-      schedule(elapsed + (options.closeDelayMs ?? 0), finishClose);
+      scheduleCompletion(scheduleChunks(c));
     },
     cancel(reason) {
       done = true;
@@ -225,189 +231,202 @@ export interface SearxngFaultOptions {
   onBodyCancel?: () => void;
 }
 
+type SearxngFaultHandler = (
+  query: string,
+  signal: AbortSignal | null,
+  options: SearxngFaultOptions,
+) => Response | Promise<Response>;
+
+const SEARXNG_FAULT_HANDLERS: Record<SearxngFaultMode, SearxngFaultHandler> = {
+  ok: (query, signal) =>
+    delayWithSignal(
+      SEARXNG_FAULT_DELAY.ok,
+      () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                url: `https://searx.example/${query}`,
+                title: `SearxngHit:${query}`,
+                content: "searx content",
+                engine: "mock",
+                score: 0.9,
+              },
+            ],
+          }),
+          { status: 200, headers: SEARCH_JSON_HEADERS },
+        ),
+      signal,
+    ),
+  empty: (_query, signal) =>
+    delayWithSignal(
+      SEARXNG_FAULT_DELAY.empty,
+      () =>
+        new Response(JSON.stringify({ results: [] }), {
+          status: 200,
+          headers: SEARCH_JSON_HEADERS,
+        }),
+      signal,
+    ),
+  http500: (_query, signal, options) =>
+    delayWithSignal(
+      SEARXNG_FAULT_DELAY.http500,
+      () =>
+        responseWithStream(signal, {
+          status: 500,
+          headers: SEARCH_JSON_HEADERS,
+          chunks: [{ text: "searxng failure" }],
+          hang: true,
+          onCancel: () => options.onBodyCancel?.(),
+        }),
+      signal,
+    ),
+  timeout: (_query, signal) => hangUntilAbort(signal),
+  body_hang: (_query, signal) =>
+    Promise.resolve(
+      responseWithStream(signal, {
+        headers: SEARCH_JSON_HEADERS,
+        chunks: [{ text: '{"results":[' }],
+        hang: true,
+      }),
+    ),
+  network: (_query, signal) =>
+    delayWithSignal(
+      SEARXNG_FAULT_DELAY.network,
+      () => {
+        throw new Error("searxng network down");
+      },
+      signal,
+    ),
+  invalid_json: (_query, signal) =>
+    delayWithSignal(
+      SEARXNG_FAULT_DELAY.invalid_json,
+      () =>
+        new Response("<not-json>", {
+          status: 200,
+          headers: SEARCH_JSON_HEADERS,
+        }),
+      signal,
+    ),
+  cancelled: (_query, signal) =>
+    delayWithSignal(
+      SEARXNG_FAULT_DELAY.cancelled,
+      () => {
+        const err = new Error("searxng request cancelled");
+        err.name = "AbortError";
+        throw err;
+      },
+      signal,
+    ),
+};
+
 export function buildSearxngFaultResponse(
   mode: SearxngFaultMode,
   query: string,
   signal: AbortSignal | null,
   options: SearxngFaultOptions = {},
 ): Response | Promise<Response> {
-  switch (mode) {
-    case "ok":
-      return delayWithSignal(
-        SEARXNG_FAULT_DELAY.ok,
-        () =>
-          new Response(
-            JSON.stringify({
-              results: [
-                {
-                  url: `https://searx.example/${query}`,
-                  title: `SearxngHit:${query}`,
-                  content: "searx content",
-                  engine: "mock",
-                  score: 0.9,
-                },
-              ],
-            }),
-            { status: 200, headers: SEARCH_JSON_HEADERS },
-          ),
-        signal,
-      );
-    case "empty":
-      return delayWithSignal(
-        SEARXNG_FAULT_DELAY.empty,
-        () =>
-          new Response(JSON.stringify({ results: [] }), {
-            status: 200,
-            headers: SEARCH_JSON_HEADERS,
-          }),
-        signal,
-      );
-    case "http500":
-      return delayWithSignal(
-        SEARXNG_FAULT_DELAY.http500,
-        () =>
-          responseWithStream(signal, {
-            status: 500,
-            headers: SEARCH_JSON_HEADERS,
-            chunks: [{ text: "searxng failure" }],
-            hang: true,
-            onCancel: () => options.onBodyCancel?.(),
-          }),
-        signal,
-      );
-    case "timeout":
-      return hangUntilAbort(signal);
-    case "body_hang":
-      return Promise.resolve(
-        responseWithStream(signal, {
-          headers: SEARCH_JSON_HEADERS,
-          chunks: [{ text: '{"results":[' }],
-          hang: true,
-        }),
-      );
-    case "network":
-      return delayWithSignal(
-        SEARXNG_FAULT_DELAY.network,
-        () => {
-          throw new Error("searxng network down");
-        },
-        signal,
-      );
-    case "invalid_json":
-      return delayWithSignal(
-        SEARXNG_FAULT_DELAY.invalid_json,
-        () =>
-          new Response("<not-json>", {
-            status: 200,
-            headers: SEARCH_JSON_HEADERS,
-          }),
-        signal,
-      );
-    case "cancelled":
-      return delayWithSignal(
-        SEARXNG_FAULT_DELAY.cancelled,
-        () => {
-          const err = new Error("searxng request cancelled");
-          err.name = "AbortError";
-          throw err;
-        },
-        signal,
-      );
-  }
+  return SEARXNG_FAULT_HANDLERS[mode](query, signal, options);
 }
+
+type DeepseekFaultHandler = (
+  query: string,
+  signal: AbortSignal | null,
+) => Response | Promise<Response>;
+
+const DEEPSEEK_FAULT_HANDLERS: Record<DeepseekFaultMode, DeepseekFaultHandler> = {
+  ok: (query, signal) =>
+    delayWithSignal(
+      DEEPSEEK_FAULT_DELAY.ok,
+      () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                url: `https://deep.example/${query}`,
+                title: `DeepHit:${query}`,
+                summary: "deep content",
+                rerank_score: 2.4,
+              },
+            ],
+          }),
+          { status: 200, headers: SEARCH_JSON_HEADERS },
+        ),
+      signal,
+    ),
+  empty: (_query, signal) =>
+    delayWithSignal(
+      DEEPSEEK_FAULT_DELAY.empty,
+      () =>
+        new Response(JSON.stringify({ results: [] }), {
+          status: 200,
+          headers: SEARCH_JSON_HEADERS,
+        }),
+      signal,
+    ),
+  api: (_query, signal) =>
+    delayWithSignal(
+      DEEPSEEK_FAULT_DELAY.api,
+      () =>
+        new Response(JSON.stringify({ error: { message: "deep api fail" } }), {
+          status: 500,
+          headers: SEARCH_JSON_HEADERS,
+        }),
+      signal,
+    ),
+  auth: (_query, signal) =>
+    delayWithSignal(
+      DEEPSEEK_FAULT_DELAY.auth,
+      () =>
+        new Response(JSON.stringify({ error: { message: "unauthorized" } }), {
+          status: 401,
+          headers: SEARCH_JSON_HEADERS,
+        }),
+      signal,
+    ),
+  timeout: (_query, signal) => hangUntilAbort(signal),
+  body_hang: (_query, signal) =>
+    Promise.resolve(
+      responseWithStream(signal, {
+        headers: SEARCH_JSON_HEADERS,
+        chunks: [{ text: '{"results":[' }],
+        hang: true,
+      }),
+    ),
+  network: (_query, signal) =>
+    delayWithSignal(
+      DEEPSEEK_FAULT_DELAY.network,
+      () => {
+        throw new Error("deepseek network down");
+      },
+      signal,
+    ),
+  invalid: (_query, signal) =>
+    delayWithSignal(
+      DEEPSEEK_FAULT_DELAY.invalid,
+      () =>
+        new Response("<not-json>", {
+          status: 200,
+          headers: SEARCH_JSON_HEADERS,
+        }),
+      signal,
+    ),
+  cancelled: (_query, signal) =>
+    delayWithSignal(
+      DEEPSEEK_FAULT_DELAY.cancelled,
+      () => {
+        const err = new Error("deepseek request cancelled");
+        err.name = "AbortError";
+        throw err;
+      },
+      signal,
+    ),
+};
 
 export function buildDeepseekFaultResponse(
   mode: DeepseekFaultMode,
   query: string,
   signal: AbortSignal | null,
 ): Response | Promise<Response> {
-  switch (mode) {
-    case "ok":
-      return delayWithSignal(
-        DEEPSEEK_FAULT_DELAY.ok,
-        () =>
-          new Response(
-            JSON.stringify({
-              results: [
-                {
-                  url: `https://deep.example/${query}`,
-                  title: `DeepHit:${query}`,
-                  summary: "deep content",
-                  rerank_score: 2.4,
-                },
-              ],
-            }),
-            { status: 200, headers: SEARCH_JSON_HEADERS },
-          ),
-        signal,
-      );
-    case "empty":
-      return delayWithSignal(
-        DEEPSEEK_FAULT_DELAY.empty,
-        () =>
-          new Response(JSON.stringify({ results: [] }), {
-            status: 200,
-            headers: SEARCH_JSON_HEADERS,
-          }),
-        signal,
-      );
-    case "api":
-      return delayWithSignal(
-        DEEPSEEK_FAULT_DELAY.api,
-        () =>
-          new Response(JSON.stringify({ error: { message: "deep api fail" } }), {
-            status: 500,
-            headers: SEARCH_JSON_HEADERS,
-          }),
-        signal,
-      );
-    case "auth":
-      return delayWithSignal(
-        DEEPSEEK_FAULT_DELAY.auth,
-        () =>
-          new Response(JSON.stringify({ error: { message: "unauthorized" } }), {
-            status: 401,
-            headers: SEARCH_JSON_HEADERS,
-          }),
-        signal,
-      );
-    case "timeout":
-      return hangUntilAbort(signal);
-    case "body_hang":
-      return Promise.resolve(
-        responseWithStream(signal, {
-          headers: SEARCH_JSON_HEADERS,
-          chunks: [{ text: '{"results":[' }],
-          hang: true,
-        }),
-      );
-    case "network":
-      return delayWithSignal(
-        DEEPSEEK_FAULT_DELAY.network,
-        () => {
-          throw new Error("deepseek network down");
-        },
-        signal,
-      );
-    case "invalid":
-      return delayWithSignal(
-        DEEPSEEK_FAULT_DELAY.invalid,
-        () =>
-          new Response("<not-json>", {
-            status: 200,
-            headers: SEARCH_JSON_HEADERS,
-          }),
-        signal,
-      );
-    case "cancelled":
-      return delayWithSignal(
-        DEEPSEEK_FAULT_DELAY.cancelled,
-        () => {
-          const err = new Error("deepseek request cancelled");
-          err.name = "AbortError";
-          throw err;
-        },
-        signal,
-      );
-  }
+  return DEEPSEEK_FAULT_HANDLERS[mode](query, signal);
 }

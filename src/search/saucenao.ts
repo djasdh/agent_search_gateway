@@ -90,49 +90,74 @@ function pickAuthor(data: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
-/** 出处页 URL：按平台 id 构造，退到 ext_urls[0]。 */
-function pickUrl(data: Record<string, unknown>): string | undefined {
-  if (typeof data.pixiv_id === "number" || asString(data.pixiv_id)) {
-    return `https://www.pixiv.net/artworks/${String(data.pixiv_id)}`;
-  }
-  if (asString(data.pawoo_id) && asString(data.pawoo_user_acct)) {
-    return `https://pawoo.net/@${String(data.pawoo_user_acct)}/${String(data.pawoo_id)}`;
-  }
-  if (asString(data.getchu_id)) {
-    return `https://www.getchu.com/soft.phtml?id=${String(data.getchu_id)}`;
-  }
-  const exts = data.ext_urls;
-  if (Array.isArray(exts)) {
-    for (const u of exts) {
-      const s = asString(u);
-      if (s) return s;
-    }
+function isPixivId(v: unknown): boolean {
+  return typeof v === "number" || asString(v) !== undefined;
+}
+
+function pixivUrl(data: Record<string, unknown>): string | undefined {
+  if (!isPixivId(data.pixiv_id)) return undefined;
+  return `https://www.pixiv.net/artworks/${String(data.pixiv_id)}`;
+}
+
+function pawooUrl(data: Record<string, unknown>): string | undefined {
+  if (!asString(data.pawoo_id) || !asString(data.pawoo_user_acct)) return undefined;
+  return `https://pawoo.net/@${String(data.pawoo_user_acct)}/${String(data.pawoo_id)}`;
+}
+
+function getchuUrl(data: Record<string, unknown>): string | undefined {
+  if (!asString(data.getchu_id)) return undefined;
+  return `https://www.getchu.com/soft.phtml?id=${String(data.getchu_id)}`;
+}
+
+function firstExternalUrl(exts: unknown): string | undefined {
+  if (!Array.isArray(exts)) return undefined;
+  for (const u of exts) {
+    const s = asString(u);
+    if (s) return s;
   }
   return undefined;
 }
 
-/** 单条 SauceNAO 结果 → WebHit；相似度低于 `minsim` 或没有可用 URL 时丢弃。 */
-function itemToResult(item: SaucenaoItem, minsim: number): WebHit | undefined {
-  const header = item.header ?? {};
-  const data = item.data ?? {};
-  const similarity = Number(header.similarity);
+/** 出处页 URL：按平台 id 构造，退到 ext_urls[0]。 */
+function pickUrl(data: Record<string, unknown>): string | undefined {
+  return pixivUrl(data) ?? pawooUrl(data) ?? getchuUrl(data) ?? firstExternalUrl(data.ext_urls);
+}
+
+function similarityScore(item: SaucenaoItem, minsim: number): number | undefined {
+  const similarity = Number(item.header?.similarity);
   if (!Number.isFinite(similarity) || similarity < minsim) return undefined;
+  return similarity;
+}
 
-  const thumbnail = asString(header.thumbnail);
-  const url = pickUrl(data) ?? thumbnail;
-  if (!url) return undefined;
-
+function formatMatch(
+  header: SauceItemHeader,
+  data: Record<string, unknown>,
+  similarity: number,
+): { title: string; detail: string } {
   const indexName = asString(header.index_name);
   const author = pickAuthor(data);
   const title = pickTitle(data) ?? indexName ?? "SauceNAO 匹配";
   const detail: string[] = [`相似度 ${similarity.toFixed(1)}%`];
   if (indexName) detail.push(indexName);
   if (author) detail.push(`作者 ${author}`);
+  return { title, detail: detail.join(" · ") };
+}
 
+/** 单条 SauceNAO 结果 → WebHit；相似度低于 `minsim` 或没有可用 URL 时丢弃。 */
+function itemToResult(item: SaucenaoItem, minsim: number): WebHit | undefined {
+  const similarity = similarityScore(item, minsim);
+  if (similarity === undefined) return undefined;
+  const header = item.header ?? {};
+  const data = item.data ?? {};
+  const thumbnail = asString(header.thumbnail);
+  const url = pickUrl(data) ?? thumbnail;
+  if (!url) return undefined;
+
+  const { title, detail } = formatMatch(header, data, similarity);
   return {
     url,
     title,
-    content: detail.join(" · "),
+    content: detail,
     engine: "saucenao",
     score: similarity / 100,
     imgSrc: thumbnail,
@@ -163,6 +188,94 @@ function requestFailure(err: unknown, deadline: Deadline, timeoutMs: number): So
   return classifyFetchError(err, timeoutMs, "SauceNAO", deadline.timedOut());
 }
 
+function saucenaoCanceled(): SourceCall {
+  return { ok: false, error: { kind: "timeout", message: "SauceNAO 请求已取消或超时" } };
+}
+
+function saucenaoBaseUrl(baseUrl: string | undefined): string {
+  return (baseUrl ?? "https://saucenao.com").replace(/\/+$/, "");
+}
+
+function buildSaucenaoSearchParams(opts: SaucenaoOptions): URLSearchParams {
+  const params = new URLSearchParams();
+  params.set("output_type", "2");
+  params.set("db", "999");
+  // numres 是发给 SauceNAO 的远端召回数；本地 saucenaoToResults 仍按 maxResults 选择。
+  params.set("numres", String(Math.max(1, Math.min(40, opts.maxResults))));
+  params.set("minsim", String(opts.minsim));
+  params.set("hide", "0");
+  if (opts.apiKey) params.set("api_key", opts.apiKey);
+  return params;
+}
+
+function buildSaucenaoBody(input: ImageInput, params: URLSearchParams): FormData | undefined {
+  if (input.kind === "url") {
+    params.set("url", input.url);
+    return undefined;
+  }
+  const form = new FormData();
+  form.append("file", new Blob([input.bytes as BlobPart], { type: input.mime }), input.filename);
+  return form;
+}
+
+async function cancelSaucenaoBody(res: Response): Promise<void> {
+  const body = res.body;
+  if (body) await body.cancel().catch(() => {});
+}
+
+async function readSaucenaoText(
+  res: Response,
+  deadline: Deadline,
+): Promise<{ ok: true; text: string } | { ok: false; result: SourceCall }> {
+  if (!res.ok) {
+    await cancelSaucenaoBody(res);
+    return {
+      ok: false,
+      result: { ok: false, error: { kind: "http", status: res.status, message: `SauceNAO HTTP ${res.status}` } },
+    };
+  }
+  if (deadline.signal.aborted) {
+    await cancelSaucenaoBody(res);
+    return { ok: false, result: saucenaoCanceled() };
+  }
+  return { ok: true, text: await withAbortSignal(res.text(), deadline.signal) };
+}
+
+function parseSaucenaoJson(text: string): { ok: true; data: SaucenaoResponse } | { ok: false } {
+  try {
+    return { ok: true, data: JSON.parse(text) as SaucenaoResponse };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function saucenaoHeaderError(header: Record<string, unknown>): SourceError | undefined {
+  const status = toInt(header.status);
+  if (status === undefined || status >= 0) return undefined;
+  const msg = asString(header.message) ?? `status=${status}`;
+  return { kind: "api", message: `SauceNAO 拒绝：${msg}` };
+}
+
+function saucenaoDataResult(data: SaucenaoResponse, opts: SaucenaoOptions, latencyMs: number): SourceCall {
+  const header = data.header ?? {};
+  const error = saucenaoHeaderError(header);
+  if (error) return { ok: false, error };
+  return {
+    ok: true,
+    results: saucenaoToResults(data, opts.maxResults, opts.minsim),
+    latencyMs,
+    remaining: { short: toInt(header.short_remaining), long: toInt(header.long_remaining) },
+  };
+}
+
+function finishSaucenaoText(text: string, opts: SaucenaoOptions, latencyMs: number): SourceCall {
+  const parsed = parseSaucenaoJson(text);
+  if (!parsed.ok) {
+    return { ok: false, error: { kind: "invalid_json", message: "SauceNAO 返回非 JSON" } };
+  }
+  return saucenaoDataResult(parsed.data, opts, latencyMs);
+}
+
 /**
  * 调 SauceNAO API。失败不抛裸异常，返回结构化错误（与其它附加源同形）。
  * URL 输入 → `url=` 查询参数；本地图 → multipart 字段 `file`（直传，不经图床）。
@@ -172,34 +285,15 @@ export async function searchSaucenao(
   input: ImageInput,
   signal?: AbortSignal,
 ): Promise<SourceCall> {
-  const base = (opts.baseUrl ?? "https://saucenao.com").replace(/\/+$/, "");
-  if (signal?.aborted) {
-    return { ok: false, error: { kind: "timeout", message: "SauceNAO 请求已取消或超时" } };
-  }
-  const params = new URLSearchParams();
-  params.set("output_type", "2");
-  params.set("db", "999");
-  // numres 是发给 SauceNAO 的远端召回数；本地 saucenaoToResults 仍按 maxResults 选择。
-  params.set("numres", String(Math.max(1, Math.min(40, opts.maxResults))));
-  params.set("minsim", String(opts.minsim));
-  params.set("hide", "0");
-  if (opts.apiKey) params.set("api_key", opts.apiKey);
-
-  let body: FormData | undefined;
-  if (input.kind === "url") {
-    params.set("url", input.url);
-  } else {
-    const form = new FormData();
-    form.append("file", new Blob([input.bytes as BlobPart], { type: input.mime }), input.filename);
-    body = form;
-  }
+  const base = saucenaoBaseUrl(opts.baseUrl);
+  if (signal?.aborted) return saucenaoCanceled();
+  const params = buildSaucenaoSearchParams(opts);
+  const body = buildSaucenaoBody(input, params);
 
   const start = Date.now();
   const deadline = createDeadline(signal, opts.timeoutMs);
   try {
-    if (deadline.signal.aborted) {
-      return { ok: false, error: { kind: "timeout", message: "SauceNAO 请求已取消或超时" } };
-    }
+    if (deadline.signal.aborted) return saucenaoCanceled();
     const res = await withAbortSignal(
       fetch(`${base}/search.php?${params.toString()}`, {
         method: "POST",
@@ -210,34 +304,9 @@ export async function searchSaucenao(
       deadline.signal,
     );
     const latencyMs = Date.now() - start;
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return { ok: false, error: { kind: "http", status: res.status, message: `SauceNAO HTTP ${res.status}` } };
-    }
-    if (deadline.signal.aborted) {
-      await res.body?.cancel().catch(() => {});
-      return { ok: false, error: { kind: "timeout", message: "SauceNAO 请求已取消或超时" } };
-    }
-    const text = await withAbortSignal(res.text(), deadline.signal);
-    let data: SaucenaoResponse;
-    try {
-      data = JSON.parse(text) as SaucenaoResponse;
-    } catch {
-      return { ok: false, error: { kind: "invalid_json", message: "SauceNAO 返回非 JSON" } };
-    }
-    const header = data.header ?? {};
-    const status = toInt(header.status);
-    // status < 0：key 无效 / 匿名不允许 / 超额等业务拒绝
-    if (status !== undefined && status < 0) {
-      const msg = asString(header.message) ?? `status=${status}`;
-      return { ok: false, error: { kind: "api", message: `SauceNAO 拒绝：${msg}` } };
-    }
-    return {
-      ok: true,
-      results: saucenaoToResults(data, opts.maxResults, opts.minsim),
-      latencyMs,
-      remaining: { short: toInt(header.short_remaining), long: toInt(header.long_remaining) },
-    };
+    const read = await readSaucenaoText(res, deadline);
+    if (!read.ok) return read.result;
+    return finishSaucenaoText(read.text, opts, latencyMs);
   } catch (err) {
     return { ok: false, error: requestFailure(err, deadline, opts.timeoutMs) };
   } finally {

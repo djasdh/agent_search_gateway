@@ -190,6 +190,66 @@ export function versionGte(a, b) {
 // 参数与版本
 // ---------------------------------------------------------------------------
 
+const BOOLEAN_FLAGS = new Map([
+  ['--help', 'help'],
+  ['-h', 'help'],
+  ['--check', 'check'],
+  ['--no-restart', 'noRestart'],
+  ['--jsonl', 'jsonl'],
+  ['--force', 'force'],
+]);
+
+function applyBooleanFlag(opts, arg) {
+  const key = BOOLEAN_FLAGS.get(arg);
+  if (!key) return false;
+  opts[key] = true;
+  return true;
+}
+
+function takeOptionValue(arg, argv, index) {
+  if (arg === '--version') {
+    return { key: 'version', value: argv[index + 1], nextIndex: index + 1 };
+  }
+  if (arg.startsWith('--version=')) {
+    return { key: 'version', value: arg.slice('--version='.length), nextIndex: index };
+  }
+  if (arg === '--repo') {
+    return { key: 'repo', value: argv[index + 1], nextIndex: index + 1 };
+  }
+  if (arg.startsWith('--repo=')) {
+    return { key: 'repo', value: arg.slice('--repo='.length), nextIndex: index };
+  }
+  return null;
+}
+
+function validateVersionOption(value) {
+  if (!value || value.startsWith('-')) {
+    throw new UpdateError('--version 需要一个版本号，例如 --version 1.2.3', 2);
+  }
+  return value;
+}
+
+function validateRepoOption(value) {
+  if (!value) {
+    throw new UpdateError('--repo 需要一个 owner/name 形式的仓库名', 2);
+  }
+  return value;
+}
+
+function applyOptionValue(opts, option) {
+  if (option.key === 'version') {
+    opts.version = validateVersionOption(option.value);
+    return;
+  }
+  opts.repo = validateRepoOption(option.value);
+}
+
+function validateRepoFormat(opts) {
+  if (opts.repo && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.repo)) {
+    throw new UpdateError(`--repo 格式错误: ${opts.repo}（应为 owner/name）`, 2);
+  }
+}
+
 export function parseArgs(argv) {
   const opts = {
     version: null,
@@ -204,40 +264,11 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
 
-    if (arg === '--help' || arg === '-h') {
-      opts.help = true;
-      continue;
-    }
-    if (arg === '--check') {
-      opts.check = true;
-      continue;
-    }
-    if (arg === '--no-restart') {
-      opts.noRestart = true;
-      continue;
-    }
-    if (arg === '--jsonl') {
-      opts.jsonl = true;
-      continue;
-    }
-    if (arg === '--force') {
-      opts.force = true;
-      continue;
-    }
-    if (arg === '--version' || arg.startsWith('--version=')) {
-      const value = arg === '--version' ? argv[++i] : arg.slice('--version='.length);
-      if (!value || value.startsWith('-')) {
-        throw new UpdateError('--version 需要一个版本号，例如 --version 1.2.3', 2);
-      }
-      opts.version = value;
-      continue;
-    }
-    if (arg === '--repo' || arg.startsWith('--repo=')) {
-      const value = arg === '--repo' ? argv[++i] : arg.slice('--repo='.length);
-      if (!value) {
-        throw new UpdateError('--repo 需要一个 owner/name 形式的仓库名', 2);
-      }
-      opts.repo = value;
+    if (applyBooleanFlag(opts, arg)) continue;
+    const option = takeOptionValue(arg, argv, i);
+    if (option) {
+      applyOptionValue(opts, option);
+      i = option.nextIndex;
       continue;
     }
     if (arg.startsWith('-')) {
@@ -246,10 +277,7 @@ export function parseArgs(argv) {
     throw new UpdateError(`不支持的位置参数: ${arg}\n\n${USAGE}`, 2);
   }
 
-  if (opts.repo && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.repo)) {
-    throw new UpdateError(`--repo 格式错误: ${opts.repo}（应为 owner/name）`, 2);
-  }
-
+  validateRepoFormat(opts);
   return opts;
 }
 
@@ -387,6 +415,14 @@ function authHeaders(url, token, accept) {
   return headers;
 }
 
+function toFetchUpdateError(error, url, timeoutMs, timedOut) {
+  if (error instanceof UpdateError) return error;
+  if (timedOut || isAbortLikeError(error)) {
+    return new UpdateError(`请求超时（${Math.round(timeoutMs / 1000)} 秒）: ${url}`);
+  }
+  return new UpdateError(`网络请求失败: ${url}\n${error.message}`);
+}
+
 async function fetchWithTimeout(
   url,
   options = {},
@@ -398,11 +434,7 @@ async function fetchWithTimeout(
     const res = await fetch(url, { ...options, signal: timeout.signal });
     return await consume(res);
   } catch (error) {
-    if (error instanceof UpdateError) throw error;
-    if (timeout.timedOut() || isAbortLikeError(error)) {
-      throw new UpdateError(`请求超时（${Math.round(timeoutMs / 1000)} 秒）: ${url}`);
-    }
-    throw new UpdateError(`网络请求失败: ${url}\n${error.message}`);
+    throw toFetchUpdateError(error, url, timeoutMs, timeout.timedOut());
   } finally {
     timeout.dispose();
   }
@@ -476,40 +508,48 @@ async function fetchJson(url, token) {
     : new UpdateError(lastError instanceof Error ? lastError.message : String(lastError));
 }
 
+function releaseVersion(data) {
+  return normalizeVersion(data.tag_name || data.name || '');
+}
+
+function textOrEmpty(value) {
+  return value || '';
+}
+
+function releaseAssets(data) {
+  return Array.isArray(data.assets) ? data.assets : [];
+}
+
 function toRelease(data) {
   if (!data || typeof data !== 'object') {
     throw new UpdateError('Release 数据格式异常');
   }
-  const version = normalizeVersion(data.tag_name || data.name || '');
   return {
-    version,
-    tagName: data.tag_name || '',
-    assets: Array.isArray(data.assets) ? data.assets : [],
-    htmlUrl: data.html_url || '',
-    publishedAt: data.published_at || '',
+    version: releaseVersion(data),
+    tagName: textOrEmpty(data.tag_name),
+    assets: releaseAssets(data),
+    htmlUrl: textOrEmpty(data.html_url),
+    publishedAt: textOrEmpty(data.published_at),
   };
 }
 
-/** 查询 latest Release，或按 --version 查询指定 tag */
-export async function resolveRelease({ repo, version, token }) {
-  const base = `${GITHUB_API}/repos/${repo}/releases`;
-
-  if (version) {
-    const candidates = [`${base}/tags/v${version}`, `${base}/tags/${version}`];
-    let lastError = null;
-    for (const url of candidates) {
-      try {
-        return toRelease(await fetchJson(url, token));
-      } catch (error) {
-        lastError = error;
-        if (error.status !== 404) throw error;
-      }
+async function resolveVersionedRelease(base, repo, version, token) {
+  const candidates = [`${base}/tags/v${version}`, `${base}/tags/${version}`];
+  let lastError = null;
+  for (const url of candidates) {
+    try {
+      return toRelease(await fetchJson(url, token));
+    } catch (error) {
+      lastError = error;
+      if (error.status !== 404) throw error;
     }
-    throw new UpdateError(
-      `未找到版本 ${version} 的 Release（仓库 ${repo}）。${lastError ? `\n${lastError.message.split('\n')[0]}` : ''}`,
-    );
   }
+  throw new UpdateError(
+    `未找到版本 ${version} 的 Release（仓库 ${repo}）。${lastError ? `\n${lastError.message.split('\n')[0]}` : ''}`,
+  );
+}
 
+async function resolveLatestRelease(base, repo, token) {
   try {
     return toRelease(await fetchJson(`${base}/latest`, token));
   } catch (error) {
@@ -518,6 +558,13 @@ export async function resolveRelease({ repo, version, token }) {
     }
     throw error;
   }
+}
+
+/** 查询 latest Release，或按 --version 查询指定 tag */
+export async function resolveRelease({ repo, version, token }) {
+  const base = `${GITHUB_API}/repos/${repo}/releases`;
+  if (version) return resolveVersionedRelease(base, repo, version, token);
+  return resolveLatestRelease(base, repo, token);
 }
 
 async function downloadWithFetch(url, tmp, headers) {
@@ -580,6 +627,22 @@ function wgetProxyEnv() {
   return env;
 }
 
+function assertWgetRedirects(stderr, url) {
+  let current = url;
+  for (const match of stderr.matchAll(/^\s*Location:\s*(\S+)\s*$/gim)) {
+    let next;
+    try {
+      next = new URL(match[1], current);
+    } catch {
+      throw new UpdateError(`wget 重定向地址不合法: ${match[1]}`);
+    }
+    if (next.protocol !== 'https:') {
+      throw new UpdateError(`安全限制：wget 尝试重定向到非 https 地址 ${next.href}`);
+    }
+    current = next.href;
+  }
+}
+
 async function downloadWithWget(url, tmp, headers) {
   const command = process.platform === 'win32' ? 'wget.exe' : 'wget';
   // --server-response 用于检查每一跳重定向；--https-only 只覆盖递归模式，
@@ -604,19 +667,58 @@ async function downloadWithWget(url, tmp, headers) {
   }
 
   // 逐跳解析 Location，拒绝任何降级到 http 的重定向
-  let current = url;
-  for (const match of result.stderr.matchAll(/^\s*Location:\s*(\S+)\s*$/gim)) {
-    let next;
-    try {
-      next = new URL(match[1], current);
-    } catch {
-      throw new UpdateError(`wget 重定向地址不合法: ${match[1]}`);
-    }
-    if (next.protocol !== 'https:') {
-      throw new UpdateError(`安全限制：wget 尝试重定向到非 https 地址 ${next.href}`);
-    }
-    current = next.href;
+  assertWgetRedirects(result.stderr, url);
+}
+
+async function runDownloadAttempt(label, attempt, tmp, dest) {
+  await attempt();
+  const stat = await fsp.stat(tmp);
+  if (!stat.isFile() || stat.size === 0) {
+    throw new UpdateError('下载内容为空');
   }
+  await fsp.rename(tmp, dest);
+  if (label !== 'Node fetch') {
+    log(`已通过 ${label} 下载: ${path.basename(dest)}`);
+  }
+}
+
+function downloadSequence(proxyKey, viaFetch, viaCurl, viaWget) {
+  if (proxyKey) {
+    return [
+      ['curl', viaCurl],
+      ['wget', viaWget],
+      ['Node fetch', viaFetch],
+    ];
+  }
+  return [
+    ['Node fetch', viaFetch],
+    ['curl', viaCurl],
+    ['wget', viaWget],
+  ];
+}
+
+function formatAttemptError(label, error) {
+  const reason = truncate(
+    error && error.message ? error.message : String(error),
+    500,
+  ).replace(/\s*\n\s*/g, ' ');
+  return `${label}: ${reason}`;
+}
+
+function warnDownloadFallback(label, proxyKey) {
+  if (proxyKey && label === 'curl') {
+    warn('curl 下载失败，继续尝试 wget / Node fetch。');
+  } else if (!proxyKey && label === 'Node fetch') {
+    warn('内置 fetch 下载失败，尝试回退到 curl/wget ...');
+  }
+}
+
+function downloadFailureError(url, attempts, proxyKey) {
+  const detail = attempts.map((item, index) => `  ${index + 1}. ${item}`).join('\n');
+  const hint = proxyKey
+    ? `已检测到代理环境变量 ${proxyKey}；请确认代理可用（例如 HTTPS_PROXY=http://127.0.0.1:7897），并检查 NO_PROXY 设置。`
+    : '若在代理环境，请设置 HTTPS_PROXY（或 https_proxy），例如 HTTPS_PROXY=http://127.0.0.1:7897 后重试。';
+  return new UpdateError(`下载失败: ${url}\n${detail}\n${hint}`);
 }
 
 /**
@@ -644,56 +746,24 @@ export async function downloadFile(url, dest, token) {
   const viaFetch = () => downloadWithFetch(url, tmp, headers);
   const viaCurl = () => downloadWithCurl(url, tmp, headers);
   const viaWget = () => downloadWithWget(url, tmp, headers);
-
-  const sequence = proxyKey
-    ? [
-        ['curl', viaCurl],
-        ['wget', viaWget],
-        ['Node fetch', viaFetch],
-      ]
-    : [
-        ['Node fetch', viaFetch],
-        ['curl', viaCurl],
-        ['wget', viaWget],
-      ];
+  const sequence = downloadSequence(proxyKey, viaFetch, viaCurl, viaWget);
 
   try {
     for (const [label, attempt] of sequence) {
       try {
-        await attempt();
-        const stat = await fsp.stat(tmp);
-        if (!stat.isFile() || stat.size === 0) {
-          throw new UpdateError('下载内容为空');
-        }
-        await fsp.rename(tmp, dest);
-        if (label !== 'Node fetch') {
-          log(`已通过 ${label} 下载: ${path.basename(dest)}`);
-        }
+        await runDownloadAttempt(label, attempt, tmp, dest);
         return label;
       } catch (error) {
-        const reason = truncate(
-          error && error.message ? error.message : String(error),
-          500,
-        ).replace(/\s*\n\s*/g, ' ');
-        attempts.push(`${label}: ${reason}`);
+        attempts.push(formatAttemptError(label, error));
         await fsp.rm(tmp, { force: true }).catch(() => {});
-        if (proxyKey && label === 'curl') {
-          warn('curl 下载失败，继续尝试 wget / Node fetch。');
-        } else if (!proxyKey && label === 'Node fetch') {
-          warn('内置 fetch 下载失败，尝试回退到 curl/wget ...');
-        }
+        warnDownloadFallback(label, proxyKey);
       }
     }
   } finally {
     await fsp.rm(tmp, { force: true }).catch(() => {});
   }
 
-  const detail = attempts.map((item, index) => `  ${index + 1}. ${item}`).join('\n');
-  const hint = proxyKey
-    ? `已检测到代理环境变量 ${proxyKey}；请确认代理可用（例如 HTTPS_PROXY=http://127.0.0.1:7897），并检查 NO_PROXY 设置。`
-    : '若在代理环境，请设置 HTTPS_PROXY（或 https_proxy），例如 HTTPS_PROXY=http://127.0.0.1:7897 后重试。';
-
-  throw new UpdateError(`下载失败: ${url}\n${detail}\n${hint}`);
+  throw downloadFailureError(url, attempts, proxyKey);
 }
 
 // ---------------------------------------------------------------------------
@@ -797,24 +867,27 @@ async function listZipWithPowerShell(file) {
   });
 }
 
-export async function listArchiveEntries(file, kind) {
-  if (kind === 'zip') {
-    if (process.platform === 'win32') {
-      let output = await tryRun('tar', ['-tf', file]);
-      if (output === null) output = await listZipWithPowerShell(file);
-      if (output === null) {
-        throw new UpdateError('无法读取 zip 内容：系统 tar 与 PowerShell 均不可用。');
-      }
-      return splitLines(output);
-    }
-    let output = await tryRun('unzip', ['-Z1', file]);
-    if (output === null) output = await tryRun('tar', ['-tf', file]);
-    if (output === null) {
-      throw new UpdateError('无法读取 zip 内容：请安装 unzip 或使用支持 zip 的 tar。');
-    }
-    return splitLines(output);
+async function listWindowsZipEntries(file) {
+  let output = await tryRun('tar', ['-tf', file]);
+  if (output === null) output = await listZipWithPowerShell(file);
+  if (output === null) {
+    throw new UpdateError('无法读取 zip 内容：系统 tar 与 PowerShell 均不可用。');
   }
+  return splitLines(output);
+}
 
+async function listZipEntries(file) {
+  if (process.platform === 'win32') return listWindowsZipEntries(file);
+  let output = await tryRun('unzip', ['-Z1', file]);
+  if (output === null) output = await tryRun('tar', ['-tf', file]);
+  if (output === null) {
+    throw new UpdateError('无法读取 zip 内容：请安装 unzip 或使用支持 zip 的 tar。');
+  }
+  return splitLines(output);
+}
+
+export async function listArchiveEntries(file, kind) {
+  if (kind === 'zip') return listZipEntries(file);
   const output = await tryRun('tar', ['-tzf', file]);
   if (output === null) {
     throw new UpdateError('无法读取 tar.gz 内容：系统 tar 不可用或文件已损坏。');
@@ -881,6 +954,27 @@ export async function extractArchive(file, kind, destDir) {
   }
 }
 
+async function assertSymlinkContained(full, realRoot) {
+  const link = await fsp.readlink(full);
+  const resolved = path.resolve(path.dirname(full), link);
+  if (!isInside(resolved, realRoot)) {
+    throw new UpdateError(
+      `安装包包含指向外部的符号链接，拒绝使用: ${path.relative(realRoot, full)} -> ${link}`,
+    );
+  }
+  try {
+    const real = await fsp.realpath(full);
+    if (!isInside(real, realRoot)) {
+      throw new UpdateError(
+        `安装包包含指向外部的符号链接，拒绝使用: ${path.relative(realRoot, full)}`,
+      );
+    }
+  } catch (error) {
+    if (error instanceof UpdateError) throw error;
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
 /** 解压后检查：所有符号链接都不得指向临时目录之外 */
 export async function assertTreeContained(rootDir) {
   const realRoot = await fsp.realpath(rootDir);
@@ -891,24 +985,7 @@ export async function assertTreeContained(rootDir) {
       const full = path.join(dir, entry.name);
       const stat = await fsp.lstat(full);
       if (stat.isSymbolicLink()) {
-        const link = await fsp.readlink(full);
-        const resolved = path.resolve(path.dirname(full), link);
-        if (!isInside(resolved, realRoot)) {
-          throw new UpdateError(
-            `安装包包含指向外部的符号链接，拒绝使用: ${path.relative(realRoot, full)} -> ${link}`,
-          );
-        }
-        try {
-          const real = await fsp.realpath(full);
-          if (!isInside(real, realRoot)) {
-            throw new UpdateError(
-              `安装包包含指向外部的符号链接，拒绝使用: ${path.relative(realRoot, full)}`,
-            );
-          }
-        } catch (error) {
-          if (error instanceof UpdateError) throw error;
-          if (error.code !== 'ENOENT') throw error;
-        }
+        await assertSymlinkContained(full, realRoot);
       } else if (stat.isDirectory()) {
         await walk(full);
       }
@@ -952,6 +1029,26 @@ export async function findPackageRoot(tmpDir) {
 // 状态文件
 // ---------------------------------------------------------------------------
 
+function parseInstalledJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new UpdateError(
+      `data/installed.json 不是合法 JSON，请先修复或删除该文件（为避免误删版本，本次不继续）。`,
+    );
+  }
+}
+
+function normalizeInstalledEntry(source) {
+  if (!source || typeof source !== 'object') return null;
+  if (typeof source.version !== 'string' || typeof source.dir !== 'string') return null;
+  return {
+    version: source.version,
+    dir: source.dir,
+    installedAt: source.installedAt || null,
+  };
+}
+
 /** 安装状态读取；返回 installed = null 表示首次安装 */
 export async function readInstalled(dataDir) {
   const file = path.join(dataDir, 'installed.json');
@@ -965,35 +1062,18 @@ export async function readInstalled(dataDir) {
     throw new UpdateError(`读取 ${file} 失败: ${error.message}`);
   }
 
-  let raw;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    throw new UpdateError(
-      `data/installed.json 不是合法 JSON，请先修复或删除该文件（为避免误删版本，本次不继续）。`,
-    );
-  }
+  const raw = parseInstalledJson(text);
 
   // 兼容早期可能存在的平铺结构
   const currentSource = raw.current || (raw.version && raw.dir ? raw : null);
   const previousSource = raw.previous || null;
 
-  const normalize = (source) => {
-    if (!source || typeof source !== 'object') return null;
-    if (typeof source.version !== 'string' || typeof source.dir !== 'string') return null;
-    return {
-      version: source.version,
-      dir: source.dir,
-      installedAt: source.installedAt || null,
-    };
-  };
-
   return {
     file,
     installed: {
       raw,
-      current: normalize(currentSource),
-      previous: normalize(previousSource),
+      current: normalizeInstalledEntry(currentSource),
+      previous: normalizeInstalledEntry(previousSource),
     },
   };
 }
@@ -1024,6 +1104,37 @@ export async function writeInstalled(dataDir, { repo, platform, current, previou
   return payload;
 }
 
+async function removeStaleCurrentLink(linkPath) {
+  try {
+    const stat = await fsp.lstat(linkPath);
+    if (stat.isSymbolicLink() || stat.isFile()) {
+      await fsp.rm(linkPath, { force: true });
+    }
+  } catch {
+    /* 不存在则忽略 */
+  }
+}
+
+async function writeCurrentSymlink(dataDir, releaseDir) {
+  const linkPath = path.join(dataDir, 'current');
+  const tmpLink = `${linkPath}.tmp-${randomSuffix()}`;
+  try {
+    const target = path.relative(dataDir, releaseDir) || '.';
+    await fsp.symlink(target, tmpLink, 'dir');
+    await fsp.rename(tmpLink, linkPath);
+    return 'symlink';
+  } catch (error) {
+    await fsp.rm(tmpLink, { force: true }).catch(() => {});
+    // 移除可能残留、指向旧版本的符号链接，让使用方回退到 current.json
+    await removeStaleCurrentLink(linkPath);
+    warn(
+      `文件系统不支持符号链接或创建失败（${error.code || error.message}），` +
+        '已退化为使用 data/current.json。',
+    );
+    return 'json';
+  }
+}
+
 /**
  * 写入当前版本：
  *   - 始终写 data/current.json（含 dir / version / previousDir / previousVersion）；
@@ -1050,57 +1161,45 @@ export async function writeCurrentState({
 
   let mode = 'json';
   if (process.platform !== 'win32') {
-    const linkPath = path.join(dataDir, 'current');
-    const tmpLink = `${linkPath}.tmp-${randomSuffix()}`;
-    try {
-      const target = path.relative(dataDir, releaseDir) || '.';
-      await fsp.symlink(target, tmpLink, 'dir');
-      await fsp.rename(tmpLink, linkPath);
-      mode = 'symlink';
-    } catch (error) {
-      await fsp.rm(tmpLink, { force: true }).catch(() => {});
-      // 移除可能残留、指向旧版本的符号链接，让使用方回退到 current.json
-      try {
-        const stat = await fsp.lstat(linkPath);
-        if (stat.isSymbolicLink() || stat.isFile()) {
-          await fsp.rm(linkPath, { force: true });
-        }
-      } catch {
-        /* 不存在则忽略 */
-      }
-      warn(
-        `文件系统不支持符号链接或创建失败（${error.code || error.message}），` +
-          '已退化为使用 data/current.json。',
-      );
-    }
+    mode = await writeCurrentSymlink(dataDir, releaseDir);
   }
 
   return { mode, payload };
 }
 
-/** 清理旧版本目录：保留最近 3 个，当前与 previous 永不删除 */
-export async function cleanupReleases({ releasesRoot, protectedDirs = [], keep = RELEASES_KEEP }) {
+function isReleaseDirEntry(entry) {
+  return entry.isDirectory() || entry.isSymbolicLink();
+}
+
+async function statReleaseEntry(full) {
+  try {
+    return await fsp.stat(full);
+  } catch {
+    return null;
+  }
+}
+
+async function listReleaseDirs(releasesRoot) {
   let entries;
   try {
     entries = await fsp.readdir(releasesRoot, { withFileTypes: true });
   } catch (error) {
-    if (error.code === 'ENOENT') return { removed: [] };
+    if (error.code === 'ENOENT') return null;
     throw error;
   }
 
   const dirs = [];
   for (const entry of entries) {
-    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+    if (!isReleaseDirEntry(entry)) continue;
     const full = path.join(releasesRoot, entry.name);
-    let stat;
-    try {
-      stat = await fsp.stat(full);
-    } catch {
-      continue;
-    }
+    const stat = await statReleaseEntry(full);
+    if (!stat) continue;
     dirs.push({ name: entry.name, dir: full, mtime: stat.mtimeMs });
   }
+  return dirs;
+}
 
+async function resolveProtectedPaths(protectedDirs) {
   const protectedPaths = new Set();
   for (const item of protectedDirs.filter(Boolean)) {
     protectedPaths.add(path.resolve(item));
@@ -1110,7 +1209,10 @@ export async function cleanupReleases({ releasesRoot, protectedDirs = [], keep =
       /* previous 目录可能已被手工删除，忽略 */
     }
   }
+  return protectedPaths;
+}
 
+function selectReleaseCleanup(dirs, protectedPaths, keep) {
   const sorted = dirs.sort((a, b) => b.mtime - a.mtime);
   const kept = new Set();
   for (const item of sorted) {
@@ -1133,7 +1235,10 @@ export async function cleanupReleases({ releasesRoot, protectedDirs = [], keep =
     }
     removed.push(item);
   }
+  return removed;
+}
 
+async function removeReleaseDirs(removed) {
   for (const item of removed) {
     try {
       await fsp.rm(item.dir, { recursive: true, force: true });
@@ -1142,7 +1247,15 @@ export async function cleanupReleases({ releasesRoot, protectedDirs = [], keep =
       warn(`清理旧版本目录失败 ${path.basename(item.dir)}: ${error.message}`);
     }
   }
+}
 
+/** 清理旧版本目录：保留最近 3 个，当前与 previous 永不删除 */
+export async function cleanupReleases({ releasesRoot, protectedDirs = [], keep = RELEASES_KEEP }) {
+  const dirs = await listReleaseDirs(releasesRoot);
+  if (!dirs) return { removed: [] };
+  const protectedPaths = await resolveProtectedPaths(protectedDirs);
+  const removed = selectReleaseCleanup(dirs, protectedPaths, keep);
+  await removeReleaseDirs(removed);
   return { removed: removed.map((item) => item.dir) };
 }
 
@@ -1150,24 +1263,59 @@ export async function cleanupReleases({ releasesRoot, protectedDirs = [], keep =
 // 网关端口 / 重启 / 健康检查
 // ---------------------------------------------------------------------------
 
-function parsePortFallback(text) {
-  const lines = String(text).split(/\r?\n/);
+function isGatewayHeader(line) {
+  return /^gateway\s*:\s*(#.*)?$/.test(line);
+}
+
+function isGatewayBlockEnd(line) {
+  return /^\S/.test(line) && !line.startsWith('#');
+}
+
+function parseGatewayBlockPort(lines) {
   let inGateway = false;
   for (const line of lines) {
-    if (/^gateway\s*:\s*(#.*)?$/.test(line)) {
+    if (isGatewayHeader(line)) {
       inGateway = true;
       continue;
     }
-    if (inGateway && /^\S/.test(line) && !line.startsWith('#')) {
-      break; // 已离开 gateway 块
-    }
-    if (inGateway) {
-      const match = /^\s+port\s*:\s*["']?(\d+)["']?/.exec(line);
-      if (match) return Number.parseInt(match[1], 10);
-    }
+    if (!inGateway) continue;
+    if (isGatewayBlockEnd(line)) break; // 已离开 gateway 块
+    const match = /^\s+port\s*:\s*["']?(\d+)["']?/.exec(line);
+    if (match) return Number.parseInt(match[1], 10);
   }
-  const loose = /^\s+port\s*:\s*["']?(\d+)["']?/m.exec(String(text));
+  return null;
+}
+
+function parsePortFallback(text) {
+  const textValue = String(text);
+  const port = parseGatewayBlockPort(textValue.split(/\r?\n/));
+  if (port !== null) return port;
+  const loose = /^\s+port\s*:\s*["']?(\d+)["']?/m.exec(textValue);
   return loose ? Number.parseInt(loose[1], 10) : null;
+}
+
+function extractGatewayPort(doc) {
+  if (!doc || !doc.gateway) return null;
+  return doc.gateway.port;
+}
+
+function parseGatewayPortValue(value) {
+  if (typeof value === 'number' && Number.isInteger(value)) return value;
+  if (typeof value === 'string' && /^\d+$/.test(value)) return Number.parseInt(value, 10);
+  return null;
+}
+
+async function readYamlGatewayPort(file, text) {
+  let port = null;
+  try {
+    // yaml 是项目依赖，按需加载；若缺失则退化为简单文本解析
+    const yaml = await import('yaml');
+    const doc = yaml.parse(text);
+    port = parseGatewayPortValue(extractGatewayPort(doc));
+  } catch (error) {
+    warn(`解析 gateway.yaml 失败（${error.message}），尝试使用文本解析。`);
+  }
+  return port;
 }
 
 /** 从仓库根 gateway.yaml 读取 gateway.port，默认 3000 */
@@ -1182,18 +1330,7 @@ export async function readGatewayPort(root) {
     return 3000;
   }
 
-  let port = null;
-  try {
-    // yaml 是项目依赖，按需加载；若缺失则退化为简单文本解析
-    const yaml = await import('yaml');
-    const doc = yaml.parse(text);
-    const value = doc && doc.gateway ? doc.gateway.port : null;
-    if (typeof value === 'number' && Number.isInteger(value)) port = value;
-    else if (typeof value === 'string' && /^\d+$/.test(value)) port = Number.parseInt(value, 10);
-  } catch (error) {
-    warn(`解析 gateway.yaml 失败（${error.message}），尝试使用文本解析。`);
-  }
-
+  let port = await readYamlGatewayPort(file, text);
   if (port === null) port = parsePortFallback(text);
   if (!port || port < 1 || port > 65535) {
     warn(`gateway.port 无效（${port}），按默认端口 3000 处理。`);
@@ -1240,69 +1377,85 @@ function runInherit(command, args, { cwd, timeoutMs = 180000 } = {}) {
   });
 }
 
-export async function restartGateway(root) {
-  const isWindows = process.platform === 'win32';
-
-  // 安装器注册的用户级服务优先：asg serve 是前台 supervisor，
-  // 直接重启服务比杀 gateway 子进程更稳。
-  if (!isWindows) {
-    try {
-      const active = await run(
+async function restartSystemdService(root) {
+  try {
+    const active = await run(
+      'systemctl',
+      ['--user', 'is-active', 'agent-search-gateway.service'],
+      { cwd: root },
+    );
+    if (active.code === 0) {
+      log('重启 systemd 用户服务: agent-search-gateway.service');
+      const result = await runInherit(
         'systemctl',
-        ['--user', 'is-active', 'agent-search-gateway.service'],
+        ['--user', 'restart', 'agent-search-gateway.service'],
         { cwd: root },
       );
-      if (active.code === 0) {
-        log('重启 systemd 用户服务: agent-search-gateway.service');
-        const result = await runInherit(
-          'systemctl',
-          ['--user', 'restart', 'agent-search-gateway.service'],
-          { cwd: root },
-        );
-        return {
-          ran: true,
-          ok: result.code === 0,
-          manual: 'systemctl --user restart agent-search-gateway.service',
-        };
-      }
-    } catch {
-      /* 没有 systemd 时回退 asg restart */
+      return {
+        ran: true,
+        ok: result.code === 0,
+        manual: 'systemctl --user restart agent-search-gateway.service',
+      };
     }
-
-    if (process.platform === 'darwin') {
-      const uid = typeof process.getuid === 'function' ? process.getuid() : '';
-      const label = 'com.djasdh.agent-search-gateway';
-      try {
-        const result = await runInherit(
-          'launchctl',
-          ['kickstart', '-k', `gui/${uid}/${label}`],
-          { cwd: root },
-        );
-        if (result.code === 0) {
-          return {
-            ran: true,
-            ok: true,
-            manual: `launchctl kickstart -k gui/${uid}/${label}`,
-          };
-        }
-      } catch {
-        /* 回退 asg restart */
-      }
-    }
-  } else {
-    try {
-      const query = await run('schtasks', ['/query', '/tn', 'AgentSearchGateway'], { cwd: root });
-      if (query.code === 0) {
-        await run('schtasks', ['/end', '/tn', 'AgentSearchGateway'], { cwd: root });
-        const result = await runInherit('schtasks', ['/run', '/tn', 'AgentSearchGateway'], {
-          cwd: root,
-        });
-        return { ran: true, ok: result.code === 0, manual: 'schtasks /run /tn AgentSearchGateway' };
-      }
-    } catch {
-      /* 回退 asg restart */
-    }
+  } catch {
+    /* 没有 systemd 时回退 asg restart */
   }
+  return null;
+}
+
+async function restartLaunchdService(root) {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : '';
+  const label = 'com.djasdh.agent-search-gateway';
+  try {
+    const result = await runInherit(
+      'launchctl',
+      ['kickstart', '-k', `gui/${uid}/${label}`],
+      { cwd: root },
+    );
+    if (result.code === 0) {
+      return {
+        ran: true,
+        ok: true,
+        manual: `launchctl kickstart -k gui/${uid}/${label}`,
+      };
+    }
+  } catch {
+    /* 回退 asg restart */
+  }
+  return null;
+}
+
+async function restartWindowsTask(root) {
+  try {
+    const query = await run('schtasks', ['/query', '/tn', 'AgentSearchGateway'], { cwd: root });
+    if (query.code === 0) {
+      await run('schtasks', ['/end', '/tn', 'AgentSearchGateway'], { cwd: root });
+      const result = await runInherit('schtasks', ['/run', '/tn', 'AgentSearchGateway'], {
+        cwd: root,
+      });
+      return { ran: true, ok: result.code === 0, manual: 'schtasks /run /tn AgentSearchGateway' };
+    }
+  } catch {
+    /* 回退 asg restart */
+  }
+  return null;
+}
+
+async function restartViaPlatformService(root) {
+  if (process.platform !== 'win32') {
+    const systemd = await restartSystemdService(root);
+    if (systemd) return systemd;
+    if (process.platform === 'darwin') return restartLaunchdService(root);
+    return null;
+  }
+  return restartWindowsTask(root);
+}
+
+export async function restartGateway(root) {
+  // 安装器注册的用户级服务优先：asg serve 是前台 supervisor，
+  // 直接重启服务比杀 gateway 子进程更稳。
+  const platformResult = await restartViaPlatformService(root);
+  if (platformResult) return platformResult;
 
   // 兜底走 CLI 统一入口：bin/asg.mjs restart（参数数组，cwd 为安装根）。
   const asgBin = path.join(root, 'bin', 'asg.mjs');
@@ -1339,6 +1492,36 @@ function healthIntervalMs() {
   return HEALTH_INTERVAL_MS;
 }
 
+function probeHealth(url, deadline) {
+  return fetchWithTimeout(
+    url,
+    {},
+    Math.min(3000, Math.max(500, deadline - Date.now())),
+    async (res) => {
+      // 尽快释放连接；响应体读取也在超时作用域内。
+      try {
+        await res.arrayBuffer();
+      } catch {
+        /* 忽略 */
+      }
+      return res.ok;
+    },
+  );
+}
+
+async function checkHealthOnce(url, deadline) {
+  try {
+    return await probeHealth(url, deadline);
+  } catch {
+    /* 服务尚未就绪，继续重试 */
+    return false;
+  }
+}
+
+function shouldLogHealthWait(attempt) {
+  return attempt === 1 || attempt % 5 === 0;
+}
+
 /** 轮询 http://127.0.0.1:<port>/health，最多等待 timeoutMs */
 export async function waitForHealth({ port, timeoutMs = HEALTH_TIMEOUT_MS, intervalMs = HEALTH_INTERVAL_MS }) {
   const url = `http://127.0.0.1:${port}/health`;
@@ -1347,28 +1530,10 @@ export async function waitForHealth({ port, timeoutMs = HEALTH_TIMEOUT_MS, inter
 
   while (Date.now() < deadline) {
     attempt += 1;
-    try {
-      const ok = await fetchWithTimeout(
-        url,
-        {},
-        Math.min(3000, Math.max(500, deadline - Date.now())),
-        async (res) => {
-          // 尽快释放连接；响应体读取也在超时作用域内。
-          try {
-            await res.arrayBuffer();
-          } catch {
-            /* 忽略 */
-          }
-          return res.ok;
-        },
-      );
-      if (ok) return true;
-    } catch {
-      /* 服务尚未就绪，继续重试 */
-    }
+    if (await checkHealthOnce(url, deadline)) return true;
     const left = deadline - Date.now();
     if (left <= 0) break;
-    if (attempt === 1 || attempt % 5 === 0) {
+    if (shouldLogHealthWait(attempt)) {
       log(`等待健康检查 ${url}（第 ${attempt} 次）...`);
     }
     await sleep(Math.min(intervalMs, left));
@@ -1384,38 +1549,54 @@ function releaseInfoLine(value) {
   return value || '(未知)';
 }
 
-async function printCheck({ release, repo, platform, assetName, currentVersion, currentDir }) {
-  const asset = (release.assets || []).find((item) => item && item.name === assetName);
-  const sums = (release.assets || []).find((item) => item && item.name === 'SHA256SUMS');
+function findReleaseAsset(release, name) {
+  return (release.assets || []).find((item) => item && item.name === name);
+}
+
+function isCheckUpToDate({ release, platform, currentVersion, currentDir }) {
   const same =
     currentVersion === release.version &&
     currentDir &&
     path.basename(currentDir) === `${release.version}-${platform}`;
   // 本地版本比远端最新还新（例如刚发布的本地构建）时也不视为“有更新”，避免降级。
-  const upToDate =
-    Boolean(same) || (Boolean(currentVersion) && versionGte(currentVersion, release.version));
+  return Boolean(same) || (Boolean(currentVersion) && versionGte(currentVersion, release.version));
+}
 
-  if (jsonlMode) {
-    process.stdout.write(
-      `${JSON.stringify({
-        type: 'event',
-        schema_version: 1,
-        event: 'check',
-        repo,
-        platform,
-        current_version: currentVersion || null,
-        target_version: release.version,
-        asset: assetName,
-        asset_found: Boolean(asset),
-        checksum_found: Boolean(sums),
-        up_to_date: upToDate,
-        html_url: release.htmlUrl || null,
-        published_at: release.publishedAt || null,
-      })}\n`,
-    );
-  }
+function valueOrNull(value) {
+  return value || null;
+}
 
-  const lines = [
+function writeCheckEvent({
+  release,
+  repo,
+  platform,
+  assetName,
+  asset,
+  sums,
+  upToDate,
+  currentVersion,
+}) {
+  process.stdout.write(
+    `${JSON.stringify({
+      type: 'event',
+      schema_version: 1,
+      event: 'check',
+      repo,
+      platform,
+      current_version: valueOrNull(currentVersion),
+      target_version: release.version,
+      asset: assetName,
+      asset_found: Boolean(asset),
+      checksum_found: Boolean(sums),
+      up_to_date: upToDate,
+      html_url: valueOrNull(release.htmlUrl),
+      published_at: valueOrNull(release.publishedAt),
+    })}\n`,
+  );
+}
+
+function buildCheckLines({ release, repo, platform, assetName, asset, sums, currentVersion }) {
+  return [
     `仓库:       ${repo}`,
     `平台:       ${platform}`,
     `当前版本:   ${currentVersion || '未安装'}`,
@@ -1426,15 +1607,50 @@ async function printCheck({ release, repo, platform, assetName, currentVersion, 
     `资产状态:   ${asset ? '已找到' : '缺失（CI 可能尚未完成构建）'}`,
     `校验文件:   ${sums ? '已找到' : '缺失'}`,
   ];
+}
 
+function emitLines(lines) {
+  for (const line of lines) emit(line);
+}
+
+function finishCheckOutput({ release, lines, asset, sums, upToDate }) {
   if (!asset || !sums) {
-    for (const line of lines) emit(line);
+    emitLines(lines);
     throw new UpdateError(`Release ${release.version} 资产不完整，暂不能更新。`);
   }
-
   lines.push(`更新状态:   ${upToDate ? '已是最新版本' : '有可用更新'}`);
-  for (const line of lines) emit(line);
+  emitLines(lines);
   return 0;
+}
+
+async function printCheck({ release, repo, platform, assetName, currentVersion, currentDir }) {
+  const asset = findReleaseAsset(release, assetName);
+  const sums = findReleaseAsset(release, 'SHA256SUMS');
+  const upToDate = isCheckUpToDate({ release, platform, currentVersion, currentDir });
+
+  if (jsonlMode) {
+    writeCheckEvent({
+      release,
+      repo,
+      platform,
+      assetName,
+      asset,
+      sums,
+      upToDate,
+      currentVersion,
+    });
+  }
+
+  const lines = buildCheckLines({
+    release,
+    repo,
+    platform,
+    assetName,
+    asset,
+    sums,
+    currentVersion,
+  });
+  return finishCheckOutput({ release, lines, asset, sums, upToDate });
 }
 
 async function ensureDataDirs(dataDir) {
@@ -1442,6 +1658,36 @@ async function ensureDataDirs(dataDir) {
   await fsp.mkdir(path.join(dataDir, 'download-cache'), { recursive: true });
   await fsp.mkdir(path.join(dataDir, 'releases'), { recursive: true });
   await fsp.mkdir(path.join(dataDir, 'update-tmp'), { recursive: true });
+}
+
+async function readTargetPins(pinsFile) {
+  try {
+    return { ok: true, value: JSON.parse(await fsp.readFile(pinsFile, 'utf8')) };
+  } catch (error) {
+    warn(`读取 runtime/pins.json 失败，跳过依赖联动: ${error.message}`);
+    return { ok: false };
+  }
+}
+
+async function readRuntimeDepsState(stateFile) {
+  try {
+    return JSON.parse(await fsp.readFile(stateFile, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function depsPinsUnchanged(state, pins) {
+  return (
+    state &&
+    JSON.stringify(state.searxng) === JSON.stringify(pins.searxng) &&
+    JSON.stringify(state.flaresolverr) === JSON.stringify(pins.flaresolverr) &&
+    state.playwright === pins.playwright
+  );
+}
+
+function runTargetInstaller(root, cli, flag) {
+  return runInherit(process.execPath, [cli, '--install-root', root, flag], { cwd: root });
 }
 
 /** 切换版本后，如果 runtime/pins.json 里的依赖版本变化，调用新包的安装器更新依赖。 */
@@ -1453,46 +1699,435 @@ async function updateDepsIfNeeded({ root, targetDir }) {
     return { skipped: true };
   }
 
-  let pins;
-  try {
-    pins = JSON.parse(await fsp.readFile(pinsFile, 'utf8'));
-  } catch (error) {
-    warn(`读取 runtime/pins.json 失败，跳过依赖联动: ${error.message}`);
-    return { skipped: true };
-  }
+  const pinsResult = await readTargetPins(pinsFile);
+  if (!pinsResult.ok) return { skipped: true };
+  const pins = pinsResult.value;
 
   const stateFile = path.join(root, 'data', 'runtime', 'deps.json');
-  let state = null;
-  try {
-    state = JSON.parse(await fsp.readFile(stateFile, 'utf8'));
-  } catch {
-    state = null;
-  }
-  const same =
-    state &&
-    JSON.stringify(state.searxng) === JSON.stringify(pins.searxng) &&
-    JSON.stringify(state.flaresolverr) === JSON.stringify(pins.flaresolverr) &&
-    state.playwright === pins.playwright;
-  if (same) {
+  const state = await readRuntimeDepsState(stateFile);
+  if (depsPinsUnchanged(state, pins)) {
     log('依赖版本未变化，仅刷新 launch.json。');
-    const result = await runInherit(
-      process.execPath,
-      [cli, '--install-root', root, '--launch-only'],
-      { cwd: root },
-    );
+    const result = await runTargetInstaller(root, cli, '--launch-only');
     if (result.code !== 0) warn('刷新 launch.json 失败；请检查日志。');
     return { skipped: true };
   }
 
   log('依赖版本变化，更新 searxng / FlareSolverr / Playwright ...');
-  const result = await runInherit(process.execPath, [cli, '--install-root', root, '--deps-only'], {
-    cwd: root,
-  });
+  const result = await runTargetInstaller(root, cli, '--deps-only');
   if (result.code !== 0) {
     warn('依赖更新失败；网关仍会用现有依赖启动，请检查日志。');
     return { ok: false };
   }
   return { ok: true };
+}
+
+function resolveRequestedVersion(value) {
+  return value ? normalizeVersion(value) : null;
+}
+
+function resolveInstalledCurrent(root, installed) {
+  if (!installed) return { current: null, currentDir: null };
+  const current = installed.current;
+  return { current, currentDir: current ? resolveStoredPath(root, current.dir) : null };
+}
+
+async function loadUpdateContext(opts) {
+  const root = resolveRepoRoot();
+  if (!opts.check) {
+    // 升级/安装切换前先确认现有配置能被新版本加载；--check 只查询，不改配置也不切换。
+    await assertConfigCompatibleForUpdate(root);
+  }
+  const dataDir = path.join(root, 'data');
+  const repo = opts.repo || DEFAULT_REPO;
+  const token = (process.env.GITHUB_TOKEN || '').trim();
+  const platform = platformTag();
+  const requestedVersion = resolveRequestedVersion(opts.version);
+
+  const { installed } = await readInstalled(dataDir);
+  const { current, currentDir } = resolveInstalledCurrent(root, installed);
+
+  const release = await resolveRelease({ repo, version: requestedVersion, token });
+  const version = release.version;
+  const assetName = buildAssetName(version, platform);
+  const kind = archiveKind(platform);
+  return {
+    root,
+    dataDir,
+    repo,
+    token,
+    platform,
+    installed,
+    current,
+    currentDir,
+    release,
+    version,
+    assetName,
+    kind,
+  };
+}
+
+function isAlreadyCurrent(current, currentDir, version, targetDirName) {
+  return (
+    current &&
+    current.version === version &&
+    currentDir &&
+    path.basename(currentDir) === targetDirName
+  );
+}
+
+function currentVersionOrNull(current) {
+  return current ? current.version : null;
+}
+
+function logPreparingUpdate(current, version, platform) {
+  log(`准备更新: ${current ? current.version : '首次安装'} -> ${version}（平台 ${platform}）`);
+}
+
+function buildUpdatePaths(dataDir, assetName, version, platform) {
+  const releasesRoot = path.join(dataDir, 'releases');
+  const cacheDir = path.join(dataDir, 'download-cache');
+  const tmpBase = path.join(dataDir, 'update-tmp');
+  const archivePath = path.join(cacheDir, assetName);
+  const sumsPath = path.join(cacheDir, 'SHA256SUMS');
+  const targetDir = path.join(releasesRoot, `${version}-${platform}`);
+  return { releasesRoot, cacheDir, tmpBase, archivePath, sumsPath, targetDir };
+}
+
+async function verifyCachedArchive(archivePath, assetName, sums) {
+  if (!(await pathExists(archivePath))) return false;
+  try {
+    await verifySha256(archivePath, assetName, sums);
+    log('复用已缓存的安装包（SHA256 校验通过）。');
+    return true;
+  } catch (error) {
+    warn(`缓存安装包不可用，将重新下载：${truncate(error.message, 300)}`);
+    return false;
+  }
+}
+
+async function downloadVerifiedArchive({ release, assetName, sumsPath, archivePath, token }) {
+  // ---- 1. 下载并校验 SHA256 ----
+  const sumsAsset = selectAsset(release, 'SHA256SUMS');
+  const archiveAsset = selectAsset(release, assetName);
+
+  log('下载 SHA256SUMS ...');
+  await downloadFile(sumsAsset.browser_download_url || sumsAsset.url, sumsPath, token);
+  const sums = parseChecksums(await fsp.readFile(sumsPath, 'utf8'));
+  if (sums.size === 0) {
+    throw new UpdateError('SHA256SUMS 内容为空或格式无法识别。');
+  }
+
+  const verified = await verifyCachedArchive(archivePath, assetName, sums);
+  if (!verified) {
+    log(`下载安装包 ${assetName} ...`);
+    await downloadFile(archiveAsset.browser_download_url || archiveAsset.url, archivePath, token);
+    await verifySha256(archivePath, assetName, sums);
+  }
+  log('SHA256 校验通过。');
+}
+
+async function moveStageIntoPlace(stagedRoot, targetDir) {
+  let moved = false;
+  try {
+    await fsp.rename(stagedRoot, targetDir);
+    moved = true;
+    if (!(await isFile(path.join(targetDir, 'dist', 'index.js')))) {
+      throw new UpdateError('安装后校验失败：目标目录缺少 dist/index.js。');
+    }
+  } catch (error) {
+    if (moved) {
+      await fsp.rm(targetDir, { recursive: true, force: true }).catch(() => {});
+    }
+    throw error;
+  }
+}
+
+async function installReleaseFiles({ archivePath, kind, tempDir, targetDir }) {
+  // ---- 2. 解压并校验结构 ----
+  log('解压安装包 ...');
+  await extractArchive(archivePath, kind, tempDir);
+  await assertTreeContained(tempDir);
+  const stagedRoot = await findPackageRoot(tempDir);
+  if (!isInside(stagedRoot, await fsp.realpath(tempDir))) {
+    throw new UpdateError('解压结果越出临时目录，已中止。');
+  }
+
+  // ---- 3. 放入 data/releases/<version>-<platform> ----
+  let backupDir = null;
+  if (await pathExists(targetDir)) {
+    backupDir = `${targetDir}.old-${Date.now()}`;
+    await fsp.rename(targetDir, backupDir);
+    log(`同名版本目录已存在，暂存为 ${path.basename(backupDir)}`);
+  }
+
+  try {
+    await moveStageIntoPlace(stagedRoot, targetDir);
+  } catch (error) {
+    if (backupDir && (await pathExists(backupDir))) {
+      await fsp.rename(backupDir, targetDir).catch(() => {});
+    }
+    throw error;
+  }
+  return backupDir;
+}
+
+function selectPreviousRaw(installed, current, currentDir, targetDir) {
+  // ---- 4. 计算 previous（配置文件/数据不动，只切换版本目录） ----
+  if (current && currentDir && path.resolve(currentDir) !== path.resolve(targetDir)) {
+    return current;
+  }
+  return installed ? installed.previous : null;
+}
+
+async function resolveUpdatePrevious(root, installed, current, currentDir, targetDir) {
+  const previousRaw = selectPreviousRaw(installed, current, currentDir, targetDir);
+  if (!previousRaw) return null;
+  const previousDir = resolveStoredPath(root, previousRaw.dir);
+  if (previousDir && (await pathExists(path.join(previousDir, 'dist', 'index.js')))) {
+    return {
+      version: previousRaw.version,
+      dir: previousDir,
+      installedAt: previousRaw.installedAt || null,
+    };
+  }
+  warn(`上一版本目录不存在，无法用于回滚: ${previousRaw.dir}`);
+  return null;
+}
+
+function makeInstallEntry(root, version, dir, installedAt) {
+  return {
+    version,
+    dir: toPosix(path.relative(root, dir)),
+    installedAt,
+  };
+}
+
+async function recoverInstallState({ root, dataDir, repo, platform, previous, version, now }) {
+  // 状态写入失败：恢复上一版本，保证当前可运行版本不被破坏
+  if (!previous) return;
+  await writeCurrentState({
+    root,
+    dataDir,
+    releaseDir: previous.dir,
+    version: previous.version,
+    previousDir: null,
+    previousVersion: null,
+  }).catch(() => {});
+  await writeInstalled(dataDir, {
+    repo,
+    platform,
+    current: makeInstallEntry(root, previous.version, previous.dir, previous.installedAt || now),
+    previous: null,
+    rollback: { version, reason: '写入 installed.json 失败' },
+  }).catch(() => {});
+}
+
+async function writeActiveRelease({ root, dataDir, repo, platform, targetDir, version, previous, now }) {
+  const currentEntry = makeInstallEntry(root, version, targetDir, now);
+  // ---- 5. 切换 current ----
+  const switched = await writeCurrentState({
+    root,
+    dataDir,
+    releaseDir: targetDir,
+    version,
+    previousDir: previous ? previous.dir : null,
+    previousVersion: previous ? previous.version : null,
+  });
+
+  try {
+    await writeInstalled(dataDir, {
+      repo,
+      platform,
+      current: currentEntry,
+      previous: previous
+        ? makeInstallEntry(root, previous.version, previous.dir, previous.installedAt)
+        : null,
+    });
+  } catch (error) {
+    await recoverInstallState({ root, dataDir, repo, platform, previous, version, now });
+    throw error;
+  }
+  return switched;
+}
+
+function logSwitchedVersion(version, mode) {
+  log(
+    `已切换版本: ${version}（${
+      mode === 'symlink' ? 'data/current 符号链接 + data/current.json' : 'data/current.json'
+    }）`,
+  );
+}
+
+async function activateRelease({
+  root,
+  dataDir,
+  repo,
+  platform,
+  targetDir,
+  version,
+  previous,
+}) {
+  const now = new Date().toISOString();
+  const switched = await writeActiveRelease({
+    root,
+    dataDir,
+    repo,
+    platform,
+    targetDir,
+    version,
+    previous,
+    now,
+  });
+  logSwitchedVersion(version, switched.mode);
+
+  // ---- 5.5 依赖联动 ----
+  await updateDepsIfNeeded({ root, targetDir }).catch((error) => {
+    warn(`依赖联动异常: ${error.message}`);
+  });
+  return now;
+}
+
+async function cleanupAfterSuccess({ releasesRoot, targetDir, previous, backupDir }) {
+  if (backupDir) {
+    await fsp.rm(backupDir, { recursive: true, force: true }).catch(() => {});
+  }
+  await cleanupReleases({
+    releasesRoot,
+    protectedDirs: [targetDir, previous ? previous.dir : null],
+  }).catch((error) => warn(`清理旧版本失败: ${error.message}`));
+}
+
+async function completeUpdate({
+  root,
+  releasesRoot,
+  targetDir,
+  previous,
+  backupDir,
+  current,
+  version,
+  includeVersionDir,
+}) {
+  await cleanupAfterSuccess({ releasesRoot, targetDir, previous, backupDir });
+  log(`更新完成: ${current ? current.version : '首次安装'} -> ${version}`);
+  if (includeVersionDir) {
+    log(`版本目录: ${toPosix(path.relative(root, targetDir))}`);
+  }
+  return 0;
+}
+
+async function rollbackAfterFailedHealth({
+  root,
+  dataDir,
+  repo,
+  platform,
+  previous,
+  version,
+  now,
+  port,
+}) {
+  // ---- 7. 健康检查失败：自动回滚 ----
+  warn(`健康检查失败：版本 ${version} 未能正常提供服务。`);
+
+  if (!previous) {
+    warn('没有可回滚的上一版本，已保留新版本目录，请手动检查服务状态。');
+    return 1;
+  }
+  if (!(await pathExists(previous.dir))) {
+    warn(`上一版本目录已不存在（${previous.dir}），无法自动回滚，请手动处理。`);
+    return 1;
+  }
+
+  log(`正在回滚到 ${previous.version} ...`);
+  await writeCurrentState({
+    root,
+    dataDir,
+    releaseDir: previous.dir,
+    version: previous.version,
+    previousDir: null,
+    previousVersion: null,
+  });
+  await writeInstalled(dataDir, {
+    repo,
+    platform,
+    current: makeInstallEntry(root, previous.version, previous.dir, previous.installedAt || now),
+    previous: null,
+    rollback: { version, reason: '健康检查失败' },
+  });
+
+  const rollbackRestart = await restartGateway(root);
+  if (rollbackRestart.ran) {
+    const rollbackHealthy = await waitForHealth({
+      port,
+      timeoutMs: healthTimeoutMs(),
+      intervalMs: healthIntervalMs(),
+    });
+    if (rollbackHealthy) {
+      log(`回滚后健康检查通过（版本 ${previous.version}）。`);
+    } else {
+      warn('回滚后健康检查仍未通过，请手动排查服务。');
+    }
+  } else {
+    warn(`请手动重启服务: ${rollbackRestart.manual}`);
+  }
+
+  warn(`更新失败，已回滚到 ${previous.version}。`);
+  return 1;
+}
+
+async function finalizeAfterSwitch({
+  root,
+  dataDir,
+  repo,
+  platform,
+  releasesRoot,
+  targetDir,
+  previous,
+  backupDir,
+  current,
+  version,
+  now,
+  opts,
+}) {
+  // ---- 6. 重启与健康检查 ----
+  const successParams = { root, releasesRoot, targetDir, previous, backupDir, current, version };
+  if (opts.noRestart) {
+    log('已指定 --no-restart，跳过重启与健康检查。');
+    return completeUpdate({ ...successParams, includeVersionDir: true });
+  }
+
+  const restart = await restartGateway(root);
+  if (!restart.ran) {
+    log('未找到自动重启入口（bin/asg.mjs）。');
+    log(`请手动重启服务: ${restart.manual}`);
+    return completeUpdate({ ...successParams, includeVersionDir: false });
+  }
+
+  if (!restart.ok) {
+    warn(`重启命令返回非 0（${restart.timedOut ? '超时' : restart.code}），继续做健康检查。`);
+  }
+
+  const port = await readGatewayPort(root);
+  const healthy = await waitForHealth({
+    port,
+    timeoutMs: healthTimeoutMs(),
+    intervalMs: healthIntervalMs(),
+  });
+
+  if (healthy) {
+    log(`健康检查通过（端口 ${port}）。`);
+    return completeUpdate({ ...successParams, includeVersionDir: true });
+  }
+
+  return rollbackAfterFailedHealth({
+    root,
+    dataDir,
+    repo,
+    platform,
+    previous,
+    version,
+    now,
+    port,
+  });
 }
 
 /**
@@ -1509,330 +2144,75 @@ export async function main(argv = process.argv.slice(2)) {
   jsonlMode = opts.jsonl;
   checkNodeRuntime();
 
-  const root = resolveRepoRoot();
-  if (!opts.check) {
-    // 升级/安装切换前先确认现有配置能被新版本加载；--check 只查询，不改配置也不切换。
-    await assertConfigCompatibleForUpdate(root);
-  }
-  const dataDir = path.join(root, 'data');
-  const repo = opts.repo || DEFAULT_REPO;
-  const token = (process.env.GITHUB_TOKEN || '').trim();
-  const platform = platformTag();
-  const requestedVersion = opts.version ? normalizeVersion(opts.version) : null;
-
-  const { installed } = await readInstalled(dataDir);
-  const current = installed ? installed.current : null;
-  const currentDir = current ? resolveStoredPath(root, current.dir) : null;
-
-  const release = await resolveRelease({ repo, version: requestedVersion, token });
-  const version = release.version;
-  const assetName = buildAssetName(version, platform);
-  const kind = archiveKind(platform);
-
+  const ctx = await loadUpdateContext(opts);
   if (opts.check) {
     return printCheck({
-      release,
-      repo,
-      platform,
-      assetName,
-      currentVersion: current ? current.version : null,
-      currentDir,
+      release: ctx.release,
+      repo: ctx.repo,
+      platform: ctx.platform,
+      assetName: ctx.assetName,
+      currentVersion: currentVersionOrNull(ctx.current),
+      currentDir: ctx.currentDir,
     });
   }
 
-  const targetDirName = `${version}-${platform}`;
-  const alreadyCurrent =
-    current &&
-    current.version === version &&
-    currentDir &&
-    path.basename(currentDir) === targetDirName;
-
-  if (alreadyCurrent && !opts.force) {
-    log(`当前已是最新版本 ${version}（平台 ${platform}），无需更新。`);
+  const targetDirName = `${ctx.version}-${ctx.platform}`;
+  if (isAlreadyCurrent(ctx.current, ctx.currentDir, ctx.version, targetDirName) && !opts.force) {
+    log(`当前已是最新版本 ${ctx.version}（平台 ${ctx.platform}），无需更新。`);
     return 0;
   }
+  logPreparingUpdate(ctx.current, ctx.version, ctx.platform);
 
-  log(`准备更新: ${current ? current.version : '首次安装'} -> ${version}（平台 ${platform}）`);
+  const paths = buildUpdatePaths(ctx.dataDir, ctx.assetName, ctx.version, ctx.platform);
+  assertInside(paths.targetDir, paths.releasesRoot, '版本安装目录');
+  await ensureDataDirs(ctx.dataDir);
+  await downloadVerifiedArchive({
+    release: ctx.release,
+    assetName: ctx.assetName,
+    sumsPath: paths.sumsPath,
+    archivePath: paths.archivePath,
+    token: ctx.token,
+  });
 
-  const releasesRoot = path.join(dataDir, 'releases');
-  const cacheDir = path.join(dataDir, 'download-cache');
-  const tmpBase = path.join(dataDir, 'update-tmp');
-  const archivePath = path.join(cacheDir, assetName);
-  const sumsPath = path.join(cacheDir, 'SHA256SUMS');
-  const targetDir = path.join(releasesRoot, targetDirName);
-
-  assertInside(targetDir, releasesRoot, '版本安装目录');
-  await ensureDataDirs(dataDir);
-
-  // ---- 1. 下载并校验 SHA256 ----
-  const sumsAsset = selectAsset(release, 'SHA256SUMS');
-  const archiveAsset = selectAsset(release, assetName);
-
-  log('下载 SHA256SUMS ...');
-  await downloadFile(sumsAsset.browser_download_url || sumsAsset.url, sumsPath, token);
-  const sums = parseChecksums(await fsp.readFile(sumsPath, 'utf8'));
-  if (sums.size === 0) {
-    throw new UpdateError('SHA256SUMS 内容为空或格式无法识别。');
-  }
-
-  let verified = false;
-  if (await pathExists(archivePath)) {
-    try {
-      await verifySha256(archivePath, assetName, sums);
-      verified = true;
-      log('复用已缓存的安装包（SHA256 校验通过）。');
-    } catch (error) {
-      warn(`缓存安装包不可用，将重新下载：${truncate(error.message, 300)}`);
-    }
-  }
-  if (!verified) {
-    log(`下载安装包 ${assetName} ...`);
-    await downloadFile(archiveAsset.browser_download_url || archiveAsset.url, archivePath, token);
-    await verifySha256(archivePath, assetName, sums);
-  }
-  log('SHA256 校验通过。');
-
-  // ---- 2. 解压并校验结构 ----
-  const tempDir = await fsp.mkdtemp(path.join(tmpBase, 'update-'));
-  let stagedRoot = null;
-  let moved = false;
+  const tempDir = await fsp.mkdtemp(path.join(paths.tmpBase, 'update-'));
   let backupDir = null;
-
   try {
-    log('解压安装包 ...');
-    await extractArchive(archivePath, kind, tempDir);
-    await assertTreeContained(tempDir);
-    stagedRoot = await findPackageRoot(tempDir);
-    if (!isInside(stagedRoot, await fsp.realpath(tempDir))) {
-      throw new UpdateError('解压结果越出临时目录，已中止。');
-    }
-
-    // ---- 3. 放入 data/releases/<version>-<platform> ----
-    if (await pathExists(targetDir)) {
-      backupDir = `${targetDir}.old-${Date.now()}`;
-      await fsp.rename(targetDir, backupDir);
-      log(`同名版本目录已存在，暂存为 ${path.basename(backupDir)}`);
-    }
-
-    try {
-      await fsp.rename(stagedRoot, targetDir);
-      moved = true;
-      stagedRoot = null;
-      if (!(await isFile(path.join(targetDir, 'dist', 'index.js')))) {
-        throw new UpdateError('安装后校验失败：目标目录缺少 dist/index.js。');
-      }
-    } catch (error) {
-      if (moved) {
-        await fsp.rm(targetDir, { recursive: true, force: true }).catch(() => {});
-        moved = false;
-      }
-      if (backupDir && (await pathExists(backupDir))) {
-        await fsp.rename(backupDir, targetDir).catch(() => {});
-        backupDir = null;
-      }
-      throw error;
-    }
-
-    // ---- 4. 计算 previous（配置文件/数据不动，只切换版本目录） ----
-    const previousRaw = (() => {
-      if (current && currentDir && path.resolve(currentDir) !== path.resolve(targetDir)) {
-        return current;
-      }
-      return installed ? installed.previous : null;
-    })();
-
-    let previous = null;
-    if (previousRaw) {
-      const previousDir = resolveStoredPath(root, previousRaw.dir);
-      if (previousDir && (await pathExists(path.join(previousDir, 'dist', 'index.js')))) {
-        previous = {
-          version: previousRaw.version,
-          dir: previousDir,
-          installedAt: previousRaw.installedAt || null,
-        };
-      } else {
-        warn(`上一版本目录不存在，无法用于回滚: ${previousRaw.dir}`);
-      }
-    }
-
-    const now = new Date().toISOString();
-    const currentEntry = {
-      version,
-      dir: toPosix(path.relative(root, targetDir)),
-      installedAt: now,
-    };
-
-    // ---- 5. 切换 current ----
-    const switched = await writeCurrentState({
-      root,
-      dataDir,
-      releaseDir: targetDir,
-      version,
-      previousDir: previous ? previous.dir : null,
-      previousVersion: previous ? previous.version : null,
+    backupDir = await installReleaseFiles({
+      archivePath: paths.archivePath,
+      kind: ctx.kind,
+      tempDir,
+      targetDir: paths.targetDir,
     });
-
-    try {
-      await writeInstalled(dataDir, {
-        repo,
-        platform,
-        current: currentEntry,
-        previous: previous
-          ? {
-              version: previous.version,
-              dir: toPosix(path.relative(root, previous.dir)),
-              installedAt: previous.installedAt,
-            }
-          : null,
-      });
-    } catch (error) {
-      // 状态写入失败：恢复上一版本，保证当前可运行版本不被破坏
-      if (previous) {
-        await writeCurrentState({
-          root,
-          dataDir,
-          releaseDir: previous.dir,
-          version: previous.version,
-          previousDir: null,
-          previousVersion: null,
-        }).catch(() => {});
-        await writeInstalled(dataDir, {
-          repo,
-          platform,
-          current: {
-            version: previous.version,
-            dir: toPosix(path.relative(root, previous.dir)),
-            installedAt: previous.installedAt || now,
-          },
-          previous: null,
-          rollback: { version, reason: '写入 installed.json 失败' },
-        }).catch(() => {});
-      }
-      throw error;
-    }
-
-    log(
-      `已切换版本: ${version}（${
-        switched.mode === 'symlink' ? 'data/current 符号链接 + data/current.json' : 'data/current.json'
-      }）`,
+    const previous = await resolveUpdatePrevious(
+      ctx.root,
+      ctx.installed,
+      ctx.current,
+      ctx.currentDir,
+      paths.targetDir,
     );
-
-    // ---- 5.5 依赖联动 ----
-    await updateDepsIfNeeded({ root, targetDir }).catch((error) => {
-      warn(`依赖联动异常: ${error.message}`);
+    const now = await activateRelease({
+      root: ctx.root,
+      dataDir: ctx.dataDir,
+      repo: ctx.repo,
+      platform: ctx.platform,
+      targetDir: paths.targetDir,
+      version: ctx.version,
+      previous,
     });
-
-    // ---- 6. 重启与健康检查 ----
-    if (opts.noRestart) {
-      log('已指定 --no-restart，跳过重启与健康检查。');
-
-      if (backupDir) {
-        await fsp.rm(backupDir, { recursive: true, force: true }).catch(() => {});
-        backupDir = null;
-      }
-      await cleanupReleases({
-        releasesRoot,
-        protectedDirs: [targetDir, previous ? previous.dir : null],
-      }).catch((error) => warn(`清理旧版本失败: ${error.message}`));
-
-      log(`更新完成: ${current ? current.version : '首次安装'} -> ${version}`);
-      log(`版本目录: ${toPosix(path.relative(root, targetDir))}`);
-      return 0;
-    }
-
-    const restart = await restartGateway(root);
-    if (!restart.ran) {
-      log('未找到自动重启入口（bin/asg.mjs）。');
-      log(`请手动重启服务: ${restart.manual}`);
-      if (backupDir) {
-        await fsp.rm(backupDir, { recursive: true, force: true }).catch(() => {});
-        backupDir = null;
-      }
-      await cleanupReleases({
-        releasesRoot,
-        protectedDirs: [targetDir, previous ? previous.dir : null],
-      }).catch((error) => warn(`清理旧版本失败: ${error.message}`));
-      log(`更新完成: ${current ? current.version : '首次安装'} -> ${version}`);
-      return 0;
-    }
-
-    if (!restart.ok) {
-      warn(`重启命令返回非 0（${restart.timedOut ? '超时' : restart.code}），继续做健康检查。`);
-    }
-
-    const port = await readGatewayPort(root);
-    const healthy = await waitForHealth({
-      port,
-      timeoutMs: healthTimeoutMs(),
-      intervalMs: healthIntervalMs(),
+    return await finalizeAfterSwitch({
+      root: ctx.root,
+      dataDir: ctx.dataDir,
+      repo: ctx.repo,
+      platform: ctx.platform,
+      releasesRoot: paths.releasesRoot,
+      targetDir: paths.targetDir,
+      previous,
+      backupDir,
+      current: ctx.current,
+      version: ctx.version,
+      now,
+      opts,
     });
-
-    if (healthy) {
-      log(`健康检查通过（端口 ${port}）。`);
-      if (backupDir) {
-        await fsp.rm(backupDir, { recursive: true, force: true }).catch(() => {});
-        backupDir = null;
-      }
-      await cleanupReleases({
-        releasesRoot,
-        protectedDirs: [targetDir, previous ? previous.dir : null],
-      }).catch((error) => warn(`清理旧版本失败: ${error.message}`));
-      log(`更新完成: ${current ? current.version : '首次安装'} -> ${version}`);
-      log(`版本目录: ${toPosix(path.relative(root, targetDir))}`);
-      return 0;
-    }
-
-    // ---- 7. 健康检查失败：自动回滚 ----
-    warn(`健康检查失败：版本 ${version} 未能正常提供服务。`);
-
-    if (!previous) {
-      warn('没有可回滚的上一版本，已保留新版本目录，请手动检查服务状态。');
-      return 1;
-    }
-    if (!(await pathExists(previous.dir))) {
-      warn(`上一版本目录已不存在（${previous.dir}），无法自动回滚，请手动处理。`);
-      return 1;
-    }
-
-    log(`正在回滚到 ${previous.version} ...`);
-    await writeCurrentState({
-      root,
-      dataDir,
-      releaseDir: previous.dir,
-      version: previous.version,
-      previousDir: null,
-      previousVersion: null,
-    });
-    await writeInstalled(dataDir, {
-      repo,
-      platform,
-      current: {
-        version: previous.version,
-        dir: toPosix(path.relative(root, previous.dir)),
-        installedAt: previous.installedAt || now,
-      },
-      previous: null,
-      rollback: { version, reason: '健康检查失败' },
-    });
-
-    const rollbackRestart = await restartGateway(root);
-    if (rollbackRestart.ran) {
-      const rollbackHealthy = await waitForHealth({
-        port,
-        timeoutMs: healthTimeoutMs(),
-        intervalMs: healthIntervalMs(),
-      });
-      if (rollbackHealthy) {
-        log(`回滚后健康检查通过（版本 ${previous.version}）。`);
-      } else {
-        warn('回滚后健康检查仍未通过，请手动排查服务。');
-      }
-    } else {
-      warn(`请手动重启服务: ${rollbackRestart.manual}`);
-    }
-
-    warn(`更新失败，已回滚到 ${previous.version}。`);
-    return 1;
   } finally {
     // 清理本次临时解压目录（无论成功失败）
     await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => {});

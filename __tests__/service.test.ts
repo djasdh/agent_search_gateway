@@ -1,4 +1,4 @@
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { DomainFilter } from "../src/filter/domain-filter.js";
@@ -19,115 +19,129 @@ let lastQuery = "";
 let requestCount = 0;
 let repeatResponseIndex = 0;
 
+function sendMockJson(res: ServerResponse, body: unknown): void {
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+function mockConfigBody() {
+  return {
+    engines: [{ name: "mock", enabled: true }],
+    categories: ["general", "images"],
+  };
+}
+
+function mockImageBody(query: string) {
+  return {
+    query,
+    results: [
+      {
+        url: "https://photo.example/a",
+        title: "Cat A",
+        content: "",
+        engine: "bing images",
+        engines: ["bing images"],
+        category: "images",
+        img_src: "https://img.example/a.jpg",
+        resolution: "800 x 600",
+        img_format: "jpg",
+        score: 2,
+      },
+      {
+        url: "https://photo.example/b",
+        title: "Cat B",
+        content: "",
+        engine: "duckduckgo images",
+        engines: ["duckduckgo images"],
+        category: "images",
+        img_src: "https://img.example/b.jpg",
+        score: 1,
+      },
+    ],
+    answers: [],
+    corrections: [],
+    suggestions: [],
+    infoboxes: [],
+    unresponsive_engines: [],
+  };
+}
+
+function mockRepeatBody(query: string, fresh: boolean) {
+  return {
+    query,
+    results: [
+      {
+        url: `https://repeat.example/${fresh ? "new" : "old"}`,
+        title: fresh ? "History New" : "History Old",
+        content: fresh ? "new content" : "old content",
+        engine: "ddg",
+        score: 0.9,
+      },
+    ],
+    answers: [],
+    corrections: [],
+    suggestions: [],
+    infoboxes: [],
+    unresponsive_engines: [],
+  };
+}
+
+function mockSemanticBody(query: string) {
+  return {
+    query,
+    results: [
+      { url: "https://semantic.example/low", title: "zzzzzzzz", content: "", engine: "ddg", score: 0.9 },
+      { url: "https://semantic.example/high", title: query, content: "", engine: "ddg", score: 0.1 },
+    ],
+    answers: [],
+    corrections: [],
+    suggestions: [],
+    infoboxes: [],
+    unresponsive_engines: [],
+  };
+}
+
+function mockDefaultBody(query: string) {
+  return {
+    query,
+    results: [
+      { url: "https://good.com/a", title: "Good A", content: "content a", engine: "ddg", score: 0.9 },
+      { url: "https://spam.com/x", title: "Spam X", content: "content x", engine: "ddg", score: 0.5 },
+      { url: "https://good.com/b", title: "Good B", content: "content b", engine: "google", score: 0.7 },
+      { url: "https://good.com/b?utm_source=x", title: "Good B dup", content: "content b dup", engine: "google", score: 0.6 },
+    ],
+    answers: ["direct answer here"],
+    corrections: [],
+    suggestions: ["sug1"],
+    infoboxes: [],
+    unresponsive_engines: [["brave", "too many requests"]],
+  };
+}
+
 beforeAll(async () => {
   mockServer = createHttpServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     if (url.pathname === "/config") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          engines: [{ name: "mock", enabled: true }],
-          categories: ["general", "images"],
-        }),
-      );
+      sendMockJson(res, mockConfigBody());
       return;
     }
     requestCount++;
     lastQuery = url.searchParams.get("q") ?? "";
     if (lastQuery.startsWith("img:")) {
-      const body = {
-        query: lastQuery,
-        results: [
-          {
-            url: "https://photo.example/a",
-            title: "Cat A",
-            content: "",
-            engine: "bing images",
-            engines: ["bing images"],
-            category: "images",
-            img_src: "https://img.example/a.jpg",
-            resolution: "800 x 600",
-            img_format: "jpg",
-            score: 2,
-          },
-          {
-            url: "https://photo.example/b",
-            title: "Cat B",
-            content: "",
-            engine: "duckduckgo images",
-            engines: ["duckduckgo images"],
-            category: "images",
-            img_src: "https://img.example/b.jpg",
-            score: 1,
-          },
-        ],
-        answers: [],
-        corrections: [],
-        suggestions: [],
-        infoboxes: [],
-        unresponsive_engines: [],
-      };
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(body));
+      sendMockJson(res, mockImageBody(lastQuery));
       return;
     }
     if (lastQuery === "repeat query") {
       repeatResponseIndex++;
       const fresh = repeatResponseIndex > 1;
-      const body = {
-        query: url.searchParams.get("q") ?? "",
-        results: [
-          {
-            url: `https://repeat.example/${fresh ? "new" : "old"}`,
-            title: fresh ? "History New" : "History Old",
-            content: fresh ? "new content" : "old content",
-            engine: "ddg",
-            score: 0.9,
-          },
-        ],
-        answers: [],
-        corrections: [],
-        suggestions: [],
-        infoboxes: [],
-        unresponsive_engines: [],
-      };
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(body));
+      sendMockJson(res, mockRepeatBody(lastQuery, fresh));
       return;
     }
     if (lastQuery.startsWith("semantic-")) {
-      const body = {
-        query: lastQuery,
-        results: [
-          { url: "https://semantic.example/low", title: "zzzzzzzz", content: "", engine: "ddg", score: 0.9 },
-          { url: "https://semantic.example/high", title: lastQuery, content: "", engine: "ddg", score: 0.1 },
-        ],
-        answers: [],
-        corrections: [],
-        suggestions: [],
-        infoboxes: [],
-        unresponsive_engines: [],
-      };
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(body));
+      sendMockJson(res, mockSemanticBody(lastQuery));
       return;
     }
-    const body = {
-      query: url.searchParams.get("q") ?? "",
-      results: [
-        { url: "https://good.com/a", title: "Good A", content: "content a", engine: "ddg", score: 0.9 },
-        { url: "https://spam.com/x", title: "Spam X", content: "content x", engine: "ddg", score: 0.5 },
-        { url: "https://good.com/b", title: "Good B", content: "content b", engine: "google", score: 0.7 },
-        { url: "https://good.com/b?utm_source=x", title: "Good B dup", content: "content b dup", engine: "google", score: 0.6 },
-      ],
-      answers: ["direct answer here"],
-      corrections: [],
-      suggestions: ["sug1"],
-      infoboxes: [],
-      unresponsive_engines: [["brave", "too many requests"]],
-    };
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(body));
+    sendMockJson(res, mockDefaultBody(lastQuery));
   });
   await new Promise<void>((r) => mockServer.listen(0, "127.0.0.1", r));
   searxngPort = (mockServer.address() as AddressInfo).port;

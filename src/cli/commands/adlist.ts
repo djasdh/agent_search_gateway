@@ -9,7 +9,7 @@
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { takeValue } from "../args.js";
-import type { CommandFn, CommandResult } from "../context.js";
+import type { CommandFn } from "../context.js";
 import { CliError, EXIT } from "../errors.js";
 import type { Reporter } from "../output.js";
 import { restartForConfig } from "../runtime/stack.js";
@@ -147,7 +147,7 @@ export function countHostEntries(text: string): number {
   return count;
 }
 
-export const run: CommandFn = async ({ root, reporter, rest }) => {
+function parseUpdateArgs(rest: string[]): { levelArg: string | undefined } {
   const [sub, ...args] = rest;
   if (sub !== "update") {
     throw new CliError(
@@ -161,7 +161,23 @@ export const run: CommandFn = async ({ root, reporter, rest }) => {
   if (args.length > 0) {
     throw new CliError("UNEXPECTED", EXIT.USAGE, "用法: asg adlist update [--level ads|ads+tracking|full]");
   }
+  return { levelArg };
+}
 
+async function downloadHosts(url: string): Promise<string> {
+  try {
+    return await fetchHosts(url, ADLIST_TIMEOUT_MS);
+  } catch (error) {
+    throw new CliError(
+      "DOWNLOAD_FAILED",
+      EXIT.FAIL,
+      `下载广告列表失败（${url}）：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+export const run: CommandFn = async ({ root, reporter, rest }) => {
+  const { levelArg } = parseUpdateArgs(rest);
   const level = levelArg === undefined ? readConfiguredLevel(root) : parseAdListLevel(levelArg);
   const hostsPath = path.join(root, "data", "adblock", "hosts");
 
@@ -173,16 +189,7 @@ export const run: CommandFn = async ({ root, reporter, rest }) => {
   }
 
   const url = HOSTS_SOURCES[level];
-  let text: string;
-  try {
-    text = await fetchHosts(url, ADLIST_TIMEOUT_MS);
-  } catch (error) {
-    throw new CliError(
-      "DOWNLOAD_FAILED",
-      EXIT.FAIL,
-      `下载广告列表失败（${url}）：${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
+  const text = await downloadHosts(url);
 
   const entries = countHostEntries(text);
   writeFileAtomic(hostsPath, text);

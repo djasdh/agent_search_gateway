@@ -82,11 +82,14 @@ loader 对 `provides: ["search"]` 的入口只接受 `gateway.search` / `gateway
   pluginConfig?: Readonly<Record<string, unknown>>; // 第三方 search 插件私有配置
   pluginSecrets?: Record<string, string>; // 第三方 search 插件密钥（已解析）
   pluginBackends?: PluginBackends;   // V2 声明 backends 时注入
-  files?: {
-    get(ref: string): { ref: string; name: string; contentType: string; size: number } | undefined;
-    openReadStream(ref: string): Readable | undefined;
-  };
-  logger?: Logger;
+  // 以下 3.6–3.8 服务仅声明且可用时于 runtime.search 实际调用注入：
+  cache?: PluginCache;
+  index?: PluginIndex;
+  http?: PluginHttp;
+  fetch?: PluginFetch;
+  browser?: PluginBrowser;
+  files?: PluginFileReader & Partial<PluginFiles>; // 反图 file@/image_path 输入提供只读视图；声明 files 时含完整服务
+  logger?: Logger;                   // 脱敏转发：只暴露日志方法并擦除本插件私有密钥，不是宿主原对象
 }
 ```
 
@@ -94,15 +97,26 @@ loader 对 `provides: ["search"]` 的入口只接受 `gateway.search` / `gateway
   当次请求参数和 `secrets.search`。
 - loader 对所有外部搜索插件统一隔离宿主上下文：`ctx.config` 与 `ctx.secrets` 恒为 `{}`，不会看到宿主
   配置或密钥；按条件注入自身的 `pluginConfig`（有 `config_schema` 或非空配置）、`pluginSecrets`（解析后
-  非空）与 `pluginBackends`（manifest 声明 `backends`），并透传 `ctx.files` 与 `ctx.logger`。
+  非空）与 `pluginBackends`（manifest 声明 `backends`），并按 manifest `services` 与可用性在 `runtime.search`
+  实际调用注入服务句柄，并注入脱敏转发后的 `ctx.logger`（可选；仅暴露日志转发方法并擦除本插件私有密钥，不能关闭或篡改宿主 logger）。元数据钩子与 `setup` 不注入任何服务。
+- 服务句柄仅在 `runtime.search` 实际调用且 manifest 声明对应 `services`、可用性满足时注入，未满足时字段缺省；
+  `cache` / `index` / `http` / `fetch` / `browser` / `files` 互相独立（`plugin_cache` 关闭不影响网络/文件服务；
+  `ctx.index` 需 `plugin_index.enabled=true`、embedding 启动探针成功与 `sqlite-vec`；`ctx.browser` 需 `browser.enabled`
+  开启且已装配浏览器池，启用后的启动/渲染失败属调用错误，不会使字段缺省）。
+  句柄仅当次调用有效，不得跨调用保存；在 `cache.remember` 共享 loader 内各服务默认跟随共享任务生命周期，
+  普通调用受请求生命周期与关闭约束。完整 API、可用性、作用域、索引命中（可直接作候选，按需把 `similarity` 转为 `score`）
+  与取消语义见 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8；插件须显式调用，未使用不建库，网关不自动缓存/回放或写索引。
 - provider 内部一律用 `asObject` / `dig` 读取，不依赖完整 schema 类型，因此两种调用方可以共用。
 - 外部 search 插件读取 `ctx.pluginConfig`：来源是 `gateway.yaml` 的
   `extensions.<manifest id>.config`，已按 manifest 的 `config_schema` 校验并补齐默认值，递归冻结。
 - 外部 search 插件读取 `ctx.pluginSecrets`：来源是 `secrets.yaml` 的
   `extensions.<manifest id>.<name>`，`env:NAME` 已解析，空值过滤后非空时才注入；密钥只认 manifest id，
   不读取 `extensions.<engineId>.<name>`。
-- 反图插件读取 `ctx.files.get(ref)` 同步取得 `{ ref, name, contentType, size }`，需要字节内容时用
-  `ctx.files.openReadStream(ref)` 读流。
+- `gateway.reverse_image` 的 `runtime.search` 仅在输入为 `file@...` 或 `image_path`（网关转为 `file@...`）时获得
+  当次请求的只读 `ctx.files` 视图：`get(ref)` 同步取得 `{ ref, name, contentType, size }`，需要字节内容时用
+  `openReadStream(ref)` 读流；仅授权本次查询引用，不提供 `put` / `download`，调用结束后失效且不随共享缓存 loader 延长。
+  输入为图片 URL 时不建立额外文件授权（未声明 `"files"` 时 `ctx.files` 缺省）；声明 `"files"` 时始终获得完整
+  `PluginFiles`，并优先叠加当次精确授权引用，其余只读自身持久作用域。普通 `runtime.search` 只有在声明 `"files"` 时才获得 `ctx.files`。
 
 `requires` 支持以下依赖：
 
@@ -124,13 +138,14 @@ loader 对 `provides: ["search"]` 的入口只接受 `gateway.search` / `gateway
 
 - `kind` 仍为 `search` / `upstream` / `reverse_image`，但三者共用
   `search(query, options, ctx)`，成功都返回 `GatewaySearchResult`。
-- 文本与通用上游的 `query` 是查询字符串；反图源的 `query` 是图片 URL 或 `file@...` 引用，
-  插件通过 `ctx.files.get(ref)` 同步读取元数据、`ctx.files.openReadStream(ref)` 读取文件流。
+- 文本与通用上游的 `query` 是查询字符串；反图源的 `query` 是图片 URL 或 `file@...` 引用；
+  仅 `file@...`（或 `image_path` 转 `file@...`）输入会提供只读 `ctx.files` 视图，插件通过
+  `ctx.files.get(ref)` 同步读取元数据、`ctx.files.openReadStream(ref)` 读取文件流。
 - `options` 仅包含 `categories`、可选的 `recallLimit` 和必填的 `signal`；没有 `limit` /
   `hot` / `timeoutMs`。源级超时由 provider 自身配置决定，协作取消使用 `signal`。
 - 所有搜索源（含 SearXNG、第三方插件、通用上游）成功都返回 `GatewaySearchResult`：
   `results` 为 `SearchCandidate[]`，可另带可选 `display?: SearchDisplay`；失败沿用 `GatewaySearchError`。
-- 公共候选 `SearchCandidate` 只有七个字段：`ref` / `text` / 可选 `key` / `version` / `score`，以及互斥的 `range` / `ranges`；`ref` 按首个 `@` 寻址，`web@` 须为合法 http/https URL、`file@` 须为 64 位小写十六进制 SHA256、其他前缀须是已加载的对象插件。
+- 公共候选 `SearchCandidate` 只有七个字段：`ref` / `text` / 可选 `key` / `version` / `score`，以及互斥的 `range` / `ranges`；`ref` 按首个 `@` 寻址，`web@` 须为合法 http/https URL、`file@` 须为 64 位小写十六进制 SHA256、其他前缀须是已加载的对象插件且私有地址不能含 NUL。
 - `display.items` 按 `results` 原始下标对齐（与 `ref` 无关），可含 `title` / `content` / `engines` / `publishedDate` / `imgSrc` / `thumbnailSrc` / `resolution` / `imgFormat` / `imgSource`；返回级还可带 `answers` / `corrections` / `suggestions` / `infoboxes`。
 - 成功结果只按 `SearchCandidate` 读取，不双读旧网页数据项（`url` / `title` / `content` / `engine`）；展示信息只能放 `display`，不得混入候选，缺失不伪造。
 - `display` 只用于渲染与展示，不参与候选身份、去重、排序或 `engine_boost`。
@@ -157,7 +172,8 @@ capabilities(ctx) {
 `categories: readonly string[]`、可选 `recallLimit?: number` 与 `signal: AbortSignal`，不含
 `limit` / `hot` / `timeoutMs`。自主或分页源应使用 `options.recallLimit` 判断是否有显式目标，缺省时由源自行决定；
 `options.signal` 可用于协作取消，插件自有超时由插件配置决定。反图与文本源共用这些可选字段，反图 `query`
-仍是图片 URL 或 `file@...` 字符串，文件通过 `ctx.files.get(ref)` / `ctx.files.openReadStream(ref)` 读取。
+仍是图片 URL 或 `file@...` 字符串；仅文件输入（含 `image_path` 转 `file@...`）通过只读 `ctx.files.get(ref)` /
+`ctx.files.openReadStream(ref)` 读取，URL 输入不获额外文件授权。
 
 ## 3. 新增一个网关原生引擎
 
@@ -206,6 +222,10 @@ extensions:
   再以 `ctx.pluginConfig` 注入插件的 `capabilities()` / `available()` / `enabled()` / `runtime`。
   配置未声明 schema 时原样透传；空对象不注入。
 - `secrets` 只认 manifest id：`extensions.<manifest id>.<name>`（见第 2 节 `secret:<name>`）。
+- `extensions.<manifest id>.storage_account` 不进入 `pluginConfig`、不属于 `config_schema`、不等于
+  `engine.account`，是缓存、向量索引与文件授权/元数据共用的宿主可选持久作用域别名（规则见契约 3.6）。
+- `ctx.files` 私有读写仅限自身插件 + 账户作用域；`fetch.files_route` 开启时返回的 `url` 是公开 `/files/<sha256>`
+  链接（不按账号鉴权，持有 URL 即可访问），关闭该路由时没有 `url`。
 
 有 `routing.category` / `routing.hot_category` 时，loader 包装 provider 的类别/能力声明：
 按普通/热榜角色从 `capabilities(ctx)` 选择声明（同角色只有一个时绑定它，多个时按类别名唯一命中），
@@ -271,12 +291,15 @@ provider 的 `available()` 必须先用 `resolveSecretValue` 解析 `env:` 再�
 融合规则：
 
 - 至少两个源有清洗后的有效候选时做**源内名次归一化**（第 1 名 `1.0`，第 2 名 `(n - 1) / n`，
-  最后一名 `1 / n`）；单源不做跨源名次归一化，`rerank.enabled` 时仍可按 `(融合分 ?? 原始分) × engine_boost` 排序。
+  最后一名 `1 / n`），所有类别（含反向图搜）统一按名次融合，不直接比较不同来源量纲不明的原始分；
+  单源不做跨源名次归一化，保留原始分与顺序，`rerank.enabled` 时仍可按 `(融合分 ?? 原始分) × engine_boost` 排序。
 - `score` 缺失不等于零：单源或无融合分的候选中，无分项不参与数值比较、保留在原位，有分项之间稳定排序；
   图片多样性在缺失可比值时保留原顺序截取。
 - 按候选单元身份 `(key ?? ref, version, range)` 合并；`origins` 合并各来源并保留每个来源上报的
   原始名次与 `score`，不覆盖；展示字段只在 `display` 中按原始下标对应合并，缺项不补造。
-- 最终按 `(fusionScore ?? score) × engine_boost` 稳定降序；`engine_boost` 只匹配真实已注册源
+- 图片适配器用有效原图直链（缺失时用有效缩略图）生成 `web@image:<规范化图片 URL>` 身份键，`ref` 优先保留来源页。共用来源页的不同图片各自命中；跨源插件如需合并同一图片，应显式提供相同的 `key`。普通网页的配图不改变网页身份。
+- 多源 `rerank.enabled=false` 时仅按归一化融合分稳定降序且不应用 `engine_boost`；启用时按
+  `(fusionScore ?? score) × engine_boost` 稳定降序。`engine_boost` 只匹配真实已注册源
   （`sourceId` / 已注册源名）或真实 SearXNG 引擎标签，不能由插件自报的展示 `engines` 伪造；
   同分保持计划与源内顺序。
 - 最终加权分写入 `rerankScore`，不覆盖来源原始 `score` 或原始名次；不再调用旧的
@@ -307,10 +330,19 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
 `src/search/service.ts`：
 
 - 内置源与插件由同一注册表进入能力目录、类别计划和调度器。显式指定源时仅执行所选集合；类别配置的 `mode: explicit` 限定允许集合，集合内仍按常驻、轮换及兜底规则执行。
-- 显式 `engines` 引用先按能力目录解析：已注册网关源（含短名/完整 id）即使不支持请求类别也按网关源报错，不改投同名 SearXNG；调用同名 SearXNG 内部引擎必须显式写 `searxng:<name>`。
-- 搜图插件通过 `gateway.search` 声明原生 `images` 能力；反图插件通过 `gateway.reverse_image` 接收图片 URL 或 `file@...` 字符串（本地图片通过 `ctx.files.get(ref)` / `ctx.files.openReadStream(ref)` 读取），在 `search.reverse_image.sources` 中使用注册短名。未设置反图类别策略时，配置的反图源与 SearXNG 默认并发。仅指定插件时不调用 SearXNG。
-- 清洗后只有一个贡献源时保留原始分，另一源为空不会改变排序。反图保留原始匹配分，其他多源按名次融合。图片与反图不进行文本向量重排；文本聚合支持基于当次候选的语义重排与 MMR，不自动写入或召回历史语料，也不自动缓存最终文本。可替换源的对照测试见 `__tests__/source-rerank-{text,image,semantic}.test.ts`。
-- 单源执行复用同一服务与 bench 路径：`SearchService.single(SingleSourceRequest)` 对指定源执行调度、调用、校验、清洗及正式的单源排序/图片多样性/上限选择（只省略渲染），返回 `{ ok, code?, metric, finalCount?, semanticStatus?, degraded? }`。`finalCount` 是实际选中交付数；单源成功/空结果走完语义层时带真实的 `semanticStatus` / `degraded`，失败或未到达语义阶段时省略。`SingleSourceRequest` 是基础 `SearchParams` 去掉 `engines` / `fanout` / `imagePath` 后加 `sourceId`。bench 单源运行期未提供有效的文件源（`ctx.files.get/openReadStream` 返回 `undefined`），不覆盖本地图片或 `file@` 反图文件读取，这类路径需在完整服务运行期验证。bench 消费该 `metric`、`finalCount` 与语义状态，上游命中率按清洗后的有效候选数统计，不把投影值当真实交付数，也不复制源调用或校验逻辑；服务未返回语义状态时记为 `unknown`，不伪造已启用或已降级。
+- 显式 `engines` 优先精确匹配完整 id，再统一匹配短名与别名。命中多个不同源时报告歧义；同源多个别名只调用一次。已注册网关源不支持请求类别时直接报错，不改投同名 SearXNG。调用同名内部引擎须显式写 `searxng:<name>`；插件自有类别只能由所属源执行。
+- 搜图插件通过 `gateway.search` 声明原生 `images` 能力；反图插件通过 `gateway.reverse_image` 接收图片 URL 或 `file@...` 字符串（仅 `file@...` / `image_path` 输入通过当次只读 `ctx.files.get(ref)` / `ctx.files.openReadStream(ref)` 读取，且仅授权本次查询引用；URL 输入不获额外文件授权；声明 `"files"` 时叠加完整文件服务），在 `search.reverse_image.sources` 中使用注册短名。未设置反图类别策略时，配置的反图源与 SearXNG 默认并发。仅指定插件时不调用 SearXNG。
+- 所有类别共用上述融合规则，空结果源不改变排序。图片与反图跳过文本向量重排；文本聚合支持基于当次候选的语义重排与 MMR。可替换源的对照测试见 `__tests__/source-rerank-{text,image,semantic}.test.ts`。
+- 运行期与 bench 正式运行期都装配同一套扩展基础设施服务（`cache` / `index` / `http` / `fetch` / `browser` / `files` 按 manifest `services` 与配置可用性注入，规则见 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8）；插件须显式调用，网关不自动缓存/回放搜索结果或写索引，MCP 对外契约不变。
+
+### 单源诊断与 bench
+
+`SearchService.single(request)` 对指定源执行正式调度、调用、校验、清洗、排序、图片多样性与数量限制，只省略渲染。请求参数沿用 `SearchParams`，去掉 `engines` / `fanout` / `imagePath`，增加 `sourceId`。
+
+- 返回 `{ ok, code?, metric, finalCount?, semanticStatus?, degraded? }`。`finalCount` 是实际选中交付数，失败或未调用时省略。未到达语义阶段时省略 `semanticStatus` 与 `degraded`。
+- 正式搜索与单源诊断对同一失败源使用相同的错误码。鉴权失败（包括 401 / 403）为 `SEARCH_AUTH_REQUIRED`，非法候选为 `SEARCH_INVALID`，超时为 `SEARCH_TIMEOUT`。插件响应缺失 `results` / `error` 等外层结构时，对外返回 `SEARCH_UPSTREAM`，源指标保留 `error.kind: "invalid"`。
+- bench 按 `metric.cleanedCount` 统计实时上游命中，按 `finalCount` 统计最终交付，未观测到的语义状态记为 `unknown`。源耗时使用 `metric.callMs`，与端到端耗时分开记录。
+- bench 未装配本地文件源；`image_path` 或 `file@` 反图读取需在完整服务运行期验证。
 
 ## 5. 注册边界
 
@@ -366,11 +398,12 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
 
 - 常驻源与首批轮换并发启动；常驻源结果整个请求复用，不因轮换失败/空结果重复调用。
 - 轮换按优先级与扇出分批；以**清洗后非空**判定本批贡献（D-04）；贡献后不再触发后续批次；
-  独立贡献另行统计（共享 URL 不计独立贡献）。
+  独立贡献另行统计（由多个源共同贡献的同一单元不计独立贡献）。
 - 兜底仅在无任何可用结果且预算允许时按顺序启动；已可用结果时绝不提前发送；每源每请求最多一次。
 - 请求级统一预算 `search.request_timeout_ms`（或 `SearchParams.timeoutMs`）共享于全局排队、源级排队、
   上游调用、轮换与兜底；源级并发 `source_max_concurrent` / `source_concurrency` 与请求并发分开排队。
 - 取消（`SearchParams.signal`）或预算耗尽后不发起新调用；释放信号量；迟到结果被忽略。
+- `sourceMetrics` 的 `startedAtMs` / `endedAtMs` 与 `criticalPath.sourceIntervals` 都以本次请求入口为零点。全局排队计入时间线偏移，不计入源自身的 `callMs`。
 - 错误沿用 `GatewaySearchResult` / `GatewaySearchError`，支持可选 `source/status/upstreamCode/retryable/
   retryAfterMs/quotaExhausted`；对外沿用 `SEARCH_*` 码。`429` 只进入限流冷却；上游明确额度耗尽时按
   `account` 共享到后续请求。空结果成功不伪装成上游故障；部分失败保留失败源信息并标记不完整。
@@ -395,4 +428,4 @@ search:
 
 - `asg categories list|explain|route|clear` 与运行期共用 `buildSourceCatalog` / `buildRoutePlan`；
   冲突（同源多角色、纳入并排除、已知源不支持类别、未知/歧义源）报告配置路径与原因。
-- 运行期/bench 统一用 `src/search/runtime-service.ts → createRuntimeSearchService` 创建服务。
+- 运行期和 bench 统一用 `createRuntimeSearchService` 创建服务。`scripts/bench-timing.ts` 使用 `bench/runtime.ts` 的正式工厂，装配同一套扩展、对象注册表与插件基础设施服务（缓存/索引/HTTP/抓取/浏览器/文件按配置可用性注入）。

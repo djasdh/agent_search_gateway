@@ -16,7 +16,56 @@ export interface Invocation {
   rest: string[];
 }
 
-const GLOBAL_FLAGS = new Set(["--json", "--jsonl", "-h", "--help", "-v", "--version"]);
+const HELP_FLAGS = new Set(["-h", "--help"]);
+const VERSION_FLAGS = new Set(["-v", "--version"]);
+
+interface ParseState {
+  globals: Globals;
+  remaining: string[];
+}
+
+/** 处理 `--root <dir>` / `--root=<dir>`：返回消耗的额外 token 数，未匹配返回 -1。 */
+function applyRootArg(argv: string[], index: number, state: ParseState): number {
+  const arg = argv[index]!;
+  if (arg === "--root") {
+    const value = argv[index + 1];
+    if (!value || value.startsWith("-")) {
+      throw new CliError("UNEXPECTED", EXIT.USAGE, "--root 需要一个目录");
+    }
+    state.globals.root = value;
+    return 1;
+  }
+  if (arg.startsWith("--root=")) {
+    state.globals.root = arg.slice("--root=".length);
+    return 0;
+  }
+  return -1;
+}
+
+function applyCommonFlag(arg: string, globals: Globals): boolean {
+  if (arg === "--json") {
+    globals.json = true;
+    return true;
+  }
+  if (arg === "--jsonl") {
+    globals.jsonl = true;
+    return true;
+  }
+  if (HELP_FLAGS.has(arg)) {
+    globals.help = true;
+    return true;
+  }
+  return false;
+}
+
+function applyVersionFlag(arg: string, state: ParseState): boolean {
+  if (!VERSION_FLAGS.has(arg)) return false;
+  // 只把命令 token 之前的 --version 当作全局选项；命令之后的留给子命令
+  //（例如 `asg update apply --version 0.3.0`）。
+  if (state.remaining.length !== 0) return false;
+  state.globals.version = true;
+  return true;
+}
 
 /** 解析 argv：全局参数可以出现在任意位置，第一个剩余 token 是子命令。 */
 export function parseInvocation(argv: string[]): Invocation {
@@ -26,53 +75,27 @@ export function parseInvocation(argv: string[]): Invocation {
     help: false,
     version: false,
   };
-  const remaining: string[] = [];
+  const state: ParseState = { globals, remaining: [] };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
 
-    if (arg === "--root") {
-      const value = argv[i + 1];
-      if (!value || value.startsWith("-")) {
-        throw new CliError("UNEXPECTED", EXIT.USAGE, "--root 需要一个目录");
-      }
-      globals.root = value;
-      i += 1;
+    const skip = applyRootArg(argv, i, state);
+    if (skip >= 0) {
+      i += skip;
       continue;
     }
-    if (arg.startsWith("--root=")) {
-      globals.root = arg.slice("--root=".length);
-      continue;
-    }
-    if (arg === "--json") {
-      globals.json = true;
-      continue;
-    }
-    if (arg === "--jsonl") {
-      globals.jsonl = true;
-      continue;
-    }
-    if (arg === "-h" || arg === "--help") {
-      globals.help = true;
-      continue;
-    }
-    if (arg === "-v" || arg === "--version") {
-      // 只把命令 token 之前的 --version 当作全局选项；命令之后的留给子命令
-      //（例如 `asg update apply --version 0.3.0`）。
-      if (remaining.length === 0) {
-        globals.version = true;
-        continue;
-      }
-    }
+    if (applyCommonFlag(arg, globals)) continue;
+    if (applyVersionFlag(arg, state)) continue;
 
-    remaining.push(arg);
+    state.remaining.push(arg);
   }
 
   if (globals.json && globals.jsonl) {
     throw new CliError("UNEXPECTED", EXIT.USAGE, "--json 与 --jsonl 不能同时使用");
   }
 
-  const [command, ...rest] = remaining;
+  const [command, ...rest] = state.remaining;
   return { globals, command, rest };
 }
 

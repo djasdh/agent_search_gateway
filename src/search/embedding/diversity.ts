@@ -93,6 +93,63 @@ function mmrValue(cand: MmrCandidate, selected: MmrCandidate[], lambda: number):
   return lambda * cand.score - (1 - lambda) * maxSim;
 }
 
+function domainAtCap(domain: string | undefined, perDomain: Map<string, number>, cap: number): boolean {
+  return domain !== undefined && (perDomain.get(domain) ?? 0) >= cap;
+}
+
+interface MmrSelection<T extends MmrCandidate> {
+  remaining: number[];
+  selected: number[];
+  selectedCands: T[];
+  perDomain: Map<string, number>;
+}
+
+function findBestPosition<T extends MmrCandidate>(
+  candidates: T[],
+  state: MmrSelection<T>,
+  lambda: number,
+  cap: number,
+  domainOf: (c: T) => string | undefined,
+): number {
+  let bestPos = -1;
+  let bestVal = 0;
+  for (let p = 0; p < state.remaining.length; p++) {
+    const cand = candidates[state.remaining[p]];
+    if (domainAtCap(domainOf(cand), state.perDomain, cap)) continue;
+    const val = mmrValue(cand, state.selectedCands, lambda);
+    if (bestPos === -1 || val > bestVal) {
+      bestVal = val;
+      bestPos = p;
+    }
+  }
+  return bestPos;
+}
+
+function recordSelectedDomain<T extends MmrCandidate>(
+  candidate: T,
+  domainOf: (c: T) => string | undefined,
+  perDomain: Map<string, number>,
+): void {
+  const domain = domainOf(candidate);
+  if (domain !== undefined) perDomain.set(domain, (perDomain.get(domain) ?? 0) + 1);
+}
+
+function selectNext<T extends MmrCandidate>(
+  candidates: T[],
+  state: MmrSelection<T>,
+  lambda: number,
+  cap: number,
+  domainOf: (c: T) => string | undefined,
+): boolean {
+  const bestPos = findBestPosition(candidates, state, lambda, cap, domainOf);
+  if (bestPos === -1) return false; // 剩余候选都被同域上限挡住
+  const [chosen] = state.remaining.splice(bestPos, 1);
+  state.selected.push(chosen);
+  state.selectedCands.push(candidates[chosen]);
+  recordSelectedDomain(candidates[chosen], domainOf, state.perDomain);
+  return true;
+}
+
 /**
  * 贪心 MMR + 同域上限选择，返回按选中顺序排列的候选（最多 limit 条）。
  *
@@ -110,32 +167,15 @@ export function mmrSelect<T extends MmrCandidate>(
   if (limit <= 0 || candidates.length === 0) return [];
   const lambda = clampLambda(opts.mmrLambda);
   const cap = opts.maxPerDomain > 0 ? opts.maxPerDomain : Number.POSITIVE_INFINITY;
+  const state: MmrSelection<T> = {
+    remaining: candidates.map((_, i) => i),
+    selected: [],
+    selectedCands: [],
+    perDomain: new Map<string, number>(),
+  };
 
-  const remaining = candidates.map((_, i) => i);
-  const selected: number[] = [];
-  const selectedCands: T[] = [];
-  const perDomain = new Map<string, number>();
-
-  while (selected.length < limit && remaining.length > 0) {
-    let bestPos = -1;
-    let bestVal = 0;
-    for (let p = 0; p < remaining.length; p++) {
-      const cand = candidates[remaining[p]];
-      const d = domainOf(cand);
-      if (d !== undefined && (perDomain.get(d) ?? 0) >= cap) continue;
-      const val = mmrValue(cand, selectedCands, lambda);
-      if (bestPos === -1 || val > bestVal) {
-        bestVal = val;
-        bestPos = p;
-      }
-    }
-    if (bestPos === -1) break; // 剩余候选都被同域上限挡住
-    const [chosen] = remaining.splice(bestPos, 1);
-    selected.push(chosen);
-    selectedCands.push(candidates[chosen]);
-    const d = domainOf(candidates[chosen]);
-    if (d !== undefined) perDomain.set(d, (perDomain.get(d) ?? 0) + 1);
+  while (state.selected.length < limit && state.remaining.length > 0) {
+    if (!selectNext(candidates, state, lambda, cap, domainOf)) break;
   }
-
-  return selected.map((i) => candidates[i]);
+  return state.selected.map((i) => candidates[i]);
 }

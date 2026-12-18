@@ -66,6 +66,69 @@ function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS });
 }
 
+function searxngResultsFor(mode: SearxngMode) {
+  if (mode !== "ok" && mode !== "slow") return [];
+  return [
+    {
+      url: "https://searx.example/one",
+      title: "Searx One",
+      content: "content",
+      engine: "mock",
+      score: 0.8,
+    },
+  ];
+}
+
+function searxngStubResponse(
+  searxngMode: SearxngMode,
+  parsed: URL,
+  init: RequestInit,
+): Response | Promise<Response> {
+  const payload = jsonResponse({
+    query: parsed.searchParams.get("q") ?? "",
+    results: searxngResultsFor(searxngMode),
+  });
+  if (searxngMode === "timeout") return delayWithSignal(80, () => payload, init.signal);
+  if (searxngMode === "slow") return delayWithSignal(10, () => payload, init.signal);
+  if (searxngMode === "http429") return new Response("too many requests", { status: 429 });
+  if (searxngMode === "http500") return new Response("upstream error", { status: 500 });
+  return payload;
+}
+
+function deepseekStatus(mode: DeepseekMode): number {
+  if (mode === "auth") return 401;
+  if (mode === "rate") return 429;
+  if (mode === "http500") return 500;
+  return 200;
+}
+
+function deepseekBody(mode: DeepseekMode): Response {
+  const body =
+    mode === "empty"
+      ? { results: [] }
+      : {
+          results: [
+            {
+              url: "https://deepseek.example/one",
+              title: "DeepSeek One",
+              summary: "summary",
+              rerank_score: 2.1,
+            },
+          ],
+        };
+  return jsonResponse(body, deepseekStatus(mode));
+}
+
+function deepseekStubResponse(
+  deepseekMode: DeepseekMode,
+  init: RequestInit,
+): Response | Promise<Response> {
+  const body = deepseekBody(deepseekMode);
+  if (deepseekMode === "timeout") return delayWithSignal(80, () => body, init.signal);
+  if (deepseekMode === "slow") return delayWithSignal(10, () => body, init.signal);
+  return body;
+}
+
 function makeStub(searxngMode: SearxngMode, deepseekMode: DeepseekMode) {
   return makeFetchStub(async (url, init) => {
     const parsed = new URL(url);
@@ -73,50 +136,10 @@ function makeStub(searxngMode: SearxngMode, deepseekMode: DeepseekMode) {
       return jsonResponse({ engines: [{ name: "mock", enabled: true }], categories: ["general"] });
     }
     if (parsed.pathname === "/search") {
-      const payload = jsonResponse({
-        query: parsed.searchParams.get("q") ?? "",
-        results:
-          searxngMode === "ok" || searxngMode === "slow"
-            ? [
-                {
-                  url: "https://searx.example/one",
-                  title: "Searx One",
-                  content: "content",
-                  engine: "mock",
-                  score: 0.8,
-                },
-              ]
-            : [],
-      });
-      if (searxngMode === "timeout") {
-        return delayWithSignal(80, () => payload, init.signal);
-      }
-      if (searxngMode === "slow") {
-        return delayWithSignal(10, () => payload, init.signal);
-      }
-      if (searxngMode === "http429") return new Response("too many requests", { status: 429 });
-      if (searxngMode === "http500") return new Response("upstream error", { status: 500 });
-      return payload;
+      return await searxngStubResponse(searxngMode, parsed, init);
     }
     if (parsed.pathname === "/v1/tools/search") {
-      const body = jsonResponse(
-        deepseekMode === "empty"
-          ? { results: [] }
-          : {
-              results: [
-                {
-                  url: "https://deepseek.example/one",
-                  title: "DeepSeek One",
-                  summary: "summary",
-                  rerank_score: 2.1,
-                },
-              ],
-            },
-        deepseekMode === "auth" ? 401 : deepseekMode === "rate" ? 429 : deepseekMode === "http500" ? 500 : 200,
-      );
-      if (deepseekMode === "timeout") return delayWithSignal(80, () => body, init.signal);
-      if (deepseekMode === "slow") return delayWithSignal(10, () => body, init.signal);
-      return body;
+      return await deepseekStubResponse(deepseekMode, init);
     }
     throw new Error(`意外请求：${url}`);
   });
@@ -194,6 +217,16 @@ async function runSimulatedCase(
   return { outcome, metrics, record };
 }
 
+function expectNoLegacyRecordFields(record: RequestRecord): void {
+  const metrics = record.metrics ?? {};
+  expect("cacheHit" in record).toBe(false);
+  expect("localOnly" in record).toBe(false);
+  expect("cacheHit" in metrics).toBe(false);
+  expect("cacheStatus" in metrics).toBe(false);
+  expect("batchTimings" in metrics).toBe(false);
+  expect("generalWaitMs" in metrics).toBe(false);
+}
+
 describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）", () => {
   it("慢响应与正常返回：直接采集当前 SearchMetrics 的源级与关键路径字段", async () => {
     const { outcome, metrics, record } = await runSimulatedCase("slow", "slow");
@@ -214,12 +247,7 @@ describe("假源模拟（复用现有 network/fakes 与 Vitest 虚拟时钟）",
     expect(record.metrics?.resultSources).toEqual(
       expect.arrayContaining(["searxng", "gateway.upstream:deepseek"]),
     );
-    expect("cacheHit" in record).toBe(false);
-    expect("localOnly" in record).toBe(false);
-    expect("cacheHit" in (record.metrics ?? {})).toBe(false);
-    expect("cacheStatus" in (record.metrics ?? {})).toBe(false);
-    expect("batchTimings" in (record.metrics ?? {})).toBe(false);
-    expect("generalWaitMs" in (record.metrics ?? {})).toBe(false);
+    expectNoLegacyRecordFields(record);
   });
 
   it("空结果：成功且候选为空不当作上游故障", async () => {
@@ -595,6 +623,33 @@ describe("单源诊断采集（唯一源级 metric、调用状态与结构化限
     });
   });
 
+  it("正式错误码优先于内部 error.kind，缺失码时按结构化 metric 分类且保留原始观测", () => {
+    const cases = [
+      [ErrorCodes.SEARCH_UPSTREAM, "invalid", ErrorCodes.SEARCH_UPSTREAM, "upstream_error", false],
+      [ErrorCodes.SEARCH_AUTH_REQUIRED, "invalid", ErrorCodes.SEARCH_AUTH_REQUIRED, "auth_required", false],
+      [ErrorCodes.SEARCH_UPSTREAM, "timeout", ErrorCodes.SEARCH_UPSTREAM, "timeout", true],
+      [undefined, "invalid", ErrorCodes.SEARCH_INVALID, "invalid", false],
+    ] as const;
+    for (const [code, errorKind, expectedCode, outcomeKind, timedOut] of cases) {
+      const record = collectSingle("gateway.search:exa", resultOf(
+        { ok: false, code },
+        {
+          sourceId: "gateway.search:exa", role: "explicit", called: true, status: "failed",
+          skipReason: undefined, error: { kind: errorKind, message: errorKind },
+        },
+      ));
+      expect(record).toMatchObject({
+        ok: false, errorCode: expectedCode, outcomeKind, errorMessage: errorKind,
+        timedOut, cancelled: false, upstreamInvoked: true,
+      });
+      expect(record.sourceMetrics[0]).toMatchObject({
+        called: true, status: "failed", error: { kind: errorKind, message: errorKind },
+      });
+      expect(record.criticalPath).toMatchObject({ wallMs: 5, sourceIntervals: [] });
+      expect(record.criticalPath?.stages).not.toHaveProperty("source_call");
+    }
+  });
+
   it("裸别名采用规范化源标识与分组，实际调用记录调用区间且不重推 metric", () => {
     const metric = metricOf({
       sourceId: "gateway.upstream:deepseek", role: "explicit", called: true, status: "success",
@@ -614,12 +669,14 @@ describe("单源诊断采集（唯一源级 metric、调用状态与结构化限
       billing: { calls: 1, billingKnown: false },
     });
     expect(record.criticalPath).toMatchObject({
+      wallMs: 5,
+      stages: { source_call: 4 },
       sourceIntervals: [{ sourceId: "gateway.upstream:deepseek", startMs: 0, endMs: 5 }],
       upstreamWorkMs: 4, upstreamSpanMs: 5,
     });
   });
 
-  it("单源结果数取 metric.cleanedCount 并受 effectiveLimit 限制，区分空与过滤后为空", () => {
+  it("单源按 finalCount 统计交付，按清洗结果区分正常为空与过滤后为空", () => {
     const limited = collectSingleSourceRecord({
       ...base, sourceId: "searxng:mock", requestedLimit: 5, effectiveLimit: 2,
       result: resultOf(
@@ -881,6 +938,30 @@ describe("主线条目 sourceMetrics/criticalPath 的统计与报告（T-02/T-03
     });
   }
 
+  function expectCategorySummary(summary: ReturnType<typeof computeSummary>): void {
+    expect(summary.byCategory.general?.sampleCount).toBe(1);
+    expect(summary.byCategory.news?.timeoutRate.rate).toBe(1);
+  }
+
+  function expectContributionSummary(summary: ReturnType<typeof computeSummary>): void {
+    expect(summary.bySource["gateway.upstream:fast"]?.contribution).toMatchObject({
+      known: true,
+      independentTotal: 1,
+      sharedTotal: 0,
+    });
+    expect(summary.bySource["gateway.upstream:slow"]?.contribution).toMatchObject({
+      known: true,
+      independentTotal: 2,
+      sharedTotal: 1,
+    });
+    expect(summary.bySource["gateway.upstream:fallback"]?.notTriggeredCount).toBe(1);
+  }
+
+  function expectBatchSummary(summary: ReturnType<typeof computeSummary>): void {
+    expect(summary.byBatch["batch-1"]?.calledCount).toBe(2);
+    expect(summary.byBatch["batch-2"]?.calledCount).toBe(1);
+  }
+
   it("重叠源关键路径、源/批次分组与分位数口径", () => {
     const cpA: CriticalPathMetric = {
       wallMs: 55,
@@ -1022,21 +1103,9 @@ describe("主线条目 sourceMetrics/criticalPath 的统计与报告（T-02/T-03
     expect(summary.overall.timeoutRate.rate).toBe(0.5);
     expect(summary.overall.realtimeUpstreamResultRate).toEqual({ numerator: 1, denominator: 2, rate: 0.5 });
     expect(summary.overall.latency.wallMs.avg).toBeCloseTo(43, 6);
-    expect(summary.byCategory.general?.sampleCount).toBe(1);
-    expect(summary.byCategory.news?.timeoutRate.rate).toBe(1);
-    expect(summary.bySource["gateway.upstream:fast"]?.contribution).toMatchObject({
-      known: true,
-      independentTotal: 1,
-      sharedTotal: 0,
-    });
-    expect(summary.bySource["gateway.upstream:slow"]?.contribution).toMatchObject({
-      known: true,
-      independentTotal: 2,
-      sharedTotal: 1,
-    });
-    expect(summary.bySource["gateway.upstream:fallback"]?.notTriggeredCount).toBe(1);
-    expect(summary.byBatch["batch-1"]?.calledCount).toBe(2);
-    expect(summary.byBatch["batch-2"]?.calledCount).toBe(1);
+    expectCategorySummary(summary);
+    expectContributionSummary(summary);
+    expectBatchSummary(summary);
 
     const cp = summary.criticalPathSummary;
     expect(cp.metricsOriginCount).toBe(2);

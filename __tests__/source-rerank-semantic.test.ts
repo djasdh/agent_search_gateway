@@ -285,6 +285,108 @@ function diversity(enabled: boolean): DeepPartial<Settings["rerank"]> {
   };
 }
 
+function expectSearxngOff(off: Snapshot): void {
+  expect(off.outcome.ok).toBe(true);
+  expect(off.urls).toEqual([low.url, mid.url, high.url]);
+  expect(off.metrics?.routePlan).toBeDefined();
+  expect(off.metrics?.semanticStatus).toBe("disabled");
+  expect(off.metrics?.semantic).toBeNull();
+  expect(off.metrics?.resultSources).toEqual(["searxng"]);
+}
+
+function expectSearxngOn(on: Snapshot, off: Snapshot): void {
+  expect(on.outcome.ok).toBe(true);
+  expect(on.urls).toEqual([high.url, mid.url, low.url]);
+  expect(on.text).not.toBe(off.text);
+  expect(on.metrics?.semanticStatus).toBe("ok");
+  expect(on.metrics?.semantic).toMatchObject({ queryVecDim: 64, upstreamCount: 3 });
+  expect(on.metrics?.resultSources).toEqual(["searxng"]);
+}
+
+function expectFusedOff(off: Snapshot): void {
+  expect(off.outcome.ok).toBe(true);
+  expect(off.urls).toHaveLength(3);
+  expect(off.urls.at(-1)).toBe(high.url);
+  expect(new Set(off.urls.slice(0, 2))).toEqual(new Set([low.url, mid.url]));
+  expect(off.metrics?.routePlan?.mode).toBe("auto");
+  expect(off.metrics?.semanticStatus).toBe("disabled");
+}
+
+function expectFusedOn(on: Snapshot): void {
+  expect(on.outcome.ok).toBe(true);
+  expect(on.urls).toEqual([high.url, mid.url, low.url]);
+  expect(on.metrics?.semanticStatus).toBe("ok");
+  expect(on.metrics?.resultSources).toEqual([
+    "gateway.search:alpha",
+    "gateway.search:bravo",
+  ]);
+  expect(
+    on.metrics?.sourceMetrics?.filter(
+      (metric) => metric.called && metric.status === "success",
+    ),
+  ).toHaveLength(2);
+}
+
+function expectPluginMixedOff(off: Snapshot): void {
+  expect(off.outcome.ok).toBe(true);
+  expect(off.urls).toHaveLength(3);
+  expect(off.urls.at(-1)).toBe(high.url);
+  expect(new Set(off.urls.slice(0, 2))).toEqual(new Set([mid.url, low.url]));
+  expect(off.metrics?.semanticStatus).toBe("disabled");
+  expect(
+    off.metrics?.sourceMetrics?.find(
+      (metric) => metric.sourceId === `gateway.search:${PLUGIN_SOURCE}`,
+    )?.called,
+  ).toBe(true);
+}
+
+function expectPluginMixedOn(on: Snapshot): void {
+  expect(on.outcome.ok).toBe(true);
+  expect(on.urls).toEqual([high.url, mid.url, low.url]);
+  expect(on.metrics?.semanticStatus).toBe("ok");
+  expect(on.metrics?.resultSources).toEqual([
+    "gateway.search:alpha",
+    "gateway.search:omega",
+  ]);
+  expect(
+    on.metrics?.sourceMetrics?.find(
+      (metric) => metric.sourceId === `gateway.search:${PLUGIN_SOURCE}`,
+    ),
+  ).toMatchObject({ called: true, status: "success" });
+}
+
+function expectHangingPassageStarted(calls: EmbedCall[]): void {
+  expect(calls.map((call) => call.kind)).toEqual(["query", "passage"]);
+  expect(calls[1]?.texts).toHaveLength(3);
+  expect(calls[1]?.signal?.aborted).toBe(false);
+}
+
+function expectHangingPassageAborted(calls: EmbedCall[]): void {
+  expect(calls).toHaveLength(2);
+  expect(calls[1]?.signal?.aborted).toBe(true);
+}
+
+function expectBudgetExhaustedResult(
+  result: Snapshot,
+  off: Snapshot,
+  calls: EmbedCall[],
+): void {
+  expect(result.outcome.ok).toBe(true);
+  expect(result.urls).toEqual(off.urls);
+  expect(result.text).toContain("请求预算已耗尽，结果可能不完整。");
+  expect(result.metrics).toMatchObject({
+    outcome: "success",
+    semanticStatus: "failed",
+    degraded: true,
+    incomplete: true,
+    finalCount: off.urls.length,
+    resultSources: off.metrics?.resultSources,
+  });
+  expect(result.metrics?.semantic).toBeNull();
+  expectHangingPassageAborted(calls);
+  expect(vi.getTimerCount()).toBe(0);
+}
+
 describe("统一源抽象下的语义重排：单源 / 多源 / 插件混合", () => {
   it("单源（SearXNG 网络夹具）：关闭语义层保持源顺序，开启后按查询相似度重排", async () => {
     const fixture = await makeFixture([
@@ -300,21 +402,10 @@ describe("统一源抽象下的语义重排：单源 / 多源 / 插件混合", (
     ]);
 
     const off = await searchOff(fixture);
-    expect(off.outcome.ok).toBe(true);
-    expect(off.urls).toEqual([low.url, mid.url, high.url]);
-    expect(off.metrics?.routePlan).toBeDefined();
-    expect(off.metrics?.semanticStatus).toBe("disabled");
-    expect(off.metrics?.semantic).toBeNull();
-    expect(off.metrics?.resultSources).toEqual(["searxng"]);
+    expectSearxngOff(off);
 
     const on = await searchOn(fixture, semanticFixture());
-    expect(on.outcome.ok).toBe(true);
-    expect(on.urls).toEqual([high.url, mid.url, low.url]);
-    expect(on.text).not.toBe(off.text);
-    expect(on.metrics?.semanticStatus).toBe("ok");
-    expect(on.metrics?.semantic?.queryVecDim).toBe(64);
-    expect(on.metrics?.semantic?.upstreamCount).toBe(3);
-    expect(on.metrics?.resultSources).toEqual(["searxng"]);
+    expectSearxngOn(on, off);
     expect(fixture.networkCalls.some((call) => call.url.includes("searxng.test"))).toBe(true);
   });
 
@@ -368,27 +459,11 @@ describe("统一源抽象下的语义重排：单源 / 多源 / 插件混合", (
     );
 
     const off = await searchOff(fixture);
-    expect(off.outcome.ok).toBe(true);
-    expect(off.urls).toHaveLength(3);
     // 多源融合按各源名次归一化：alpha 第二条 high 归一化分最低，排在最后。
-    expect(off.urls.at(-1)).toBe(high.url);
-    expect(new Set(off.urls.slice(0, 2))).toEqual(new Set([low.url, mid.url]));
-    expect(off.metrics?.routePlan?.mode).toBe("auto");
-    expect(off.metrics?.semanticStatus).toBe("disabled");
+    expectFusedOff(off);
 
     const on = await searchOn(fixture, semanticFixture());
-    expect(on.outcome.ok).toBe(true);
-    expect(on.urls).toEqual([high.url, mid.url, low.url]);
-    expect(on.metrics?.semanticStatus).toBe("ok");
-    expect(on.metrics?.resultSources).toEqual([
-      "gateway.search:alpha",
-      "gateway.search:bravo",
-    ]);
-    expect(
-      on.metrics?.sourceMetrics?.filter(
-        (metric) => metric.called && metric.status === "success",
-      ),
-    ).toHaveLength(2);
+    expectFusedOn(on);
   });
 
   it("多源：MMR 跨源候选统一去冗余，近重复结果让位给低相似候选", async () => {
@@ -448,30 +523,10 @@ describe("统一源抽象下的语义重排：单源 / 多源 / 插件混合", (
     expect(fixture.pluginIds).toHaveLength(1);
 
     const off = await searchOff(fixture);
-    expect(off.outcome.ok).toBe(true);
-    expect(off.urls).toHaveLength(3);
-    expect(off.urls.at(-1)).toBe(high.url);
-    expect(new Set(off.urls.slice(0, 2))).toEqual(new Set([mid.url, low.url]));
-    expect(off.metrics?.semanticStatus).toBe("disabled");
-    expect(
-      off.metrics?.sourceMetrics?.find(
-        (metric) => metric.sourceId === `gateway.search:${PLUGIN_SOURCE}`,
-      )?.called,
-    ).toBe(true);
+    expectPluginMixedOff(off);
 
     const on = await searchOn(fixture, semanticFixture());
-    expect(on.outcome.ok).toBe(true);
-    expect(on.urls).toEqual([high.url, mid.url, low.url]);
-    expect(on.metrics?.semanticStatus).toBe("ok");
-    expect(on.metrics?.resultSources).toEqual([
-      "gateway.search:alpha",
-      "gateway.search:omega",
-    ]);
-    expect(
-      on.metrics?.sourceMetrics?.find(
-        (metric) => metric.sourceId === `gateway.search:${PLUGIN_SOURCE}`,
-      ),
-    ).toMatchObject({ called: true, status: "success" });
+    expectPluginMixedOn(on);
   });
 
   it("插件混合：MMR 对插件与内置候选统一去冗余，开启后替换插件近重复结果", async () => {
@@ -590,9 +645,7 @@ describe("统一源抽象下的语义重排：单源 / 多源 / 插件混合", (
     // 悬挂发生在向量重排阶段，此时两个源已实际调用并产出 3 条当次候选。
     expect(fixture.sourceCalls[BUILTIN_SOURCE]).toHaveLength(1);
     expect(fixture.sourceCalls.bravo).toHaveLength(1);
-    expect(calls.map((call) => call.kind)).toEqual(["query", "passage"]);
-    expect(calls[1]?.texts).toHaveLength(3);
-    expect(calls[1]?.signal?.aborted).toBe(false);
+    expectHangingPassageStarted(calls);
 
     controller.abort();
     const result = snap(await pending, metrics.at(-1));
@@ -607,8 +660,7 @@ describe("统一源抽象下的语义重排：单源 / 多源 / 插件混合", (
       finalCount: 0,
       resultSources: [],
     });
-    expect(calls).toHaveLength(2);
-    expect(calls[1]?.signal?.aborted).toBe(true);
+    expectHangingPassageAborted(calls);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -630,26 +682,10 @@ describe("统一源抽象下的语义重排：单源 / 多源 / 插件混合", (
     });
 
     await passageStarted;
-    expect(calls.map((call) => call.kind)).toEqual(["query", "passage"]);
-    expect(calls[1]?.texts).toHaveLength(3);
-    expect(calls[1]?.signal?.aborted).toBe(false);
+    expectHangingPassageStarted(calls);
 
     await vi.advanceTimersByTimeAsync(100);
     const result = snap(await pending, metrics.at(-1));
-    expect(result.outcome.ok).toBe(true);
-    expect(result.urls).toEqual(off.urls);
-    expect(result.text).toContain("请求预算已耗尽，结果可能不完整。");
-    expect(result.metrics).toMatchObject({
-      outcome: "success",
-      semanticStatus: "failed",
-      degraded: true,
-      incomplete: true,
-      finalCount: off.urls.length,
-      resultSources: off.metrics?.resultSources,
-    });
-    expect(result.metrics?.semantic).toBeNull();
-    expect(calls).toHaveLength(2);
-    expect(calls[1]?.signal?.aborted).toBe(true);
-    expect(vi.getTimerCount()).toBe(0);
+    expectBudgetExhaustedResult(result, off, calls);
   });
 });

@@ -16,6 +16,16 @@ function absoluteFrom(root, value) {
   return path.isAbsolute(value) ? path.resolve(value) : path.resolve(root, value);
 }
 
+function buildCurrentPayload(rootDir, { dir, version, previousDir, previousVersion }) {
+  return {
+    dir: absoluteFrom(rootDir, dir),
+    version: version || 'unknown',
+    previousDir: absoluteFrom(rootDir, previousDir),
+    previousVersion: previousVersion || null,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 /**
  * 写入 data/current.json。
  *
@@ -37,13 +47,7 @@ export async function writeCurrentState({
   if (!dir) throw new Error('writeCurrentState 需要 dir');
 
   const rootDir = path.resolve(root);
-  const payload = {
-    dir: absoluteFrom(rootDir, dir),
-    version: version || 'unknown',
-    previousDir: absoluteFrom(rootDir, previousDir),
-    previousVersion: previousVersion || null,
-    updatedAt: new Date().toISOString(),
-  };
+  const payload = buildCurrentPayload(rootDir, { dir, version, previousDir, previousVersion });
 
   const dataDir = path.join(rootDir, 'data');
   const file = path.join(dataDir, 'current.json');
@@ -60,6 +64,24 @@ export async function writeCurrentState({
   return payload;
 }
 
+const STATE_ARG_SPECS = new Map([
+  ['--root', { key: 'root', nullOnEmpty: false }],
+  ['--dir', { key: 'dir', nullOnEmpty: false }],
+  ['--version', { key: 'version', nullOnEmpty: false }],
+  ['--previous-dir', { key: 'previousDir', nullOnEmpty: true }],
+  ['--previous-version', { key: 'previousVersion', nullOnEmpty: true }],
+]);
+
+function nextArgValue(argv, index, name) {
+  if (index >= argv.length) throw new Error(`${name} 需要一个值`);
+  return argv[index];
+}
+
+function normalizeStateArg(spec, value) {
+  if (spec.nullOnEmpty && !value) return null;
+  return value;
+}
+
 function parseArgs(argv) {
   const opts = {
     root: '',
@@ -68,33 +90,34 @@ function parseArgs(argv) {
     previousDir: null,
     previousVersion: null,
   };
-  const next = (index, name) => {
-    if (index >= argv.length) throw new Error(`${name} 需要一个值`);
-    return argv[index];
-  };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    switch (arg) {
-      case '--root':
-        opts.root = next(++i, arg);
-        break;
-      case '--dir':
-        opts.dir = next(++i, arg);
-        break;
-      case '--version':
-        opts.version = next(++i, arg);
-        break;
-      case '--previous-dir':
-        opts.previousDir = next(++i, arg) || null;
-        break;
-      case '--previous-version':
-        opts.previousVersion = next(++i, arg) || null;
-        break;
-      default:
-        throw new Error(`未知参数: ${arg}`);
-    }
+    const spec = STATE_ARG_SPECS.get(arg);
+    if (!spec) throw new Error(`未知参数: ${arg}`);
+    const value = nextArgValue(argv, i + 1, arg);
+    opts[spec.key] = normalizeStateArg(spec, value);
+    i += 1;
   }
   return opts;
+}
+
+async function updateCurrentSymlink(rootDir, target) {
+  const current = path.join(rootDir, 'data', 'current');
+  const existing = await fs.lstat(current).catch(() => null);
+  if (existing && !existing.isSymbolicLink()) {
+    throw new Error(`data/current 已存在且不是符号链接：${current}`);
+  }
+  const linkTarget = path.relative(path.dirname(current), target);
+  const tmp = `${current}.tmp-${process.pid}-${Date.now()}`;
+  await fs.mkdir(path.dirname(current), { recursive: true });
+  await fs.rm(tmp, { force: true });
+  await fs.symlink(linkTarget, tmp, 'dir');
+  try {
+    await fs.rename(tmp, current);
+  } catch (error) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 /**
@@ -114,22 +137,7 @@ export async function switchCurrent({
   if (!target) throw new Error('switchCurrent 需要 dir');
 
   if (process.platform !== 'win32') {
-    const current = path.join(rootDir, 'data', 'current');
-    const existing = await fs.lstat(current).catch(() => null);
-    if (existing && !existing.isSymbolicLink()) {
-      throw new Error(`data/current 已存在且不是符号链接：${current}`);
-    }
-    const linkTarget = path.relative(path.dirname(current), target);
-    const tmp = `${current}.tmp-${process.pid}-${Date.now()}`;
-    await fs.mkdir(path.dirname(current), { recursive: true });
-    await fs.rm(tmp, { force: true });
-    await fs.symlink(linkTarget, tmp, 'dir');
-    try {
-      await fs.rename(tmp, current);
-    } catch (error) {
-      await fs.rm(tmp, { force: true }).catch(() => {});
-      throw error;
-    }
+    await updateCurrentSymlink(rootDir, target);
   }
 
   return writeCurrentState({

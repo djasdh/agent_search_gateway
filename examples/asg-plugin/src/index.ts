@@ -4,19 +4,35 @@
  * 约定：不 import 网关内部模块，只导出运行期约定的命名导出 `fetch`。
  * 私有配置由 `asg-extension.json` 的 `config_schema` 声明；运行期从
  * `ctx.pluginConfig` 读取（宿主已补默认值并冻结），密钥从 `ctx.pluginSecrets` 读取。
- * 平台/通道身份由 manifest 的 `fetch_channels` 声明，入口不再写 V1 的 `platform`。
+ * 实际 HTTP 请求只通过 manifest 声明的 `"http"` 服务（`ctx.http.request`）发起：
+ * 元数据钩子与 `match` 不注入服务，凭据只进入请求头，不写入失败结果。
  */
+
+export interface ExampleHttpOptions {
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface ExampleHttp {
+  request(url: string, options?: ExampleHttpOptions): Promise<Response>;
+}
 
 export interface ExampleFetchContext {
   /** `gateway.yaml → extensions.example-fetch.config`，已按 config_schema 补默认值。 */
   pluginConfig?: Readonly<Record<string, unknown>>;
   /** `secrets.yaml → extensions.example-fetch.<name>`，已解析 env:。 */
   pluginSecrets?: Record<string, string>;
-  logger?: { debug(message: string): void };
+  /** 仅实际 fetch 调用注入；缺少时返回稳定错误，不回退其它请求方式。 */
+  http?: ExampleHttp;
+  /** 仅实际 fetch 调用注入的只读取消信号（含宿主总期限）。 */
+  readonly signal?: AbortSignal;
 }
 
 export interface ExampleFetchResult {
   ok: boolean;
+  status?: number;
+  contentType?: string;
   html?: string;
   finalUrl?: string;
   errorCode?: string;
@@ -46,6 +62,105 @@ function exampleConfig(ctx?: ExampleFetchContext): ExampleConfig {
         ? conf.user_agent
         : DEFAULT_USER_AGENT,
   };
+}
+
+function requestHeaders(userAgent: string, cookie: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = { "user-agent": userAgent };
+  if (cookie) headers.cookie = cookie;
+  return headers;
+}
+
+/** 去掉 URL 中的用户名与密码，避免凭据出现在结果里。 */
+function sanitizeUrl(value: string | URL): string {
+  try {
+    const parsed = new URL(value);
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.href;
+  } catch {
+    return "";
+  }
+}
+
+function resolvedUrl(res: Response, url: URL): string {
+  return sanitizeUrl(res.url) || sanitizeUrl(url);
+}
+
+function failureResult(
+  url: URL,
+  code: string,
+  message: string,
+  status?: number,
+  finalUrl?: string,
+): ExampleFetchResult {
+  return {
+    ok: false,
+    status,
+    finalUrl: finalUrl ?? sanitizeUrl(url),
+    errorCode: code,
+    errorMessage: message,
+  };
+}
+
+function errorName(err: unknown): string | undefined {
+  const name = (err as { name?: unknown } | null | undefined)?.name;
+  return typeof name === "string" ? name : undefined;
+}
+
+function failedResult(
+  url: URL,
+  hostSignal: AbortSignal | undefined,
+  err: unknown,
+  timeoutMs: number,
+): ExampleFetchResult {
+  const name = errorName(err);
+  if (hostSignal?.aborted || name === "AbortError") {
+    return failureResult(url, "EXAMPLE_ABORTED", "请求已取消");
+  }
+  if (name === "TimeoutError") {
+    return failureResult(url, "EXAMPLE_TIMEOUT", `请求超时（>${timeoutMs}ms）`);
+  }
+  return failureResult(url, "EXAMPLE_NETWORK", "请求失败（网络或服务异常）");
+}
+
+async function httpFailure(url: URL, res: Response): Promise<ExampleFetchResult> {
+  if (res.body) await res.body.cancel().catch(() => undefined);
+  return failureResult(
+    url,
+    "EXAMPLE_HTTP",
+    `example.com 返回 HTTP ${res.status}`,
+    res.status,
+    resolvedUrl(res, url),
+  );
+}
+
+function successResult(url: URL, res: Response, html: string): ExampleFetchResult {
+  return {
+    ok: true,
+    status: res.status,
+    contentType: res.headers.get("content-type") ?? "text/html",
+    finalUrl: resolvedUrl(res, url),
+    html,
+  };
+}
+
+async function requestExample(
+  url: URL,
+  http: ExampleHttp,
+  ctx: ExampleFetchContext,
+  config: ExampleConfig,
+): Promise<ExampleFetchResult> {
+  try {
+    const res = await http.request(url.href, {
+      headers: requestHeaders(config.userAgent, ctx.pluginSecrets?.cookie),
+      timeoutMs: config.timeoutMs,
+      signal: ctx.signal,
+    });
+    if (!res.ok) return await httpFailure(url, res);
+    return successResult(url, res, await res.text());
+  } catch (err) {
+    return failedResult(url, ctx.signal, err, config.timeoutMs);
+  }
 }
 
 export const fetch = {
@@ -86,27 +201,26 @@ export const fetch = {
   },
 
   async fetch(url: URL, ctx?: ExampleFetchContext): Promise<ExampleFetchResult> {
-    const { enabled, timeoutMs, userAgent } = exampleConfig(ctx);
-    if (!enabled) {
-      return {
-        ok: false,
-        finalUrl: url.href,
-        errorCode: "EXAMPLE_DISABLED",
-        errorMessage: "example 插件未启用（extensions.example-fetch.config.enabled=false）",
-      };
+    const config = exampleConfig(ctx);
+    if (!config.enabled) {
+      return failureResult(
+        url,
+        "EXAMPLE_DISABLED",
+        "example 插件未启用（extensions.example-fetch.config.enabled=false）",
+      );
+    }
+    if (!ctx?.http) {
+      return failureResult(
+        url,
+        "EXAMPLE_HTTP_UNAVAILABLE",
+        "example 插件缺少 http 服务：请在 asg-extension.json 声明 services: [\"http\"]，并确保实际 fetch 调用注入 ctx.http",
+      );
+    }
+    if (ctx.signal?.aborted) {
+      return failureResult(url, "EXAMPLE_ABORTED", "请求已取消");
     }
 
     // 密钥示例：`asg extensions secret example-fetch --name cookie --stdin`。
-    const cookie = ctx?.pluginSecrets?.cookie;
-    ctx?.logger?.debug(
-      `example: ${url.pathname} (timeout_ms=${timeoutMs}, cookie=${cookie ? "set" : "unset"})`,
-    );
-
-    // 真实插件会用 timeoutMs / userAgent / cookie 发起请求；示例只返回固定 HTML。
-    return {
-      ok: true,
-      html: `<html><body><h1>example</h1><p>${url.href}</p><p>timeout_ms=${timeoutMs}</p><p>user_agent=${userAgent}</p></body></html>`,
-      finalUrl: url.href,
-    };
+    return requestExample(url, ctx.http, ctx, config);
   },
 };

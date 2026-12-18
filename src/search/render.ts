@@ -21,13 +21,9 @@ function engineLabel(engines: string[]): string {
 
 function dateLabel(publishedDate?: string): string {
   if (!publishedDate) return "";
-  try {
-    const d = new Date(publishedDate);
-    if (Number.isNaN(d.getTime())) return "";
-    return ` · ${d.toISOString().slice(0, 10)}`;
-  } catch {
-    return "";
-  }
+  const d = new Date(publishedDate);
+  if (Number.isNaN(d.getTime())) return "";
+  return ` · ${d.toISOString().slice(0, 10)}`;
 }
 
 function scoreLabel(score?: number): string {
@@ -35,50 +31,72 @@ function scoreLabel(score?: number): string {
   return ` · score ${score.toFixed(2)}`;
 }
 
+function metaOf(r: CleanedResult, view: SearchDisplayItem): string {
+  const engines = view.engines?.length ? view.engines : resultEngines(r);
+  return `${engineLabel(engines)}${dateLabel(view.publishedDate)}${scoreLabel(r.fusionScore ?? r.score)}`;
+}
+
+function answerText(a: string | { answer: string; url?: string }): string {
+  return typeof a === "string" ? a : a.answer ?? "";
+}
+
+function answerSourceUrl(a: string | { answer: string; url?: string }): string | undefined {
+  if (typeof a !== "object" || a === null) return undefined;
+  return a.url || undefined;
+}
+
+function renderAnswerItem(a: string | { answer: string; url?: string }): string[] {
+  const text = answerText(a);
+  const url = answerSourceUrl(a);
+  return [text ? `- ${text}` : "", ...(url ? [`  - 来源: ${url}`] : [])];
+}
+
+function renderAnswers(answers?: SearchDisplay["answers"]): string[] {
+  const list = answers ?? [];
+  if (list.length === 0) return [];
+  return ["## 直接回答", ...list.flatMap(renderAnswerItem)];
+}
+
+function renderCorrections(corrections?: string[]): string[] {
+  const list = corrections ?? [];
+  if (list.length === 0) return [];
+  return ["## 拼写纠正", ...list.map((c) => `- 你是不是想搜「${c}」?`)];
+}
+
+function renderSuggestions(suggestions?: string[]): string[] {
+  const list = suggestions ?? [];
+  if (list.length === 0) return [];
+  return ["## 建议", ...list.map((s) => `- ${s}`)];
+}
+
+function renderInfoboxUrls(urls?: { title?: string; url?: string }[]): string[] {
+  const lines: string[] = [];
+  for (const u of urls ?? []) {
+    if (u.title && u.url) lines.push(`- [${u.title}](${u.url})`);
+  }
+  return lines;
+}
+
+function renderInfobox(ib: NonNullable<SearchDisplay["infoboxes"]>[number]): string[] {
+  const lines: string[] = [];
+  if (ib.infobox) lines.push(`## ${ib.infobox}`);
+  if (ib.content) lines.push(ib.content);
+  lines.push(...renderInfoboxUrls(ib.urls));
+  return [lines.join("\n")];
+}
+
+function renderInfoboxes(infoboxes?: SearchDisplay["infoboxes"]): string[] {
+  const list = infoboxes ?? [];
+  return list.flatMap(renderInfobox);
+}
+
 function renderMetadata(data: SearchDisplay): string[] {
-  const sections: string[] = [];
-
-  const answers = data.answers ?? [];
-  if (answers.length > 0) {
-    sections.push("## 直接回答");
-    for (const a of answers) {
-      const text = typeof a === "string" ? a : a.answer ?? "";
-      const line = text ? `- ${text}` : "";
-      sections.push(line);
-      if (typeof a === "object" && a !== null && a.url) {
-        sections.push(`  - 来源: ${a.url}`);
-      }
-    }
-  }
-
-  const corrections = data.corrections ?? [];
-  if (corrections.length > 0) {
-    sections.push("## 拼写纠正");
-    sections.push(...corrections.map((c) => `- 你是不是想搜「${c}」?`));
-  }
-
-  const suggestions = data.suggestions ?? [];
-  if (suggestions.length > 0) {
-    sections.push("## 建议");
-    sections.push(...suggestions.map((s) => `- ${s}`));
-  }
-
-  const infoboxes = data.infoboxes ?? [];
-  if (infoboxes.length > 0) {
-    for (const ib of infoboxes) {
-      const lines: string[] = [];
-      if (ib.infobox) lines.push(`## ${ib.infobox}`);
-      if (ib.content) lines.push(ib.content);
-      if (Array.isArray(ib.urls) && ib.urls.length > 0) {
-        for (const u of ib.urls) {
-          if (u.title && u.url) lines.push(`- [${u.title}](${u.url})`);
-        }
-      }
-      sections.push(lines.join("\n"));
-    }
-  }
-
-  return sections;
+  return [
+    ...renderAnswers(data.answers),
+    ...renderCorrections(data.corrections),
+    ...renderSuggestions(data.suggestions),
+    ...renderInfoboxes(data.infoboxes),
+  ];
 }
 
 /** markdown 链接/图片题注里需转义的字符（标题可能自带 `[`/`]`）。 */
@@ -86,19 +104,95 @@ function escapeLabel(s: string): string {
   return s.replace(/[[\]]/g, (m) => `\\${m}`);
 }
 
-/**
- * 图片结果：以 markdown 图片给出**直链**（agent 可直接展示或交给 fetch 落盘），
- * 来源页/尺寸/格式/引擎另起一行附注。
- */
-function renderImageResult(r: SearchDisplayItem, index: number, meta: string, address: string, body: string): string {
-  const src = r.imgSrc ?? r.thumbnailSrc ?? "";
-  const label = escapeLabel(r.title || "图片");
-  const thumbNote = !r.imgSrc && r.thumbnailSrc ? " · 缩略图" : "";
-  const details: string[] = [address];
-  if (r.resolution) details.push(r.resolution);
-  if (r.imgFormat) details.push(r.imgFormat);
-  if (r.imgSource) details.push(r.imgSource);
-  return `${index + 1}. ![${label}](${src})${thumbNote}\n   ${details.join(" · ")}${meta}${body}`;
+function excerpt(text: string, maxResultChars: number): string {
+  if (maxResultChars <= 0 || text.length <= maxResultChars) return text;
+  return text.slice(0, maxResultChars) + "…";
+}
+
+function locatorOf(r: CleanedResult): string {
+  const version = r.version ? ` · ${r.version}` : "";
+  return `\`${r.ref}\` · ${r.range[0]}–${r.range[1]}${version}`;
+}
+
+/** 网页命中只有标题时，在其链接下补充其它来源提供的摘要。 */
+function titleSupplement(r: CleanedResult, content?: string): string {
+  if (r.origins.length > 1 && content && !r.text.includes(content)) return content;
+  return "";
+}
+
+function hitBody(r: CleanedResult, { title, content }: SearchDisplayItem): string {
+  if (!r.url || !title) return r.text;
+  if (r.text === title) return titleSupplement(r, content);
+  if (content && r.text === `${title} ${content}`) return content;
+  return r.text;
+}
+
+interface ResultRenderContext {
+  r: CleanedResult;
+  view: SearchDisplayItem;
+  index: number;
+  meta: string;
+  locator: string;
+  body: string;
+}
+
+function imageHeading(view: SearchDisplayItem, index: number): string {
+  const src = view.imgSrc ?? view.thumbnailSrc ?? "";
+  const label = escapeLabel(view.title || "图片");
+  const thumbNote = !view.imgSrc && view.thumbnailSrc ? " · 缩略图" : "";
+  return `${index + 1}. ![${label}](${src})${thumbNote}`;
+}
+
+function imageDetailLine({ r, view, meta }: ResultRenderContext): string {
+  const details: string[] = [];
+  if (r.url) details.push(`[来源页](${r.url})`);
+  if (view.resolution) details.push(view.resolution);
+  if (view.imgFormat) details.push(view.imgFormat);
+  if (view.imgSource) details.push(view.imgSource);
+  if (details.length === 0) return meta.replace(/^ · /, "");
+  return `${details.join(" · ")}${meta}`;
+}
+
+/** 图片结果：markdown 图片 + 来源页/尺寸/格式/引擎 + 原始定位与命中文本。 */
+function renderImageResult(context: ResultRenderContext): string {
+  const { view, locator, body, index } = context;
+  const lines = [imageHeading(view, index)];
+  const details = imageDetailLine(context);
+  if (details) lines.push(`   ${details}`);
+  lines.push(`   ${locator}`);
+  if (body) lines.push(`   ${body}`);
+  return lines.join("\n");
+}
+
+function renderWebResult(context: ResultRenderContext): string {
+  const { r, view, index, meta, locator, body } = context;
+  const labelText = view.title || body;
+  const lines = [`${index + 1}. [${escapeLabel(labelText)}](${r.url})${meta}`, `   ${locator}`];
+  if (view.title && body) lines.push(`   ${body}`);
+  return lines.join("\n");
+}
+
+function renderObjectResult(context: ResultRenderContext): string {
+  const { view, index, meta, locator, body } = context;
+  const prefix = view.title ? `${view.title} · ` : "";
+  const lines = [`${index + 1}. ${prefix}${locator}${meta}`];
+  if (body) lines.push(`   ${body}`);
+  return lines.join("\n");
+}
+
+function renderResult(r: CleanedResult, index: number, maxResultChars: number): string {
+  const view = r.display ?? {};
+  const context: ResultRenderContext = {
+    r,
+    view,
+    index,
+    meta: metaOf(r, view),
+    locator: locatorOf(r),
+    body: excerpt(hitBody(r, view), maxResultChars),
+  };
+  if (view.imgSrc || view.thumbnailSrc) return renderImageResult(context);
+  if (r.url) return renderWebResult(context);
+  return renderObjectResult(context);
 }
 
 /** 渲染本次搜索的结果列表。 */
@@ -106,25 +200,32 @@ export function renderResults(results: CleanedResult[], maxResultChars = 500): s
   if (results.length === 0) {
     return "*没有找到结果。*\n\n可以尝试：\n- 换更短或更宽泛的关键词\n- 去掉时间/语言过滤\n- 检查拼写";
   }
-  return results
-    .map((r, i) => {
-      const view = r.display ?? {};
-      const engines = view.engines?.length ? view.engines : resultEngines(r);
-      const meta = `${engineLabel(engines)}${dateLabel(view.publishedDate)}${scoreLabel(r.fusionScore ?? r.score)}`;
-      const excerpt = (text: string) => maxResultChars > 0 && text.length > maxResultChars
-        ? text.slice(0, maxResultChars) + "…" : text;
-      const locator = `\`${r.ref}\` · ${r.range[0]}–${r.range[1]}${r.version ? ` · ${r.version}` : ""}`;
-      const content = r.display ? view.content ?? "" : r.url ? "" : r.text;
-      const body = content ? `\n   ${excerpt(content)}` : "";
-      if (view.imgSrc || view.thumbnailSrc) {
-        return renderImageResult(view, i, meta, r.url ? `[来源页](${r.url})` : locator, body);
-      }
-      const label = r.url ? `[${escapeLabel(view.title || excerpt(r.text))}](${r.url})`
-        : `${view.title ? `${view.title} · ` : ""}${locator}`;
-      const head = `${i + 1}. ${label}${meta}`;
-      return `${head}${body}`;
-    })
-    .join("\n\n");
+  return results.map((r, index) => renderResult(r, index, maxResultChars)).join("\n\n");
+}
+
+function headerLine(resultCount: number, skipped: number | undefined, latencyMs: number): string {
+  const parts = [`${resultCount} 个结果`];
+  if (skipped && skipped > 0) parts.push(`(已过滤 ${skipped} 条)`);
+  parts.push(`${latencyMs}ms`);
+  return `*${parts.join(" · ")}*`;
+}
+
+function truncationNotes(
+  resultCount: number,
+  cappedAt: number | undefined,
+  availableCount: number | undefined,
+): string[] {
+  const notes: string[] = [];
+  if (cappedAt !== undefined) notes.push(`请求条数超过系统上限，已按 ${cappedAt} 条处理。`);
+  if (availableCount !== undefined && availableCount > resultCount) {
+    notes.push(`已显示 ${resultCount}/${availableCount} 条，可用更精确的关键词获取其余结果。`);
+  }
+  return notes;
+}
+
+function appendNotes(lines: string[], notes: string[]): void {
+  if (notes.length === 0) return;
+  lines.push("", ...notes.map((note) => `*${note}*`));
 }
 
 /**
@@ -136,35 +237,10 @@ export function renderResults(results: CleanedResult[], maxResultChars = 500): s
  */
 export function renderSearchMarkdown(input: RenderInput): string {
   const { query, display = {}, results, latencyMs, skipped, cappedAt, availableCount } = input;
-  const lines: string[] = [];
-
-  lines.push(`# Search: ${query}`);
-  const metaParts = [`${results.length} 个结果`];
-  if (skipped && skipped > 0) metaParts.push(`(已过滤 ${skipped} 条)`);
-  metaParts.push(`${latencyMs}ms`);
-  lines.push(`*${metaParts.join(" · ")}*`);
-  lines.push("");
-
+  const lines = [`# Search: ${query}`, headerLine(results.length, skipped, latencyMs), ""];
   const metadata = renderMetadata(display);
   if (metadata.length) lines.push(...metadata, "");
-
-  lines.push("## 结果");
-  lines.push("");
-  lines.push(renderResults(results, input.maxResultChars));
-
-  // 截断说明（与 skipped 广告过滤分开表述）；两种原因可同时成立：
-  //   ① 请求条数被系统单一上限截断   ② 候选数多于实际显示条数
-  const notes: string[] = [];
-  if (cappedAt !== undefined) {
-    notes.push(`请求条数超过系统上限，已按 ${cappedAt} 条处理。`);
-  }
-  if (availableCount !== undefined && availableCount > results.length) {
-    notes.push(`已显示 ${results.length}/${availableCount} 条，可用更精确的关键词获取其余结果。`);
-  }
-  if (notes.length > 0) {
-    lines.push("");
-    for (const note of notes) lines.push(`*${note}*`);
-  }
-
+  lines.push("## 结果", "", renderResults(results, input.maxResultChars));
+  appendNotes(lines, truncationNotes(results.length, cappedAt, availableCount));
   return lines.join("\n");
 }

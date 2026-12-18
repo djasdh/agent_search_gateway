@@ -25,11 +25,7 @@ export class Reporter {
 
   /** 最终结果：json 模式恰好一行；human 模式打印可读文本。 */
   result(payload: ResultPayload, human?: string): void {
-    if (this.mode === "json") {
-      process.stdout.write(`${JSON.stringify(payload)}\n`);
-      return;
-    }
-    if (this.mode === "jsonl") {
+    if (this.mode !== "human") {
       process.stdout.write(`${JSON.stringify(payload)}\n`);
       return;
     }

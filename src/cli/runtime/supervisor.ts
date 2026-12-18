@@ -49,6 +49,24 @@ const DEFAULT_HEALTH_INTERVAL_MS = 1000;
 const DEFAULT_STOP_GRACE_MS = 10_000;
 const DEFAULT_MONITOR_INTERVAL_MS = 30_000;
 
+interface ResolvedSupervisorOptions {
+  platform: NodeJS.Platform;
+  healthTimeoutMs: number;
+  healthIntervalMs: number;
+  stopGraceMs: number;
+  monitorIntervalMs: number;
+}
+
+function resolveSupervisorOptions(options: SupervisorOptions): ResolvedSupervisorOptions {
+  return {
+    platform: options.platform ?? process.platform,
+    healthTimeoutMs: options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS,
+    healthIntervalMs: options.healthIntervalMs ?? DEFAULT_HEALTH_INTERVAL_MS,
+    stopGraceMs: options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS,
+    monitorIntervalMs: options.monitorIntervalMs ?? DEFAULT_MONITOR_INTERVAL_MS,
+  };
+}
+
 function formatCommand(command: string[]): string {
   return command.map((part) => (/[\s"]/.test(part) ? JSON.stringify(part) : part)).join(" ");
 }
@@ -102,11 +120,12 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
   const config = loadLaunchConfig(root);
 
   const paths = rootPaths(root);
-  const platform = options.platform ?? process.platform;
-  const healthTimeoutMs = options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
-  const healthIntervalMs = options.healthIntervalMs ?? DEFAULT_HEALTH_INTERVAL_MS;
-  const stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
-  const monitorIntervalMs = options.monitorIntervalMs ?? DEFAULT_MONITOR_INTERVAL_MS;
+  const resolvedOptions = resolveSupervisorOptions(options);
+  const platform = resolvedOptions.platform;
+  const healthTimeoutMs = resolvedOptions.healthTimeoutMs;
+  const healthIntervalMs = resolvedOptions.healthIntervalMs;
+  const stopGraceMs = resolvedOptions.stopGraceMs;
+  const monitorIntervalMs = resolvedOptions.monitorIntervalMs;
 
   const logs = new SupervisorLog(paths.logsDir);
   const state = {
@@ -148,43 +167,48 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
     return false;
   }
 
-  function sendSignal(record: ServiceRecord, signal: NodeJS.Signals, force = false): void {
-    const { child } = record;
-    if (!child || record.exited) return;
-    const pid = child.pid;
-
-    if (platform === "win32") {
-      if (force && pid) {
-        runSync("taskkill", ["/pid", String(pid), "/t", "/f"], { timeoutMs: 10_000 });
-      }
-      try {
-        child.kill(force ? "SIGKILL" : undefined);
-      } catch {
-        // 进程可能已经退出。
-      }
-      return;
+  function killChildProcess(child: ChildProcess, signal: NodeJS.Signals | undefined): void {
+    try {
+      child.kill(signal);
+    } catch {
+      // 忽略已退出进程。
     }
+  }
 
+  function sendWindowsSignal(child: ChildProcess, pid: number | undefined, force: boolean): void {
+    if (force && pid) {
+      runSync("taskkill", ["/pid", String(pid), "/t", "/f"], { timeoutMs: 10_000 });
+    }
+    killChildProcess(child, force ? "SIGKILL" : undefined);
+  }
+
+  function isNonEsrchError(error: unknown): boolean {
+    if (!error || typeof error !== "object") return false;
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+
+  function sendUnixSignal(child: ChildProcess, pid: number | undefined, signal: NodeJS.Signals): void {
     if (!pid) {
-      try {
-        child.kill(signal);
-      } catch {
-        // 忽略已退出进程。
-      }
+      killChildProcess(child, signal);
       return;
     }
-
     try {
       process.kill(-pid, signal);
     } catch (error) {
-      if (error && typeof error === "object" && (error as NodeJS.ErrnoException).code !== "ESRCH") {
-        try {
-          child.kill(signal);
-        } catch {
-          // 忽略已退出进程。
-        }
+      if (isNonEsrchError(error)) {
+        killChildProcess(child, signal);
       }
     }
+  }
+
+  function sendSignal(record: ServiceRecord, signal: NodeJS.Signals, force = false): void {
+    const { child } = record;
+    if (!child || record.exited) return;
+    if (platform === "win32") {
+      sendWindowsSignal(child, child.pid, force);
+      return;
+    }
+    sendUnixSignal(child, child.pid, signal);
   }
 
   function startService(svc: LaunchService): ServiceRecord {
@@ -296,6 +320,25 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
     }
   }
 
+  function stopReasonSuffix(reason?: string): string {
+    return reason ? `（${reason}）` : "";
+  }
+
+  function errorText(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+  }
+
+  function clearSupervisorTimers(): void {
+    if (monitorTimer) {
+      clearInterval(monitorTimer);
+      monitorTimer = null;
+    }
+    if (keepAliveTimer) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
+    }
+  }
+
   async function initiateShutdown(options_: {
     code: number;
     reason?: string;
@@ -305,27 +348,14 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
 
     state.shuttingDown = true;
     state.exitCode = Number.isInteger(options_.code) ? options_.code : 1;
-    log(
-      "supervisor",
-      `开始停止所有服务${options_.reason ? `（${options_.reason}）` : ""}`,
-    );
+    log("supervisor", `开始停止所有服务${stopReasonSuffix(options_.reason)}`);
 
     try {
       await stopAll(options_.signal ?? "SIGTERM");
     } catch (error) {
-      log(
-        "supervisor",
-        `停止服务时出错：${error instanceof Error ? error.message : String(error)}`,
-      );
+      log("supervisor", `停止服务时出错：${errorText(error)}`);
     } finally {
-      if (monitorTimer) {
-        clearInterval(monitorTimer);
-        monitorTimer = null;
-      }
-      if (keepAliveTimer) {
-        clearInterval(keepAliveTimer);
-        keepAliveTimer = null;
-      }
+      clearSupervisorTimers();
       log("supervisor", `全部服务已停止，退出码 ${state.exitCode}`);
       resolveShutdown();
     }
@@ -362,6 +392,27 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
     return (await probeUrl(url, timeoutMs)).up;
   }
 
+  function healthWaitStopped(record: ServiceRecord): boolean {
+    return state.shuttingDown || record.exited;
+  }
+
+  function logHealthWait(
+    service: string,
+    health: string | null,
+    elapsed: number,
+    attempts: number,
+    nextNotice: number,
+  ): number {
+    if (elapsed >= nextNotice) {
+      sup(
+        service,
+        `仍在等待健康检查（已 ${Math.round(elapsed / 1000)} 秒，第 ${attempts} 次）：${health}`,
+      );
+      return nextNotice + 5000;
+    }
+    return nextNotice;
+  }
+
   async function waitForHealth(
     record: ServiceRecord,
     timeoutMs: number,
@@ -373,22 +424,20 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
     let attempts = 0;
 
     while (Date.now() - startedAt < timeoutMs) {
-      if (state.shuttingDown || record.exited) return false;
+      if (healthWaitStopped(record)) return false;
       attempts += 1;
       const remaining = timeoutMs - (Date.now() - startedAt);
       const probeTimeout = Math.max(200, Math.min(2000, remaining));
       if (await probeHealthy(svc.health, probeTimeout)) return true;
-      if (state.shuttingDown || record.exited) return false;
+      if (healthWaitStopped(record)) return false;
 
-      const elapsed = Date.now() - startedAt;
-      if (elapsed >= nextNotice) {
-        sup(
-          svc.name,
-          `仍在等待健康检查（已 ${Math.round(elapsed / 1000)} 秒，第 ${attempts} 次）：${svc.health}`,
-        );
-        nextNotice += 5000;
-      }
-
+      nextNotice = logHealthWait(
+        svc.name,
+        svc.health,
+        Date.now() - startedAt,
+        attempts,
+        nextNotice,
+      );
       const wait = Math.min(intervalMs, Math.max(0, timeoutMs - (Date.now() - startedAt)));
       if (wait > 0) await sleep(wait);
     }
@@ -426,110 +475,114 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
     if (typeof monitorTimer.unref === "function") monitorTimer.unref();
   }
 
-  try {
+  function createExternalRecord(svc: LaunchService): ServiceRecord {
+    return {
+      svc,
+      child: null,
+      external: true,
+      exited: false,
+      exitCode: null,
+      exitSignal: null,
+      healthy: true,
+      exitPromise: Promise.resolve(),
+      resolveExit: () => {},
+    };
+  }
+
+  async function tryAdoptRunningService(
+    svc: LaunchService,
+  ): Promise<"adopted" | "continue" | "stop"> {
+    if (!svc.health) return "continue";
+    const alreadyHealthy = await probeHealthy(svc.health, 2000);
+    if (state.shuttingDown) return "stop";
+    if (!alreadyHealthy) return "continue";
+    records.push(createExternalRecord(svc));
+    sup(svc.name, `已在运行（${svc.health}），跳过启动并纳入监督`);
+    return "adopted";
+  }
+
+  async function startNewService(svc: LaunchService): Promise<"ready" | "next" | "stop"> {
+    sup(svc.name, `启动：${formatCommand(svc.command)}`);
+    const record = startService(svc);
+    records.push(record);
+    if (state.shuttingDown) return "stop";
+
+    if (!svc.health) {
+      sup(svc.name, "未配置健康检查，视为已就绪");
+      return "next";
+    }
+
+    sup(
+      svc.name,
+      `等待健康检查：${svc.health}（最多 ${Math.round(healthTimeoutMs / 1000)} 秒）`,
+    );
+    const healthy = await waitForHealth(record, healthTimeoutMs, healthIntervalMs);
+    if (!healthy) {
+      if (state.shuttingDown) return "stop";
+      const timedOut = handleServiceFailure(
+        record,
+        `健康检查超时（${Math.round(healthTimeoutMs / 1000)} 秒）：${svc.health}`,
+        `健康检查超时：${svc.name}`,
+      );
+      if (!timedOut) return "stop";
+      await stopService(record);
+      return "next";
+    }
+    sup(svc.name, `健康检查通过：${svc.health}`);
+    return "ready";
+  }
+
+  async function startOneService(svc: LaunchService): Promise<"ready" | "next" | "stop"> {
+    const adopted = await tryAdoptRunningService(svc);
+    if (adopted === "stop") return "stop";
+    if (adopted === "adopted") return "ready";
+    return startNewService(svc);
+  }
+
+  async function startConfiguredServices(): Promise<number> {
+    let readyServices = 0;
+    for (const svc of config.services) {
+      if (state.shuttingDown) break;
+      const outcome = await startOneService(svc);
+      if (outcome === "stop") break;
+      if (outcome === "ready") readyServices += 1;
+    }
+    return readyServices;
+  }
+
+  function setupSupervisor(): void {
     for (const warning of config.warnings) log("supervisor", warning);
 
     fs.mkdirSync(paths.runtimeDir, { recursive: true });
     writePidFile(paths.supervisorPid, process.pid);
     pidWritten = true;
     installSignalHandlers();
-    abortHandler = (): void => {
+    const handler = (): void => {
       log("supervisor", "收到外部停止请求");
       void initiateShutdown({ code: 0, reason: "外部停止请求" });
     };
-    if (shutdownSignal?.aborted) abortHandler();
-    else shutdownSignal?.addEventListener("abort", abortHandler, { once: true });
+    abortHandler = handler;
+    if (shutdownSignal?.aborted) handler();
+    else shutdownSignal?.addEventListener("abort", handler, { once: true });
+  }
 
-    log("supervisor", `项目根目录：${root}`);
-    log("supervisor", `配置文件：${paths.launch}`);
-    log("supervisor", `共 ${config.services.length} 个服务`);
-    let readyServices = 0;
-
-    for (const svc of config.services) {
-      if (state.shuttingDown) break;
-
-      if (svc.health) {
-        const alreadyHealthy = await probeHealthy(svc.health, 2000);
-        if (state.shuttingDown) break;
-        if (alreadyHealthy) {
-          records.push({
-            svc,
-            child: null,
-            external: true,
-            exited: false,
-            exitCode: null,
-            exitSignal: null,
-            healthy: true,
-            exitPromise: Promise.resolve(),
-            resolveExit: () => {},
-          });
-          sup(svc.name, `已在运行（${svc.health}），跳过启动并纳入监督`);
-          readyServices += 1;
-          continue;
-        }
-      }
-
-      sup(svc.name, `启动：${formatCommand(svc.command)}`);
-      const record = startService(svc);
-      records.push(record);
-      if (state.shuttingDown) break;
-
-      if (!svc.health) {
-        sup(svc.name, "未配置健康检查，视为已就绪");
-        continue;
-      }
-
-      sup(
-        svc.name,
-        `等待健康检查：${svc.health}（最多 ${Math.round(healthTimeoutMs / 1000)} 秒）`,
-      );
-      const healthy = await waitForHealth(record, healthTimeoutMs, healthIntervalMs);
-      if (!healthy) {
-        if (state.shuttingDown) break;
-        const timedOut = handleServiceFailure(
-          record,
-          `健康检查超时（${Math.round(healthTimeoutMs / 1000)} 秒）：${svc.health}`,
-          `健康检查超时：${svc.name}`,
-        );
-        if (timedOut) {
-          await stopService(record);
-          continue;
-        }
-        break;
-      }
-      sup(svc.name, `健康检查通过：${svc.health}`);
-      readyServices += 1;
-    }
-
-    if (state.shuttingDown) {
-      await shutdownDone;
-      return state.exitCode;
-    }
-
-    startMonitor();
-    keepAliveTimer = setInterval(() => {}, 3_600_000);
-
-    if (config.services.length === 0) {
+  function logSupervisionSummary(serviceCount: number, readyServices: number): void {
+    if (serviceCount === 0) {
       log("supervisor", "没有需要启动的服务，仅保持前台监督；按 Ctrl+C 退出");
-    } else {
-      log(
-        "supervisor",
-        `${readyServices}/${config.services.length} 个服务健康，进入监督模式`,
-      );
+      return;
     }
+    log("supervisor", `${readyServices}/${serviceCount} 个服务健康，进入监督模式`);
+  }
 
-    await shutdownDone;
-    return state.exitCode;
-  } catch (error) {
-    log(
-      "supervisor",
-      `错误：${error instanceof Error ? error.message : String(error)}`,
-    );
+  async function handleRunError(error: unknown): Promise<number> {
+    log("supervisor", `错误：${errorText(error)}`);
     if (!state.shuttingDown && records.length > 0) {
       await initiateShutdown({ code: 1, reason: "未预期错误" });
     }
     return state.shuttingDown ? state.exitCode : 1;
-  } finally {
+  }
+
+  async function cleanupSupervisor(): Promise<void> {
     if (monitorTimer) clearInterval(monitorTimer);
     if (keepAliveTimer) clearInterval(keepAliveTimer);
     for (const { signal, handler } of signalHandlers) {
@@ -538,5 +591,31 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
     if (abortHandler) shutdownSignal?.removeEventListener("abort", abortHandler);
     if (pidWritten) removePidFile(paths.supervisorPid);
     await logs.close();
+  }
+
+  try {
+    setupSupervisor();
+
+    log("supervisor", `项目根目录：${root}`);
+    log("supervisor", `配置文件：${paths.launch}`);
+    log("supervisor", `共 ${config.services.length} 个服务`);
+
+    const readyServices = await startConfiguredServices();
+
+    if (state.shuttingDown) {
+      await shutdownDone;
+      return state.exitCode;
+    }
+
+    startMonitor();
+    keepAliveTimer = setInterval(() => {}, 3_600_000);
+    logSupervisionSummary(config.services.length, readyServices);
+
+    await shutdownDone;
+    return state.exitCode;
+  } catch (error) {
+    return await handleRunError(error);
+  } finally {
+    await cleanupSupervisor();
   }
 }

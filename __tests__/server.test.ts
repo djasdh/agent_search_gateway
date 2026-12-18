@@ -1,9 +1,9 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
-import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Logger } from "../src/logger.js";
+import { createSilentLogger } from "./helpers/logger.js";
+import { FetchStore } from "../src/fetch/store.js";
 import { getFetchStore, startHttpServer, stripAnsi } from "../src/server.js";
 import { createServer } from "../src/server.js";
 import type { Settings } from "../src/settings/index.js";
@@ -16,13 +16,7 @@ afterAll(() => {
   rmSync(DOWNLOAD_DIR, { recursive: true, force: true });
 });
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  close: () => {},
-} as Logger;
+const silentLogger = createSilentLogger();
 
 function makeConfig(overrides: DeepPartial<Settings> = {}): Settings {
   const base: DeepPartial<Settings> = {
@@ -269,6 +263,9 @@ describe("MCP HTTP server", () => {
     const ok = await fetch(`${base}/files/${f.id}`);
     expect(ok.status).toBe(200);
     expect(ok.headers.get("content-type")).toBe("text/plain");
+    expect(ok.headers.get("content-security-policy")).toBe("sandbox; default-src 'none'");
+    expect(ok.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(ok.headers.get("content-disposition")).toMatch(/^inline; filename="/);
     expect(await ok.text()).toBe("file-body");
 
     const miss = await fetch(`${base}/files/${"0".repeat(64)}`);
@@ -276,6 +273,64 @@ describe("MCP HTTP server", () => {
 
     const traversal = await fetch(`${base}/files/..%2F..%2Fetc%2Fpasswd`);
     expect(traversal.status).toBe(404);
+    expect(await traversal.text()).not.toContain(DOWNLOAD_DIR);
+  });
+
+  it("GET /files/<id> 对可执行内容强制附件下载并加 CSP 沙箱", async () => {
+    const store = getFetchStore(makeConfig(), silentLogger);
+    const cases = [
+      ["text/html", "<script>alert(1)</script>"],
+      ["image/svg+xml", "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"],
+    ] as const;
+    for (const [contentType, body] of cases) {
+      const f = store.put(Buffer.from(body), { contentType, sourceUrl: "" });
+      const res = await fetch(`${base}/files/${f.id}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe(contentType);
+      expect(res.headers.get("content-security-policy")).toBe("sandbox; default-src 'none'");
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(res.headers.get("content-disposition")).toMatch(/^attachment; filename="/);
+      expect(await res.text()).toBe(body);
+    }
+  });
+
+  it("GET /files/<id> 非法编码返回 404 且不泄露本地路径", async () => {
+    const res = await fetch(`${base}/files/%E0%A4%A`);
+    expect(res.status).toBe(404);
+    expect(await res.text()).not.toContain(DOWNLOAD_DIR);
+  });
+
+  it("GET /files/<id> 客户端中断后释放文件流", async () => {
+    const store = getFetchStore(makeConfig(), silentLogger);
+    const f = store.put(Buffer.alloc(8 * 1024 * 1024, 7), {
+      contentType: "application/octet-stream",
+      sourceUrl: "",
+    });
+    const streams: Array<import("node:fs").ReadStream> = [];
+    const realOpen = FetchStore.prototype.openReadStream;
+    const openSpy = vi.spyOn(FetchStore.prototype, "openReadStream").mockImplementation(function (
+      this: FetchStore,
+      id: string,
+    ) {
+      const stream = realOpen.call(this, id);
+      if (stream) streams.push(stream);
+      return stream;
+    });
+    try {
+      const controller = new AbortController();
+      const res = await fetch(`${base}/files/${f.id}`, { signal: controller.signal });
+      const reader = res.body!.getReader();
+      expect((await reader.read()).done).toBe(false);
+      controller.abort();
+      await reader.cancel().catch(() => {});
+      const stream = streams[0]!;
+      if (!stream.destroyed) {
+        await new Promise<void>((resolve) => stream.once("close", () => resolve()));
+      }
+      expect(stream.destroyed).toBe(true);
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 
   it("DELETE /mcp 无 session id 返回 400，而不是 {ok:true}", async () => {

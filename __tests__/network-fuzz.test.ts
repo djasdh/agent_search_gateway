@@ -3,44 +3,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { directFetch } from "../src/fetch/direct.js";
 import { createFlareSolverrClient } from "../src/fetch/flaresolverr.js";
 import { searchSearxng } from "../src/search/searxng.js";
-import { isFuzzPropertyEnabled } from "./helpers/fuzz.js";
-import { deepMerge, directDeps, flareSolverrDeps, makeSettings } from "./helpers/settings.js";
+import { isFuzzPropertyEnabled, loadFuzzConfig } from "./helpers/fuzz.js";
+import { directDeps, flareSolverrDeps, makeSettings } from "./helpers/settings.js";
 import {
   delayWithSignal,
   hangUntilAbort,
   makeFetchStub,
   responseWithStream,
 } from "./helpers/network.js";
-
-function parseEnvInt(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (!raw) return fallback;
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value < 0) {
-    throw new Error(`${name} 必须是非负整数，收到：${raw}`);
-  }
-  return value;
-}
-
-const FUZZ_SEED = parseEnvInt("FUZZ_SEED", Math.floor(Math.random() * 0xffffffff));
-const FUZZ_RUNS = parseEnvInt("FUZZ_RUNS", 50);
-const FUZZ_PATH = process.env.FUZZ_PATH;
-if (FUZZ_PATH && !process.env.FUZZ_SEED) {
-  throw new Error("设置 FUZZ_PATH 重放时必须同时设置 FUZZ_SEED");
-}
-if (FUZZ_RUNS <= 0) {
-  throw new Error("FUZZ_RUNS 必须大于 0");
-}
-
-const fuzzOptions = {
-  seed: FUZZ_SEED,
-  numRuns: FUZZ_RUNS,
-  ...(FUZZ_PATH ? { path: FUZZ_PATH } : {}),
-};
-
-console.log(
-  `[fuzz] seed=${FUZZ_SEED} numRuns=${FUZZ_RUNS}${FUZZ_PATH ? ` path=${FUZZ_PATH}` : ""}`,
-);
 
 type FaultKind =
   | "success"
@@ -106,110 +76,142 @@ function splitPayload(target: Target): { headers: Record<string, string>; first:
   };
 }
 
-function installScenarioFetch(target: Target, scenario: Scenario): void {
+interface ScenarioDurations {
+  timeout: number;
+  headerDelay: number;
+  bodyDelay: number;
+  errorDelay: number;
+}
+
+function scenarioDurations(scenario: Scenario): ScenarioDurations {
   const timeout = scenario.timeoutMs;
   const headerDelay = Math.floor((timeout * scenario.headerPct) / 400);
   const bodyDelay = Math.floor((timeout * scenario.bodyPct) / 400);
   const errorDelay = Math.floor((timeout * scenario.errorPct) / 300);
+  return { timeout, headerDelay, bodyDelay, errorDelay };
+}
+
+interface ScenarioContext extends ScenarioDurations {
+  target: Target;
+  scenario: Scenario;
+  signal: AbortSignal | null | undefined;
+  headers: Record<string, string>;
+  first: string;
+  second: string;
+}
+
+type ScenarioResponseHandler = (ctx: ScenarioContext) => Response | Promise<Response>;
+
+const SCENARIO_RESPONSE_HANDLERS: Record<FaultKind, ScenarioResponseHandler> = {
+  success: (ctx) =>
+    delayWithSignal(
+      ctx.headerDelay,
+      () =>
+        responseWithStream(ctx.signal, {
+          headers: ctx.headers,
+          chunks: [
+            { text: ctx.first },
+            { text: ctx.second, delayMs: ctx.bodyDelay },
+          ],
+        }),
+      ctx.signal,
+    ),
+  slow_headers: (ctx) =>
+    delayWithSignal(
+      ctx.timeout + 1 + ctx.headerDelay,
+      () =>
+        responseWithStream(ctx.signal, {
+          headers: ctx.headers,
+          chunks: [{ text: ctx.first }, { text: ctx.second }],
+        }),
+      ctx.signal,
+    ),
+  hang_headers: (ctx) => hangUntilAbort(ctx.signal),
+  slow_body: (ctx) =>
+    Promise.resolve(
+      responseWithStream(ctx.signal, {
+        headers: ctx.headers,
+        chunks: [{ text: ctx.first }],
+        closeDelayMs: ctx.timeout + 1 + ctx.bodyDelay,
+      }),
+    ),
+  hang_body: (ctx) =>
+    Promise.resolve(
+      responseWithStream(ctx.signal, {
+        headers: ctx.headers,
+        chunks: [{ text: ctx.first }],
+        hang: true,
+      }),
+    ),
+  reject_headers: (ctx) =>
+    delayWithSignal(
+      ctx.headerDelay,
+      () => {
+        throw new Error(ctx.scenario.message);
+      },
+      ctx.signal,
+    ),
+  break_body: (ctx) =>
+    Promise.resolve(
+      responseWithStream(ctx.signal, {
+        headers: ctx.headers,
+        chunks: [{ text: ctx.first }],
+        error: { delayMs: ctx.errorDelay, error: new TypeError(ctx.scenario.message) },
+      }),
+    ),
+  malformed: (ctx) =>
+    delayWithSignal(
+      ctx.headerDelay,
+      () =>
+        new Response(ctx.target === "direct" ? OK_HTML_BODY : "<not-json>", {
+          status: 200,
+          headers: ctx.target === "direct" ? { "Content-Type": "text/html" } : JSON_HEADERS,
+        }),
+      ctx.signal,
+    ),
+  http_error: (ctx) =>
+    delayWithSignal(
+      ctx.headerDelay,
+      () => new Response("upstream error", { status: ctx.scenario.status, headers: { "Content-Type": "text/plain" } }),
+      ctx.signal,
+    ),
+};
+
+function installScenarioFetch(target: Target, scenario: Scenario): void {
+  const durations = scenarioDurations(scenario);
   const { headers, first, second } = splitPayload(target);
 
   const stub = makeFetchStub((_url, init) => {
-    const signal = init.signal;
-    switch (scenario.kind) {
-      case "success":
-        return delayWithSignal(
-          headerDelay,
-          () =>
-            responseWithStream(signal, {
-              headers,
-              chunks: [
-                { text: first },
-                { text: second, delayMs: bodyDelay },
-              ],
-            }),
-          signal,
-        );
-      case "slow_headers":
-        return delayWithSignal(
-          timeout + 1 + headerDelay,
-          () => responseWithStream(signal, { headers, chunks: [{ text: first }, { text: second }] }),
-          signal,
-        );
-      case "hang_headers":
-        return hangUntilAbort(signal);
-      case "slow_body":
-        return Promise.resolve(
-          responseWithStream(signal, {
-            headers,
-            chunks: [{ text: first }],
-            closeDelayMs: timeout + 1 + bodyDelay,
-          }),
-        );
-      case "hang_body":
-        return Promise.resolve(
-          responseWithStream(signal, {
-            headers,
-            chunks: [{ text: first }],
-            hang: true,
-          }),
-        );
-      case "reject_headers":
-        return delayWithSignal(
-          headerDelay,
-          () => {
-            throw new Error(scenario.message);
-          },
-          signal,
-        );
-      case "break_body":
-        return Promise.resolve(
-          responseWithStream(signal, {
-            headers,
-            chunks: [{ text: first }],
-            error: { delayMs: errorDelay, error: new TypeError(scenario.message) },
-          }),
-        );
-      case "malformed":
-        return delayWithSignal(
-          headerDelay,
-          () =>
-            new Response(target === "direct" ? OK_HTML_BODY : "<not-json>", {
-              status: 200,
-              headers: target === "direct" ? { "Content-Type": "text/html" } : JSON_HEADERS,
-            }),
-          signal,
-        );
-      case "http_error":
-        return delayWithSignal(
-          headerDelay,
-          () => new Response("upstream error", { status: scenario.status, headers: { "Content-Type": "text/plain" } }),
-          signal,
-        );
-    }
+    const context: ScenarioContext = {
+      target,
+      scenario,
+      signal: init.signal,
+      headers,
+      first,
+      second,
+      ...durations,
+    };
+    return SCENARIO_RESPONSE_HANDLERS[scenario.kind](context);
   });
   vi.stubGlobal("fetch", stub.fetch);
 }
 
+type AdvanceHandler = (durations: ScenarioDurations) => number;
+
+const VIRTUAL_ADVANCE_HANDLERS: Record<FaultKind, AdvanceHandler> = {
+  success: (durations) => durations.headerDelay + durations.bodyDelay + 1,
+  slow_headers: (durations) => durations.timeout,
+  hang_headers: (durations) => durations.timeout,
+  slow_body: (durations) => durations.timeout,
+  hang_body: (durations) => durations.timeout,
+  reject_headers: (durations) => durations.headerDelay + 1,
+  malformed: (durations) => durations.headerDelay + 1,
+  http_error: (durations) => durations.headerDelay + 1,
+  break_body: (durations) => durations.errorDelay + 1,
+};
+
 function virtualAdvanceFor(scenario: Scenario): number {
-  const timeout = scenario.timeoutMs;
-  const headerDelay = Math.floor((timeout * scenario.headerPct) / 400);
-  const bodyDelay = Math.floor((timeout * scenario.bodyPct) / 400);
-  const errorDelay = Math.floor((timeout * scenario.errorPct) / 300);
-  switch (scenario.kind) {
-    case "success":
-      return headerDelay + bodyDelay + 1;
-    case "slow_headers":
-    case "hang_headers":
-    case "slow_body":
-    case "hang_body":
-      return timeout;
-    case "reject_headers":
-    case "malformed":
-    case "http_error":
-      return headerDelay + 1;
-    case "break_body":
-      return errorDelay + 1;
-  }
+  return VIRTUAL_ADVANCE_HANDLERS[scenario.kind](scenarioDurations(scenario));
 }
 
 interface Outcome {
@@ -227,36 +229,22 @@ async function runTarget(target: Target, scenario: Scenario): Promise<Outcome> {
         r.ok ? { ok: true, kind: "ok" } : { ok: false, kind: r.error.kind },
       );
     } else if (target === "direct") {
-      const deps = directDeps(
-        makeSettings(
-          deepMerge(
-            {
-              fetch: {
-                timeout_ms: scenario.timeoutMs,
-                max_bytes: 65536,
-                max_download_bytes: 65536,
-                block_private_ips: false,
-              },
-            },
-            {},
-          ),
-        ),
-      );
+      const deps = directDeps(makeSettings({
+        fetch: {
+          timeout_ms: scenario.timeoutMs,
+          max_bytes: 65536,
+          max_download_bytes: 65536,
+          block_private_ips: false,
+        },
+      }));
       promise = directFetch(deps, "http://example.test/").then((r) =>
         r.ok ? { ok: true, kind: "ok" } : { ok: false, kind: r.errorKind ?? "unknown" },
       );
     } else {
-      const deps = flareSolverrDeps(
-        makeSettings(
-          deepMerge(
-            {
-              fetch: { block_private_ips: false },
-              flaresolverr: { url: "http://flare.test", timeout_ms: scenario.timeoutMs, max_concurrent: 1 },
-            },
-            {},
-          ),
-        ),
-      );
+      const deps = flareSolverrDeps(makeSettings({
+        fetch: { block_private_ips: false },
+        flaresolverr: { url: "http://flare.test", timeout_ms: scenario.timeoutMs, max_concurrent: 1 },
+      }));
       const client = createFlareSolverrClient(deps);
       promise = client.requestGet("https://target.example/").then((r) =>
         r.ok ? { ok: true, kind: "ok" } : { ok: false, kind: r.errorKind ?? "unknown" },
@@ -287,23 +275,22 @@ async function runTarget(target: Target, scenario: Scenario): Promise<Outcome> {
   }
 }
 
+type ExpectedKindHandler = (target: Target) => string;
+
+const EXPECTED_KIND_HANDLERS: Record<FaultKind, ExpectedKindHandler> = {
+  success: () => "ok",
+  slow_headers: () => "timeout",
+  hang_headers: () => "timeout",
+  slow_body: () => "timeout",
+  hang_body: () => "timeout",
+  reject_headers: () => "network",
+  break_body: () => "network",
+  malformed: (target) => (target === "direct" ? "ok" : "invalid_json"),
+  http_error: () => "http",
+};
+
 function expectedKind(target: Target, scenario: Scenario): string {
-  switch (scenario.kind) {
-    case "success":
-      return "ok";
-    case "slow_headers":
-    case "hang_headers":
-    case "slow_body":
-    case "hang_body":
-      return "timeout";
-    case "reject_headers":
-    case "break_body":
-      return "network";
-    case "malformed":
-      return target === "direct" ? "ok" : "invalid_json";
-    case "http_error":
-      return "http";
-  }
+  return EXPECTED_KIND_HANDLERS[scenario.kind](target);
 }
 
 afterEach(() => {
@@ -313,33 +300,16 @@ afterEach(() => {
 });
 
 describe("网络故障 fuzz：随机故障序列下的分类、预算与定时器清理", () => {
-  it.skipIf(!isFuzzPropertyEnabled("network.searxng"))("SearXNG", async () => {
-    await fc.assert(
-      fc.asyncProperty(scenarioArb, async (scenario) => {
-        const outcome = await runTarget("searxng", scenario);
-        expect(outcome.kind, JSON.stringify(scenario)).toBe(expectedKind("searxng", scenario));
-      }),
-      fuzzOptions,
-    );
-  });
-
-  it.skipIf(!isFuzzPropertyEnabled("network.direct"))("Direct Fetch", async () => {
-    await fc.assert(
-      fc.asyncProperty(scenarioArb, async (scenario) => {
-        const outcome = await runTarget("direct", scenario);
-        expect(outcome.kind, JSON.stringify(scenario)).toBe(expectedKind("direct", scenario));
-      }),
-      fuzzOptions,
-    );
-  });
-
-  it.skipIf(!isFuzzPropertyEnabled("network.flaresolverr"))("FlareSolverr", async () => {
-    await fc.assert(
-      fc.asyncProperty(scenarioArb, async (scenario) => {
-        const outcome = await runTarget("flaresolverr", scenario);
-        expect(outcome.kind, JSON.stringify(scenario)).toBe(expectedKind("flaresolverr", scenario));
-      }),
-      fuzzOptions,
-    );
-  });
+  for (const target of ["searxng", "direct", "flaresolverr"] as const) {
+    const id = `network.${target}`;
+    it.skipIf(!isFuzzPropertyEnabled(id))(id, async () => {
+      await fc.assert(
+        fc.asyncProperty(scenarioArb, async (scenario) => {
+          const outcome = await runTarget(target, scenario);
+          expect(outcome.kind, JSON.stringify(scenario)).toBe(expectedKind(target, scenario));
+        }),
+        loadFuzzConfig(id).options,
+      );
+    });
+  }
 });

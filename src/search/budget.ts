@@ -4,6 +4,12 @@
  * 调用方必须 dispose()，避免遗留计时器（虚拟时钟测试要求）。
  */
 
+import {
+  registerDeadlineCheck,
+  startDeadline,
+  type DeadlineHandle,
+} from "../utils/timeout.js";
+
 export interface BudgetChild {
   signal: AbortSignal;
   timedOut: () => boolean;
@@ -11,42 +17,32 @@ export interface BudgetChild {
   dispose: () => void;
 }
 
+const NOOP_DEADLINE_CHECK = (): void => {};
+
 export class RequestBudget {
+  private readonly deadline: DeadlineHandle;
   private readonly controller = new AbortController();
   private readonly startedAt: number;
-  private readonly deadlineAt: number;
-  private timedOutFlag = false;
-  private canceledFlag = false;
   private disposed = false;
-  private timer: ReturnType<typeof setTimeout> | undefined;
-  private readonly onExternalAbort = (): void => {
-    if (this.disposed) return;
-    this.canceledFlag = true;
+  private readonly onDeadlineAbort = (): void => {
     if (!this.controller.signal.aborted) this.controller.abort();
   };
 
   constructor(
     readonly totalMs: number,
-    private readonly externalSignal?: AbortSignal,
-    now = Date.now(),
+    externalSignal?: AbortSignal,
+    now = performance.now(),
   ) {
     this.startedAt = now;
-    this.deadlineAt = now + Math.max(1, Math.ceil(totalMs));
-    if (externalSignal?.aborted) {
-      this.canceledFlag = true;
+    this.deadline = startDeadline(totalMs, externalSignal);
+    if (this.deadline.signal.aborted) {
       this.controller.abort();
-    } else if (externalSignal) {
-      externalSignal.addEventListener("abort", this.onExternalAbort, { once: true });
+    } else {
+      this.deadline.signal.addEventListener("abort", this.onDeadlineAbort, { once: true });
     }
-    if (!this.canceledFlag) {
-      this.timer = setTimeout(() => {
-        if (this.disposed) return;
-        if (!this.controller.signal.aborted) {
-          this.timedOutFlag = true;
-          this.controller.abort();
-        }
-      }, Math.max(1, Math.ceil(totalMs)));
-    }
+    registerDeadlineCheck(this.signal, () => {
+      if (!this.disposed) void this.deadline.timedOut();
+    });
   }
 
   get signal(): AbortSignal {
@@ -54,79 +50,52 @@ export class RequestBudget {
   }
 
   get timedOut(): boolean {
-    return this.timedOutFlag || (!this.canceledFlag && Date.now() >= this.deadlineAt);
+    return this.deadline.timedOut();
   }
 
   get canceled(): boolean {
-    return this.canceledFlag;
+    return this.deadline.canceled();
   }
 
   get exhausted(): boolean {
-    return this.controller.signal.aborted || Date.now() >= this.deadlineAt;
+    return this.signal.aborted || this.deadline.expired();
   }
 
   /** 剩余预算（ms，至少 0）。 */
-  remainingMs(now = Date.now()): number {
-    if (this.controller.signal.aborted) return 0;
-    return Math.max(0, this.deadlineAt - now);
+  remainingMs(now?: number): number {
+    const current = performance.now();
+    const remaining = this.deadline.remainingMs();
+    if (this.signal.aborted) return 0;
+    if (now === undefined) return remaining;
+    return Math.max(0, remaining - (now - current));
   }
 
-  elapsedMs(now = Date.now()): number {
+  elapsedMs(now = performance.now()): number {
     return Math.max(0, now - this.startedAt);
   }
 
   /**
    * 创建子超时/取消信号：单源超时不得超过剩余预算；父信号中止会联动子信号。
+   * 子信号的惰性检查沿父转发信号回溯，覆盖父期限与更短的单源期限。
    */
   child(timeoutMs: number): BudgetChild {
-    const childController = new AbortController();
-    let childTimedOut = false;
-    let childCanceled = false;
-    let disposedChild = false;
-
-    const parentAbort = (): void => {
-      if (this.canceledFlag) childCanceled = true;
-      if (!childController.signal.aborted) childController.abort();
-    };
-
-    if (this.controller.signal.aborted) {
-      parentAbort();
-    } else {
-      this.controller.signal.addEventListener("abort", parentAbort, { once: true });
-    }
-
     const remaining = this.remainingMs();
     const effectiveTimeout = Math.max(0, Math.min(timeoutMs, remaining));
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (!childController.signal.aborted) {
-      timer = setTimeout(() => {
-        if (disposedChild) return;
-        if (!childController.signal.aborted) {
-          childTimedOut = true;
-          childController.abort();
-        }
-      }, Math.max(1, Math.ceil(effectiveTimeout)));
-    }
-
+    const childDeadline = startDeadline(effectiveTimeout, this.signal);
     return {
-      signal: childController.signal,
-      timedOut: () => childTimedOut || this.timedOut,
-      canceled: () => childCanceled || this.canceled,
-      dispose: () => {
-        if (disposedChild) return;
-        disposedChild = true;
-        if (timer !== undefined) clearTimeout(timer);
-        this.controller.signal.removeEventListener("abort", parentAbort);
-      },
+      signal: childDeadline.signal,
+      timedOut: () => childDeadline.timedOut() || this.timedOut,
+      canceled: () => this.canceled,
+      dispose: () => childDeadline.dispose(),
     };
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    if (this.timer !== undefined) clearTimeout(this.timer);
-    this.externalSignal?.removeEventListener("abort", this.onExternalAbort);
-    // 空结果、提前失败等路径不再等待预取的查询向量或图床请求。
+    registerDeadlineCheck(this.signal, NOOP_DEADLINE_CHECK);
+    this.deadline.dispose();
+    this.deadline.signal.removeEventListener("abort", this.onDeadlineAbort);
     this.controller.abort();
   }
 }

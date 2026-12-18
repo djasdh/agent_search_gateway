@@ -115,6 +115,53 @@ function writeBrokenJson(res: ServerResponse): void {
   res.socket?.destroy();
 }
 
+function writeLoopbackJson(res: ServerResponse, body: unknown, status = 200): void {
+  res.writeHead(status, JSON_HEADERS);
+  res.end(JSON.stringify(body));
+}
+
+function handleHttpSearchQuery(url: URL, res: ServerResponse, onHang: () => void): void {
+  const q = url.searchParams.get("q") ?? "";
+  if (q === "http-hang") {
+    onHang();
+    return;
+  }
+  if (q === "http-break") {
+    writeBrokenJson(res);
+    return;
+  }
+  writeLoopbackJson(res, {
+    results: [
+      {
+        url: `https://http.example/${encodeURIComponent(q)}`,
+        title: `HttpHit:${q}`,
+        content: "http loop content",
+        engine: "mock",
+        score: 0.9,
+      },
+    ],
+  });
+}
+
+function handleHttpSearchRoute(url: URL, res: ServerResponse, onHang: () => void): void {
+  if (url.pathname === "/config") {
+    writeLoopbackJson(res, {
+      engines: [{ name: "mock", enabled: true }],
+      categories: ["general"],
+    });
+    return;
+  }
+  if (url.pathname === "/") {
+    writeLoopbackJson(res, { ok: true });
+    return;
+  }
+  if (url.pathname !== "/search") {
+    writeLoopbackJson(res, { error: "not found" }, 404);
+    return;
+  }
+  handleHttpSearchQuery(url, res, onHang);
+}
+
 function searchOutcomeStatus(outcome: SearchOutcome): { ok: boolean; code?: string; text: string } {
   return { ok: outcome.ok, code: outcome.code, text: outcome.text };
 }
@@ -366,6 +413,10 @@ function mcpResultText(message: ReturnType<typeof parseMcpMessage>): string {
     .join("\n");
 }
 
+function mcpIsError(message: ReturnType<typeof parseMcpMessage>): boolean | undefined {
+  return message.result?.isError;
+}
+
 describe("真实 loopback：HTTP 接口搜索稳定性、断流恢复与客户端取消后的槽位释放", () => {
   let downloadDir = "";
   let loopback: LoopbackServer | undefined;
@@ -389,44 +440,9 @@ describe("真实 loopback：HTTP 接口搜索稳定性、断流恢复与客户�
     });
 
     loopback = await startLoopback((_req, res, url) => {
-      if (url.pathname === "/config") {
-        res.writeHead(200, JSON_HEADERS);
-        res.end(JSON.stringify({ engines: [{ name: "mock", enabled: true }], categories: ["general"] }));
-        return;
-      }
-      if (url.pathname === "/") {
-        res.writeHead(200, JSON_HEADERS);
-        res.end(JSON.stringify({ ok: true }));
-        return;
-      }
-      if (url.pathname !== "/search") {
-        res.writeHead(404, JSON_HEADERS);
-        res.end(JSON.stringify({ error: "not found" }));
-        return;
-      }
-      const q = url.searchParams.get("q") ?? "";
-      if (q === "http-hang") {
+      handleHttpSearchRoute(url, res, () => {
         hangStartedResolve?.();
-        return;
-      }
-      if (q === "http-break") {
-        writeBrokenJson(res);
-        return;
-      }
-      res.writeHead(200, JSON_HEADERS);
-      res.end(
-        JSON.stringify({
-          results: [
-            {
-              url: `https://http.example/${encodeURIComponent(q)}`,
-              title: `HttpHit:${q}`,
-              content: "http loop content",
-              engine: "mock",
-              score: 0.9,
-            },
-          ],
-        }),
-      );
+      });
     });
 
     const settings = searchSettings(loopback.url, {
@@ -452,16 +468,16 @@ describe("真实 loopback：HTTP 接口搜索稳定性、断流恢复与客户�
 
     const healthy = await mcpToolCall(base, sessionId, "search", { query: "http-ok" });
     expect(healthy.status).toBe(200);
-    expect(healthy.message.result?.isError ?? false).toBe(false);
+    expect(mcpIsError(healthy.message) ?? false).toBe(false);
     expect(mcpResultText(healthy.message)).toContain("HttpHit:http-ok");
 
     const broken = await mcpToolCall(base, sessionId, "search", { query: "http-break" });
     expect(broken.status).toBe(200);
-    expect(broken.message.result?.isError).toBe(true);
+    expect(mcpIsError(broken.message)).toBe(true);
     expect(mcpResultText(broken.message)).toContain("搜索失败");
 
     const recovered = await mcpToolCall(base, sessionId, "search", { query: "http-recovered" });
-    expect(recovered.message.result?.isError ?? false).toBe(false);
+    expect(mcpIsError(recovered.message) ?? false).toBe(false);
     expect(mcpResultText(recovered.message)).toContain("HttpHit:http-recovered");
 
     const abortController = new AbortController();
@@ -484,7 +500,7 @@ describe("真实 loopback：HTTP 接口搜索稳定性、断流恢复与客户�
     // 客户端断开后，网关仍须在搜索超时后释放并发槽，让后续请求经同一会话成功返回。
     const afterCancel = await mcpToolCall(base, sessionId, "search", { query: "http-after-cancel" });
     expect(afterCancel.status).toBe(200);
-    expect(afterCancel.message.result?.isError ?? false, afterCancel.raw).toBe(false);
+    expect(mcpIsError(afterCancel.message) ?? false, afterCancel.raw).toBe(false);
     expect(mcpResultText(afterCancel.message)).toContain("HttpHit:http-after-cancel");
 
     const health = await fetch(`${base}/health`);

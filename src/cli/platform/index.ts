@@ -62,11 +62,23 @@ export function createPlatformEnv(overrides: Partial<PlatformEnv> = {}): Platfor
   };
 }
 
+function isLinuxPlatform(value: string): boolean {
+  return value === "linux" || value.startsWith("linux-");
+}
+
+function isDarwinPlatform(value: string): boolean {
+  return value === "darwin" || value === "mac" || value === "macos";
+}
+
+function isWindowsPlatform(value: string): boolean {
+  return value === "win32" || value === "windows";
+}
+
 function normalizePlatform(platform: string): "linux" | "darwin" | "win32" | "other" {
   const value = platform.toLowerCase();
-  if (value === "linux" || value.startsWith("linux-")) return "linux";
-  if (value === "darwin" || value === "mac" || value === "macos") return "darwin";
-  if (value === "win32" || value === "windows") return "win32";
+  if (isLinuxPlatform(value)) return "linux";
+  if (isDarwinPlatform(value)) return "darwin";
+  if (isWindowsPlatform(value)) return "win32";
   return "other";
 }
 
@@ -81,34 +93,30 @@ function detectPidMode(root: string, detail?: string): ManagerDetection {
   };
 }
 
+function detectWithManager(
+  mode: "systemd" | "launchd" | "schtasks",
+  result: { registered: boolean; active: boolean; detail?: string },
+  root: string,
+): ManagerDetection {
+  if (result.registered) {
+    return { mode, ...result };
+  }
+  return detectPidMode(root, result.detail);
+}
+
 /** 返回当前生效的管理方式；未注册平台服务时回退到 pid 文件模式。 */
 export function detectManager(root: string, env: PlatformEnv = createPlatformEnv()): ManagerDetection {
   const platform = normalizePlatform(env.platform);
 
   if (platform === "linux") {
-    const result = systemd.detect(env, root);
-    if (result.registered) {
-      return { mode: "systemd", ...result };
-    }
-    return detectPidMode(root, result.detail);
+    return detectWithManager("systemd", systemd.detect(env, root), root);
   }
-
   if (platform === "darwin") {
-    const result = launchd.detect(env, root);
-    if (result.registered) {
-      return { mode: "launchd", ...result };
-    }
-    return detectPidMode(root, result.detail);
+    return detectWithManager("launchd", launchd.detect(env, root), root);
   }
-
   if (platform === "win32") {
-    const result = schtasks.detect(env, root);
-    if (result.registered) {
-      return { mode: "schtasks", ...result };
-    }
-    return detectPidMode(root, result.detail);
+    return detectWithManager("schtasks", schtasks.detect(env, root), root);
   }
-
   return detectPidMode(root);
 }
 

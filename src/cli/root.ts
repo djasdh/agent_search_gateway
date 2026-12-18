@@ -49,28 +49,46 @@ export function resolveRoot(explicit?: string): string {
   return process.cwd();
 }
 
+function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function nullableString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function currentDirFrom(root: string, value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error("current.json 缺少 dir");
+  }
+  return path.isAbsolute(value) ? value : path.resolve(root, value);
+}
+
+function buildCurrentState(root: string, data: Record<string, unknown>): CurrentState {
+  return {
+    dir: currentDirFrom(root, data.dir),
+    version: optionalString(data.version),
+    previousDir: nullableString(data.previousDir),
+    previousVersion: nullableString(data.previousVersion),
+  };
+}
+
+function readCurrentJson(root: string, jsonPath: string): CurrentState {
+  try {
+    const data = JSON.parse(fs.readFileSync(jsonPath, "utf8")) as Record<string, unknown>;
+    return buildCurrentState(root, data);
+  } catch (error) {
+    throw new CliError(
+      "SCHEMA_MISMATCH",
+      EXIT.INVALID,
+      `data/current.json 无法解析：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 export function readCurrent(root: string): CurrentState {
   const jsonPath = path.join(root, "data", "current.json");
-  if (exists(jsonPath)) {
-    try {
-      const data = JSON.parse(fs.readFileSync(jsonPath, "utf8")) as Record<string, unknown>;
-      if (typeof data.dir !== "string" || !data.dir.trim()) {
-        throw new Error("current.json 缺少 dir");
-      }
-      return {
-        dir: path.isAbsolute(data.dir) ? data.dir : path.resolve(root, data.dir),
-        version: typeof data.version === "string" ? data.version : undefined,
-        previousDir: typeof data.previousDir === "string" ? data.previousDir : null,
-        previousVersion: typeof data.previousVersion === "string" ? data.previousVersion : null,
-      };
-    } catch (error) {
-      throw new CliError(
-        "SCHEMA_MISMATCH",
-        EXIT.INVALID,
-        `data/current.json 无法解析：${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
+  if (exists(jsonPath)) return readCurrentJson(root, jsonPath);
 
   const linkPath = path.join(root, "data", "current");
   if (exists(linkPath)) {

@@ -3,7 +3,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { RequestRecord, RunManifest } from "./types.js";
-import { computeSummary, type RunSummary } from "./stats.js";
+import { computeSummary, type RateStat, type RunSummary } from "./stats.js";
 import { readJsonFile, writeJsonAtomic, writeTextAtomic } from "./util.js";
 import { readManifest, readRecords, runFilePath, writeSummary, writeReport } from "./artifacts.js";
 import { renderReport } from "./report.js";
@@ -59,6 +59,20 @@ export function loadRun(runDir: string): LoadedRun {
   return { runDir, manifest, records, summary };
 }
 
+function jsonEqual(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function pushJsonDiff(out: DiffEntry[], path: string, baseline: unknown, candidate: unknown): void {
+  if (!jsonEqual(baseline, candidate)) out.push({ path, baseline, candidate });
+}
+
+function isLeafPair(baseline: unknown, candidate: unknown): boolean {
+  if (baseline === null || candidate === null) return true;
+  if (typeof baseline !== "object" || typeof candidate !== "object") return true;
+  return Array.isArray(baseline) !== Array.isArray(candidate);
+}
+
 function deepLeafDiff(
   baseline: unknown,
   candidate: unknown,
@@ -66,20 +80,12 @@ function deepLeafDiff(
   out: DiffEntry[],
 ): void {
   if (baseline === undefined && candidate === undefined) return;
-  if (
-    baseline === null ||
-    candidate === null ||
-    typeof baseline !== "object" ||
-    typeof candidate !== "object" ||
-    Array.isArray(baseline) !== Array.isArray(candidate)
-  ) {
-    if (JSON.stringify(baseline) !== JSON.stringify(candidate)) out.push({ path, baseline, candidate });
+  if (isLeafPair(baseline, candidate)) {
+    pushJsonDiff(out, path, baseline, candidate);
     return;
   }
-  if (Array.isArray(baseline) && Array.isArray(candidate)) {
-    if (JSON.stringify(baseline) !== JSON.stringify(candidate)) {
-      out.push({ path, baseline, candidate });
-    }
+  if (Array.isArray(baseline)) {
+    pushJsonDiff(out, path, baseline, candidate);
     return;
   }
   const bObj = baseline as Record<string, unknown>;
@@ -108,44 +114,59 @@ function sourceMap(manifest: RunManifest): Map<string, { enabled: boolean | null
   return map;
 }
 
-function collectSourceAvailabilityDiff(baseline: RunManifest, candidate: RunManifest): DiffEntry[] {
+const DEPENDENCY_DIFF_PATHS = [
+  "searxng.configured",
+  "embedding.enabledActual",
+  "embedding.probed",
+  "embedding.probeOk",
+  "extensions.loadedFetch",
+  "extensions.loadedEngines",
+  "extensions.errors",
+  "secretsConfigured",
+] as const;
+
+function collectSourceDiff(baseline: RunManifest, candidate: RunManifest): DiffEntry[] {
   const diffs: DiffEntry[] = [];
   const bSources = sourceMap(baseline);
   const cSources = sourceMap(candidate);
-  for (const id of [...new Set([...bSources.keys(), ...cSources.keys()])].sort()) {
+  const ids = [...new Set([...bSources.keys(), ...cSources.keys()])].sort();
+  for (const id of ids) {
     const b = bSources.get(id);
     const c = cSources.get(id);
-    if (JSON.stringify(b) !== JSON.stringify(c)) {
+    if (!jsonEqual(b, c)) {
       diffs.push({ path: `sources.${id}`, baseline: b ?? null, candidate: c ?? null });
     }
   }
-  if (JSON.stringify(baseline.runtime.dependencies) !== JSON.stringify(candidate.runtime.dependencies)) {
-    const depPaths = [
-      "searxng.configured",
-      "embedding.enabledActual",
-      "embedding.probed",
-      "embedding.probeOk",
-      "extensions.loadedFetch",
-      "extensions.loadedEngines",
-      "extensions.errors",
-      "secretsConfigured",
-    ] as const;
-    for (const depPath of depPaths) {
-      const get = (manifest: RunManifest): unknown => {
-        const [head, child] = depPath.split(".") as [keyof RunManifest["runtime"]["dependencies"], string];
-        const node = manifest.runtime.dependencies[head] as unknown;
-        if (child === undefined) return node;
-        if (!node || typeof node !== "object") return undefined;
-        return (node as Record<string, unknown>)[child];
-      };
-      const b = get(baseline);
-      const c = get(candidate);
-      if (JSON.stringify(b) !== JSON.stringify(c)) {
-        diffs.push({ path: `dependencies.${depPath}`, baseline: b, candidate: c });
-      }
-    }
+  return diffs;
+}
+
+function dependencyValue(
+  manifest: RunManifest,
+  depPath: (typeof DEPENDENCY_DIFF_PATHS)[number],
+): unknown {
+  const [head, child] = depPath.split(".") as [
+    keyof RunManifest["runtime"]["dependencies"],
+    string | undefined,
+  ];
+  const node = manifest.runtime.dependencies[head] as unknown;
+  if (child === undefined) return node;
+  if (!node || typeof node !== "object") return undefined;
+  return (node as Record<string, unknown>)[child];
+}
+
+function collectDependencyDiff(baseline: RunManifest, candidate: RunManifest): DiffEntry[] {
+  const diffs: DiffEntry[] = [];
+  if (jsonEqual(baseline.runtime.dependencies, candidate.runtime.dependencies)) return diffs;
+  for (const depPath of DEPENDENCY_DIFF_PATHS) {
+    const b = dependencyValue(baseline, depPath);
+    const c = dependencyValue(candidate, depPath);
+    pushJsonDiff(diffs, `dependencies.${depPath}`, b, c);
   }
   return diffs;
+}
+
+function collectSourceAvailabilityDiff(baseline: RunManifest, candidate: RunManifest): DiffEntry[] {
+  return [...collectSourceDiff(baseline, candidate), ...collectDependencyDiff(baseline, candidate)];
 }
 
 function flattenEffectiveSettings(manifest: RunManifest, runDir: string): Record<string, unknown> {
@@ -167,11 +188,22 @@ function flattenEffectiveSettings(manifest: RunManifest, runDir: string): Record
   return out;
 }
 
+function computeMetricDelta(b: number | null, c: number | null): number | null {
+  if (b === null || c === null) return null;
+  return c - b;
+}
+
+function computeMetricPercent(b: number | null, c: number | null, delta: number | null): number | null {
+  if (b === null || c === null || delta === null) return null;
+  if (!(Math.abs(b) > 1e-12)) return null;
+  return (delta / Math.abs(b)) * 100;
+}
+
 function metricDelta(metric: string, baseline: number | null | undefined, candidate: number | null | undefined): MetricDelta {
   const b = baseline ?? null;
   const c = candidate ?? null;
-  const delta = b !== null && c !== null ? c - b : null;
-  const percent = b !== null && c !== null && Math.abs(b) > 1e-12 ? (delta! / Math.abs(b)) * 100 : null;
+  const delta = computeMetricDelta(b, c);
+  const percent = computeMetricPercent(b, c, delta);
   return { metric, baseline: b, candidate: c, delta, percent };
 }
 
@@ -219,12 +251,34 @@ function collectMetricDeltas(baseline: RunSummary, candidate: RunSummary): Metri
   return deltas;
 }
 
-export function compareRuns(baselineDir: string, candidateDir: string): ComparisonResult {
-  const baseline = loadRun(baselineDir);
-  const candidate = loadRun(candidateDir);
-  const bm = baseline.manifest;
-  const cm = candidate.manifest;
+interface ParameterSnapshot {
+  gatewayConcurrencyLimit: number;
+  gatewayConcurrencyConfigured: number;
+  numResultsRequested?: number;
+  recallLimitRequested?: number;
+  sourceId?: string;
+}
 
+function parameterSnapshot(manifest: RunManifest): ParameterSnapshot {
+  const p = manifest.parameters;
+  return {
+    gatewayConcurrencyLimit: p.gatewayConcurrencyLimit,
+    gatewayConcurrencyConfigured: p.gatewayConcurrencyConfigured,
+    numResultsRequested: p.numResultsRequested,
+    recallLimitRequested: p.recallLimitRequested,
+    sourceId: p.sourceId,
+  };
+}
+
+function normalizedOverrides(manifest: RunManifest, runDir: string): RunManifest["config"]["overrides"] {
+  return manifest.config.overrides.map((item) => ({
+    ...item,
+    before: normalizedStringForRun(item.before, runDir),
+    after: normalizedStringForRun(item.after, runDir),
+  }));
+}
+
+function collectLoadDifferences(bm: RunManifest, cm: RunManifest): DiffEntry[] {
   const load: DiffEntry[] = [];
   const loadPairs: Array<[string, unknown, unknown]> = [
     ["dataset.version", bm.dataset.version, cm.dataset.version],
@@ -236,90 +290,182 @@ export function compareRuns(baselineDir: string, candidateDir: string): Comparis
     ["parameters.submitConcurrency", bm.parameters.submitConcurrency, cm.parameters.submitConcurrency],
     ["parameters.scenario", bm.parameters.scenario, cm.parameters.scenario],
   ];
-  for (const [path, b, c] of loadPairs) {
-    if (JSON.stringify(b) !== JSON.stringify(c)) load.push({ path, baseline: b, candidate: c });
-  }
+  for (const [path, b, c] of loadPairs) pushJsonDiff(load, path, b, c);
+  return load;
+}
 
+function collectConfigurationDifferences(
+  bm: RunManifest,
+  cm: RunManifest,
+  baselineDir: string,
+  candidateDir: string,
+): DiffEntry[] {
   const configuration: DiffEntry[] = [];
-  const bParams = {
-    gatewayConcurrencyLimit: bm.parameters.gatewayConcurrencyLimit,
-    gatewayConcurrencyConfigured: bm.parameters.gatewayConcurrencyConfigured,
-    numResultsRequested: bm.parameters.numResultsRequested,
-    recallLimitRequested: bm.parameters.recallLimitRequested,
-    sourceId: bm.parameters.sourceId,
-  };
-  const cParams = {
-    gatewayConcurrencyLimit: cm.parameters.gatewayConcurrencyLimit,
-    gatewayConcurrencyConfigured: cm.parameters.gatewayConcurrencyConfigured,
-    numResultsRequested: cm.parameters.numResultsRequested,
-    recallLimitRequested: cm.parameters.recallLimitRequested,
-    sourceId: cm.parameters.sourceId,
-  };
-  deepLeafDiff(bParams, cParams, "parameters", configuration);
-  const bSettings = flattenEffectiveSettings(bm, baselineDir);
-  const cSettings = flattenEffectiveSettings(cm, candidateDir);
-  deepLeafDiff(bSettings, cSettings, "effectiveSettings", configuration);
-  const bOverrides = bm.config.overrides.map((item) => ({
-    ...item,
-    before: normalizedStringForRun(item.before, baselineDir),
-    after: normalizedStringForRun(item.after, baselineDir),
-  }));
-  const cOverrides = cm.config.overrides.map((item) => ({
-    ...item,
-    before: normalizedStringForRun(item.before, candidateDir),
-    after: normalizedStringForRun(item.after, candidateDir),
-  }));
-  if (JSON.stringify(bOverrides) !== JSON.stringify(cOverrides)) {
+  deepLeafDiff(parameterSnapshot(bm), parameterSnapshot(cm), "parameters", configuration);
+  deepLeafDiff(
+    flattenEffectiveSettings(bm, baselineDir),
+    flattenEffectiveSettings(cm, candidateDir),
+    "effectiveSettings",
+    configuration,
+  );
+  const bOverrides = normalizedOverrides(bm, baselineDir);
+  const cOverrides = normalizedOverrides(cm, candidateDir);
+  if (!jsonEqual(bOverrides, cOverrides)) {
     configuration.push({ path: "config.overrides", baseline: bOverrides, candidate: cOverrides });
   }
+  return configuration;
+}
 
-  const sourceAvailability = collectSourceAvailabilityDiff(bm, cm);
+function collectDifferenceReasons(differences: ComparisonResult["differences"]): string[] {
   const reasons: string[] = [];
-  if (load.length > 0) reasons.push("负载或测量边界存在差异");
-  if (configuration.length > 0) reasons.push("配置存在差异");
-  if (sourceAvailability.length > 0) reasons.push("源可用性或依赖状态存在差异");
+  if (differences.load.length > 0) reasons.push("负载或测量边界存在差异");
+  if (differences.configuration.length > 0) reasons.push("配置存在差异");
+  if (differences.sourceAvailability.length > 0) reasons.push("源可用性或依赖状态存在差异");
+  return reasons;
+}
+
+function appendCompletionReasons(
+  reasons: string[],
+  bm: RunManifest,
+  cm: RunManifest,
+  baseline: LoadedRun,
+  candidate: LoadedRun,
+): void {
   if (bm.status !== "completed" || cm.status !== "completed") reasons.push("至少一侧运行未完成");
   if (baseline.summary.sampleCounts.completed !== candidate.summary.sampleCounts.completed) {
     reasons.push("完成样本数不同");
   }
+}
 
+function collectComparabilityReasons(
+  bm: RunManifest,
+  cm: RunManifest,
+  baseline: LoadedRun,
+  candidate: LoadedRun,
+  differences: ComparisonResult["differences"],
+): string[] {
+  const reasons = collectDifferenceReasons(differences);
+  appendCompletionReasons(reasons, bm, cm, baseline, candidate);
+  return reasons;
+}
+
+function collectBaseWarnings(
+  bm: RunManifest,
+  cm: RunManifest,
+  differences: ComparisonResult["differences"],
+): string[] {
   const warnings: string[] = [];
-  if (load.length > 0) warnings.push("负载或测量边界不一致，不能直接比较性能。");
-  if (configuration.length > 0) warnings.push("配置不一致，比较前需先核对配置覆盖项。");
-  if (sourceAvailability.length > 0) warnings.push("源可用性或依赖状态不一致（可能由引擎失效/缺密钥/扩展变化导致）。");
-  if (bm.status !== "completed" || cm.status !== "completed") warnings.push("运行状态不是 completed，存在缺失样本，比较仅供参考。");
+  if (differences.load.length > 0) warnings.push("负载或测量边界不一致，不能直接比较性能。");
+  if (differences.configuration.length > 0) warnings.push("配置不一致，比较前需先核对配置覆盖项。");
+  if (differences.sourceAvailability.length > 0) {
+    warnings.push("源可用性或依赖状态不一致（可能由引擎失效/缺密钥/扩展变化导致）。");
+  }
+  if (bm.status !== "completed" || cm.status !== "completed") {
+    warnings.push("运行状态不是 completed，存在缺失样本，比较仅供参考。");
+  }
+  return warnings;
+}
 
-  const bAvgWall = baseline.summary.overall.latency.wallMs.avg;
-  const cAvgWall = candidate.summary.overall.latency.wallMs.avg;
-  const faster = bAvgWall !== null && cAvgWall !== null && cAvgWall < bAvgWall - 0.0001;
-  const candidateResultWorse =
-    (baseline.summary.overall.successRate.rate ?? 1) > (candidate.summary.overall.successRate.rate ?? 1) ||
-    (baseline.summary.overall.realtimeUpstreamResultRate.rate ?? 1) >
-      (candidate.summary.overall.realtimeUpstreamResultRate.rate ?? 1) ||
-    (baseline.summary.overall.finalNonEmptyRate.rate ?? 1) > (candidate.summary.overall.finalNonEmptyRate.rate ?? 1) ||
-    (candidate.summary.overall.degradedRate.rate ?? 0) > (baseline.summary.overall.degradedRate.rate ?? 0) ||
-    (candidate.summary.overall.timeoutRate.rate ?? 0) > (baseline.summary.overall.timeoutRate.rate ?? 0) ||
-    (candidate.summary.overall.rateLimitRate.rate ?? 0) > (baseline.summary.overall.rateLimitRate.rate ?? 0) ||
-    (candidate.summary.overall.incompleteRate.rate ?? 0) > (baseline.summary.overall.incompleteRate.rate ?? 0);
-  if (faster && candidateResultWorse) {
+function rateValue(stat: RateStat, fallback: number): number {
+  return stat.rate ?? fallback;
+}
+
+function isResultRateWorse(baselineStat: RateStat, candidateStat: RateStat): boolean {
+  return rateValue(baselineStat, 1) > rateValue(candidateStat, 1);
+}
+
+function isFailureRateHigher(candidateStat: RateStat, baselineStat: RateStat): boolean {
+  return rateValue(candidateStat, 0) > rateValue(baselineStat, 0);
+}
+
+function candidateRatesWorse(baseline: RunSummary, candidate: RunSummary): boolean {
+  const b = baseline.overall;
+  const c = candidate.overall;
+  if (isResultRateWorse(b.successRate, c.successRate)) return true;
+  if (isResultRateWorse(b.realtimeUpstreamResultRate, c.realtimeUpstreamResultRate)) return true;
+  if (isResultRateWorse(b.finalNonEmptyRate, c.finalNonEmptyRate)) return true;
+  return false;
+}
+
+function candidateFailureRatesWorse(baseline: RunSummary, candidate: RunSummary): boolean {
+  const b = baseline.overall;
+  const c = candidate.overall;
+  if (isFailureRateHigher(c.degradedRate, b.degradedRate)) return true;
+  if (isFailureRateHigher(c.timeoutRate, b.timeoutRate)) return true;
+  if (isFailureRateHigher(c.rateLimitRate, b.rateLimitRate)) return true;
+  if (isFailureRateHigher(c.incompleteRate, b.incompleteRate)) return true;
+  return false;
+}
+
+function candidateResultWorse(baseline: RunSummary, candidate: RunSummary): boolean {
+  return candidateRatesWorse(baseline, candidate) || candidateFailureRatesWorse(baseline, candidate);
+}
+
+function isCandidateFaster(baseline: RunSummary, candidate: RunSummary): boolean {
+  const bAvgWall = baseline.overall.latency.wallMs.avg;
+  const cAvgWall = candidate.overall.latency.wallMs.avg;
+  if (bAvgWall === null || cAvgWall === null) return false;
+  return cAvgWall < bAvgWall - 0.0001;
+}
+
+function appendPerformanceWarnings(
+  warnings: string[],
+  baseline: RunSummary,
+  candidate: RunSummary,
+): void {
+  const faster = isCandidateFaster(baseline, candidate);
+  const candidateWorse = candidateResultWorse(baseline, candidate);
+  if (faster && candidateWorse) {
     warnings.push(
       "候选耗时更低但成功率/实时上游结果率/最终非空率下降或超时、限流、降级增加；不能解释为性能提升（引擎失效导致的快速空返回不等于性能提升）。",
     );
-  } else if (candidateResultWorse) {
+    return;
+  }
+  if (candidateWorse) {
     warnings.push("候选结果率/成功率下降或失败/降级增加，需先核对源可用性与错误分布，不能只看耗时。");
   }
+}
 
+function collectWarnings(
+  bm: RunManifest,
+  cm: RunManifest,
+  differences: ComparisonResult["differences"],
+  baseline: LoadedRun,
+  candidate: LoadedRun,
+): string[] {
+  const warnings = collectBaseWarnings(bm, cm, differences);
+  appendPerformanceWarnings(warnings, baseline.summary, candidate.summary);
+  return warnings;
+}
+
+function comparisonConclusion(comparable: boolean): string {
+  if (comparable) {
+    return "负载、配置与源可用性未发现差异；可按本报告所列指标对照，但非空率不能代替相关性/时效性，且性能差异不构成因果结论。";
+  }
+  return "存在差异，不能直接得出性能提升或回退结论；请先核对上述差异，且不得将引擎失效导致的快速空返回解释为性能提升。";
+}
+
+export function compareRuns(baselineDir: string, candidateDir: string): ComparisonResult {
+  const baseline = loadRun(baselineDir);
+  const candidate = loadRun(candidateDir);
+  const bm = baseline.manifest;
+  const cm = candidate.manifest;
+  const differences: ComparisonResult["differences"] = {
+    load: collectLoadDifferences(bm, cm),
+    configuration: collectConfigurationDifferences(bm, cm, baselineDir, candidateDir),
+    sourceAvailability: collectSourceAvailabilityDiff(bm, cm),
+  };
+  const reasons = collectComparabilityReasons(bm, cm, baseline, candidate, differences);
+  const warnings = collectWarnings(bm, cm, differences, baseline, candidate);
   const comparable = reasons.length === 0;
-  const conclusion = comparable
-    ? "负载、配置与源可用性未发现差异；可按本报告所列指标对照，但非空率不能代替相关性/时效性，且性能差异不构成因果结论。"
-    : "存在差异，不能直接得出性能提升或回退结论；请先核对上述差异，且不得将引擎失效导致的快速空返回解释为性能提升。";
+  const conclusion = comparisonConclusion(comparable);
   return {
     schemaVersion: 1,
     createdAt: new Date().toISOString(),
     baseline: { runDir: baselineDir, runId: bm.runId, status: bm.status, boundary: bm.measurementBoundary },
     candidate: { runDir: candidateDir, runId: cm.runId, status: cm.status, boundary: cm.measurementBoundary },
     sampleCounts: { baseline: baseline.summary.sampleCounts, candidate: candidate.summary.sampleCounts },
-    differences: { load, configuration, sourceAvailability },
+    differences,
     comparability: { comparable, reasons },
     metricDeltas: collectMetricDeltas(baseline.summary, candidate.summary),
     warnings,

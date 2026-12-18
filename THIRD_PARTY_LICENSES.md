@@ -8,6 +8,7 @@
 |---|---|---|---|
 | @modelcontextprotocol/sdk | 1.x | MIT | MCP server 框架 |
 | playwright | 1.x | Apache-2.0 | 浏览器自动化（fetch 路由③ + browser_* 工具） |
+| [sqlite-vec](https://github.com/asg017/sqlite-vec) | 0.1.x | MIT 或 Apache-2.0 | 插件分段索引的 SQLite 向量扩展及平台二进制，按需加载 |
 | turndown | 7.x | MIT | HTML → Markdown 转换 |
 | @mixmark-io/domino | 2.x | BSD-2-Clause | Node DOM 解析（turndown 用） |
 | yaml | 2.x | ISC | gateway.yaml 解析 |
@@ -19,7 +20,8 @@
 | 包 | 许可证 | 说明 |
 |---|---|---|
 | vitest / vite / typescript / tsx | MIT / Apache-2.0 等 | 测试与构建 |
-| fast-check | MIT | 可重放属性测试（网络故障 fuzz），仅开发依赖 |
+| fast-check | MIT | 可重放的网络故障、候选交付与有状态模型测试 |
+| oxlint | MIT | JavaScript / TypeScript 函数圈复杂度检查 |
 | lightningcss（vitest→vite 传递） | MPL-2.0 | **弱 copyleft（文件级）**。仅测试时使用，未修改其文件，不分发 |
 
 > MPL-2.0 说明：仅当你修改 lightningcss 自身源码文件时才受其约束。本仓库仅作为测试工具链传递依赖使用，未修改，无传染影响。
@@ -55,4 +57,4 @@
 
 ---
 
-*生成日期：2026-08-05。如有引用变动请更新此文件。*
+*更新日期：2026-12-18。如有引用变动请更新此文件。*

@@ -1,4 +1,3 @@
-import type { Page } from "playwright";
 import type { BrowserPool } from "./pool.js";
 import { assertPublicHttpUrl } from "../fetch/ssrf.js";
 import { mcpSessionContext } from "../utils/session-context.js";

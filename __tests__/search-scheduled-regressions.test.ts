@@ -274,6 +274,19 @@ describe("源组件边界结果校验（E-02）", () => {
         ?.sourceMetrics?.find((item) => item.sourceId === "gateway.search:malformed");
       expect(sourceMetric).toMatchObject({ called: true, status: "failed" });
       expect(sourceMetric?.error?.kind).toBe("invalid");
+
+      const single = await svc.single({
+        sourceId: "gateway.search:malformed",
+        query: `bad ${next}`,
+        categories: "general",
+      });
+      expect(single.ok).toBe(false);
+      expect(single.code).toBe("SEARCH_UPSTREAM");
+      expect(single.metric).toMatchObject({
+        called: true,
+        status: "failed",
+        error: { kind: "invalid" },
+      });
     }
     mode = "good";
     const recovered = await svc.search({ query: "recovered", categories: "general" });

@@ -143,6 +143,65 @@ async function waitForSupervisorPid(
   }
 }
 
+async function startPidSupervisor(
+  root: string,
+  reporter: Reporter,
+  active: boolean,
+  timeoutMs: number,
+): Promise<void> {
+  if (active) {
+    reporter.info("supervisor 已在运行（pid 模式），等待 gateway 健康检查");
+    return;
+  }
+
+  const invocation = serveInvocation(root);
+  reporter.info(`以 pid 模式启动 supervisor：${invocation.command} ${invocation.args.join(" ")}`);
+  const child = spawn(invocation.command, invocation.args, {
+    cwd: root,
+    // `asg start` 会立即返回。Windows 只有 detached=true 才能在父
+    // CLI 或 GUI 任务结束后继续运行 supervisor。
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    env: process.env,
+  });
+  child.on("error", (error) => {
+    reporter.info(`supervisor 进程启动失败：${error.message}`);
+  });
+  child.unref();
+
+  const pidSeen = await waitForSupervisorPid(
+    rootPaths(root).supervisorPid,
+    Math.min(PID_WAIT_TIMEOUT_MS, Math.max(1000, timeoutMs)),
+    () => child.exitCode !== null || child.signalCode !== null,
+  );
+  if (pidSeen) return;
+  if (child.exitCode !== null || child.signalCode !== null) {
+    throw new CliError(
+      "START_FAILED",
+      EXIT.FAIL,
+      `supervisor 启动后立即退出（${child.exitCode ?? child.signalCode}）`,
+    );
+  }
+  reporter.info("等待 data/runtime/supervisor.pid 超时，继续等待 gateway 健康检查");
+}
+
+function startManagedStack(
+  mode: Exclude<ManagerDetection["mode"], "pid" | "none">,
+  active: boolean,
+  env: ReturnType<typeof createPlatformEnv>,
+  reporter: Reporter,
+): void {
+  if (active) {
+    // 服务管理器认为进程活着，但 gateway 不健康：重启整栈。
+    reporter.info(`通过 ${mode} 重启整栈（gateway 未就绪）`);
+    restartService(mode, env);
+  } else {
+    reporter.info(`通过 ${mode} 启动整栈`);
+    startService(mode, env);
+  }
+}
+
 /** 启动整栈；已健康时返回 already_running，不重复启动。 */
 export async function startStack(
   root: string,
@@ -162,50 +221,9 @@ export async function startStack(
   }
 
   if (detection.mode === "pid" || detection.mode === "none") {
-    if (detection.active) {
-      reporter.info("supervisor 已在运行（pid 模式），等待 gateway 健康检查");
-    } else {
-      const invocation = serveInvocation(root);
-      reporter.info(`以 pid 模式启动 supervisor：${invocation.command} ${invocation.args.join(" ")}`);
-      const child = spawn(invocation.command, invocation.args, {
-        cwd: root,
-        // `asg start` 会立即返回。Windows 只有 detached=true 才能在父
-        // CLI 或 GUI 任务结束后继续运行 supervisor。
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-        env: process.env,
-      });
-      child.on("error", (error) => {
-        reporter.info(`supervisor 进程启动失败：${error.message}`);
-      });
-      child.unref();
-
-      const pidSeen = await waitForSupervisorPid(
-        rootPaths(root).supervisorPid,
-        Math.min(PID_WAIT_TIMEOUT_MS, Math.max(1000, timeoutMs)),
-        () => child.exitCode !== null || child.signalCode !== null,
-      );
-      if (!pidSeen) {
-        if (child.exitCode !== null || child.signalCode !== null) {
-          throw new CliError(
-            "START_FAILED",
-            EXIT.FAIL,
-            `supervisor 启动后立即退出（${child.exitCode ?? child.signalCode}）`,
-          );
-        }
-        reporter.info("等待 data/runtime/supervisor.pid 超时，继续等待 gateway 健康检查");
-      }
-    }
+    await startPidSupervisor(root, reporter, detection.active, timeoutMs);
   } else {
-    if (detection.active) {
-      // 服务管理器认为进程活着，但 gateway 不健康：重启整栈。
-      reporter.info(`通过 ${detection.mode} 重启整栈（gateway 未就绪）`);
-      restartService(detection.mode, env);
-    } else {
-      reporter.info(`通过 ${detection.mode} 启动整栈`);
-      startService(detection.mode, env);
-    }
+    startManagedStack(detection.mode, detection.active, env, reporter);
   }
 
   await waitGateway(root, timeoutMs);
@@ -215,26 +233,28 @@ export async function startStack(
   };
 }
 
-/** 停止整栈；未运行时返回 already_stopped。 */
-export async function stopStack(
+async function stopManagedStack(
+  root: string,
+  reporter: Reporter,
+  mode: Exclude<ManagerDetection["mode"], "pid" | "none">,
+  active: boolean,
+  env: ReturnType<typeof createPlatformEnv>,
+): Promise<{ state: "stopped" | "already_stopped" }> {
+  const { gatewayPort } = readEndpoints(root);
+  const gateway = await probeGateway(gatewayPort);
+  if (!active && !gateway.probe.up) {
+    return { state: "already_stopped" };
+  }
+  reporter.info(`通过 ${mode} 停止整栈`);
+  stopService(mode, env);
+  await waitGatewayDown(root, 20_000);
+  return { state: "stopped" };
+}
+
+async function stopPidStackAsync(
   root: string,
   reporter: Reporter,
 ): Promise<{ state: "stopped" | "already_stopped" }> {
-  const env = createPlatformEnv();
-  const detection = detectManager(root, env);
-
-  if (detection.mode !== "pid" && detection.mode !== "none") {
-    const { gatewayPort } = readEndpoints(root);
-    const gateway = await probeGateway(gatewayPort);
-    if (!detection.active && !gateway.probe.up) {
-      return { state: "already_stopped" };
-    }
-    reporter.info(`通过 ${detection.mode} 停止整栈`);
-    stopService(detection.mode, env);
-    await waitGatewayDown(root, 20_000);
-    return { state: "stopped" };
-  }
-
   const pid = readPidFile(rootPaths(root).supervisorPid);
   if (pid === null || !isProcessAlive(pid)) {
     return { state: "already_stopped" };
@@ -249,6 +269,20 @@ export async function stopStack(
     await waitForProcessExit(pid, 3_000, 100);
   }
   return { state: "stopped" };
+}
+
+/** 停止整栈；未运行时返回 already_stopped。 */
+export async function stopStack(
+  root: string,
+  reporter: Reporter,
+): Promise<{ state: "stopped" | "already_stopped" }> {
+  const env = createPlatformEnv();
+  const detection = detectManager(root, env);
+
+  if (detection.mode !== "pid" && detection.mode !== "none") {
+    return stopManagedStack(root, reporter, detection.mode, detection.active, env);
+  }
+  return stopPidStackAsync(root, reporter);
 }
 
 /** 重启整栈；未运行时等同 start。 */

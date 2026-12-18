@@ -30,16 +30,21 @@ export interface GatewayProbeResult {
 
 export const DEFAULT_PROBE_TIMEOUT_MS = 2000;
 
+function directErrorCode(record: { code?: unknown; name?: unknown }): string | undefined {
+  if (typeof record.code === "string" && record.code) return record.code;
+  if (record.name === "TimeoutError" || record.name === "AbortError") return "ETIMEDOUT";
+  return undefined;
+}
+
+function causeErrorCode(cause: unknown, error: unknown): string | undefined {
+  if (cause === undefined || cause === error) return undefined;
+  return errorCode(cause);
+}
+
 function errorCode(error: unknown): string | undefined {
   if (!error || typeof error !== "object") return undefined;
   const record = error as { code?: unknown; name?: unknown; cause?: unknown };
-  if (typeof record.code === "string" && record.code) return record.code;
-  if (record.name === "TimeoutError" || record.name === "AbortError") return "ETIMEDOUT";
-  if (record.cause !== undefined && record.cause !== error) {
-    const nested = errorCode(record.cause);
-    if (nested) return nested;
-  }
-  return undefined;
+  return directErrorCode(record) ?? causeErrorCode(record.cause, error);
 }
 
 /** 把 fetch 异常压成契约里的 error 字符串（例如 ECONNREFUSED / ETIMEDOUT）。 */
@@ -111,6 +116,71 @@ function parseGatewayBody(text: string): GatewayHealthReport | null {
   }
 }
 
+async function readGatewayResponse(
+  port: number,
+  timeoutMs: number,
+  started: number,
+): Promise<{ response: Response; latency: number; text: string }> {
+  return withTimeoutResponse(
+    gatewayHealthUrl(port),
+    timeoutMs,
+    { accept: "application/json" },
+    async (response) => {
+      const latency = Date.now() - started;
+      const text = await response.text().catch(() => "");
+      return { response, latency, text };
+    },
+  );
+}
+
+function applyGatewayVersion(
+  probe: ServiceProbe,
+  gateway: GatewayHealthReport["gateway"],
+): void {
+  if (gateway && typeof gateway.version === "string") probe.version = gateway.version;
+}
+
+function readGatewayUptime(gateway: GatewayHealthReport["gateway"]): unknown {
+  if (!gateway) return undefined;
+  return gateway.uptimeSec ?? gateway.uptime_s;
+}
+
+function applyGatewayUptime(
+  probe: ServiceProbe,
+  gateway: GatewayHealthReport["gateway"],
+): void {
+  const uptime = readGatewayUptime(gateway);
+  if (typeof uptime === "number" && Number.isFinite(uptime)) {
+    probe.uptime_s = Math.max(0, Math.floor(uptime));
+  }
+}
+
+function applyGatewayMetadata(
+  probe: ServiceProbe,
+  gateway: GatewayHealthReport["gateway"],
+): void {
+  applyGatewayVersion(probe, gateway);
+  applyGatewayUptime(probe, gateway);
+}
+
+function upGatewayResult(latency: number, text: string): GatewayProbeResult {
+  const body = parseGatewayBody(text);
+  const probe: ServiceProbe = { up: true, latency_ms: latency };
+  applyGatewayMetadata(probe, body?.gateway);
+  return { probe, body };
+}
+
+function gatewayErrorResult(started: number, error: unknown): GatewayProbeResult {
+  return {
+    probe: {
+      up: false,
+      latency_ms: Date.now() - started,
+      error: describeError(error),
+    },
+    body: null,
+  };
+}
+
 /** gateway /health：一次取得版本、运行时长和两个后端状态。 */
 export async function probeGateway(
   port: number,
@@ -118,60 +188,46 @@ export async function probeGateway(
 ): Promise<GatewayProbeResult> {
   const started = Date.now();
   try {
-    const result = await withTimeoutResponse(
-      gatewayHealthUrl(port),
-      timeoutMs,
-      { accept: "application/json" },
-      async (response) => {
-        const latency = Date.now() - started;
-        const text = await response.text().catch(() => "");
-        return { response, latency, text };
-      },
-    );
-    const { response, latency, text } = result;
+    const { response, latency, text } = await readGatewayResponse(port, timeoutMs, started);
     if (!response.ok) {
       return {
         probe: { up: false, latency_ms: latency, error: `HTTP ${response.status}` },
         body: null,
       };
     }
-
-    const body = parseGatewayBody(text);
-    const probe: ServiceProbe = { up: true, latency_ms: latency };
-    const gateway = body?.gateway;
-    if (gateway && typeof gateway.version === "string") probe.version = gateway.version;
-    const uptime = gateway?.uptimeSec ?? gateway?.uptime_s;
-    if (typeof uptime === "number" && Number.isFinite(uptime)) {
-      probe.uptime_s = Math.max(0, Math.floor(uptime));
-    }
-    return { probe, body };
+    return upGatewayResult(latency, text);
   } catch (error) {
-    return {
-      probe: {
-        up: false,
-        latency_ms: Date.now() - started,
-        error: describeError(error),
-      },
-      body: null,
-    };
+    return gatewayErrorResult(started, error);
   }
+}
+
+function classifyBackendStatus(status: unknown): "up" | "down" | null {
+  if (status === "up" || status === "ok" || status === true) return "up";
+  if (status === "down" || status === "error" || status === false) return "down";
+  return null;
+}
+
+function applyBackendLatency(probe: ServiceProbe, latencyMs: unknown): void {
+  if (typeof latencyMs === "number" && Number.isFinite(latencyMs)) {
+    probe.latency_ms = Math.max(0, Math.round(latencyMs));
+  }
+}
+
+function backendError(error: unknown): string {
+  return typeof error === "string" && error ? error : "down";
 }
 
 /** 把 gateway /health 里的后端条目映射为探针；结构不符时返回 null 让调用方回退直探。 */
 export function probeFromHealth(value: unknown): ServiceProbe | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const entry = value as BackendHealth;
-  const status = entry.status;
-  const up = status === "up" || status === "ok" || status === true;
-  const down = status === "down" || status === "error" || status === false;
-  if (!up && !down) return null;
+  const state = classifyBackendStatus(entry.status);
+  if (!state) return null;
 
-  const probe: ServiceProbe = { up };
-  if (typeof entry.latencyMs === "number" && Number.isFinite(entry.latencyMs)) {
-    probe.latency_ms = Math.max(0, Math.round(entry.latencyMs));
-  }
-  if (!up) {
-    probe.error = typeof entry.error === "string" && entry.error ? entry.error : "down";
+  const probe: ServiceProbe = { up: state === "up" };
+  applyBackendLatency(probe, entry.latencyMs);
+  if (!probe.up) {
+    probe.error = backendError(entry.error);
   }
   return probe;
 }
