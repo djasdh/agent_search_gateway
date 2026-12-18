@@ -446,6 +446,46 @@ describe("searchCapabilities 能力搜索", () => {
     expect(pairsOf(full.results)).toEqual(["gateway.search:long_cjk|general"]);
   });
 
+  it("字段 cat guides：caat 与 cats 命中，cta 不匹配", () => {
+    const catalog = buildCatalog({
+      sources: [
+        {
+          id: "gateway.search:fixture_alpha",
+          name: "fixture_alpha",
+          displayName: "Fixture Alpha",
+          description: "cat guides",
+          capabilities: [{ category: "ledger" }],
+        },
+      ],
+    });
+    for (const query of ["caat", "cats"]) {
+      const response = searchCapabilities(catalog, query);
+      expect({ query, total: response.total, pairs: pairsOf(response.results) }).toEqual({
+        query,
+        total: 1,
+        pairs: ["gateway.search:fixture_alpha|ledger"],
+      });
+    }
+    expect(searchCapabilities(catalog, "cta")).toEqual({ total: 0, results: [] });
+  });
+
+  it("字段 热榜：热榜查 命中，热傍 不匹配", () => {
+    const catalog = buildCatalog({
+      sources: [
+        {
+          id: "gateway.search:fixture_beta",
+          name: "fixture_beta",
+          displayName: "Fixture Beta",
+          capabilities: [{ category: "weather", description: "热榜" }],
+        },
+      ],
+    });
+    const hit = searchCapabilities(catalog, "热榜查");
+    expect(hit.total).toBe(1);
+    expect(pairsOf(hit.results)).toEqual(["gateway.search:fixture_beta|weather"]);
+    expect(searchCapabilities(catalog, "热傍")).toEqual({ total: 0, results: [] });
+  });
+
   it("能力缺少说明时展示目录已有的类别说明", () => {
     const catalog = buildCatalog({
       categoryDescriptions: { news: "新闻资讯与即时报道" },
