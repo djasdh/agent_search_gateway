@@ -168,7 +168,7 @@ loader 对 `provides: ["search"]` 的入口只接受 `gateway.search` / `gateway
 - 成功结果只按 `SearchCandidate` 读取，不双读旧网页数据项（`url` / `title` / `content` / `engine`）；展示信息只能放 `display`，不得混入候选，缺失不伪造。
 - `display` 只用于渲染与展示，不参与候选身份、去重、排序或 `engine_boost`。
 
-### 2.1 召回与最终返回（0.5.1）
+### 2.1 召回与最终返回（0.6.0）
 
 `num_results` 只控制最终选择。调度器按源、按类别解析 `recall_limit`，将目标放入 `options.recallLimit`。插件可以在 `config_schema` 定义私有配置，例如整数 `page_size`，由 `capabilities(ctx)` 读取已校验的 `ctx.pluginConfig`：
 

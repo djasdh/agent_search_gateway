@@ -1,7 +1,7 @@
 # Extension V2 接口契约
 
 - 状态：运行期唯一契约
-- 当前版本：0.5.1 只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）
+- 当前版本：0.6.0 只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）
 - 本文描述现行 V2 接口
 
 ---

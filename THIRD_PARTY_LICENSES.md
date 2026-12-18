@@ -7,6 +7,7 @@
 | 包 | 版本 | 许可证 | 用途 |
 |---|---|---|---|
 | @modelcontextprotocol/sdk | 1.x | MIT | MCP server 框架 |
+| [fuse.js](https://github.com/krisk/Fuse) | 7.5.0 | Apache-2.0 | 搜索与抓取能力的本地模糊匹配 |
 | playwright | 1.x | Apache-2.0 | 浏览器自动化（fetch 路由③ + browser_* 工具） |
 | [sqlite-vec](https://github.com/asg017/sqlite-vec) | 0.1.x | MIT 或 Apache-2.0 | 插件分段索引的 SQLite 向量扩展及平台二进制，按需加载 |
 | turndown | 7.x | MIT | HTML → Markdown 转换 |

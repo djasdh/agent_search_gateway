@@ -129,5 +129,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          awk -v version="${TAG#v}" '/^## / { if (found) exit; found = ($2 == version) } found' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
           gh release create "$TAG" artifacts/*.tar.gz artifacts/*.zip artifacts/SHA256SUMS artifacts/runtime.json \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file release-notes.md
