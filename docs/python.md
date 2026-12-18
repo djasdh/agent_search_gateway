@@ -104,11 +104,11 @@ from asg import discover, search, fetch, resolve, publish
 | 参数 | 类型 | 必填 | 约束 |
 | --- | --- | --- | --- |
 | `query` | `str` | 是（位置参数） | 非空白字符串 |
-| `engines` | `list[str]` | 否 | 非空列表；每项非空白且不能包含逗号 |
-| `categories` | `list[str]` | 否 | 非空列表；每项非空白且不能包含逗号 |
+| `engines` | `list[str \| Mapping]` | 否 | 来源 ID 或搜索能力记录，记录中取 `sourceId` |
+| `categories` | `list[str \| Mapping]` | 否 | 类别名或搜索能力记录，记录中取 `capability.category` |
 | `limit` | `int` | 否 | 大于等于 1 |
 
-`engines` / `categories` 在桥接层会按逗号连接为后端参数。返回列表中的每个候选只投影公开字段：
+两个列表都必须非空，可混用字符串和 `discover(tool="search")` 返回的记录。只传 `engines` 不会推断 `categories`。元素提取后必须是非空白且不含逗号的字符串。返回列表中的每个候选只投影公开字段：
 
 ```python
 {
@@ -192,15 +192,11 @@ from asg import discover, search, resolve, publish
 
 query = "PDF"
 found = discover(query, tool="search")
-source_ids = [
-    item["sourceId"]
-    for item in found
-    if item.get("tool") == "search" and item.get("available")
-]
-if not source_ids:
+sources = [item for item in found if item["available"]]
+if not sources:
     raise SystemExit("当前配置没有可用的 PDF 搜索源")
 
-hits = search(query, engines=source_ids)
+hits = search(query, engines=sources)
 if not hits:
     raise SystemExit("未命中可读取的对象")
 

@@ -16,9 +16,51 @@ def discover(query="", **kwargs):
     return _call("discover", {"query": query, **kwargs})
 
 
+def _search_source_id(record):
+    """提取 search 发现记录的 sourceId 字段。"""
+    return record.get("sourceId")
+
+
+def _search_category(record):
+    """提取 search 发现记录的 capability.category 字段。"""
+    capability = record.get("capability")
+    return capability.get("category") if isinstance(capability, Mapping) else None
+
+
+def _search_item(item, label, get):
+    """将 search 列表项转换为字符串：发现记录须为 tool=search 并只提取目标字段。"""
+    if isinstance(item, str):
+        return item
+    if not isinstance(item, Mapping):
+        raise TypeError(f"search 的 {label} 项必须是字符串或 collections.abc.Mapping")
+    if item.get("tool") != "search":
+        raise ValueError(f"search 的 {label} 发现记录必须满足 tool 为 search")
+    value = get(item)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"search 的 {label} 发现记录缺少有效的 {label} 字段")
+    return value
+
+
+def _search_list(values, label, get):
+    """转换 search 的列表参数：不修改原列表，非列表原样交给桥接校验。"""
+    if not isinstance(values, list):
+        return values
+    return [_search_item(item, label, get) for item in values]
+
+
+def _search_params(query, kwargs):
+    """构造 search 桥接参数：仅对 engines、categories 提取发现记录目标字段，不推断其他参数。"""
+    params = {"query": query, **kwargs}
+    if "engines" in params:
+        params["engines"] = _search_list(params["engines"], "sourceId", _search_source_id)
+    if "categories" in params:
+        params["categories"] = _search_list(params["categories"], "capability.category", _search_category)
+    return params
+
+
 def search(query, **kwargs):
-    """搜索：query 非空字符串；kwargs 可含 engines、categories（非空字符串数组，项不含逗号）、limit（正整数）。"""
-    return _call("search", {"query": query, **kwargs})
+    """搜索：query 非空字符串；engines/categories 可为字符串或 tool 为 search 的发现记录数组，记录仅提取 sourceId 与 capability.category；可选 limit（正整数）。"""
+    return _call("search", _search_params(query, kwargs))
 
 
 def fetch(url, **kwargs):
