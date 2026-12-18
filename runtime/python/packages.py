@@ -51,10 +51,12 @@ def _normalize_requirements(requirements):
 
 def _resolve_wheelhouse(wheelhouse):
     candidate = wheelhouse if wheelhouse else os.environ.get("ASG_PYTHON_WHEELHOUSE")
-    if isinstance(candidate, str) and candidate and os.path.isabs(candidate):
-        local = os.path.realpath(candidate)
-        return local, "wheelhouse:" + local
-    return None, "pypi"
+    if not candidate:
+        return None, "pypi"
+    if not isinstance(candidate, str) or not os.path.isabs(candidate) or not os.path.isdir(candidate):
+        raise ValueError(f"wheelhouse 必须是绝对本地目录：{candidate!r}")
+    local = os.path.realpath(candidate)
+    return local, "wheelhouse:" + local
 
 
 def _platform_key():

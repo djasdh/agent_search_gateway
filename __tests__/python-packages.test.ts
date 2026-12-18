@@ -305,4 +305,37 @@ print(json.dumps({"path": target, "value": value}))
     expectUnder(join(root, "data", "python"), first.path);
     expectUnder(join(root, "data", "python"), second.path);
   });
+
+  it("相对 wheelhouse 路径在调用 pip 前被拒绝", { timeout: 30_000 }, () => {
+    const work = makeDir("asg-pkgs-relative-");
+    const root = join(work, "root");
+    mkdirSync(root, { recursive: true });
+    mkdirSync(join(work, "wheels"), { recursive: true });
+    const data = runPrepare<{ rejected: boolean }>(
+      String.raw`
+import json, subprocess, sys
+from unittest import mock
+root, wheelhouse = sys.argv[1:3]
+calls = []
+def forbidden(*args, **kwargs):
+    calls.append(args[0] if args else kwargs.get("args", []))
+    raise AssertionError("relative wheelhouse must not call pip")
+with mock.patch.object(subprocess, "run", forbidden), \
+     mock.patch.object(subprocess, "Popen", forbidden):
+    from packages import prepare_packages
+    rejected = False
+    try:
+        prepare_packages(["asg-rel==1.0.0"], root, wheelhouse)
+    except Exception:
+        rejected = True
+assert calls == [], calls
+assert rejected, "relative wheelhouse was not rejected"
+print(json.dumps({"rejected": rejected}))
+`,
+      [root, "wheels"],
+      { cwd: work },
+    );
+
+    expect(data.rejected).toBe(true);
+  });
 });

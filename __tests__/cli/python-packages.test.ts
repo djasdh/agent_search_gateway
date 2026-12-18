@@ -342,6 +342,34 @@ describe("asg python --with 本地 wheel 依赖", () => {
     }
   });
 
+  it("ASG_PYTHON_WHEELHOUSE 为可解析相对路径时 CLI 拒绝且不执行脚本", { timeout: TEST_TIMEOUT }, () => {
+    const workspace = makeWorkspace();
+    createWheel(workspace.wheelhouse, TOY, "1.0.0");
+    const relativeWheelhouse = relative(workspace.work, workspace.wheelhouse);
+    expect(isAbsolute(relativeWheelhouse)).toBe(false);
+    expect(existsSync(resolve(workspace.work, relativeWheelhouse))).toBe(true);
+    const marker = join(workspace.work, "relative-ran.txt");
+
+    const result = runAsg({
+      workspace,
+      env: { ASG_PYTHON_WHEELHOUSE: relativeWheelhouse },
+      args: withArgs(
+        ["asg-toy==1.0.0"],
+        [
+          "import pathlib",
+          "pathlib.Path('relative-ran.txt').write_text('ran', encoding='utf-8')",
+          "print('relative-ran')",
+        ].join("\n"),
+      ),
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    expect(result.stdout).not.toContain("relative-ran");
+    const output = `${result.stdout}\n${result.stderr}`;
+    expect(output).toMatch(/ASG_PYTHON_WHEELHOUSE|wheelhouse.*(?:绝对|absolute)|absolute/i);
+  });
+
   it("--json 下 stdout 是单个可解析 JSON 且包含脚本输出", { timeout: TEST_TIMEOUT }, () => {
     const workspace = makeWorkspace();
     createWheel(workspace.wheelhouse, TOY, "1.0.0");
