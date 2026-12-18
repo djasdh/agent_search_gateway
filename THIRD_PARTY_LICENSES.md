@@ -6,6 +6,19 @@
 
 发行包的 `runtime/python/interpreter/` 使用 [python-build-standalone 20261215](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215) 的 CPython 3.12.16 标准 GIL `install_only_stripped` 二进制，按平台原样解压。CPython 采用 PSF License Version 2 及随附历史许可；上游[构建工程](https://github.com/astral-sh/python-build-standalone/tree/20261215)采用 MPL-2.0。保留归档内的许可文件，附加组件许可见发行包 `runtime/python/python-licenses.rst`（[上游汇编](https://github.com/astral-sh/python-build-standalone/blob/20261215/python-licenses.rst)，各平台实际组件有所区别）。归档同时包含 [pip](https://github.com/pypa/pip) 26.3.1，采用 MIT 许可证；pip 自身及其随附 vendored 组件的许可文件保留在归档的 `pip-26.3.1.dist-info/licenses/` 中。Linux 版本动态链接系统 glibc（LGPL）等系统库；Windows 版本含 Microsoft Visual C++ 运行库，适用微软的再分发条款。
 
+发行构建还在解释器中安装以下 wheel，版本及 SHA-256 见 `runtime/data-requirements.txt`，各组件许可随 `site-packages` 保留：
+
+| 包 | 许可证 | 用途 |
+|---|---|---|
+| [Polars 及其运行库](https://github.com/pola-rs/polars) | MIT | 表格计算、分组、文件读写 |
+| [RapidFuzz](https://github.com/rapidfuzz/RapidFuzz) | MIT | 本地字符串与对象近似匹配 |
+| [XlsxWriter](https://github.com/jmcnamara/XlsxWriter) | BSD-2-Clause | Excel 工作簿输出 |
+| [json-repair](https://github.com/mangiucugna/json_repair) | MIT | 宽松 JSON 解析 |
+| [Mistune](https://mistune.lepture.com/) | BSD-3-Clause | Markdown 表格解析 |
+| [python-dateutil](https://dateutil.readthedocs.io/) | BSD-3-Clause，随附 Apache-2.0 声明 | 日期解析 |
+| [tzdata](https://pypi.org/project/tzdata/) | Apache-2.0 | 时区数据 |
+| [Babel](https://babel.pocoo.org/) | BSD-3-Clause，区域数据另见 `babel/locale-data/LICENSE.unicode` | 数字解析 |
+
 ## npm 运行时依赖
 
 | 包 | 版本 | 许可证 | 用途 |

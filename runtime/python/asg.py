@@ -7,8 +7,18 @@
 from collections.abc import Mapping
 import os
 from _asg_bootstrap import AsgError, call as _call
+from asg_data import fuzzy_match, fuzzy_search, parse_text
 
-__all__ = ["discover", "search", "fetch", "resolve", "publish"]
+__all__ = [
+    "discover",
+    "search",
+    "fetch",
+    "resolve",
+    "publish",
+    "fuzzy_search",
+    "fuzzy_match",
+    "parse_text",
+]
 
 
 def discover(query="", **kwargs):
@@ -68,8 +78,8 @@ def fetch(url, **kwargs):
     return _call("fetch", {"url": url, **kwargs})
 
 
-def resolve(ref, **kwargs):
-    """解析对象：ref 可为字符串或含 ref/可选 version 的 Mapping；Mapping 版本与显式 version 冲突时报 ValueError。"""
+def _resolve_ref(ref, kwargs):
+    """从 ref 或含 ref/version 的 Mapping 提取引用并保留版本校验。"""
     if isinstance(ref, Mapping):
         if "version" in ref:
             version = ref["version"]
@@ -80,6 +90,69 @@ def resolve(ref, **kwargs):
                     raise ValueError("resolve 的显式 version 与对象 version 冲突")
             kwargs.setdefault("version", version)
         ref = ref.get("ref")
+    return ref
+
+
+def _candidate_ref(item):
+    if isinstance(item, Mapping):
+        return item.get("ref")
+    return getattr(item, "ref", None)
+
+
+def _candidate_version(item):
+    if isinstance(item, Mapping):
+        return item.get("version")
+    return getattr(item, "version", None)
+
+
+def _candidate_items(candidates):
+    if candidates is None or isinstance(candidates, (str, bytes, Mapping)):
+        raise ValueError("resolve 的 match='fuzzy' 需要候选列表 candidates")
+    items = list(candidates)
+    if not items:
+        raise ValueError("resolve 的 match='fuzzy' 需要非空候选列表 candidates")
+    return items
+
+
+def _select_exact(ref, items):
+    exact = [item for item in items if _candidate_ref(item) == ref]
+    if not exact:
+        return None
+    version = _candidate_version(exact[0])
+    for item in exact[1:]:
+        if _candidate_version(item) != version:
+            raise ValueError("resolve 的精确 ref 命中多个不同 version，请先用 fuzzy_search 查看候选")
+    return exact[0]
+
+
+def _select_candidate(ref, candidates):
+    """按精确 ref 优先、模糊唯一最高分选择候选对象。"""
+    items = _candidate_items(candidates)
+    exact = _select_exact(ref, items)
+    if exact is not None:
+        return exact
+    try:
+        selected = fuzzy_match(ref, items)
+    except ValueError as exc:
+        raise ValueError("resolve 的候选存在歧义，请先用 fuzzy_search 查看匹配列表") from exc
+    if selected is None:
+        raise ValueError("resolve 未找到匹配候选，请先用 fuzzy_search 查看匹配列表")
+    return selected
+
+
+def resolve(ref, **kwargs):
+    """解析对象：ref 可为字符串或含 ref/可选 version 的 Mapping；match='fuzzy' 时在 candidates 中先匹配再读取。"""
+    ref = _resolve_ref(ref, kwargs)
+    has_candidates = "candidates" in kwargs
+    candidates = kwargs.pop("candidates", None)
+    match = kwargs.pop("match", None)
+    if match not in (None, "exact", "fuzzy"):
+        raise ValueError("resolve 的 match 只能是 exact 或 fuzzy")
+    if match == "fuzzy":
+        selected = _select_candidate(ref, candidates)
+        ref = _resolve_ref(selected, kwargs)
+    elif has_candidates:
+        raise ValueError("resolve 仅在 match='fuzzy' 时接受 candidates")
     return _call("resolve", {"ref": ref, **kwargs})
 
 

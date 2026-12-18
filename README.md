@@ -17,5 +17,5 @@
 
 `dev` 分支的 `asg python` 可在本地脚本中直接调用 `discover`、`search`、`fetch`、`resolve`、`publish`。发行构建内嵌 CPython 3.12.16，源码开发可通过 `ASG_PYTHON` 指定解释器。此功能未包含在 v0.6.0 中。
 
-- `asg python --with xlsxwriter==3.3.6 report.py`：准备依赖并执行脚本。
+- `asg python report.py`：发行包已预装 Polars、RapidFuzz 和 XlsxWriter，可离线处理表格、匹配对象和生成 Excel。其他依赖仍可通过 `--with` 指定。
 - `asg python --mcp`：为可信本地客户端提供一个 stdio `python` 工具。代码以当前用户权限运行，详见 [Python 本地脚本](docs/python.md)。

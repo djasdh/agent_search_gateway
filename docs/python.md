@@ -7,10 +7,10 @@
 - `asg python` 在本地以当前用户权限运行可信 Python 脚本，并让脚本直接调用网关的五个原子函数：`discover`、`search`、`fetch`、`resolve`、`publish`。
 - **不是沙箱**：不要用它运行不可信代码；除 `publish` 的本地产物路径检查外，不要依赖它提供系统级隔离。
 - **本地不依赖 HTTP 监听**：执行脚本和调用原子函数不需要先启动网关的 HTTP/MCP 服务，也不需要通过 HTTP 回环访问网关；配置中的搜索源或插件仍可能按自身配置访问外部网络。
-- **默认不新增 MCP/HTTP 接口**：五个原子函数只是 Python 脚本内的本地调用接口。只有显式启动 `asg python --mcp` 才提供本地 stdio MCP 接入（仅一个 `python` 工具）；不新增 HTTP 端点，现有 HTTP MCP 契约不变。
+- **本地执行**：只有显式启动 `asg python --mcp` 才提供本地 stdio MCP 接入（仅一个 `python` 工具）。HTTP MCP 不提供 Python 执行入口。
 - 入口形式沿用 Python 官方命令行文档的三种脚本来源：`-c`、脚本文件、`-`（标准输入）。实际由 `asg` 本地引导脚本执行源码，当前范围以下文列出的参数和返回为准。
 
-设置 `ASG_PYTHON` 时使用该值作为解释器命令（例如 `ASG_PYTHON=python3` 或解释器绝对路径）；未设置或值为空白时查找随包解释器，找不到会以 `PYTHON_MISSING` 报错。随包解释器随网关发行包更新，独立于 SearXNG 的虚拟环境；不要直接向该目录安装持久依赖。不带 `--with` 时不会自动安装或解析第三方包，需要时请自行准备环境并通过 `ASG_PYTHON` 指定；`--with` 的依赖隔离见下文。
+设置 `ASG_PYTHON` 时使用该值作为解释器命令（例如 `ASG_PYTHON=python3` 或解释器绝对路径）；未设置或值为空白时查找随包解释器，找不到会以 `PYTHON_MISSING` 报错。随包解释器随网关发行包更新，独立于 SearXNG 的虚拟环境；不要直接向该目录安装持久依赖。不带 `--with` 时不会自动安装或解析第三方包；预装库和 `--with` 的依赖隔离见下文。
 
 ## 入口形式
 
@@ -27,6 +27,43 @@
 - 两者相互独立：可以从任意工作目录通过 `--root` 指向另一套配置根。只做纯计算时，配置根可以是空目录，不需要存在 `gateway.yaml`，也不会启动网关。
 
 脚本执行期限为 5 分钟，标准输出和错误输出各保留前 1 MiB。大量数据请写文件并用 `publish` 交付。需要在脚本退出后继续运行的后台程序，应将其标准流显式重定向到文件或 `subprocess.DEVNULL`；继承脚本的管道会导致 CLI 等待管道关闭。
+
+## 离线数据处理
+
+发行包在构建时安装 [Polars](https://docs.pola.rs/api/python/stable/reference/index.html)、[RapidFuzz](https://rapidfuzz.github.io/RapidFuzz/) 和 [XlsxWriter](https://xlsxwriter.readthedocs.io/)。CLI 和 stdio MCP 都可以直接导入，不需要 `--with` 或 `packages`。源码开发或改用 `ASG_PYTHON` 时请在自己的解释器环境中准备这些库。版本和平台 wheel 摘要见 `runtime/data-requirements.txt`。
+
+以下示例在调用目录生成 `sales.xlsx`，用 `asg python sales.py` 执行：
+
+```python
+import polars as pl
+from asg import fuzzy_search, fuzzy_match, parse_text
+
+rows = parse_text('''
+销售明细
+| 商品 | 金额 |
+| --- | --- |
+| Keyboard | 1,200.50 元 |
+| Keyboard | 80.00 元 |
+| Mouse | 99.00 元 |
+''', 'table')
+selected = fuzzy_search('keybord', rows, key='商品')
+for row in selected:
+    row['分'] = int(parse_text(row['金额'], 'number') * 100)
+summary = pl.DataFrame(selected).group_by('商品').agg(pl.col('分').sum())
+summary.write_excel('sales.xlsx')
+print(summary)
+```
+
+这三个函数只在 Python 进程内运行，无需网关配置。`fuzzy_search(query, items, key=None, threshold=70, limit=10)` 按相似度降序返回原对象，`key` 可指定字段名或取值函数。`fuzzy_match` 不接收 `limit`，只返回唯一最高分对象；无匹配返回 `None`，最高分并列抛出 `ValueError`。例如对上表用 `fuzzy_match` 查找键盘会遇到两条同名记录，应使用 `fuzzy_search` 保留两行。
+
+`parse_text(text, kind)` 需要明确指定目标类型，解析失败抛出 `ValueError`。脚本也可以直接导入以下预装库使用完整 API：
+
+| `kind` | 预装模块 | 解析结果 |
+|---|---|---|
+| `json` | `json_repair` | JSON 对象或数组，允许部分格式错误 |
+| `date` | `dateutil` | 中文或 ISO 日历日期，返回 `datetime.date` |
+| `number` | `babel.numbers` | 可带千分位的数字，返回 `Decimal` |
+| `table` | `mistune` | Markdown 表格，返回字典列表 |
 
 ## 依赖声明：`--with`
 
@@ -157,6 +194,8 @@ from asg import discover, search, fetch, resolve, publish
 
 失败时抛出 `RuntimeError`；带稳定错误码时为 `AsgError`，可直接读取 `exc.code`（例如 `OBJECT_NOT_FOUND`、`OBJECT_VERSION_MISMATCH`）。指定 `version` 但对象版本不匹配会失败，不会静默改读其他版本。
 
+显式传入 `resolve('近似标题', match='fuzzy', candidates=hits)` 时，先在本次提供的候选中匹配，选定后只向网关发送原对象引用和版本。没有候选或存在歧义时，请先用 `fuzzy_search('近似标题', hits)` 查看匹配列表。网关不保存历史搜索结果供下一次脚本查找。
+
 ### `publish(path, **kwargs)`
 
 发布调用工作目录内的本地产物。
@@ -228,7 +267,7 @@ ASG_PYTHON=python3 asg --root /path/to/configured-root python workflow.py
 
 ## 示例：`--with` 生成 XLSX
 
-下面的示例使用 [XlsxWriter](https://xlsxwriter.readthedocs.io/)（PyPI 包名 `xlsxwriter`，BSD-2-Clause；仅作示例，不随本仓库安装或分发），演示固定版本声明和位于 `-` 之前的 `--with`：
+下面的示例在外部解释器中显式指定 XlsxWriter 版本，演示位于 `-` 之前的 `--with`。使用发行包预装版本时可省略 `ASG_PYTHON=python3` 和 `--with 'xlsxwriter==3.3.6'`：
 
 ```sh
 ASG_PYTHON=python3 asg --root /path/to/asg-root python --with 'xlsxwriter==3.3.6' - <<'PY'

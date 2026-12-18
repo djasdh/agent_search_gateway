@@ -68,6 +68,7 @@ jobs:
           cp -r dist node_modules bin package.json package-lock.json \
             gateway.yaml.example secrets.yaml.example scripts runtime skills \
             LICENSE THIRD_PARTY_LICENSES.md "$STAGE/"
+          test -f "$STAGE/runtime/python/asg_data.py"
           # 每个发行包只携带本平台的 CPython；从最终目录执行，避免误用构建机的解释器。
           node scripts/install/bundle-python.mjs "${{ matrix.platform }}" "$STAGE/runtime/python/interpreter"
           unset ASG_PYTHON
@@ -80,6 +81,11 @@ jobs:
           if [ "${{ matrix.platform }}" = "win32-x64" ]; then
             PYTHON="$STAGE/runtime/python/interpreter/python.exe"
           fi
+          # 用刚解压的内嵌解释器预装数据依赖：不写 .pyc 以免残留构建路径，
+          # bundle-data.py 仅在临时 target 安装后移动库与许可。
+          "$PYTHON" -I -B "$STAGE/scripts/install/bundle-data.py"
+          # 以同一解释器运行发行包内的数据冒烟（从 $STAGE/runtime/python/asg_data.py 导入）。
+          "$PYTHON" -I -B "$STAGE/scripts/install/smoke-data.py"
           "$PYTHON" scripts/install/smoke-python.py "$SMOKE/wheels"
           export ASG_PYTHON_WHEELHOUSE="$(node -p 'require("node:path").resolve(process.argv[1])' "$SMOKE/wheels")"
           for pass in 1 2; do

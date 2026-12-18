@@ -1,0 +1,33 @@
+# 随包 CPython 3.12 的数据依赖锁（linux-x64 / linux-arm64 / win32-x64）。
+# 每个发行版列出三个目标平台 wheel 的 SHA-256；pip --require-hashes 只匹配本平台文件。
+# 由 scripts/install/bundle-data.py 安装到随包解释器 site-packages；许可保留在各 *.dist-info/licenses/。
+# 许可证：polars 及其运行库 MIT，rapidfuzz MIT，xlsxwriter BSD-2-Clause，
+# json-repair MIT，mistune BSD-3-Clause，python-dateutil BSD-3-Clause（随附 Apache-2.0 声明），
+# tzdata Apache-2.0，Babel BSD-3-Clause。
+
+polars[rtcompat]==2.2.0 \
+    --hash=sha256:892770de126ceb0233e7dee9084c69bd49dd3c8939f90c4a53eb7b5dc735d60f
+polars-runtime-32==2.2.0 \
+    --hash=sha256:4e5aea725db862ebbaf7f54511d0b2a89b40c8e8fcf6b4ba8cd61331579c9ba9 \
+    --hash=sha256:ea23b6151a3b87e575f5ede4cddbc2068d5a08ad371fbe3025ea9445389c8d74 \
+    --hash=sha256:3f2d5e0a7d9e03aef11d382b36dc94246ab481b183ec3607a5d92c587f58dacf
+polars-runtime-compat==2.2.0 \
+    --hash=sha256:7dbaee1afa94d79eb0ceb06470561ab29b5ea98cae6246b66672866a9f5afbab \
+    --hash=sha256:886d76d3d2694ddbcc88c191b74cb528ae4bf772d0a074c21ca721faedc854ee \
+    --hash=sha256:ad9165d9758df95786f83b2ed62ba092c1cf7980bbb383acbe56696010fdafec
+rapidfuzz==4.0.1 \
+    --hash=sha256:af16996530786497938b279207f8648975d67568b0f96b805df29c22d6698be7 \
+    --hash=sha256:c87b915070d52ef9859f71e0e6c2969ad921de74f8bbda7e24dcdd44bc13b7b2 \
+    --hash=sha256:fbd24a5401095d25a24de48797d675b1771b178b5c708f0e133b23896348d3d1
+xlsxwriter==3.3.6 \
+    --hash=sha256:685797489e0a88470efa96c433ff463e0991edd136ca85f99811f549947efe0b
+json-repair==0.64.10 \
+    --hash=sha256:4e2bc466cae5f6846b539d6c582f1346a6328f0a4894a7a05942a56bde10a4ea
+mistune==3.4.0 \
+    --hash=sha256:d03cec4c8620f21517a996d82d14f3b59c30d79bda2cc6c56bd32b839f18ce6b
+python-dateutil==4.0.0 \
+    --hash=sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c
+tzdata==2026.6 \
+    --hash=sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec
+Babel==2.19.0 \
+    --hash=sha256:6d49734aed1d595b2c065d012174df8c83964692f26fc461702281634dd7555b
