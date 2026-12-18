@@ -63,6 +63,13 @@ jobs:
           cp -r dist node_modules bin package.json package-lock.json \
             gateway.yaml.example secrets.yaml.example scripts runtime skills \
             LICENSE THIRD_PARTY_LICENSES.md "$STAGE/"
+          # 每个发行包只携带本平台的 CPython；从最终目录执行，避免误用构建机的解释器。
+          node scripts/install/bundle-python.mjs "${{ matrix.platform }}" "$STAGE/runtime/python/interpreter"
+          unset ASG_PYTHON
+          PY_VERSION="$(node -p 'require("./runtime/pins.json").python.version')"
+          SMOKE="$(mktemp -d)"
+          printf 'ad_filter: {enabled: false}\nbrowser: {enabled: false}\n' > "$SMOKE/gateway.yaml"
+          node "$STAGE/dist/cli/asg.js" --root "$SMOKE" python -c "import asg, ssl, sqlite3, sys, platform; assert platform.python_version() == '$PY_VERSION'; assert any(x['sourceId'] == 'builtin:web' for x in asg.discover('pdf', tool='fetch', match='exact')); print(sys.executable)"
           # 原生 searxng 安装所需资源（settings 模板 + 免费扩展引擎）
           mkdir -p "$STAGE/searxng-ext/searx/engines"
           cp searxng-ext/settings.template.yml "$STAGE/searxng-ext/"
