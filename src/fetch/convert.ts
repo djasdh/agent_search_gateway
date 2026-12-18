@@ -112,6 +112,18 @@ const EXT_BY_TYPE: Record<string, string> = {
   "text/html": ".html",
 };
 
+const CONTENT_TYPE_BY_EXT = new Map<string, string>();
+for (const [contentType, ext] of Object.entries(EXT_BY_TYPE)) {
+  if (!CONTENT_TYPE_BY_EXT.has(ext)) CONTENT_TYPE_BY_EXT.set(ext, contentType);
+}
+
+/** 按扩展名反查 Content-Type（大小写不敏感；同扩展名取表内首个）。 */
+export function contentTypeForExt(ext: string): string {
+  const lower = ext.toLowerCase();
+  const normalized = lower.startsWith(".") ? lower : `.${lower}`;
+  return CONTENT_TYPE_BY_EXT.get(normalized) ?? "application/octet-stream";
+}
+
 export function extForContentType(ct: string | undefined): string {
   return EXT_BY_TYPE[baseContentType(ct)] ?? ".bin";
 }
