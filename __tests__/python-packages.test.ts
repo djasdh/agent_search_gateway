@@ -338,4 +338,68 @@ print(json.dumps({"rejected": rejected}))
 
     expect(data.rejected).toBe(true);
   });
+
+  it("Requires-Dist 直接外部 URL 时不主动联网访问回环服务", { timeout: 20_000 }, () => {
+    const root = makeDir("asg-pkgs-url-root-");
+    const wheelhouse = makeDir("asg-pkgs-url-wheels-");
+    const data = runPrepare<{ requests: string[]; error: string | null }>(
+      String.raw`
+import base64, hashlib, http.server, json, pathlib, socketserver, sys, threading, zipfile
+from packages import prepare_packages
+root, wheelhouse = sys.argv[1:3]
+requests = []
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        requests.append(self.path)
+        body = b"not a wheel"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+port = server.server_address[1]
+threading.Thread(target=server.serve_forever, daemon=True).start()
+try:
+    version = "1.0.0"
+    dist = "asg_direct"
+    dist_info = f"{dist}-{version}.dist-info"
+    url = f"http://127.0.0.1:{port}/asg_evil-1.0.0-py3-none-any.whl"
+    files = {
+        "asg_direct/__init__.py": b'VALUE = "direct"\n',
+        f"{dist_info}/METADATA": (
+            "Metadata-Version: 2.1\n"
+            "Name: asg-direct\n"
+            f"Version: {version}\n"
+            f"Requires-Dist: asg-evil @ {url}\n\n"
+        ).encode("utf-8"),
+        f"{dist_info}/WHEEL": b"Wheel-Version: 1.0\nGenerator: asg-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n\n",
+    }
+    record = []
+    for name, data in files.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+        record.append(f"{name},sha256={digest},{len(data)}")
+    record.append(f"{dist_info}/RECORD,,")
+    files[f"{dist_info}/RECORD"] = ("\n".join(record) + "\n").encode("utf-8")
+    target = pathlib.Path(wheelhouse) / f"{dist}-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, data in files.items():
+            archive.writestr(name, data)
+    try:
+        prepare_packages(["asg-direct==1.0.0"], root, wheelhouse)
+        error = None
+    except Exception as exc:
+        error = type(exc).__name__
+finally:
+    server.shutdown()
+    server.server_close()
+print(json.dumps({"requests": requests, "error": error}))
+`,
+      [root, wheelhouse],
+      { timeout: 15_000 },
+    );
+
+    expect(data.requests).toEqual([]);
+  });
 });

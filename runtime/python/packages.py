@@ -9,10 +9,27 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
+from email.parser import Parser
 
 PIP_TIMEOUT = 30
 _NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
 _VERSION_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._+!-]*[A-Za-z0-9])?$")
+_DIRECT_REF_RE = re.compile(r"^\s*[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]*\])?\s*@\s*\S+")
+_PIP_RUNNER = """import os, runpy, sys
+if os.environ.pop("ASG_PIP_OFFLINE", "") == "1":
+    _blocked = {
+        "socket.__new__", "socket.bind", "socket.connect", "socket.sendto", "socket.sendmsg",
+        "socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr",
+        "socket.getnameinfo", "socket.getservbyname", "socket.getservbyport", "urllib.Request",
+    }
+    def _audit(event, args):
+        if event in _blocked:
+            raise RuntimeError("离线安装禁止网络访问: " + event)
+    sys.addaudithook(_audit)
+sys.argv = sys.argv[1:]
+runpy.run_module("pip", run_name="__main__", alter_sys=True)
+"""
 
 
 def _normalize_name(name):
@@ -59,6 +76,34 @@ def _resolve_wheelhouse(wheelhouse):
     return local, "wheelhouse:" + local
 
 
+def _wheel_has_direct_ref(path):
+    with zipfile.ZipFile(path) as archive:
+        names = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
+        for name in names:
+            metadata = Parser().parsestr(archive.read(name).decode("utf-8", "replace"))
+            for value in metadata.get_all("Requires-Dist") or []:
+                if _DIRECT_REF_RE.match(value):
+                    return True
+    return False
+
+
+def _safe_wheel_entry(entry):
+    return (
+        entry.name.lower().endswith(".whl")
+        and not entry.is_symlink()
+        and entry.is_file(follow_symlinks=False)
+    )
+
+
+def _offline_wheels(wheelhouse):
+    wheels = []
+    with os.scandir(wheelhouse) as entries:
+        for entry in entries:
+            if _safe_wheel_entry(entry) and not _wheel_has_direct_ref(entry.path):
+                wheels.append(entry.path)
+    return sorted(wheels)
+
+
 def _platform_key():
     plat = f"{sys.platform}|{platform.system()}|{platform.machine()}"
     abi = (
@@ -84,6 +129,7 @@ def _cache_dir(root, specs, source_label):
 
 def _pip_env():
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PIP_")}
+    env.pop("ASG_PIP_OFFLINE", None)
     env["PIP_CONFIG_FILE"] = os.devnull
     env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
     env["PIP_NO_INPUT"] = "1"
@@ -95,7 +141,8 @@ def _install(specs, target, offline_dir):
     cmd = [
         sys.executable,
         "-I",
-        "-m",
+        "-c",
+        _PIP_RUNNER,
         "pip",
         "install",
         "--target",
@@ -106,8 +153,12 @@ def _install(specs, target, offline_dir):
         "--no-input",
         "--no-cache-dir",
     ]
+    env = _pip_env()
     if offline_dir is not None:
-        cmd.extend(["--no-index", "--find-links", offline_dir])
+        env["ASG_PIP_OFFLINE"] = "1"
+        cmd.append("--no-index")
+        for wheel in _offline_wheels(offline_dir):
+            cmd.extend(["--find-links", wheel])
     cmd.extend(specs)
     try:
         result = subprocess.run(
@@ -115,7 +166,7 @@ def _install(specs, target, offline_dir):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            env=_pip_env(),
+            env=env,
             shell=False,
             text=True,
             encoding="utf-8",
