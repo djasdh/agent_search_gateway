@@ -260,6 +260,82 @@ function workflowScript(): string {
   ].join("\n");
 }
 
+function resolveMappingScript(): string {
+  return [
+    "import pathlib",
+    "from collections.abc import Mapping",
+    "from asg import publish, resolve, search",
+    "",
+    "class HitMapping(Mapping):",
+    "    def __init__(self, **values):",
+    "        self._values = values",
+    "    def __getitem__(self, key):",
+    "        return self._values[key]",
+    "    def __iter__(self):",
+    "        return iter(self._values)",
+    "    def __len__(self):",
+    "        return len(self._values)",
+    "",
+    `hit = search('CSV 验收', engines=['${FIXTURE_SOURCE_ID}'])[0]`,
+    "expected = resolve(hit['ref'])",
+    "hit.update({'version': 'v1', 'extra': object(), 'meta': {'raw': b'\\xff'}, 'tags': {1}})",
+    "by_hit = resolve(hit)",
+    "assert by_hit == expected, (by_hit, expected)",
+    "by_mapping = resolve(HitMapping(ref=hit['ref'], version='v1', extra=object()))",
+    "assert by_mapping == expected, (by_mapping, expected)",
+    "read = resolve(hit['ref'])",
+    "read['data']['address'] = 'stale'",
+    "read['extra'] = object()",
+    "again = resolve(read)",
+    "assert again == expected, (again, expected)",
+    "pathlib.Path('artifact.txt').write_text('mapping-publish', encoding='utf-8')",
+    "published = publish('artifact.txt')",
+    "published['extra'] = object()",
+    "resolved_file = resolve(published)",
+    "assert resolved_file['ok'] is True, resolved_file",
+    "assert resolved_file['ref'] == published['ref'], resolved_file",
+    "assert resolved_file['ref'].startswith('file@'), resolved_file",
+    "print('mapping_ok')",
+  ].join("\n");
+}
+
+function resolveVersionScript(): string {
+  return [
+    "from asg import resolve, search",
+    "",
+    `hit = search('CSV 验收', engines=['${FIXTURE_SOURCE_ID}'])[0]`,
+    "ref = hit['ref']",
+    "matched = resolve({'ref': ref, 'version': 'v1', 'extra': object()})",
+    "assert matched['version'] == 'v1' and matched['ref'] == ref, matched",
+    "assert resolve({'ref': ref}, version='v1') == matched",
+    "assert resolve({'ref': ref, 'version': 'v1'}, version='v1') == matched",
+    "try:",
+    "    resolve({'ref': ref, 'version': 'v2', 'extra': object()})",
+    "except RuntimeError as exc:",
+    "    assert getattr(exc, 'code', None) == 'OBJECT_VERSION_MISMATCH', (exc, getattr(exc, 'code', None))",
+    "else:",
+    "    raise AssertionError('映射内 version 不匹配未失败')",
+    "for mapping, version in [",
+    "    ({'ref': ref, 'version': 'wrong'}, 'v1'),",
+    "    ({'ref': ref, 'version': 'v1'}, 'wrong'),",
+    "]:",
+    "    try:",
+    "        resolve(mapping, version=version)",
+    "    except (ValueError, TypeError, RuntimeError):",
+    "        pass",
+    "    else:",
+    "        raise AssertionError(f'显式 version 冲突未拒绝: {version}')",
+    "for bad in (None, 123, {'version': 'v1'}, {'ref': 123}, {'ref': ref, 'version': ''}):",
+    "    try:",
+    "        resolve(bad)",
+    "    except (ValueError, TypeError, RuntimeError):",
+    "        pass",
+    "    else:",
+    "        raise AssertionError(f'非法参数未拒绝: {bad!r}')",
+    "print('version_ok')",
+  ].join("\n");
+}
+
 function outsidePathScript(): string {
   return [
     "import pathlib",
@@ -370,6 +446,32 @@ describe("asg python 本地脚本命令", () => {
     expect(output.ref).toBe(expectedRef);
     expect(output.cwd).toBe(realpathSync(workspace.work));
     expect(csv.toString("utf8")).toContain("CSV 验收");
+  });
+
+  it("独立脚本验证 resolve 接受 Mapping、再读已读对象并读取 publish 的 file@", () => {
+    const workspace = makeWorkspace();
+
+    const result = runAsg({
+      root: workspace.root,
+      cwd: workspace.work,
+      args: ["-c", resolveMappingScript()],
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("mapping_ok");
+  });
+
+  it("独立脚本验证 resolve 传递内含 version、拒绝版本不匹配与显式冲突", () => {
+    const workspace = makeWorkspace();
+
+    const result = runAsg({
+      root: workspace.root,
+      cwd: workspace.work,
+      args: ["-c", resolveVersionScript()],
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("version_ok");
   });
 
   it("publish 拒绝调用工作目录外的相对与绝对路径", () => {

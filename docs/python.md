@@ -135,11 +135,11 @@ from asg import discover, search, fetch, resolve, publish
 
 ### `resolve(ref, **kwargs)`
 
-解析对象引用并读取对象，可按版本读取。
+可直接传入 `search` 的单个命中、`resolve` 已读取的对象、`publish` 的返回值或 `xxx@xxx` 字符串。传入映射时只读取 `ref` 和可选的 `version`，额外字段留在 Python 进程内；显式指定不同版本会报错。返回的是重新读取的对象，`file@` 返回元数据而非文件字节。
 
 | 参数 | 类型 | 必填 | 约束 |
 | --- | --- | --- | --- |
-| `ref` | `str` | 是（位置参数） | 非空白字符串 |
+| `ref` | `str` 或 `Mapping` | 是 | 非空白引用字符串，或含该引用的映射 |
 | `version` | `str` | 否 | 非空字符串；指定后必须与对象版本精确匹配 |
 
 成功时返回 `FetchResolveOutcome` 对象：
@@ -208,11 +208,7 @@ with open("pdf-results.csv", "w", encoding="utf-8", newline="") as handle:
     writer = csv.writer(handle)
     writer.writerow(["query", "ref", "type", "version", "text"])
     for hit in hits:
-        # 候选带版本时按该版本读取；否则读取当前版本。
-        if "version" in hit:
-            obj = resolve(hit["ref"], version=hit["version"])
-        else:
-            obj = resolve(hit["ref"])
+        obj = resolve(hit)  # 自动携带候选的版本
         writer.writerow([
             query,
             obj["ref"],
@@ -223,6 +219,7 @@ with open("pdf-results.csv", "w", encoding="utf-8", newline="") as handle:
 
 published = publish("pdf-results.csv")
 print(published["ref"])
+print(resolve(published)["version"])
 ```
 
 保存为 `workflow.py` 后运行：

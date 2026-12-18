@@ -4,6 +4,7 @@
 普通失败抛出 RuntimeError，带稳定错误码时抛出其子类 AsgError（可用 .code 读取）。
 """
 
+from collections.abc import Mapping
 import os
 from _asg_bootstrap import AsgError, call as _call
 
@@ -26,7 +27,17 @@ def fetch(url, **kwargs):
 
 
 def resolve(ref, **kwargs):
-    """解析对象：ref 非空字符串；kwargs 仅可含 version（非空字符串）。"""
+    """解析对象：ref 可为字符串或含 ref/可选 version 的 Mapping；Mapping 版本与显式 version 冲突时报 ValueError。"""
+    if isinstance(ref, Mapping):
+        if "version" in ref:
+            version = ref["version"]
+            if version in (None, ""):
+                raise ValueError("resolve 的 version 不能为空")
+            if "version" in kwargs:
+                if kwargs["version"] != version:
+                    raise ValueError("resolve 的显式 version 与对象 version 冲突")
+            kwargs.setdefault("version", version)
+        ref = ref.get("ref")
     return _call("resolve", {"ref": ref, **kwargs})
 
 
