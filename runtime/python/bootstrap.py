@@ -1,0 +1,182 @@
+"""运行本地 Python 脚本，并通过隔离的标准流与宿主进行双向控制。"""
+
+import base64, json, os, sys, threading, types
+
+sys.dont_write_bytecode = True
+MAX_CONTROL_BYTES = 1024 * 1024
+MAX_OUTPUT_BYTES = 1024 * 1024
+READ_CHUNK = 32768
+
+
+class AsgError(RuntimeError):
+    """带稳定错误码的主机调用异常（RuntimeError 子类）。"""
+
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("写入控制通道失败")
+        view = view[written:]
+
+
+def _encode(message):
+    try:
+        raw = json.dumps(message, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise AsgError(f"参数无法序列化为 JSON：{exc}", None) from exc
+    if len(raw) + 1 > MAX_CONTROL_BYTES:
+        raise AsgError("控制消息超过大小上限", None)
+    return raw + b"\n"
+
+
+class _Bridge:
+    def __init__(self, in_fd, out_fd):
+        self._in = os.fdopen(in_fd, "rb")
+        self._out = out_fd
+        self._write_lock = threading.Lock()
+        self._call_lock = threading.RLock()
+        self._next_id = 1
+
+    def _read_object(self):
+        line = self._in.readline(MAX_CONTROL_BYTES + 1)
+        if not line or len(line) > MAX_CONTROL_BYTES or not line.endswith(b"\n"):
+            reason = "控制通道已关闭" if not line else "控制消息超过大小上限"
+            raise AsgError(reason, None)
+        try:
+            value = json.loads(line)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AsgError(f"主机控制消息无法解析：{exc}", None) from exc
+        if not isinstance(value, dict):
+            raise AsgError("主机控制消息必须是 JSON 对象", None)
+        return value
+
+    def send(self, message):
+        line = _encode(message)
+        with self._write_lock:
+            _write_all(self._out, line)
+
+    def read_init(self):
+        message = self._read_object()
+        code = message.get("code")
+        if message.get("type") != "init" or not isinstance(code, str):
+            raise AsgError("主机初始化消息格式错误", None)
+        return code
+
+    def call(self, method, params):
+        with self._call_lock:
+            call_id = self._next_id
+            self._next_id += 1
+            self.send({"type": "call", "id": call_id, "method": method, "params": params})
+            reply = self._read_object()
+            if reply.get("type") != "reply" or reply.get("id") != call_id:
+                raise AsgError("主机响应协议错误", None)
+            if reply.get("ok") is True:
+                return reply.get("result")
+            code = reply.get("code")
+            message = str(reply.get("error", "主机调用失败"))
+            if isinstance(code, str) and code:
+                raise AsgError(message, code)
+            raise RuntimeError(message)
+
+
+class _OutputPump(threading.Thread):
+    def __init__(self, read_fd, bridge):
+        super().__init__(name="asg-stdout", daemon=True)
+        self._read_fd, self._bridge, self._sent = read_fd, bridge, 0
+
+    def run(self):
+        try:
+            while chunk := os.read(self._read_fd, READ_CHUNK):
+                remaining = MAX_OUTPUT_BYTES - self._sent
+                if remaining <= 0:
+                    continue
+                chunk = chunk[:remaining]
+                self._sent += len(chunk)
+                data = base64.b64encode(chunk).decode("ascii")
+                self._bridge.send({"type": "out", "data": data})
+        except Exception:
+            pass
+        finally:
+            try:
+                os.close(self._read_fd)
+            except OSError:
+                pass
+
+
+def _isolate_stdio():
+    protocol_in, protocol_out = os.dup(0), os.dup(1)
+    stdout_read, stdout_write = os.pipe()
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(stdout_write, 1)
+        os.dup2(devnull, 0)
+    finally:
+        os.close(stdout_write)
+        os.close(devnull)
+    return protocol_in, protocol_out, stdout_read
+
+
+def _configure_streams():
+    specs = (
+        ("stdout", {"encoding": "utf-8", "errors": "backslashreplace", "newline": "\n"}),
+        ("stderr", {"encoding": "utf-8", "errors": "backslashreplace", "newline": "\n"}),
+        ("stdin", {"encoding": "utf-8", "errors": "replace"}),
+    )
+    for name, options in specs:
+        stream = getattr(sys, name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(**options)
+            except Exception:
+                pass
+
+
+def _finish_stdout(pump):
+    for stream in (getattr(sys, "stdout", None), getattr(sys, "stderr", None)):
+        try:
+            if stream is not None:
+                stream.flush()
+        except Exception:
+            pass
+    with open(os.devnull, "wb") as sink:
+        os.dup2(sink.fileno(), 1)
+    pump.join()
+
+
+def _execute(code, bridge, pump):
+    module = types.ModuleType("_asg_bootstrap")
+    module.call = bridge.call
+    module.AsgError = AsgError
+    sys.modules["_asg_bootstrap"] = module
+    namespace = {"__name__": "__main__", "__file__": "<asg-python>", "__package__": None}
+    try:
+        exec(compile(code, "<asg-python>", "exec"), namespace, namespace)
+    finally:
+        _finish_stdout(pump)
+
+
+def _main():
+    protocol_in, protocol_out, stdout_read = _isolate_stdio()
+    bridge = _Bridge(protocol_in, protocol_out)
+    code = bridge.read_init()
+    _configure_streams()
+    runtime_dir = os.path.dirname(os.path.abspath(__file__))
+    if runtime_dir not in sys.path:
+        sys.path.insert(0, runtime_dir)
+    cwd = os.getcwd()
+    if cwd not in sys.path:
+        sys.path.append(cwd)
+    sys.argv = ["<asg-python>"]
+    pump = _OutputPump(stdout_read, bridge)
+    pump.start()
+    _execute(code, bridge, pump)
+
+
+if __name__ == "__main__":
+    _main()

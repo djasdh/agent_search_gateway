@@ -1,0 +1,324 @@
+/** 启动真实 CPython 子进程，经隔离标准流完成双向原子调用。 */
+
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_CONTROL_BYTES = 1024 * 1024;
+const MAX_OUTPUT_BYTES = 1024 * 1024;
+const MAX_ERROR_CHARS = 8_000;
+const SAFE_ENV = new Set([
+  "path", "pathext", "systemroot", "systemdrive", "windir", "comspec", "os",
+  "number_of_processors", "processor_architecture", "programdata", "programfiles",
+  "programfiles(x86)", "commonprogramfiles", "home", "homepath", "homedrive",
+  "userprofile", "username", "user", "logname", "appdata", "localappdata",
+  "tmpdir", "tmp", "temp", "lang", "lc_all", "lc_ctype", "tz", "virtual_env",
+  "conda_prefix", "ld_library_path",
+]);
+
+export type PythonCall = (
+  method: string,
+  params: Record<string, unknown>,
+  signal: AbortSignal,
+) => Promise<unknown>;
+
+export interface PythonRunOptions {
+  executable: string;
+  cwd: string;
+  code: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  call: PythonCall;
+}
+
+export interface PythonRunResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+type CallFields = { id: number; method: string; params: Record<string, unknown> };
+type ChildMessage =
+  | { type: "out"; data: string }
+  | ({ type: "call" } & CallFields);
+
+function childEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    PYTHONUTF8: "1",
+    PYTHONIOENCODING: "utf-8",
+    PYTHONDONTWRITEBYTECODE: "1",
+  };
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && SAFE_ENV.has(key.toLowerCase())) env[key] = value;
+  }
+  return env;
+}
+
+function runError(message: string, name: string): Error {
+  const error = new Error(message);
+  error.name = name;
+  return error;
+}
+
+function errorText(value: unknown): string {
+  const text = value instanceof Error ? value.message || value.name : String(value);
+  return text.length > MAX_ERROR_CHARS ? text.slice(0, MAX_ERROR_CHARS) : text;
+}
+
+function errorCode(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const code = (value as { code?: unknown }).code;
+  return typeof code === "string" && code.length > 0 ? code : undefined;
+}
+
+function bootstrapPath(): string {
+  const file = fileURLToPath(new URL("../../runtime/python/bootstrap.py", import.meta.url));
+  if (!existsSync(file)) throw new Error(`找不到 Python 引导脚本：${file}`);
+  return file;
+}
+
+function timeoutOf(timeoutMs: number | undefined): number {
+  const value = timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (!Number.isFinite(value) || value < 0) throw new Error("timeoutMs 必须是非负有限数");
+  return value;
+}
+
+class OutputBuffer {
+  private readonly chunks: Buffer[] = [];
+  private size = 0;
+
+  push(chunk: Buffer): void {
+    const remaining = MAX_OUTPUT_BYTES - this.size;
+    if (remaining <= 0) return;
+    const part = chunk.subarray(0, remaining);
+    this.chunks.push(part);
+    this.size += part.length;
+  }
+
+  text(): string {
+    return Buffer.concat(this.chunks).toString("utf8");
+  }
+}
+
+class LineBuffer {
+  private buffer: Buffer = Buffer.alloc(0);
+
+  push(chunk: Buffer): string[] {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    const lines: string[] = [];
+    let newline = this.buffer.indexOf(0x0a);
+    while (newline >= 0) {
+      const raw = this.buffer.subarray(0, newline);
+      if (raw.length > MAX_CONTROL_BYTES) throw new Error("Python 控制消息超过大小上限");
+      lines.push(raw.toString("utf8"));
+      this.buffer = this.buffer.subarray(newline + 1);
+      newline = this.buffer.indexOf(0x0a);
+    }
+    if (this.buffer.length > MAX_CONTROL_BYTES) throw new Error("Python 控制消息超过大小上限");
+    return lines;
+  }
+}
+
+function encodeLine(message: object): string {
+  const line = `${JSON.stringify(message)}\n`;
+  if (Buffer.byteLength(line, "utf8") > MAX_CONTROL_BYTES) {
+    throw new Error("控制消息超过大小上限");
+  }
+  return line;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isCall(raw: Record<string, unknown>): raw is Record<string, unknown> & CallFields {
+  return typeof raw.id === "number" && Number.isSafeInteger(raw.id)
+    && typeof raw.method === "string" && raw.method.length > 0
+    && isRecord(raw.params);
+}
+
+function parseMessage(line: string): ChildMessage {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(line);
+  } catch {
+    throw new Error("Python 控制消息不是合法 JSON");
+  }
+  if (!isRecord(raw)) throw new Error("Python 控制消息必须是 JSON 对象");
+  if (raw.type === "out" && typeof raw.data === "string") {
+    return { type: "out", data: raw.data };
+  }
+  if (raw.type === "call" && isCall(raw)) {
+    return { type: "call", id: raw.id, method: raw.method, params: raw.params };
+  }
+  throw new Error("Python 控制消息格式非法");
+}
+
+function composeReply(id: number, ok: boolean, value: unknown): object {
+  if (!ok) {
+    const error = errorText(value);
+    const code = errorCode(value);
+    return code
+      ? { type: "reply", id, ok: false, error, code }
+      : { type: "reply", id, ok: false, error };
+  }
+  return { type: "reply", id, ok: true, result: value === undefined ? null : value };
+}
+
+class PythonProcessRun {
+  private child!: ChildProcessWithoutNullStreams;
+  private settled = false;
+  private timer: NodeJS.Timeout | undefined;
+  private readonly stdout = new OutputBuffer();
+  private readonly stderr = new OutputBuffer();
+  private readonly lines = new LineBuffer();
+  private readonly calls = new Map<number, AbortController>();
+
+  constructor(
+    private readonly options: PythonRunOptions,
+    private readonly timeoutMs: number,
+    private readonly script: string,
+    private readonly resolve: (result: PythonRunResult) => void,
+    private readonly reject: (error: Error) => void,
+  ) {}
+
+  start(): void {
+    try {
+      this.child = spawn(this.options.executable, [this.script], {
+        cwd: this.options.cwd,
+        env: childEnv(),
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (error) {
+      this.reject(new Error(`无法启动 Python 子进程：${errorText(error)}`));
+      return;
+    }
+    this.options.signal?.addEventListener("abort", this.onAbort, { once: true });
+    this.child.once("error", this.onFailure);
+    this.child.once("close", this.onClose);
+    this.child.stdout.on("data", this.onStdout);
+    this.child.stdout.on("error", this.onFailure);
+    this.child.stderr.on("data", this.onStderr);
+    this.child.stderr.on("error", this.onFailure);
+    this.child.stdin.on("error", () => {});
+    if (this.timeoutMs > 0) {
+      const delay = Math.max(1, Math.ceil(this.timeoutMs));
+      this.timer = setTimeout(() => {
+        this.fail(runError(`Python 执行超时（${this.timeoutMs}ms）`, "TimeoutError"));
+      }, delay);
+    }
+    try {
+      this.child.stdin.write(encodeLine({ type: "init", code: this.options.code }));
+    } catch (error) {
+      this.fail(new Error(`无法向 Python 发送初始化代码：${errorText(error)}`));
+    }
+  }
+
+  private readonly onAbort = (): void => {
+    this.fail(runError("Python 执行已取消", "AbortError"));
+  };
+
+  private readonly onFailure = (error: Error): void => {
+    this.fail(new Error(`Python 子进程错误：${errorText(error)}`));
+  };
+
+  private readonly onStdout = (chunk: Buffer): void => {
+    if (this.settled) return;
+    try {
+      for (const line of this.lines.push(chunk)) this.handleLine(line);
+    } catch (error) {
+      this.fail(new Error(`Python 控制协议错误：${errorText(error)}`));
+    }
+  };
+
+  private readonly onStderr = (chunk: Buffer): void => {
+    this.stderr.push(chunk);
+  };
+
+  private handleLine(line: string): void {
+    if (line.length === 0) return;
+    const message = parseMessage(line);
+    if (message.type === "out") {
+      this.stdout.push(Buffer.from(message.data, "base64"));
+      return;
+    }
+    const controller = new AbortController();
+    this.calls.set(message.id, controller);
+    void this.invoke(message, controller);
+  }
+
+  private async invoke(
+    message: Extract<ChildMessage, { type: "call" }>,
+    controller: AbortController,
+  ): Promise<void> {
+    try {
+      const value = await this.options.call(message.method, message.params, controller.signal);
+      this.reply(message.id, true, value);
+    } catch (error) {
+      this.reply(message.id, false, error);
+    } finally {
+      this.calls.delete(message.id);
+    }
+  }
+
+  private reply(id: number, ok: boolean, value: unknown): void {
+    if (this.settled || !this.child.stdin.writable) return;
+    try {
+      this.child.stdin.write(this.encodeReply(id, ok, value));
+    } catch (error) {
+      this.fail(new Error(`无法发送控制消息：${errorText(error)}`));
+    }
+  }
+
+  private encodeReply(id: number, ok: boolean, value: unknown): string {
+    try {
+      return encodeLine(composeReply(id, ok, value));
+    } catch (error) {
+      return encodeLine({ type: "reply", id, ok: false, error: `响应无法序列化：${errorText(error)}` });
+    }
+  }
+
+  private readonly onClose = (code: number | null): void => {
+    if (this.settled) return;
+    this.settled = true;
+    this.cleanup();
+    this.resolve({ exitCode: code ?? 1, stdout: this.stdout.text(), stderr: this.stderr.text() });
+  };
+
+  private fail(error: Error): void {
+    if (this.settled) return;
+    this.settled = true;
+    this.cleanup();
+    try {
+      this.child.kill("SIGKILL");
+    } catch {
+      // 进程可能已经退出。
+    }
+    this.child.stdin.destroy();
+    this.child.stdout.destroy();
+    this.child.stderr.destroy();
+    this.reject(error);
+  }
+
+  private cleanup(): void {
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.options.signal?.removeEventListener("abort", this.onAbort);
+    for (const controller of this.calls.values()) controller.abort();
+    this.calls.clear();
+  }
+}
+
+/** 在指定工作目录运行一段 Python 代码，并按需转发原子函数调用。 */
+export async function runPython(options: PythonRunOptions): Promise<PythonRunResult> {
+  if (options.signal?.aborted) throw runError("Python 执行已取消", "AbortError");
+  const timeoutMs = timeoutOf(options.timeoutMs);
+  const script = bootstrapPath();
+  return await new Promise<PythonRunResult>((resolve, reject) => {
+    new PythonProcessRun(options, timeoutMs, script, resolve, reject).start();
+  });
+}
