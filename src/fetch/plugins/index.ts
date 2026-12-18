@@ -12,6 +12,7 @@ import {
 import type { FetchProvider, FetchProviderContext } from "./types.js";
 
 export type {
+  FetchCapability,
   FetchProvider,
   FetchProviderContext,
   FetchProviderRequirement,
