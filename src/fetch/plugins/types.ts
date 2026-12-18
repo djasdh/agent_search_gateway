@@ -47,6 +47,14 @@ export type FetchProviderRequirement =
   | { type: "backend"; anyOf: readonly string[]; optional?: boolean }
   | { type: "command"; path: string; default?: string; optional?: boolean };
 
+/** 抓取能力声明（仅用于本地能力发现与维护面，不影响 URL 路由）。 */
+export interface FetchCapability {
+  name: string;
+  description?: string;
+  aliases?: readonly string[];
+  examples?: readonly string[];
+}
+
 export interface FetchProvider {
   /** 扩展 ID；由 manifest.id 覆盖。 */
   id: string;
@@ -55,8 +63,9 @@ export interface FetchProvider {
   /** Provider 名，兼容旧日志/结果标注。 */
   name: string;
   displayName: string;
+  description?: string;
   aliases?: readonly string[];
-  capabilities: readonly string[];
+  capabilities: readonly FetchCapability[];
   requires?: readonly FetchProviderRequirement[];
   /** 该平台可用的通道（静态元数据；运行时执行仍由 provider 内部实现）。 */
   channels?: readonly FetchChannel[];

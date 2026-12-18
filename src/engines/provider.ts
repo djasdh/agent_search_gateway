@@ -49,6 +49,8 @@ export interface SourceCapability {
   /** 源能在一次调用里同时满足多个互斥模式时为 true；缺省 false。 */
   multiCategory?: boolean;
   description?: string;
+  /** 能力别名；仅用于本地能力目录发现，不参与类别路由。 */
+  aliases?: readonly string[];
   examples?: readonly string[];
   /** 召回量声明；缺省按 count、可调处理。 */
   recall?: RecallCapability;

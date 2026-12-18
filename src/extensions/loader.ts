@@ -22,7 +22,7 @@ import type {
   GatewaySearchResult,
   SourceCapability,
 } from "../engines/provider.js";
-import type { FetchProvider } from "../fetch/plugins/types.js";
+import type { FetchCapability, FetchProvider } from "../fetch/plugins/types.js";
 import type { Logger } from "../logger.js";
 import { resolveSecretValue } from "../settings/secret-ref.js";
 import { redactString } from "../utils/redact.js";
@@ -115,6 +115,54 @@ function fetchChannelPlatform(manifest: ExtensionManifest): string | undefined {
   return index > 0 ? id.slice(0, index) : undefined;
 }
 
+function fetchDescription(value: unknown, field: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw new Error(`${field} 必须是字符串`);
+  return trimmedString(value);
+}
+
+function normalizeFetchCapability(value: unknown, index: number): FetchCapability {
+  const path = `fetch.capabilities[${index}]`;
+  if (!isRecord(value)) throw new Error(`${path} 必须是对象`);
+  const name = trimmedString(value.name);
+  if (!name) throw new Error(`${path}.name 必须是非空字符串`);
+  const description = fetchDescription(value.description, `${path}.description`);
+  const aliases = stringList(value.aliases, `${path}.aliases`);
+  const examples = stringList(value.examples, `${path}.examples`);
+  return {
+    name,
+    ...(description !== undefined ? { description } : {}),
+    ...(aliases !== undefined ? { aliases } : {}),
+    ...(examples !== undefined ? { examples } : {}),
+  };
+}
+
+function normalizeFetchCapabilities(value: unknown): FetchCapability[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error("fetch.capabilities 必须是能力对象数组");
+  return value.map((item, index) => normalizeFetchCapability(item, index));
+}
+
+function fetchPlatform(raw: Record<string, unknown>, manifest: ExtensionManifest): string {
+  const own = nonEmptyString(raw.platform) ? raw.platform : undefined;
+  return own ?? fetchChannelPlatform(manifest) ?? manifest.id;
+}
+
+function fetchMetadata(
+  raw: Record<string, unknown>,
+  manifest: ExtensionManifest,
+): Partial<Pick<FetchProvider, "description" | "aliases" | "platform">> {
+  const description =
+    fetchDescription(raw.description, "fetch.description") ??
+    trimmedString(manifest.description);
+  const aliases = stringList(raw.aliases, "fetch.aliases");
+  return {
+    platform: fetchPlatform(raw, manifest),
+    ...(description !== undefined ? { description } : {}),
+    ...(aliases !== undefined ? { aliases } : {}),
+  };
+}
+
 /** 用 manifest 覆盖 fetch provider 的身份元数据，函数实现与可选字段原样保留。 */
 function toFetchProvider(
   manifest: ExtensionManifest,
@@ -124,30 +172,43 @@ function toFetchProvider(
     throw new Error("provides 含 fetch，但入口导出的 fetch 缺少 match / fetch 函数");
   }
 
-  // platform 优先级：入口声明 > fetch_channels[0] 的 platform 前缀 > manifest.id。
-  const platform =
-    (nonEmptyString(raw.platform) ? raw.platform : undefined) ??
-    fetchChannelPlatform(manifest) ??
-    manifest.id;
-
-  const capabilities = Array.isArray(raw.capabilities)
-    ? raw.capabilities.filter((item): item is string => typeof item === "string")
-    : [];
+  const capabilities = normalizeFetchCapabilities(raw.capabilities);
+  const copy = { ...raw };
+  delete copy.description;
+  delete copy.aliases;
 
   return {
-    ...(raw as unknown as FetchProvider),
+    ...(copy as unknown as FetchProvider),
     id: manifest.id,
     name: manifest.id,
     displayName: manifest.name,
-    platform,
+    ...fetchMetadata(raw, manifest),
     capabilities,
+  };
+}
+
+function redactFetchCapability(
+  capability: FetchCapability,
+  secretValues: readonly string[],
+): FetchCapability {
+  const description =
+    capability.description === undefined
+      ? undefined
+      : redactString(capability.description, secretValues);
+  const aliases = capability.aliases?.map((alias) => redactString(alias, secretValues));
+  const examples = capability.examples?.map((example) => redactString(example, secretValues));
+  return {
+    name: redactString(capability.name, secretValues),
+    ...(description !== undefined ? { description } : {}),
+    ...(aliases !== undefined ? { aliases } : {}),
+    ...(examples !== undefined ? { examples } : {}),
   };
 }
 
 function stringList(value: unknown, field: string): string[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || !value.every(nonEmptyString)) {
-    throw new Error(`engine.${field} 必须是非空字符串组成的数组`);
+    throw new Error(`${field} 必须是非空字符串组成的数组`);
   }
   return value;
 }
@@ -197,7 +258,7 @@ function validateRequirementV2(manifestId: string, requirement: string): void {
  * 内置 secrets.* / searxng.engines.* 与宿主/其它插件 config 一律拒绝。
  */
 function normalizeRequiresV2(manifestId: string, value: unknown): string[] | undefined {
-  const list = stringList(value, "requiresV2");
+  const list = stringList(value, "engine.requiresV2");
   if (list === undefined) return undefined;
   for (const requirement of list) validateRequirementV2(manifestId, requirement);
   return list;
@@ -243,7 +304,7 @@ function validateEngineRuntime(raw: Record<string, unknown>): void {
 }
 
 function normalizeEnabledPathV2(manifestId: string, value: unknown): string[] | undefined {
-  const enabledPath = stringList(value, "enabledPathV2");
+  const enabledPath = stringList(value, "engine.enabledPathV2");
   if (!enabledPath) return undefined;
   const expected = ["extensions", manifestId, "config"];
   const valid = enabledPath.length >= 4 && expected.every((part, index) => enabledPath[index] === part);
@@ -316,7 +377,7 @@ function toEngineProvider(manifest: ExtensionManifest, raw: Record<string, unkno
     enabled: bindEngineEnabled(raw),
     timeoutMs: bindEngineTimeoutMs(raw),
     account: trimmedString(raw.account),
-    aliases: stringList(raw.aliases, "aliases"),
+    aliases: stringList(raw.aliases, "engine.aliases"),
     authHint: trimmedString(raw.authHint),
     requires,
     enabledPath,
@@ -418,6 +479,11 @@ function redactCapability(
   if (typeof capability.description === "string") {
     next.description = redactString(capability.description, secretValues);
   }
+  if (Array.isArray(capability.aliases)) {
+    next.aliases = capability.aliases.map((alias) =>
+      typeof alias === "string" ? redactString(alias, secretValues) : alias,
+    );
+  }
   if (Array.isArray(capability.examples)) {
     next.examples = capability.examples.map((example) =>
       typeof example === "string" ? redactString(example, secretValues) : example,
@@ -433,6 +499,19 @@ function redactCapabilityMetadata(
 ): readonly SourceCapability[] {
   if (!Array.isArray(declared)) return declared;
   return declared.map((capability) => redactCapability(capability, secretValues));
+}
+
+function redactEngineProviderMetadata(
+  provider: EngineProvider,
+  secretValues: readonly string[],
+): Partial<EngineProvider> {
+  const fields: Partial<EngineProvider> = {
+    displayName: redactString(provider.displayName, secretValues),
+  };
+  if (typeof provider.description === "string") {
+    fields.description = redactString(provider.description, secretValues);
+  }
+  return fields;
 }
 
 /**
@@ -520,9 +599,7 @@ function withExtensionOptions(
   );
   return {
     ...provider,
-    ...(typeof provider.description === "string"
-      ? { description: redactString(provider.description, secretValues) }
-      : {}),
+    ...redactEngineProviderMetadata(provider, secretValues),
     capabilities: withSyncErrorRedaction((ctx: EngineProviderContext) => {
       const declared = rawCapabilities(ctx);
       if (!hasRouting || !Array.isArray(declared)) return declared;
@@ -600,9 +677,22 @@ function withFetchOptions(
   const secretValues = pluginSecretValues(privateContext);
   const enabled = provider.enabled;
   const available = provider.available;
+  const metadata: FetchProvider = {
+    ...provider,
+    displayName: redactString(provider.displayName, secretValues),
+    ...(provider.description !== undefined
+      ? { description: redactString(provider.description, secretValues) }
+      : {}),
+    ...(provider.aliases !== undefined
+      ? { aliases: provider.aliases.map((alias) => redactString(alias, secretValues)) }
+      : {}),
+    capabilities: provider.capabilities.map((capability) =>
+      redactFetchCapability(capability, secretValues),
+    ),
+  };
 
   return {
-    ...provider,
+    ...metadata,
     ...(enabled
       ? {
           enabled: withSyncErrorRedaction(function (this: unknown) {

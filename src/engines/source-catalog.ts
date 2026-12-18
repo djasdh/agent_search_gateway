@@ -33,6 +33,8 @@ import {
 export interface ResolvedSourceCapability {
   category: string;
   description?: string;
+  /** 能力别名；仅用于本地能力目录发现，不参与类别路由。 */
+  aliases?: readonly string[];
   examples?: readonly string[];
   own: boolean;
   requiresQuery: boolean;
@@ -154,15 +156,20 @@ function normalizeRecallCapability(raw: unknown): { recall?: RecallCapability; w
   return normalizeCountRecall(raw);
 }
 
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
 function optionalCapabilityFields(
   item: SourceCapability,
   recall: RecallCapability | undefined,
-): Partial<Pick<ResolvedSourceCapability, "description" | "examples" | "recall">> {
-  const fields: Partial<Pick<ResolvedSourceCapability, "description" | "examples" | "recall">> = {};
+): Partial<Pick<ResolvedSourceCapability, "description" | "aliases" | "examples" | "recall">> {
+  const fields: Partial<
+    Pick<ResolvedSourceCapability, "description" | "aliases" | "examples" | "recall">
+  > = {};
   if (typeof item.description === "string") fields.description = item.description;
-  if (Array.isArray(item.examples) && item.examples.every((value) => typeof value === "string")) {
-    fields.examples = [...item.examples];
-  }
+  if (isStringArray(item.aliases)) fields.aliases = [...item.aliases];
+  if (isStringArray(item.examples)) fields.examples = [...item.examples];
   if (recall) fields.recall = recall;
   return fields;
 }
