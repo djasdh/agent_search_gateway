@@ -1,11 +1,12 @@
 name: release
 
-# 公开仓库打 v* tag 时，为各平台构建「完整包」并发布到 GitHub Release。
+# dev 推送和 v* 标签共用三平台构建、全新安装和 E2E；分支推送不发布。
 # 完整包内含 dist/ 与生产 node_modules/，目标机器无需 npm/tsc 即可运行。
 # 私有仓库（仓库名不匹配）只跑构建前就被 if 跳过，不会发布。
 
 on:
   push:
+    branches: [dev]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
@@ -14,7 +15,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
@@ -24,7 +25,7 @@ jobs:
     if: github.repository == 'djasdh/agent_search_gateway'
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &platforms
         include:
           - platform: linux-x64
             os: ubuntu-latest
@@ -36,7 +37,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ env.TAG }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -56,6 +58,9 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
+          if [ "$GITHUB_REF" = refs/heads/dev ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+            VERSION="$(node -p 'require("./package.json").version')-dev.${GITHUB_RUN_ID}"
+          fi
           export BUILD_COMMIT="$(git rev-parse HEAD)"
           NAME="agent-search-gateway-${VERSION}-${{ matrix.platform }}"
           STAGE="release/${NAME}"
@@ -111,6 +116,7 @@ jobs:
             tar -czf "release/${NAME}.tar.gz" -C release "$NAME"
           fi
           ls -lh release/
+          node scripts/install/make-runtime.mjs release runtime/pins.json "$VERSION" "release/runtime-${{ matrix.platform }}.json"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -118,12 +124,48 @@ jobs:
           path: |
             release/*.tar.gz
             release/*.zip
+            release/runtime-*.json
           if-no-files-found: error
           retention-days: 1
 
-  publish:
+  install-e2e:
     needs: build
-    if: github.repository == 'djasdh/agent_search_gateway'
+    strategy:
+      fail-fast: false
+      matrix: *platforms
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: artifacts
+      - name: 从压缩包全新安装并验证稳定入口
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset ASG_PYTHON ASG_PYTHON_WHEELHOUSE
+          mv "artifacts/runtime-${{ matrix.platform }}.json" artifacts/runtime.json
+          ROOT="$RUNNER_TEMP/ASG Test"
+          node scripts/install/e2e-install.mjs artifacts "$ROOT"
+          node "$ROOT/bin/asg.mjs" --version
+          node "$ROOT/bin/asg.mjs" config validate
+          VERSION="$(node -p 'require("./artifacts/runtime.json").version')"
+          PKG="$ROOT/data/releases/$VERSION-${{ matrix.platform }}"
+          GITHUB_SHA="$(git rev-parse HEAD)" node "$PKG/scripts/install/e2e-installed.mjs" "$ROOT" "$RUNNER_TEMP/asg-work"
+
+  publish:
+    needs: install-e2e
+    if: github.repository == 'djasdh/agent_search_gateway' && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -138,7 +180,7 @@ jobs:
       - name: 生成 SHA256SUMS 与 runtime.json
         run: |
           set -euo pipefail
-          (cd artifacts && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          (cd artifacts && sha256sum *.zip *.tar.gz > SHA256SUMS && cat SHA256SUMS)
           VERSION="${TAG#v}"
           node scripts/install/make-runtime.mjs artifacts runtime/pins.json "$VERSION" artifacts/runtime.json
           cat artifacts/runtime.json
