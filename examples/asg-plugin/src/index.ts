@@ -168,10 +168,21 @@ export const fetch = {
   platform: "example",
   name: "example-fetch",
   displayName: "Example Fetch Extension",
-  capabilities: ["html"],
+  description: "示例抓取扩展：接管 example.com 页面抓取",
+  aliases: ["示例抓取"],
+  // 可选能力目录说明（供 search_capabilities 发现）；省略时为 []。
+  capabilities: [
+    {
+      name: "html",
+      description: "抓取 example.com 页面并返回 HTML",
+      aliases: ["示例页面", "example page"],
+      examples: ["https://example.com/a"],
+    },
+  ],
 
   /**
    * 可选运行时通道元数据；id 集合必须与 manifest 的 fetch_channels 一致。
+   * 通道 capabilities 仍为字符串数组（与入口 capabilities 的对象数组不同）。
    * 不导出时 manifest 的 fetch_channels 只用于展示与 platform 派生。
    */
   channels: [

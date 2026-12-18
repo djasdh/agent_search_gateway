@@ -131,7 +131,15 @@ export const examplePlugin = {
   name: "example",
   displayName: "Example",
   aliases: ["示例"],
-  capabilities: ["article"],
+  // 可选能力目录说明（供 search_capabilities 发现）；可省略，description / aliases / examples 可选。
+  capabilities: [
+    {
+      name: "article",
+      description: "抓取 example.com 文章正文",
+      aliases: ["示例文章", "article page"],
+      examples: ["https://example.com/article/123"],
+    },
+  ],
 
   /** 纯 URL 判断：不读配置、不发请求、不抛错。 */
   match(url: URL): boolean {

@@ -335,6 +335,20 @@ interface ExtensionObjectDefinition extends Described {
 ### 3.1 FetchProvider
 
 ```ts
+interface FetchCapability {
+  /** 能力名称（必填，非空）。 */
+  name: string;
+
+  /** 能力说明；可选。 */
+  description?: string;
+
+  /** 能力别名；可选。 */
+  aliases?: readonly string[];
+
+  /** 能力示例；可选。 */
+  examples?: readonly string[];
+}
+
 interface FetchProvider {
   /** 运行时扩展 ID；必须等于 manifest.id。 */
   id: string;
@@ -344,6 +358,15 @@ interface FetchProvider {
 
   /** 展示名；缺省由 manifest.name 决定。 */
   displayName?: string;
+
+  /** 源说明（本地能力目录元数据）；可选。 */
+  description?: string;
+
+  /** 源别名（本地能力目录元数据）；可选。 */
+  aliases?: readonly string[];
+
+  /** 抓取能力说明；可省略（省略时为 []）。description / aliases / examples 均可选。 */
+  capabilities?: readonly FetchCapability[];
 
   /** 纯 URL 判断是否接管；不读配置、不抛业务错误。 */
   match(url: URL): boolean;
@@ -375,7 +398,7 @@ interface FetchChannel {
   /** 实现形态；只在运行时使用，不写 manifest。 */
   kind: "cli" | "http" | "session";
 
-  /** 通道能力；只在运行时使用，不写 manifest。 */
+  /** 通道能力名数组；只在运行时使用，不写 manifest（内部仍为字符串数组，独立于 FetchProvider 的能力说明对象）。 */
   capabilities: readonly string[];
 
   /** 通道输入别名；只在运行时使用。 */
@@ -516,12 +539,13 @@ interface GatewaySearchError {
 `limit` / `hot` / `timeoutMs`；内部字段统一 camelCase，`SourceCapability` 没有 `options` 字段。
 入口既有搜索接口（`id` / `group` / `name` / `runtime.search` / `capabilities` 等）保持不变。
 
-**本地能力目录元数据**：网关 MCP 只读工具 `search_capabilities` 用本地源目录做模糊检索，不访问上游、不执行搜索 runtime、不自动调用上游 MCP `tools/list`，也不承诺语义模型召回。它使用扩展声明的以下公开元数据：
+**本地能力目录元数据**：网关 MCP 只读工具 `search_capabilities` 用于本地检索搜索源与抓取能力目录（`query` 可选、所有模式统一最长 256 字符；`match` 可选 `fuzzy` 默认 Fuse.js 多词 AND / `exact` 忽略大小写 NFKC 完整字段 / `regex` `iu` 限时 50ms；`tool` 可选 `search` / `fetch`；`limit` 1–50 默认 10），不访问上游、不执行搜索 runtime、不自动调用上游 MCP `tools/list`，也不承诺语义模型召回。它使用扩展声明的以下公开元数据：
 
 - `manifest.search_engines[].description`（缺省回退入口 `engine.description` / `manifest.description`）作为源说明；`displayName` 按 2.5 优先级；入口 `aliases` 进入源目录，既用于能力目录检索，也参与显式选源/路由等源标识解析（精确 `sourceId` 优先，按源名 / 源 ID / 别名唯一匹配，歧义或未知拒绝）。
-- `capabilities(ctx)` 返回项的 `category`、`description`、`examples`、`requiresQuery` 作为类别与能力说明/示例；能力未提供 `description` 时 `descriptionOfCapability` 回退到类别定义说明；公开展示/说明文本每项或单条示例最多 500 字，`examples` 最多保留 10 条。
-- 输出字段为 `sourceId`、`displayName`、`description?`、`category`、`descriptionOfCapability?`、`examples?`、`requiresQuery`、`available`，结果中的 `sourceId` 可直接用于 `search` 的 `engines`、`category` 可直接用于 `categories`。loader 会在加载时与查询输出前对公开说明/示例/展示文本脱敏，但 `sourceId`、`name`、`category`、`aliases` 等标识/路由字段原样保留、不被脱敏覆盖；未提供说明或示例时对应字段省略；`query` 原文不回显在文本或结构化结果中。
-- MCP 标准 `tools/list` 是客户端发现网关自身工具定义的协议方法，`search_capabilities` 是通过 `tools/call` 调用的网关工具，只返回搜索源/类别能力目录；两者不是同一层概念。完整参数、匹配和输出契约见 [网关协议](gateway-protocol.md) 6.3。
+- `capabilities(ctx)` 返回项的 `category`、`requiresQuery`、`description`、`aliases`、`examples` 作为类别与能力说明/示例/发现别名；能力未提供 `description` 时回退到类别定义说明。`aliases` 仅用于本地能力目录发现，不参与类别路由；公开展示/说明文本每项或单条示例最多 500 字，`examples` 最多保留 10 条。
+- fetch provider 入口可声明 `description`、`aliases` 与可选的 `capabilities: { name, description?, aliases?, examples? }[]`（`capabilities` 可省略，省略时为 `[]`；`description`、`aliases`、`examples` 均可选；`description` 缺省回退 `manifest.description`）。loader 校验并拒绝旧的非空字符串数组；内部 `FetchChannel.capabilities` 仍为字符串数组。本地通用抓取 `sourceId` 为 `builtin:web`，提供 `html` / `text` / `pdf` / `binary` 能力（见 `src/fetch/capabilities.ts`）；抓取执行仍按 URL 自动分发（通用抓取或接管 provider），不是手选通道。
+- 输出项为 `{ tool, sourceId, displayName, description?, available, capability }`：`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`，结果中的 `sourceId` 可直接用于 `search` 的 `engines`、`capability.category` 可直接用于 `categories`；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`。loader 会在加载时与查询输出前对公开说明/示例/展示文本及能力 `aliases` 脱敏，但 `sourceId`、`name`、`category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖；未提供说明或示例时对应字段省略；`query` 原文不回显在文本或结构化结果中。
+- MCP 标准 `tools/list` 是客户端发现网关自身工具定义的协议方法，`search_capabilities` 是通过 `tools/call` 调用的网关工具，只返回搜索源/类别与抓取能力目录；两者不是同一层概念。完整参数、匹配和输出契约见 [网关协议](gateway-protocol.md) 6.3。
 
 **无状态契约**：一次搜索只取决于本次请求、显式配置、能力、外部输入与本次执行条件。网关不跨请求保存冷却、额度封禁、健康评分、轮换游标或累计账本；某次 429、额度耗尽或失败不阻止后续请求调用同源。插件可显式使用隔离的 `ctx.cache` / 文件 / `ctx.index`，但核心不自动读写历史结果。
 
@@ -594,7 +618,7 @@ type ObjectResolveFunction = (
 - manifest `services` 可选，元素限 `cache` / `index` / `http` / `fetch` / `browser` / `files`；不改变 `provides` 与导出要求；服务句柄仅在 `runtime.search` / `fetch.fetch` / 对象 `resolve` 实际调用按 3.6–3.8 注入。
 - manifest `fetch_channels` 是静态身份与归属。
 - 运行时 `FetchChannel` 是实现形态、能力、探测、释放。
-- manifest 不复制 `kind` / `capabilities`。
+- manifest 不复制通道 `kind` / `capabilities`；入口 `FetchProvider` 的可选 `capabilities` 是本地能力目录说明对象数组，内部 `FetchChannel.capabilities` 仍为字符串数组。
 - entry 导出 `channels` 时，id 集合应与 manifest `fetch_channels` 一致（规范约束；当前 loader 不读取或校验 entry 的 `channels`）。
 - entry 不导出 `channels` 时，manifest 仅作目录元数据。
 - `manifest.search_engines` 可选，用于本地展示与能力目录元数据：按 `id` 匹配入口 `engine` 补展示名与 `description`（缺省回退入口/扩展说明）；运行时仍以入口导出的 `engine` 为准，不因此访问上游或调用 `tools/list`。

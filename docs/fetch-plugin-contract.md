@@ -19,7 +19,9 @@
 
 - V2 manifest 的 `fetch_channels[].id` 使用 `platform:channel`，platform 取第一段前缀；
 - 入口可以导出 `channels`；不导出时 manifest 的 `fetch_channels` 只用于展示；
-- 通道对象是静态元数据，不参与 `find`。
+- 通道对象是静态元数据，不参与 `find`；
+- 入口 `capabilities` 是可选的本地能力目录说明对象数组 `{ name, description?, aliases?, examples? }[]`；内部 `FetchChannel.capabilities` 仍为字符串数组；
+- 本地通用抓取的 `sourceId` 为 `builtin:web`，提供 `html` / `text` / `pdf` / `binary` 能力（见 `src/fetch/capabilities.ts`）；抓取执行仍按 URL 自动分发（通用抓取或接管插件），不是手选通道；`search_capabilities(tool="fetch")` 仅用于发现通用抓取能力与扩展声明。
 
 ### 通道契约
 
@@ -30,7 +32,7 @@ interface FetchChannel {
   channel: string;
   displayName: string;
   kind: "cli" | "http" | "session";
-  capabilities: readonly string[];
+  capabilities: readonly string[]; // 通道能力名；内部仍为字符串数组
   aliases?: readonly string[];
   probe?(ctx: ChannelContext): Promise<ChannelProbe>;
   dispose?(): Promise<void>;
@@ -50,6 +52,14 @@ interface FetchChannel {
 export const exampleProvider: FetchProvider = {
   id: "example-plugin",
   // ...
+  capabilities: [
+    {
+      name: "page",
+      description: "抓取示例站点页面",
+      aliases: ["示例页面"],
+      examples: ["https://example.com/article/123"],
+    },
+  ],
   channels: [
     {
       id: "example:cli",
@@ -63,20 +73,28 @@ export const exampleProvider: FetchProvider = {
 };
 ```
 
-`channels` 是维护面/通道层的元数据，不参与 `find`。
+`channels` 是维护面/通道层的元数据，不参与 `find`。入口 `capabilities` 可省略，省略时为 `[]`；元素只要求 `name` 必填，`description` / `aliases` / `examples` 均可选，供本地 `search_capabilities` 发现；`FetchChannel.capabilities` 内部仍为字符串数组。
 
 ## Provider 契约
 
 ```ts
+interface FetchCapability {
+  name: string;               // 必填，非空
+  description?: string;
+  aliases?: readonly string[];
+  examples?: readonly string[];
+}
+
 interface FetchProvider {
   id: string;                 // 由 manifest.id 覆盖
   platform?: string;          // 可选回退值；缺省从 fetch_channels[0].id 前缀或 manifest.id 派生
   name: string;               // 由 manifest.id 覆盖
   displayName: string;        // 由 manifest.name 覆盖
+  description?: string;       // 源说明（本地能力目录元数据）
   aliases?: readonly string[];
-  capabilities: readonly string[];
+  capabilities?: readonly FetchCapability[]; // 可省略；省略时为 []；description / aliases / examples 可选
   requires?: readonly FetchProviderRequirement[];
-  channels?: readonly FetchChannel[];
+  channels?: readonly FetchChannel[]; // 通道 capabilities 仍为字符串数组
 
   match(url: URL): boolean;
   // enabled / available 只拿私有上下文（pluginConfig / pluginSecrets / pluginBackends），无 signal 或服务。
@@ -87,8 +105,8 @@ interface FetchProvider {
 ```
 
 Loader 统一从 V2 manifest 派生外部 provider 的身份：`id` / `name` 取 `manifest.id`，
-`displayName` 取 `manifest.name`；`platform` 优先级为入口 `platform` > `fetch_channels[0].id`
-前缀 > `manifest.id`。
+`displayName` 取 `manifest.name`，`description` 取入口 `fetch.description`（缺省回退 `manifest.description`）；
+`platform` 优先级为入口 `platform` > `fetch_channels[0].id` 前缀 > `manifest.id`。
 
 三个方法的分工：
 
@@ -231,7 +249,8 @@ errorResult(code, message, { status?, finalUrl?, hint? });
 1. 不需要改核心平台表：V2 manifest 用 `fetch_channels[].id` 声明平台/通道，
    平台前缀由第一段派生。
 2. 在插件仓库实现 `FetchProvider`：填写 `id` / `name` / `displayName` /
-   `capabilities` / `requires`，并实现 `match` 与 `fetch`。
+   `description` / `aliases` / 可选的 `capabilities`（`{ name, description?, aliases?, examples? }[]`）/ `requires`，
+   并实现 `match` 与 `fetch`；`channels[].capabilities` 仍用字符串数组。
 3. `match` 只做纯 URL 判断；开关与参数读 `ctx.pluginConfig`（如
    `enabled: (ctx) => ctx.pluginConfig?.enabled !== false`）；维护面信息写到
    `available(ctx)` 与 `requires`；在 `channels` 里声明该平台实际使用的通道。

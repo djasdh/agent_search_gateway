@@ -30,7 +30,11 @@ test("元数据钩子与配置字段可用", () => {
   assert.equal(plugin.enabled(), true);
   assert.equal(plugin.enabled({ pluginConfig: { enabled: false } }), false);
   assert.equal(plugin.available(), true);
+  assert.equal(plugin.description, "示例抓取扩展：接管 example.com 页面抓取");
+  assert.equal(plugin.capabilities[0].name, "html");
+  assert.equal(plugin.capabilities[0].aliases[0], "示例页面");
   assert.equal(plugin.channels[0].id, "example:http");
+  assert.deepEqual(plugin.channels[0].capabilities, ["html"]);
 });
 
 test("通过 ctx.http 请求并传递 header、timeout 与 signal", async () => {

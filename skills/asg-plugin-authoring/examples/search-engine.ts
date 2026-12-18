@@ -172,8 +172,24 @@ export const exampleProvider = {
     const conf = config(ctx);
     const recall = { mode: "count" as const, defaultLimit: DEFAULT_RECALL_LIMIT, maxLimit: MAX_RECALL_LIMIT };
     return [
-      { category: textOr(conf.category, DEFAULT_CATEGORY), own: true, requiresQuery: true, recall },
-      { category: textOr(conf.hot_category, DEFAULT_HOT_CATEGORY), own: true, requiresQuery: false, recall },
+      {
+        category: textOr(conf.category, DEFAULT_CATEGORY),
+        own: true,
+        requiresQuery: true,
+        description: "示例关键词搜索",
+        aliases: ["关键词搜索", "example search"],
+        examples: ["数据库事务"],
+        recall,
+      },
+      {
+        category: textOr(conf.hot_category, DEFAULT_HOT_CATEGORY),
+        own: true,
+        requiresQuery: false,
+        description: "获取当前热榜",
+        aliases: ["热榜"],
+        examples: ["今日热榜"],
+        recall,
+      },
     ];
   },
 

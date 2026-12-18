@@ -260,6 +260,17 @@ async function fetchAndStore(ctx) {
 
 ```js
 export const fetch = {
+  // 可选：本地能力目录说明（供 search_capabilities 发现）；可省略，省略时为 []。
+  // description / aliases / examples 均可选，name 必填。
+  capabilities: [
+    {
+      name: "page",
+      description: "抓取示例站点页面",
+      aliases: ["示例页面", "example page"],
+      examples: ["https://example.com/"],
+    },
+  ],
+
   // 只判断 URL，不读配置，不抛业务错误。
   match(url) {
     return url.hostname === "example.com";
@@ -293,6 +304,7 @@ export const fetch = {
   },
 
   // 可选：静态通道元数据；manifest 的 fetch_channels 只做展示与 platform 派生。
+  // 通道 capabilities 内部仍为字符串数组（与入口 FetchProvider.capabilities 的对象数组不同）。
   channels: [
     {
       id: "example:cli",
@@ -313,6 +325,10 @@ platform 派生优先级：
 ```
 
 V2 manifest 不写 `platform` 字段。
+
+入口 `capabilities` 可省略，元素为 `{ name, description?, aliases?, examples? }`（`description` / `aliases` / `examples` 可选），
+用于本地能力目录 `search_capabilities` 的检索与展示；旧的非空字符串数组会被拒绝。通道 `channels[].capabilities`
+仍为字符串数组。通用抓取能力来自本地 `builtin:web`（能力名 `html` / `text` / `pdf` / `binary`，见 `src/fetch/capabilities.ts`），`fetch` 工具按 URL 自动分发（通用抓取或接管 provider），不是手选通道。
 
 插件已接管该 URL 后，自身失败结果（包括 HTTP 403 / 429）直接返回，不再回退通用抓取或升级浏览器渲染；
 插件结果也不写入通用抓取缓存。只有未匹配或 `enabled(ctx)` 返回 false 时才走通用抓取链路。
@@ -335,7 +351,8 @@ export const engine = {
   aliases: ["示例搜索", "example-search"],
 
   // 必填：类别与召回能力直接声明，字段用 camelCase，没有 options 字段。
-  // description / examples 是本地能力目录元数据，供 search_capabilities 检索与展示。
+  // description / aliases / examples 是本地能力目录元数据，供 search_capabilities 检索与展示；
+  // 能力 aliases 仅用于发现，不参与类别路由。
   capabilities(ctx) {
     return [
       {
@@ -343,6 +360,7 @@ export const engine = {
         own: true,
         requiresQuery: true,
         description: "示例关键词搜索",
+        aliases: ["示例搜索", "关键词搜索"],
         examples: ["数据库事务", "示例查询"],
         recall: { mode: "count", defaultLimit: 10, maxLimit: 50 },
       },
@@ -351,6 +369,7 @@ export const engine = {
         own: true,
         requiresQuery: false,
         description: "获取当前热榜",
+        aliases: ["热榜"],
         examples: ["今日热榜"],
         recall: { mode: "source" },
       },
@@ -490,13 +509,14 @@ export async function resolve(address, { version, signal }, ctx) {
 
 ### 5.2 本地能力目录（`search_capabilities`）
 
-网关 MCP 还暴露只读工具 `search_capabilities`，用于模糊查询当前本地搜索源能力目录，帮助选择 `search` 的 `engines` / `categories`：
+网关 MCP 还暴露只读工具 `search_capabilities`，用于本地查询搜索源与抓取能力目录，帮助选择 `search` 的 `engines` / `categories` 并了解可用的抓取能力：
 
-- 参数：`query` 可选（省略或空白时列出全部）；`limit` 为 1–50 的整数，默认 10。
-- 返回：`structuredContent` 含 `total`（截断前匹配总数）与 `results`，同时有单个精简 `text` 摘要块（不回显 `query` 原文，超出文本预算时提示查看 `structuredContent`）。结果项 `sourceId` 可直接填入 `search` 的 `engines`，`category` 可直接填入 `categories`（多个用逗号分隔）。
-- 结果项字段：`sourceId`、`displayName`、`description?`、`category`、`descriptionOfCapability?`、`examples?`、`requiresQuery`、`available`；能力未提供说明时 `descriptionOfCapability` 回退到类别说明；公开展示/说明文本每项或单条示例最多 500 字，`examples` 最多 10 条；仅输出公开元数据，敏感文本会脱敏但不覆盖 `sourceId`、`name`、`category`、`aliases` 等标识/路由字段。
-- 匹配源名、源 ID、别名、类别与类别说明、源说明、能力说明与示例；中文词 3 字及以上允许 1 个字轻微错字或相邻换位，1–2 字中文仅子串匹配、不容错；英文词 4 字起有界拼写容错（4–6 字 1 错，7 字及以上 2 错）；词长超过 32 字符时仅精确/子串匹配，不做错字扫描；多词要求全部命中。**不访问上游**，不调用 SearXNG / MCP / 搜索 runtime，不执行源预检；本地模糊匹配**不依赖或承诺语义模型**。
-- 让插件可被发现：填好 `manifest.search_engines[].description`、入口 `displayName` / `description` / `aliases`、`capabilities` 返回项的 `description` / `examples`。
+- 参数：`query` 可选（省略或空白时列出全部；所有匹配模式统一最多 256 字符）；`match` 可选 `fuzzy`（默认，Fuse.js 多词 AND）/ `exact`（忽略大小写 NFKC 完整字段）/ `regex`（`iu`，限时 50ms）；`tool` 可选 `search` / `fetch`（省略时两类都返回）；`limit` 为 1–50 的整数，默认 10。
+- 返回：`structuredContent` 含 `total`（截断前匹配总数）与 `results`，同时有单个精简 `text` 摘要块（不回显 `query` 原文，超出文本预算时提示查看 `structuredContent`）。
+- 结果项字段：`{ tool, sourceId, displayName, description?, available, capability }`。`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`（`sourceId` 可直接填入 `search` 的 `engines`，`category` 可直接填入 `categories`）；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`。能力未提供 `description` 时回退到类别说明；公开展示/说明文本每项或单条示例最多 500 字，`examples` 最多 10 条；仅输出公开元数据，敏感文本与能力 `aliases` 会脱敏但不覆盖 `sourceId`、`name`、`category` 及搜索源路由 `aliases` 等标识/路由字段。
+- 匹配范围：`search` 匹配源名、源 ID、别名、类别与类别别名/说明、源说明、能力说明、能力别名与示例；`fetch` 匹配 provider ID、展示名、别名、说明与能力对象的 `name` / `description` / `aliases` / `examples`。默认 `fuzzy` 使用 Fuse.js，多词要求全部命中；`exact` 忽略大小写并按 NFKC 归一化后匹配完整字段；`regex` 使用 `iu` 标志且单次限时 50ms；`query` 在所有模式下统一最长 256 字符。**不访问上游**，不调用 SearXNG / MCP / 搜索 runtime，不执行源预检；本地匹配**不依赖或承诺语义模型**。
+- 让 search 插件可被发现：填好 `manifest.search_engines[].description`、入口 `displayName` / `description` / `aliases`、`capabilities` 返回项的 `description` / `aliases` / `examples`（能力 `aliases` 仅用于本地发现，不参与类别路由）。让 fetch 插件可被发现：填好入口 `description` / `aliases` 与可选的 `capabilities: { name, description?, aliases?, examples? }[]`（可省略；`channels[].capabilities` 仍为字符串数组）。
+- 通用抓取能力来自本地 `builtin:web`（`tool: "fetch"` 可查到，能力名 `html` / `text` / `pdf` / `binary`），`fetch` 工具仍按 URL 自动分发（通用抓取或接管 provider），不是手选通道。
 - **与 MCP 标准 `tools/list` 区分**：`tools/list` 是 MCP 客户端发现网关工具 schema 的协议方法；`search_capabilities` 是通过 `tools/call` 调用的网关只读能力目录工具，不自动调用或枚举上游 MCP 的 `tools/list`。
 
 示例结果（`structuredContent`）：
@@ -506,14 +526,18 @@ export async function resolve(address, { version, signal }, ctx) {
   "total": 1,
   "results": [
     {
+      "tool": "search",
       "sourceId": "gateway.search:example",
       "displayName": "Example Search",
       "description": "示例搜索源：支持关键词与热榜",
-      "category": "example_hot",
-      "descriptionOfCapability": "获取当前热榜",
-      "examples": ["今日热榜"],
-      "requiresQuery": false,
-      "available": true
+      "available": true,
+      "capability": {
+        "category": "example_hot",
+        "requiresQuery": false,
+        "description": "获取当前热榜",
+        "aliases": ["热榜"],
+        "examples": ["今日热榜"]
+      }
     }
   ]
 }
@@ -666,8 +690,9 @@ Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
 - [ ] `entry` 是单个 `.mjs` / `.js` 文件，不含路径
 - [ ] `provides` 与入口导出一致
 - [ ] `fetch_channels[].id` 是 `platform:channel`，platform 前缀一致
+- [ ] fetch 入口可选 `capabilities` 为 `{ name, description?, aliases?, examples? }[]`（可省略，`description` / `aliases` / `examples` 可选）；`channels[].capabilities` 仍为字符串数组
 - [ ] `search_engines` 可选；声明时 `id` 是 `gateway.search:*` / `gateway.reverse_image:*`，并填 `description`（仅本地展示与能力目录元数据）
-- [ ] `engine` 的 `displayName` / `description` / `aliases` 与 `capabilities` 的 `description` / `examples` 完整准确，便于 `search_capabilities` 发现；不依赖上游 `tools/list` 或语义模型
+- [ ] `engine` 的 `displayName` / `description` / `aliases` 与 `capabilities` 的 `description` / `aliases` / `examples` 完整准确，便于 `search_capabilities` 发现（能力 `aliases` 仅发现，不参与类别路由）；不依赖上游 `tools/list` 或语义模型
 - [ ] 声明 `backends` 时导出了 `setup(ctx)`
 - [ ] setup 幂等，`install` / `status` / `uninstall` 都能重复跑
 - [ ] setup 只写 `ctx.paths.backendDir(id)` / `tempDir`
@@ -702,7 +727,8 @@ Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
 | V2 字段没生效 | `api_version` 不是 `2` |
 | platform 不对 | `fetch_channels[0].id` 不是 `platform:channel` |
 | 搜索源展示名/说明不对 | 入口 `engine.displayName` 优先于 `search_engines[].name`；`search_engines[].description` 优先于入口 `description` 与 `manifest.description` |
-| 插件在 `search_capabilities` 搜不到或没有说明 | 未填 `search_engines[].description`、入口 `description` / `aliases` 或 `capabilities` 的 `description` / `examples`；工具只读本地元数据，不访问上游也不自动 `tools/list` |
+| 插件在 `search_capabilities` 搜不到或没有说明 | search 未填 `search_engines[].description`、入口 `description` / `aliases` 或 `capabilities` 的 `description` / `aliases` / `examples`；fetch 未填入口 `description` / `aliases` 或可选 `capabilities` 的对象字段；工具只读本地元数据，不访问上游也不自动 `tools/list` |
+| fetch 插件加载失败或能力目录没有说明 | 入口 `capabilities` 仍写成旧字符串数组或非法字段；应改为 `{ name, description?, aliases?, examples? }[]`（可省略），`channels[].capabilities` 才用字符串数组 |
 | 搜索返回旧网页字段 | 插件仍返回 `url/title/content/engine`；应改为 `SearchCandidate` + `display.items` |
 | 旧计费字段无效 | 不要返回 `calls` / `billedCalls` / `estimatedCostUsd` / `billingKnown`；改用 `upstreamCalls` / `usage[]` / `cost`，缺失保留缺项，勿写零 |
 | 源错误被当成调用者参数错误 | 插件自报 `invalid_request` 会被归一化为 `invalid_response` → `SEARCH_UPSTREAM`；参数错误只能来自网关入口 |

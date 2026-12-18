@@ -210,6 +210,7 @@ search:
 | `multi_category` | boolean | 否 | 是否支持多类别联合搜索 |
 | `recall` | RecallCapability | 否 | 召回能力 |
 | `description` | string | 否 | 查询语法及使用场景 |
+| `aliases` | string[] | 否 | 能力别名；仅用于本地能力目录发现（`search_capabilities`），不参与类别路由 |
 | `examples` | string[] | 否 | 查询示例 |
 
 例如：
@@ -222,6 +223,7 @@ search:
     {
       "category": "general",
       "description": "关键词搜索",
+      "aliases": ["网页搜索", "general search"],
       "examples": ["数据库事务"]
     },
     {
@@ -489,44 +491,62 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 
 ### 6.3 能力目录查询工具 `search_capabilities`
 
-`search_capabilities` 是网关 MCP server 暴露的只读工具（`tools/call`），用于查询当前本地搜索源与能力目录，帮助调用方选择 `search` 的 `engines` / `categories` 参数。它只读取本地设置、已加载 provider 注册表、扩展 manifest 与能力声明，**不访问上游**：不调用 SearXNG、不创建 MCP 连接、不调用配置的上游 MCP 工具或 `tools/list`、不执行 `runtime.search` 或源预检，也不探测上游可用性。工具声明 `readOnlyHint: true`、`destructiveHint: false`、`idempotentHint: true`、`openWorldHint: false`。
+`search_capabilities` 是网关 MCP server 暴露的只读工具（`tools/call`），用于查询当前本地搜索源与抓取能力目录，帮助调用方选择 `search` 的 `engines` / `categories` 参数并了解可用的抓取能力。它只读取本地设置、已加载 provider / 扩展注册表、manifest 与能力声明，**不访问上游**：不调用 SearXNG、不创建 MCP 连接、不调用配置的上游 MCP 工具或 `tools/list`、不执行 `runtime.search` 或源预检，也不探测上游可用性。工具声明 `readOnlyHint: true`、`destructiveHint: false`、`idempotentHint: true`、`openWorldHint: false`。
 
 **输入参数：**
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `query` | string | 否 | 可选过滤关键词；省略或空白时列出当前全部能力条目（受 `limit` 限制） |
+| `query` | string | 否 | 可选过滤关键词，所有匹配模式下统一最多 256 字符；省略或空白时列出当前全部能力条目（受 `limit` 限制） |
+| `match` | string | 否 | 匹配模式：`fuzzy`（默认）、`exact` 或 `regex` |
+| `tool` | string | 否 | 能力类型过滤：`search` 或 `fetch`；省略时返回两类 |
 | `limit` | integer | 否 | 返回条数上限，1–50，省略默认 10；只截断 `results`，不改变 `total` |
 
-**检索范围与匹配：**
+**匹配模式：**
 
-- 搜索源名、源 ID、别名、类别及类别别名、类别说明、源说明、能力说明与示例；多词查询要求全部词命中（跨字段匹配）。
-- 文本做 NFKC 与大小写归一化；中文词 3 字及以上允许 1 个字轻微错字或相邻换位（OSA 距离 ≤1），1–2 字中文只做子串匹配、不容错；英文词 4 字起支持有界拼写容错（4–6 字 1 错，7 字及以上 2 错）；词长超过 32 字符时仅精确/子串匹配，不做错字扫描；精确 `sourceId` 或 `sourceId:category` 命中优先。空白 `query` 按稳定顺序列出目录条目。
-- 这是本地模糊文本匹配，**不调用也不承诺语义模型/embedding 语义召回**。
-- 按 `(sourceId, category)` 去重；`total` 为匹配总数（`limit` 截断前），`results` 为截断后的条目。可用（`available`）源与精确命中优先，其后按匹配分降序；同分按 `sourceId` / `category` 稳定排序，不依赖注册顺序。
+- `fuzzy`（默认）：使用 Fuse.js 做本地模糊匹配；多个词（空白等分隔）要求全部命中（跨字段 AND）。
+- `exact`：忽略大小写并按 NFKC 归一化后，与字段完整内容相等才命中，不做子串匹配。
+- `regex`：按 `iu` 标志使用正则匹配；模式长度受 `query` 的 256 字符上限约束，单次执行限时 50ms。
+- 空白 `query` 按稳定顺序列出目录条目。匹配是本地文本检索，**不调用也不承诺语义模型/embedding 语义召回**。
+
+**检索范围：**
+
+- `search`：搜索源名、源 ID、源别名、类别及类别别名、类别说明、源说明、能力说明、能力别名与示例。
+- `fetch`：抓取 provider 的 ID、展示名、别名、说明，以及其能力对象的 `name` / `description` / `aliases` / `examples`。
+- 结果按能力项去重（`search` 按 `(sourceId, category)`，`fetch` 按 `(sourceId, capability.name)`）；`total` 为匹配总数（`limit` 截断前），`results` 为截断后的条目。可用（`available`）项与精确命中优先，其后按匹配分及稳定的 `sourceId` / 类别或能力名排序，不依赖注册顺序。
 
 **本地元数据来源：**
 
 - 配置的 MCP / SearXNG 源：`search.sources.<id>` 的 `display_name`、`description`、`aliases`（见 1.1）。
-- V2 扩展源：`asg-extension.json` 的 `manifest.search_engines[].description`，入口导出的 `displayName` / `description` / `aliases`（缺省按 [Extension V2 接口契约](extension-v2-contract.md) 回退），以及 `capabilities(ctx)` 中各类别的 `description` / `examples`。
-- 内置 provider 的 `displayName` / `description` / `aliases` 与 `capabilities(ctx)` 声明，以及原生类别定义的名称、别名与说明。
+- V2 扩展源：`asg-extension.json` 的 `manifest.search_engines[].description`，入口导出的 `displayName` / `description` / `aliases`（缺省按 [Extension V2 接口契约](extension-v2-contract.md) 回退），以及 `capabilities(ctx)` 中各类别的 `description` / `aliases` / `examples`（`aliases` 仅用于目录发现，不参与类别路由）。
+- 内置搜索 provider 的 `displayName` / `description` / `aliases` 与 `capabilities(ctx)` 声明，以及原生类别定义的名称、别名与说明。
+- 抓取 provider：本地通用抓取 `sourceId: "builtin:web"` 的能力（`html` / `text` / `pdf` / `binary`，见 `src/fetch/capabilities.ts`），以及已加载 V2 fetch 扩展的可选 `capabilities`。扩展入口 `capabilities` 可省略，元素为 `{ name, description?, aliases?, examples? }`；`description`、`aliases`、`examples` 均可选，内部 `FetchChannel.capabilities` 仍为字符串数组。通用抓取能力来自本地 `builtin:web`，`fetch` 工具仍按 URL 自动分发（通用抓取或接管 provider），**不是手选通道**。
 
 **返回：**
 
-结果同时提供 `structuredContent`（`outputSchema` 为 `{ total, results }`）和 `content` 中单个 `text` 块（面向 Agent 的精简文本摘要；列出总数与当前显示条数、各命中项的源/类别/用途/可用性及 `sourceId→engines`、`category→categories` 提示，**不回显 `query` 原文**；超出文本预算时省略其余条目并提示查看 `structuredContent`）。每个结果项为：
+结果同时提供 `structuredContent`（`outputSchema` 为 `{ total, results }`）和 `content` 中单个 `text` 块（面向 Agent 的精简文本摘要；列出总数与当前显示条数、各命中项的工具/源/类别或能力/用途/可用性，以及 `search：sourceId→engines、capability.category→categories；fetch 按 URL 自动分发` 提示，**不回显 `query` 原文**；超出文本预算时省略其余条目并提示查看 `structuredContent`）。每个结果项为：
 
 | 字段 | 类型 | 必填 | 含义 |
 | --- | --- | --- | --- |
-| `sourceId` | string | 是 | 源标识；可直接填入 `search` 工具的 `engines` 参数 |
-| `category` | string | 是 | 能力类别；可直接填入 `search` 工具的 `categories` 参数，或按现有规则配合 `sourceId` 限定 |
-| `displayName` | string | 是 | 源展示名（最多 500 字） |
-| `description` | string | 否 | 源说明（最多 500 字） |
-| `descriptionOfCapability` | string | 否 | 该能力声明的说明；能力未提供说明时回退到类别定义说明（最多 500 字） |
-| `examples` | string[] | 否 | 该能力声明的示例；最多保留 10 条，每条最多 500 字 |
-| `requiresQuery` | boolean | 是 | 该类别是否需要查询词 |
-| `available` | boolean | 是 | 当前本地目录判定源可用（已启用、可用且无跳过原因；非上游实时探测） |
+| `tool` | string | 是 | 能力类型：`search` 或 `fetch` |
+| `sourceId` | string | 是 | 搜索源标识（可直接填入 `search` 的 `engines`）或抓取 provider ID |
+| `displayName` | string | 是 | 源或 provider 展示名（最多 500 字） |
+| `description` | string | 否 | 源或 provider 说明（最多 500 字） |
+| `available` | boolean | 是 | 当前本地目录判定可用（已启用、可用且无跳过原因；非上游实时探测） |
+| `capability` | object | 是 | 能力项；字段随 `tool` 不同，见下表 |
 
-只输出上述白名单字段。公开展示/说明文本（`displayName`、`description`、`descriptionOfCapability`、`examples`）会清洗敏感信息并受上述长度/条数限制；但 `sourceId`、`name`、`category`、`aliases` 等标识/路由字段原样保留、不被脱敏覆盖，确保结果可直接传回 `search`。`query` 原文不回显在文本或结构化结果中；不返回 `provider` / `account` / `authHint` / `requires` / `skipReason` / `recall` 或密钥配置。查询失败时返回 `isError: true` 和固定提示 `能力目录查询失败，请检查配置或稍后重试。` 文本，不返回 `structuredContent`。
+`capability` 形状：
+
+| `tool` | 字段 |
+| --- | --- |
+| `search` | `{ category, requiresQuery, description?, aliases?, examples? }` |
+| `fetch` | `{ name, description?, aliases?, examples? }` |
+
+- `search` 的 `capability.category` 可直接填入 `search` 的 `categories` 参数，或按现有规则配合 `sourceId` 限定；`capability.description` 为该能力声明的说明（能力未提供说明时可回退到类别定义说明）。
+- `fetch` 的 `capability.name` 是能力名称（仅用于发现）；抓取执行仍由 `fetch` 按 URL 自动分发（通用抓取或接管插件）。
+- `search` 的 `capability.aliases` 仅用于本地能力目录发现，不参与类别路由；`fetch` 的 `aliases` 同属能力元数据。
+
+只输出上述白名单字段。公开展示/说明文本（`displayName`、`description`、`capability.description`、`capability.aliases`、`capability.examples`）会清洗敏感信息并受长度/条数限制（单字段或单条示例最多 500 字，`examples` 最多 10 条）；但 `sourceId`、`name`、`category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖，确保结果可直接传回 `search`。`query` 原文不回显在文本或结构化结果中；不返回 `provider` / `account` / `authHint` / `requires` / `skipReason` / `recall` 或密钥配置。查询失败时返回 `isError: true` 和固定提示 `能力目录查询失败，请检查配置或稍后重试。` 文本，不返回 `structuredContent`。
 
 示例（`arguments: { "query": "热榜", "limit": 5 }`）：
 
@@ -536,27 +556,31 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
     "total": 1,
     "results": [
       {
+        "tool": "search",
         "sourceId": "gateway.search:example",
         "displayName": "示例搜索",
         "description": "示例源本地说明",
-        "category": "example_hot",
-        "descriptionOfCapability": "获取当前热榜",
-        "examples": ["今日热榜"],
-        "requiresQuery": false,
-        "available": true
+        "available": true,
+        "capability": {
+          "category": "example_hot",
+          "requiresQuery": false,
+          "description": "获取当前热榜",
+          "aliases": ["热榜"],
+          "examples": ["今日热榜"]
+        }
       }
     ]
   },
   "content": [
     {
       "type": "text",
-      "text": "共 1 条能力，显示 1 条；sourceId→engines，category→categories。\n- gateway.search:example（示例搜索）｜类别 example_hot｜需关键词 否｜可用 是｜用途：示例源本地说明；获取当前热榜"
+      "text": "共 1 条能力，显示 1 条；search：sourceId→engines、capability.category→categories；fetch 按 URL 自动分发。\n- [搜索] gateway.search:example（示例搜索）｜类别 example_hot｜需关键词 否｜可用 是｜用途：示例源本地说明；获取当前热榜"
     }
   ]
 }
 ```
 
-**与 MCP 标准 `tools/list` 的区别**：`tools/list` 是 MCP 客户端发现网关自身暴露工具定义的协议方法（返回 `search` / `fetch` / `health` / `search_capabilities` 等工具的 `inputSchema` 等协议元数据）；`search_capabilities` 只是通过 `tools/call` 调用的网关只读工具，返回搜索源/类别目录，不返回 MCP 工具 schema，也不会自动枚举或转发上游 MCP 源的 `tools/list`。
+**与 MCP 标准 `tools/list` 的区别**：`tools/list` 是 MCP 客户端发现网关自身暴露工具定义的协议方法（返回 `search` / `fetch` / `health` / `search_capabilities` 等工具的 `inputSchema` 等协议元数据）；`search_capabilities` 只是通过 `tools/call` 调用的网关只读工具，返回搜索源/类别与抓取能力目录，不返回 MCP 工具 schema，也不会自动枚举或转发上游 MCP 源的 `tools/list`。
 
 ---
 

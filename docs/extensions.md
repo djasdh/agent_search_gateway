@@ -196,7 +196,8 @@ platform 从 `fetch_channels[].id` 前缀派生。
 
 `provides` 同时决定运行时校验：`fetch` 必须导出带 `match` / `fetch` 函数的对象，
 `search` 必须导出带 `id` / `group` / `name` / `runtime.search` / `capabilities` 的对象，
-`id` 必须为 `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`。导出缺失或类型不符时，
+`id` 必须为 `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`。`SourceCapability` 可带
+`description` / `aliases` / `examples` 供本地能力目录发现（`aliases` 仅发现，不参与类别路由）。导出缺失或类型不符时，
 该插件会被跳过并在日志中告警，不影响其它插件与内置实现。成功搜索返回的 `results` 是
 `SearchCandidate[]`，可另带可选 `display`（详见 [`extension-v2-contract.md`](extension-v2-contract.md)）。
 
@@ -880,7 +881,8 @@ export GITHUB_TOKEN=ghp_xxx
    加载错误，不影响其它插件。
 6. 按 `provides` 读取命名导出：
    - `fetch`：`FetchProvider` 对象（`match` / `enabled` / `available` / `fetch`），manifest 覆盖 `id` / `name` / `displayName`；
-     platform 优先级为入口 `platform` > `fetch_channels[0].id` 前缀 > `manifest.id`；
+     可选 `capabilities` 为 `{ name, description?, aliases?, examples? }[]`（省略为 `[]`，`description` / `aliases` / `examples` 可选），供本地 `search_capabilities` 发现，内部 `channels[].capabilities` 仍为字符串数组；
+     旧的非空字符串数组会被拒绝。platform 优先级为入口 `platform` > `fetch_channels[0].id` 前缀 > `manifest.id`；
      实际 `fetch` 调用注入只读 `ctx.signal`（调用方取消 + `fetch.timeout_ms` 整次总期限）与按声明可用的服务句柄；
      `enabled` / `available` 只拿私有上下文，不注入 `signal` 或任何服务；`match(url)` 保持原函数；
      插件已接管后的自身失败结果直接返回，不再回退通用抓取或升级浏览器渲染；插件结果不写通用抓取缓存；
