@@ -391,7 +391,8 @@ def main():
             test()
         except Exception as exc:
             raise AssertionError(f"{name} 失败：{exc}") from exc
-    print(f"smoke-data 通过 {len(TESTS)} 项")
+    # Windows Runner 的重定向输出可能使用 CP1252。
+    print(f"smoke-data: {len(TESTS)} passed")
 
 
 if __name__ == "__main__":
