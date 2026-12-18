@@ -283,7 +283,7 @@ describe("asg extensions list", () => {
     });
   });
 
-  it("只有 asg-plugin.json 的目录在列表里提示升级插件", async () => {
+  it("只有 asg-plugin.json 的目录按缺少 V2 清单处理，不提示旧清单或旧版本号", async () => {
     const root = tempRoot();
     writeManifest(
       root,
@@ -301,10 +301,12 @@ describe("asg extensions list", () => {
 
     const result = await run({ root, reporter: fakeReporter(), rest: ["list"] });
 
-    expect(result.human).toContain("asg-extension.json");
-    expect(result.human).toContain("asg extensions install");
+    expect(result.human).toContain("未找到 asg-extension.json");
+    expect(result.human).not.toContain("asg-plugin.json");
+    expect(result.human).not.toContain("0.4.0");
+    expect(result.human).not.toContain("asg extensions install");
     expect(result.data).toMatchObject({
-      extensions: [{ id: "demo-fetch", error: expect.stringContaining("asg-extension.json") }],
+      extensions: [{ id: "demo-fetch", error: "未找到 asg-extension.json" }],
     });
   });
 

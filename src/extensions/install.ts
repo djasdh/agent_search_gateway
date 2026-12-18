@@ -26,9 +26,6 @@ import {
 } from "./manifest.js";
 
 const CHECKSUMS_FILE = "SHA256SUMS";
-/** V1 文件名只用于诊断旧安装，不再参与发现或解析。 */
-const LEGACY_MANIFEST_FILE = "asg-plugin.json";
-const LEGACY_UPGRADE_MESSAGE = `未找到 ${V2_MANIFEST_FILE}；0.4.0 起不再加载 ${LEGACY_MANIFEST_FILE}，请执行 asg extensions install <repo>`;
 const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\/[A-Za-z0-9._-]+$/;
 
 export interface RequestOptions {
@@ -492,7 +489,7 @@ async function resolveInstallRelease(
   const manifestUrl = requireReleaseAsset(
     release,
     V2_MANIFEST_FILE,
-    `release ${release.tag} 缺少资产 ${V2_MANIFEST_FILE}（0.4.0 起不再接受 ${LEGACY_MANIFEST_FILE}）`,
+    `release ${release.tag} 缺少资产 ${V2_MANIFEST_FILE}`,
   );
   const checksumsUrl = requireReleaseAsset(
     release,
@@ -694,15 +691,6 @@ export async function installExtension(
   }
 }
 
-function missingManifestItem(dir: string, name: string): InstalledExtension {
-  const onlyLegacy = fs.existsSync(path.join(dir, LEGACY_MANIFEST_FILE));
-  return {
-    id: name,
-    path: dir,
-    error: onlyLegacy ? LEGACY_UPGRADE_MESSAGE : `未找到 ${V2_MANIFEST_FILE}`,
-  };
-}
-
 function readManifestEntry(
   manifestPath: string,
   dir: string,
@@ -757,7 +745,9 @@ function listExtensionEntry(
   if (!entry.isDirectory() || entry.name.startsWith(".")) return null;
   const dir = path.join(baseDir, entry.name);
   const manifestPath = path.join(dir, V2_MANIFEST_FILE);
-  if (!fs.existsSync(manifestPath)) return missingManifestItem(dir, entry.name);
+  if (!fs.existsSync(manifestPath)) {
+    return { id: entry.name, path: dir, error: `未找到 ${V2_MANIFEST_FILE}` };
+  }
 
   const read = readManifestEntry(manifestPath, dir, entry.name);
   if ("item" in read) return read.item;
@@ -797,9 +787,6 @@ export function loadInstalledManifest(root: string, id: string): ExtensionManife
   const dir = path.join(extensionsDir(root), id);
   const manifestPath = path.join(dir, V2_MANIFEST_FILE);
   if (!fs.existsSync(manifestPath)) {
-    if (fs.existsSync(path.join(dir, LEGACY_MANIFEST_FILE))) {
-      throw new CliError("PLUGIN_FAILED", EXIT.INVALID, LEGACY_UPGRADE_MESSAGE);
-    }
     throw new CliError("PLUGIN_UNKNOWN", EXIT.MISSING, `未安装插件：${id}`);
   }
 

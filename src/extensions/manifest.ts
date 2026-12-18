@@ -1,7 +1,6 @@
 /** 第三方扩展 manifest 的解析。
  *
- * 0.4.0 起只接受 V2：`asg-extension.json` + `api_version: 2`。
- * V1 `asg-plugin.json` 不再解析；调用方遇到旧文件时应提示用户升级插件。
+ * 只接受 V2：`asg-extension.json` + `api_version: 2`。
  *
  * 这一层不做严格校验：未知字段忽略，只保留字段类型、必填项和路径安全约束。
  */
@@ -222,19 +221,6 @@ function parseManifestJson(text: string, file: string): unknown {
   }
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function assertManifestApiVersion(raw: unknown, file: string): void {
-  if (!isPlainRecord(raw)) return;
-  if (raw.api_version !== 2) {
-    throw new ManifestError(
-      `${file} 校验失败：0.4.0 起只接受 asg-extension.json（api_version: 2）；V1 插件请升级到 0.2.x`,
-    );
-  }
-}
-
 function assertManifestConfigSchema(configSchema: unknown, file: string): void {
   if (configSchema === undefined) return;
   try {
@@ -247,7 +233,6 @@ function assertManifestConfigSchema(configSchema: unknown, file: string): void {
 /** 解析 manifest 文本；失败抛 ManifestError（中文说明）。 */
 export function parseManifest(text: string, file: string = V2_MANIFEST_FILE): ExtensionManifest {
   const raw = parseManifestJson(text, file);
-  assertManifestApiVersion(raw, file);
 
   const result = manifestV2Schema.safeParse(raw);
   if (!result.success) {

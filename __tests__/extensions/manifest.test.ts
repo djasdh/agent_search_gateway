@@ -59,18 +59,25 @@ describe("插件 manifest", () => {
     expect(isValidExtensionVersion("1.2.3-beta.1")).toBe(true);
   });
 
-  it("0.4.0 起只接受 api_version 2", () => {
+  it("只接受 api_version 2", () => {
     expect(parseManifest(manifest()).api_version).toBe(2);
     for (const apiVersion of [1, 3, "2", undefined]) {
       expect(
         () => parseManifest(manifest({ api_version: apiVersion })),
         String(apiVersion),
-      ).toThrow(/0\.4\.0 起只接受 asg-extension\.json（api_version: 2）/);
+      ).toThrow(/asg-extension\.json.*api_version.*2/);
     }
   });
 
-  it("默认按 asg-extension.json 报告 V1 错误", () => {
-    expect(() => parseManifest(manifest({ api_version: 1 }))).toThrow(/asg-extension\.json/);
+  it("api_version 错误只提示 V2 清单，不提示旧清单或旧版本号", () => {
+    let message = "";
+    try {
+      parseManifest(manifest({ api_version: 1 }));
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain("asg-extension.json");
+    expect(message).not.toMatch(/0\.4\.0|0\.2\.x|V1|asg-plugin\.json/);
   });
 
   it("provides 只接受 search/fetch", () => {

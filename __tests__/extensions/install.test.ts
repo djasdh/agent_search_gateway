@@ -231,15 +231,22 @@ describe("安装扩展", () => {
     expect(fs.existsSync(path.join(result.path, "asg-plugin.json"))).toBe(false);
   });
 
-  it("release 只有 asg-plugin.json 时拒绝安装", async () => {
-    const deps = fakeDeps({ omit: ["asg-extension.json"] });
+  it("release 仅含旧清单 asg-plugin.json 时按缺少 V2 清单拒绝安装", async () => {
+    const deps = fakeDeps({
+      release: {
+        tag_name: "v1.2.3",
+        assets: [
+          { name: "asg-plugin.json", browser_download_url: "https://example.test/asg-plugin.json" },
+          { name: "index.mjs", browser_download_url: "https://example.test/index.mjs" },
+          { name: "SHA256SUMS", browser_download_url: "https://example.test/SHA256SUMS" },
+        ],
+      },
+    });
     await expect(
       installExtension({ root: tempRoot(), repo: "owner/demo", deps }),
     ).rejects.toMatchObject({
       code: "PLUGIN_FAILED",
-      message: expect.stringMatching(
-        /缺少资产 asg-extension\.json（0\.4\.0 起不再接受 asg-plugin\.json）/,
-      ),
+      message: "release v1.2.3 缺少资产 asg-extension.json",
     });
   });
 
@@ -504,7 +511,7 @@ describe("列出与卸载扩展", () => {
     expect(list[1]!.error).toBeUndefined();
   });
 
-  it("只有 asg-plugin.json 时提示升级插件", () => {
+  it("只有 asg-plugin.json 时保留旧样本并统一提示缺少 V2 清单", () => {
     const root = tempRoot();
     writeExtension(
       root,
@@ -515,8 +522,10 @@ describe("列出与卸载扩展", () => {
 
     const item = listExtensions(root)[0]!;
     expect(item.id).toBe("demo-fetch");
-    expect(item.error).toContain("未找到 asg-extension.json");
-    expect(item.error).toContain("asg extensions install");
+    expect(fs.existsSync(path.join(extensionsPath(root), "demo-fetch", "asg-plugin.json"))).toBe(
+      true,
+    );
+    expect(item.error).toBe("未找到 asg-extension.json");
   });
 
   it("没有 manifest 时提示未找到 asg-extension.json", () => {
@@ -524,8 +533,7 @@ describe("列出与卸载扩展", () => {
     fs.mkdirSync(path.join(extensionsPath(root), "no-manifest"), { recursive: true });
 
     const item = listExtensions(root)[0]!;
-    expect(item.error).toContain("未找到 asg-extension.json");
-    expect(item.error).not.toContain("asg extensions install");
+    expect(item.error).toBe("未找到 asg-extension.json");
   });
 
   it("目录名与 manifest.id 不一致时标记 error", () => {
