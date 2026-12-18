@@ -6,15 +6,18 @@ import { resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import type { PythonHost } from "../../python/host.js";
-import { runPython, type PythonRunResult } from "../../python/runner.js";
+import { runPython, type PythonPackages, type PythonRunResult } from "../../python/runner.js";
 import type { CommandFn, CommandResult } from "../context.js";
 import { CliError, EXIT } from "../errors.js";
 import type { Reporter } from "../output.js";
 
 const TIMEOUT_MS = 5 * 60 * 1000;
 
+const REQUIREMENT_PATTERN =
+  /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:==[A-Za-z0-9](?:[A-Za-z0-9._+!-]*[A-Za-z0-9])?)?$/;
+
 const USAGE =
-  "用法: asg python (-c <code> | - | <script.py>)\n\n" +
+  "用法: asg python [--with <name[==version]>]... (-c <code> | - | <script.py>)\n\n" +
   "在调用目录执行本地 Python；首次调用 discover/search/fetch/resolve/publish 时才按 --root 装配网关。";
 
 function usage(message: string): never {
@@ -58,6 +61,42 @@ async function readScript(path: string): Promise<string> {
   } catch (error) {
     throw new CliError("UNEXPECTED", EXIT.MISSING, `无法读取 Python 脚本 ${path}：${errorMessage(error)}`);
   }
+}
+
+function validateRequirement(value: string): string {
+  if (!REQUIREMENT_PATTERN.test(value)) {
+    usage(`--with 仅接受 name 或 name==version（禁止选项注入）：${value}\n${USAGE}`);
+  }
+  return value;
+}
+
+function parseWith(rest: string[]): { requirements: string[]; remaining: string[] } {
+  const requirements: string[] = [];
+  let index = 0;
+  while (index < rest.length) {
+    const arg = rest[index]!;
+    let value: string;
+    if (arg === "--with") {
+      if (index + 1 >= rest.length) usage(`--with 需要包声明\n${USAGE}`);
+      value = rest[index + 1]!;
+      index += 2;
+    } else if (arg.startsWith("--with=")) {
+      value = arg.slice("--with=".length);
+      index += 1;
+    } else {
+      break;
+    }
+    requirements.push(validateRequirement(value));
+  }
+  return { requirements, remaining: rest.slice(index) };
+}
+
+function packagesOption(root: string, requirements: string[]): PythonPackages | undefined {
+  if (requirements.length === 0) return undefined;
+  const wheelhouse = process.env.ASG_PYTHON_WHEELHOUSE?.trim();
+  return wheelhouse
+    ? { requirements, root, wheelhouse }
+    : { requirements, root };
 }
 
 function noExtra(rest: string[], label: string): void {
@@ -119,7 +158,8 @@ function finishRun(
 }
 
 export const run: CommandFn = async ({ root, reporter, rest }) => {
-  const code = await loadCode(rest);
+  const parsed = parseWith(rest);
+  const code = await loadCode(parsed.remaining);
   const executable = resolveExecutable();
   const cwd = process.cwd();
   let hostPromise: Promise<PythonHost | null> | undefined;
@@ -142,6 +182,7 @@ export const run: CommandFn = async ({ root, reporter, rest }) => {
       code,
       timeoutMs: TIMEOUT_MS,
       signal: controller.signal,
+      packages: packagesOption(root, parsed.requirements),
       call: async (method, params, signal) => {
         if (signal.aborted) throw new Error("调用已取消");
         if (!hostPromise) {
