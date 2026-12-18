@@ -226,11 +226,11 @@ describe("加载 fetch 扩展", () => {
     const plugin = loaded.fetch[0]!;
     expect(plugin).toMatchObject({
       id: "demo-fetch",
-      name: "demo-fetch",
       displayName: "Demo Fetch",
       platform: "example",
       capabilities: [{ name: "page" }],
     });
+    expect(plugin).not.toHaveProperty("name");
     expect(plugin.match(new URL("https://example.com/a"))).toBe(true);
     expect(plugin.match(new URL("https://other.com/a"))).toBe(false);
     await expect(plugin.fetch(new URL("https://example.com/a"), {} as never)).resolves.toMatchObject({
@@ -353,7 +353,7 @@ describe("坏包隔离与校验", () => {
       expect(loaded.fetch).toEqual([]);
       expect(loaded.errors[0]).toMatchObject({
         id: "demo-fetch",
-        error: expect.stringContaining("api_version: 2"),
+        error: expect.stringMatching(/api_version.*2/),
       });
       expect(loaded.errors[0]!.error).toContain("asg-extension.json");
     }
@@ -384,26 +384,27 @@ describe("坏包隔离与校验", () => {
     expect(loaded.fetch.map((plugin) => plugin.id)).toEqual(["demo-v1", "demo-v2"]);
   });
 
-  it("只有 asg-plugin.json 时产生可操作的升级错误", async () => {
+  it("只有 asg-plugin.json 时保留旧样本并按缺少 V2 清单拒绝加载", async () => {
     const root = tempRoot();
     const dir = path.join(extensionsDir(root), "demo-v1");
     fs.mkdirSync(dir, { recursive: true });
+    const legacyPath = path.join(dir, "asg-plugin.json");
     fs.writeFileSync(
-      path.join(dir, "asg-plugin.json"),
+      legacyPath,
       JSON.stringify({ ...manifest(), api_version: 1 }),
       "utf8",
     );
     fs.writeFileSync(path.join(dir, "index.mjs"), FETCH_ENTRY, "utf8");
 
     const loaded = await loadExtensions(root);
+    expect(fs.existsSync(legacyPath)).toBe(true);
     expect(loaded.fetch).toEqual([]);
     expect(loaded.errors).toEqual([
       {
         id: "demo-v1",
-        error: expect.stringContaining("未找到 asg-extension.json"),
+        error: "未找到 asg-extension.json",
       },
     ]);
-    expect(loaded.errors[0]!.error).toContain("请执行 asg extensions install");
   });
 
   it("缺少 manifest / 条目导入失败时只记录对应错误", async () => {
@@ -424,7 +425,7 @@ describe("坏包隔离与校验", () => {
     expect(loaded.fetch).toEqual([]);
     expect(loaded.errors).toEqual([
       { id: "import-fails", error: expect.stringContaining("boom") },
-      { id: "no-manifest", error: expect.stringContaining("asg-extension.json") },
+      { id: "no-manifest", error: "未找到 asg-extension.json" },
     ]);
     expect(warnings).toHaveLength(2);
   });

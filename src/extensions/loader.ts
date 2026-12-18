@@ -1,7 +1,7 @@
 /** 第三方扩展的运行时加载：扫描 `data/extensions`，按 manifest 读取入口模块。
  *
  * 约定（见 docs/extensions.md）：
- * - 只加载 `asg-extension.json`（api_version: 2）；只有 `asg-plugin.json` 的旧安装会报错；
+ * - 只接受 `asg-extension.json`（api_version: 2）；
  * - 目录名必须等于 `manifest.id`，否则视为坏包；
  * - `provides: ["fetch"]` 读取命名导出 `fetch`，`provides: ["search"]` 读取 `engine`；
  * - `manifest.objects` 非空时读取命名导出 `resolve`（`provides: []` 也可只声明对象）；
@@ -51,10 +51,6 @@ import {
 } from "./services.js";
 
 export { extensionsDir };
-
-/** V1 文件名只用于诊断旧安装，不再参与发现或解析。 */
-const LEGACY_MANIFEST_FILE = "asg-plugin.json";
-const LEGACY_UPGRADE_MESSAGE = `未找到 ${V2_MANIFEST_FILE}；0.4.0 起不再加载 ${LEGACY_MANIFEST_FILE}，请执行 asg extensions install <repo>`;
 
 export interface LoadedExtensions {
   fetch: FetchProvider[];
@@ -163,7 +159,7 @@ function fetchMetadata(
   };
 }
 
-/** 用 manifest 覆盖 fetch provider 的身份元数据，函数实现与可选字段原样保留。 */
+/** 用 manifest 覆盖 fetch provider 的身份元数据，剔除入口的 name/description/aliases。 */
 function toFetchProvider(
   manifest: ExtensionManifest,
   raw: Record<string, unknown>,
@@ -174,13 +170,13 @@ function toFetchProvider(
 
   const capabilities = normalizeFetchCapabilities(raw.capabilities);
   const copy = { ...raw };
+  delete copy.name;
   delete copy.description;
   delete copy.aliases;
 
   return {
     ...(copy as unknown as FetchProvider),
     id: manifest.id,
-    name: manifest.id,
     displayName: manifest.name,
     ...fetchMetadata(raw, manifest),
     capabilities,
@@ -743,28 +739,17 @@ interface ResolvedExtensionConfig {
   pluginConfig: Readonly<Record<string, unknown>>;
 }
 
-async function readExtensionEntries(
-  baseDir: string,
-  result: LoadedExtensions,
-  logger: Logger | undefined,
-): Promise<Dirent[]> {
+async function readExtensionEntries(baseDir: string): Promise<Dirent[]> {
   try {
     return await fs.readdir(baseDir, { withFileTypes: true });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      fail(result, logger, "extensions", error);
-    }
-    return [];
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
   }
 }
 
 function isExtensionDirectory(entry: Dirent): boolean {
   return entry.isDirectory() && !entry.name.startsWith(".");
-}
-
-function missingManifestMessage(dir: string): string {
-  const onlyLegacy = fsSync.existsSync(path.join(dir, LEGACY_MANIFEST_FILE));
-  return onlyLegacy ? LEGACY_UPGRADE_MESSAGE : `未找到 ${V2_MANIFEST_FILE}`;
 }
 
 async function readExtensionManifest(
@@ -774,7 +759,7 @@ async function readExtensionManifest(
 ): Promise<ExtensionManifest | undefined> {
   const manifestPath = path.join(dir, V2_MANIFEST_FILE);
   if (!fsSync.existsSync(manifestPath)) {
-    fail(load.result, load.opts.logger, dirName, missingManifestMessage(dir));
+    fail(load.result, load.opts.logger, dirName, `未找到 ${V2_MANIFEST_FILE}`);
     return undefined;
   }
   let text: string;
@@ -1043,7 +1028,7 @@ export async function loadExtensions(
   const objects = new Map<string, ObjectPlugin>();
   const result: LoadedExtensions = { fetch: [], engines: [], objects, errors: [] };
   const baseDir = extensionsDir(root);
-  const entries = await readExtensionEntries(baseDir, result, opts.logger);
+  const entries = await readExtensionEntries(baseDir);
   const load: ExtensionLoadContext = {
     root,
     baseDir,
