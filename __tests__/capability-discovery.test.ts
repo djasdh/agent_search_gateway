@@ -492,11 +492,15 @@ function discoveryConfig(
   };
 }
 
+function mockNoSearchProviders(): void {
+  const providers = vi.spyOn(engineRegistry, "allProviders").mockReturnValue([]);
+  defer(() => providers.mockRestore());
+}
+
 async function setupEmptyGateway(): Promise<GatewayHandle> {
   const root = createTempRoot("asg-capability-tools-");
   defer(() => removeTempRoot(root));
-  const providers = vi.spyOn(engineRegistry, "allProviders").mockReturnValue([]);
-  defer(() => providers.mockRestore());
+  mockNoSearchProviders();
   const port = await getFreeLoopbackPort();
   const loaded = loadGatewayConfig(root, buildGatewayConfig(root, port, {}));
   const gateway = await startGateway(loaded);
@@ -544,6 +548,7 @@ async function setupFetchOnlyFixture(): Promise<{
   const fetchLogPath = join(root, "fetch-plugin-calls.jsonl");
   writeFileSync(fetchLogPath, "", "utf8");
   installFetchPlugin(root, fetchLogPath);
+  mockNoSearchProviders();
   vi.spyOn(process, "cwd").mockReturnValue(root);
   const port = await getFreeLoopbackPort();
   const loaded = loadGatewayConfig(root, buildGatewayConfig(root, port, {}));
@@ -713,7 +718,7 @@ function expectEnumProperty(
   values: readonly string[],
 ): void {
   expect(prop).toMatchObject({ type: "string" });
-  expect(prop?.enum).toEqual(expect.arrayContaining(values));
+  expect(prop?.enum).toEqual(expect.arrayContaining([...values]));
   expect(prop?.enum).toHaveLength(values.length);
 }
 
