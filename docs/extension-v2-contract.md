@@ -125,7 +125,7 @@ interface ExtensionManifestV2 extends Described {
   /** 抓取通道声明；省略或空数组表示不声明 fetch 通道。 */
   fetch_channels?: ExtensionFetchChannel[];
 
-  /** 搜索源声明；可选，仅用于展示（补展示名）。 */
+  /** 搜索源声明；可选，提供本地展示名与能力目录说明（供 search_capabilities 检索）。 */
   search_engines?: ExtensionSearchEngine[];
 
   /** 业务对象声明；可选，非空时入口需导出 resolve。 */
@@ -182,10 +182,14 @@ interface ExtensionSearchEngine extends Described {
   /** 规范搜索源 ID：group:name；group 只能是 gateway.search / gateway.reverse_image。 */
   id: string;
 
-  /** 展示名；缺省用 id。 */
+  /** 展示名；入口 displayName 优先，缺省回退 manifest.name。 */
   name?: string;
 }
 ```
+
+- `description` 来自共享 `Described`（可选字符串），用于本地能力目录工具 `search_capabilities` 的检索与展示；它不声明运行期类别或能力（以入口 `capabilities(ctx)` 为准）。
+- `displayName` 解析优先级：入口 `engine.displayName` → `search_engines[].name` → `manifest.name`；`description` 解析优先级：`manifest.search_engines[].description` → 入口 `engine.description` → `manifest.description`。
+- 这些字段只作本地元数据：加载与查询不访问上游，不自动调用上游 MCP `tools/list`，也不替代 `capabilities(ctx)` 的能力声明。详见 [网关协议](gateway-protocol.md) 6.3。
 
 ### 2.6 业务对象（objects）
 
@@ -233,7 +237,7 @@ interface ExtensionObjectDefinition extends Described {
 - `fetch_channels[].backends` 可省略或为空；非空时元素唯一、必须存在于 `backends[]`、不能跨 channel 共用。
 - 一个 backend 可以不被任何 channel 引用。
 - channel alias 不能映射到不同 channel。
-- `search_engines` 可省略；声明时仅用于展示，`id` 必须为 `gateway.search:*` 或 `gateway.reverse_image:*`。
+- `search_engines` 可省略；声明时用于本地展示与能力目录元数据（展示名与 `description`），`id` 必须为 `gateway.search:*` 或 `gateway.reverse_image:*`；运行时仍以入口 `engine` 为准。
 - search engine id 在同一扩展内唯一。
 - `backends` 非空时 entry 应导出 `setup`；该导出由 CLI 的 setup 阶段执行并检查（`--no-setup` 可跳过执行），manifest 解析与运行时加载不检查。
 
@@ -401,6 +405,12 @@ interface EngineProvider {
   /** 展示名。 */
   displayName: string;
 
+  /** 源能力及使用场景说明（本地能力目录元数据）。 */
+  description?: string;
+
+  /** 同一搜索源的别名（目录检索与源解析）。 */
+  aliases?: readonly string[];
+
   /** 运行期能力；不写入 manifest。 */
   runtime: EngineRuntime;
 
@@ -506,6 +516,13 @@ interface GatewaySearchError {
 `limit` / `hot` / `timeoutMs`；内部字段统一 camelCase，`SourceCapability` 没有 `options` 字段。
 入口既有搜索接口（`id` / `group` / `name` / `runtime.search` / `capabilities` 等）保持不变。
 
+**本地能力目录元数据**：网关 MCP 只读工具 `search_capabilities` 用本地源目录做模糊检索，不访问上游、不执行搜索 runtime、不自动调用上游 MCP `tools/list`，也不承诺语义模型召回。它使用扩展声明的以下公开元数据：
+
+- `manifest.search_engines[].description`（缺省回退入口 `engine.description` / `manifest.description`）作为源说明；`displayName` 按 2.5 优先级；入口 `aliases` 进入源目录，既用于能力目录检索，也参与显式选源/路由等源标识解析（精确 `sourceId` 优先，按源名 / 源 ID / 别名唯一匹配，歧义或未知拒绝）。
+- `capabilities(ctx)` 返回项的 `category`、`description`、`examples`、`requiresQuery` 作为类别与能力说明/示例；能力未提供 `description` 时 `descriptionOfCapability` 回退到类别定义说明；公开展示/说明文本每项或单条示例最多 500 字，`examples` 最多保留 10 条。
+- 输出字段为 `sourceId`、`displayName`、`description?`、`category`、`descriptionOfCapability?`、`examples?`、`requiresQuery`、`available`，结果中的 `sourceId` 可直接用于 `search` 的 `engines`、`category` 可直接用于 `categories`。loader 会在加载时与查询输出前对公开说明/示例/展示文本脱敏，但 `sourceId`、`name`、`category`、`aliases` 等标识/路由字段原样保留、不被脱敏覆盖；未提供说明或示例时对应字段省略；`query` 原文不回显在文本或结构化结果中。
+- MCP 标准 `tools/list` 是客户端发现网关自身工具定义的协议方法，`search_capabilities` 是通过 `tools/call` 调用的网关工具，只返回搜索源/类别能力目录；两者不是同一层概念。完整参数、匹配和输出契约见 [网关协议](gateway-protocol.md) 6.3。
+
 **无状态契约**：一次搜索只取决于本次请求、显式配置、能力、外部输入与本次执行条件。网关不跨请求保存冷却、额度封禁、健康评分、轮换游标或累计账本；某次 429、额度耗尽或失败不阻止后续请求调用同源。插件可显式使用隔离的 `ctx.cache` / 文件 / `ctx.index`，但核心不自动读写历史结果。
 
 **可选 `billing`**：成功与失败结果都可带 `billing`；源可不报告，缺失不等于零，显式零保留。`upstreamCalls` 为非负整数；`usage[]` 的 `unit` 非空、`amount` 有限且非负；`cost` 的 `currency` 非空、`amount` 有限且非负、`estimated` 必填布尔。非法字段/项由网关丢弃并记录诊断，不丢弃合法候选；旧字段（`calls` / `billedCalls` / `estimatedCostUsd` / `billingKnown` 等）不解释为已知用量。汇总只按相同单位、相同币种与相同实报/估算口径进行，部分已知时标明覆盖范围；仅输出到本次观测，不跨请求累计（见 [网关协议](gateway-protocol.md) 6.1）。
@@ -580,7 +597,7 @@ type ObjectResolveFunction = (
 - manifest 不复制 `kind` / `capabilities`。
 - entry 导出 `channels` 时，id 集合应与 manifest `fetch_channels` 一致（规范约束；当前 loader 不读取或校验 entry 的 `channels`）。
 - entry 不导出 `channels` 时，manifest 仅作目录元数据。
-- `manifest.search_engines` 可选且仅用于展示：按 `id` 匹配入口 `engine` 补展示名；运行时以入口导出的 `engine` 为准。
+- `manifest.search_engines` 可选，用于本地展示与能力目录元数据：按 `id` 匹配入口 `engine` 补展示名与 `description`（缺省回退入口/扩展说明）；运行时仍以入口导出的 `engine` 为准，不因此访问上游或调用 `tools/list`。
 - 入口 `engine` 必填 `id` / `group` / `name` / `runtime.search` / `capabilities`，`id` 必须为 `${group}:${name}`。
 - manifest `objects` 只作对象声明；非空时 `id` 不能为 `web` / `file`、`type` 唯一，入口需导出 `resolve`；`schema` 仅随声明保留，未进入 Catalog/CLI 展示。
 - `resolve` 返回的 `type` 必须属于 `manifest.objects`；网关不按 `schema` 校验 `data`，失败不回退；插件自定义错误码透传规则见 3.4。

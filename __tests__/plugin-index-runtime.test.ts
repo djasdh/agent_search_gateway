@@ -159,7 +159,7 @@ afterEach(async () => {
 });
 
 describe("插件向量索引配置与入口契约", () => {
-  it("plugin_index 默认关闭，manifest 接受基础设施服务，MCP 不新增工具或参数", async () => {
+  it("plugin_index 默认关闭，manifest 接受基础设施服务，MCP 新增能力发现工具但 search 参数不变", async () => {
     expect(defaultSettings().plugin_index).toEqual({ enabled: false });
     const manifest = parseManifest(JSON.stringify({
       id: "infra-probe", name: "Infra", version: "1.0.0", api_version: 2,
@@ -174,7 +174,9 @@ describe("插件向量索引配置与入口契约", () => {
     });
     const client = await openSession(settings);
     const listed = await client.listTools();
-    expect(listed.tools.map((tool) => tool.name).sort()).toEqual(["fetch", "health", "search"]);
+    expect(listed.tools.map((tool) => tool.name).sort()).toEqual([
+      "fetch", "health", "search", "search_capabilities",
+    ]);
     const searchTool = listed.tools.find((tool) => tool.name === "search")!;
     const searchProps = (searchTool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
     expect(Object.keys(searchProps).sort()).toEqual([

@@ -7,6 +7,7 @@
 
 import type { McpSourceSettings } from "../../settings/index.js";
 import type { SourceErrorCategory } from "../../search/source-error.js";
+import { nonEmptyString } from "../values.js";
 import type {
   EngineProvider,
   GatewaySearchError,
@@ -313,12 +314,17 @@ export function createMcpProvider(
   id: string,
   settings: McpSourceSettings,
 ): EngineProvider {
+  const displayName = nonEmptyString(settings.display_name) ?? id;
+  const description = nonEmptyString(settings.description);
+  const aliases = settings.aliases?.length ? settings.aliases : undefined;
   return {
     id,
     group: "gateway.search",
     name: id,
     kind: "gateway",
-    displayName: id,
+    displayName,
+    ...(description ? { description } : {}),
+    ...(aliases ? { aliases } : {}),
     capabilities: () =>
       settings.categories.map((category) => ({
         category,

@@ -99,6 +99,15 @@ const httpUrlSchema = z
     { message: "URL 必须是有效的 http/https 地址" },
   );
 
+const sourceMetadataSchema = {
+  display_name: z.string().trim().min(1, "display_name 不能为空").optional(),
+  description: z.string().trim().min(1, "description 不能为空").optional(),
+  aliases: z
+    .array(z.string().trim().min(1, "aliases 不能包含空项"))
+    .refine((items) => new Set(items).size === items.length, "aliases 不能包含重复项")
+    .optional(),
+};
+
 export const searxngSourceSchema = z
   .object({
     type: z.literal("searxng"),
@@ -106,6 +115,7 @@ export const searxngSourceSchema = z
     id: sourceIdSchema.optional(),
     url: httpUrlSchema,
     timeout_ms: z.number().int().positive().default(5000),
+    ...sourceMetadataSchema,
   })
   .strict();
 
@@ -180,6 +190,7 @@ export const mcpSourceSchema = z
     input: mcpInputMappingSchema,
     output: mcpOutputMappingSchema,
     timeout_ms: z.number().int().positive().optional(),
+    ...sourceMetadataSchema,
   })
   .strict();
 

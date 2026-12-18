@@ -5,7 +5,7 @@
  * - 目录名必须等于 `manifest.id`，否则视为坏包；
  * - `provides: ["fetch"]` 读取命名导出 `fetch`，`provides: ["search"]` 读取 `engine`；
  * - `manifest.objects` 非空时读取命名导出 `resolve`（`provides: []` 也可只声明对象）；
- * - `fetch_channels` 只用于派生 platform，`search_engines` 只补展示名；
+ * - `fetch_channels` 只用于派生 platform，`search_engines` 补充展示名、描述等展示元数据；
  * - manifest 声明 `backends` 时，把后端目录与状态注入插件上下文；
  * - 单个插件加载失败只记录 error + warn，不影响网关启动与其它插件。
  */
@@ -25,6 +25,7 @@ import type {
 import type { FetchProvider } from "../fetch/plugins/types.js";
 import type { Logger } from "../logger.js";
 import { resolveSecretValue } from "../settings/secret-ref.js";
+import { redactString } from "../utils/redact.js";
 import { abortError } from "../utils/timeout.js";
 import { deepFreeze, resolvePluginConfig } from "./config.js";
 import {
@@ -261,6 +262,18 @@ function engineDisplayName(
   return own ?? declaredEngine?.name ?? manifest.name;
 }
 
+function engineDescription(
+  raw: Record<string, unknown>,
+  declaredEngine: { description?: string } | undefined,
+  manifest: ExtensionManifest,
+): string | undefined {
+  return (
+    trimmedString(declaredEngine?.description) ??
+    trimmedString(raw.description) ??
+    trimmedString(manifest.description)
+  );
+}
+
 function bindEngineAvailable(raw: Record<string, unknown>): EngineProvider["available"] {
   if (typeof raw.available !== "function") return () => true;
   return (raw.available as EngineProvider["available"]).bind(raw);
@@ -281,7 +294,7 @@ function toEngineProvider(manifest: ExtensionManifest, raw: Record<string, unkno
   validateEngineIdentity(raw);
   validateEngineRuntime(raw);
 
-  // manifest 的 search_engines 只补展示名；入口 engine 仍是运行时事实。
+  // manifest 的 search_engines 补充展示名、描述等展示元数据；入口 engine 仍是运行时事实。
   const declaredEngine = manifest.search_engines?.find((item) => item.id === raw.id);
   const requires = normalizeRequiresV2(manifest.id, raw.requiresV2);
   const enabledPath = normalizeEnabledPathV2(manifest.id, raw.enabledPathV2);
@@ -297,6 +310,7 @@ function toEngineProvider(manifest: ExtensionManifest, raw: Record<string, unkno
     pluginId: manifest.id,
     kind: "gateway",
     displayName: engineDisplayName(raw, declaredEngine, manifest),
+    description: engineDescription(raw, declaredEngine, manifest),
     capabilities: (raw.capabilities as EngineProvider["capabilities"]).bind(raw),
     available: bindEngineAvailable(raw),
     enabled: bindEngineEnabled(raw),
@@ -395,6 +409,32 @@ function withSyncErrorRedaction<This, Args extends unknown[], Result>(
   };
 }
 
+function redactCapability(
+  capability: SourceCapability,
+  secretValues: readonly string[],
+): SourceCapability {
+  if (!capability || typeof capability !== "object") return capability;
+  const next: SourceCapability = { ...capability };
+  if (typeof capability.description === "string") {
+    next.description = redactString(capability.description, secretValues);
+  }
+  if (Array.isArray(capability.examples)) {
+    next.examples = capability.examples.map((example) =>
+      typeof example === "string" ? redactString(example, secretValues) : example,
+    );
+  }
+  return next;
+}
+
+/** 只复制并脱敏能力声明中的公开说明字段，不改类别、ID、召回或原始声明。 */
+function redactCapabilityMetadata(
+  declared: readonly SourceCapability[],
+  secretValues: readonly string[],
+): readonly SourceCapability[] {
+  if (!Array.isArray(declared)) return declared;
+  return declared.map((capability) => redactCapability(capability, secretValues));
+}
+
 /**
  * 用 gateway.yaml / secrets.yaml 的 `extensions` 段包装插件 provider。
  *
@@ -474,11 +514,15 @@ function withExtensionOptions(
 
   const runtime = provider.runtime!;
   const rawCapabilities = withSyncErrorRedaction(
-    (ctx: EngineProviderContext) => provider.capabilities(augment(ctx)),
+    (ctx: EngineProviderContext) =>
+      redactCapabilityMetadata(provider.capabilities(augment(ctx)), secretValues),
     secretValues,
   );
   return {
     ...provider,
+    ...(typeof provider.description === "string"
+      ? { description: redactString(provider.description, secretValues) }
+      : {}),
     capabilities: withSyncErrorRedaction((ctx: EngineProviderContext) => {
       const declared = rawCapabilities(ctx);
       if (!hasRouting || !Array.isArray(declared)) return declared;

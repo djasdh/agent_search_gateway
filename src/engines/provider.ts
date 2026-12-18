@@ -161,6 +161,8 @@ export interface EngineProvider {
   name: string;
   kind: EngineKind;
   displayName: string;
+  /** 源能力及使用场景说明（真实元数据，不包含配置或隐私字段）。 */
+  description?: string;
   capabilities(ctx: EngineProviderContext): readonly SourceCapability[];
   /** 共享计费/额度账户标识（例如知乎站内与全网共用 `zhihu`）。 */
   account?: string;

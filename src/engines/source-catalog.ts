@@ -64,6 +64,7 @@ export interface SourceDescriptor {
   group: string;
   name: string;
   displayName: string;
+  description?: string;
   kind: "gateway" | "searxng";
   pluginId?: string;
   provider?: EngineProvider;
@@ -428,6 +429,8 @@ function providerIdentityFields(provider: EngineProvider): Partial<SourceDescrip
     account: provider.account ?? provider.id,
     aliases: Array.isArray(provider.aliases) ? [...provider.aliases] : [],
   };
+  const description = nonEmptyString(provider.description);
+  if (description) fields.description = description;
   if (provider.pluginId) fields.pluginId = provider.pluginId;
   if (provider.authHint) fields.authHint = provider.authHint;
   return fields;
@@ -620,11 +623,13 @@ function createNamedDescriptor(
   provider: EngineProvider,
 ): SourceDescriptor {
   const { parent, raw } = target;
+  const description = nonEmptyString(provider.description) ?? nonEmptyString(parent.description);
   return {
     id: raw,
     group: parent.group,
     name: raw,
     displayName: provider.displayName,
+    ...(description ? { description } : {}),
     kind: parent.kind,
     provider,
     account: parent.account,

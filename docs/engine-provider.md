@@ -30,7 +30,8 @@ interface EngineProvider {
   group: EngineGroup;
   name: string;
   kind: EngineKind;
-  displayName: string;     // 面向用户/错误文案
+  displayName: string;     // 面向用户/错误文案与本地能力目录
+  description?: string;    // 源能力说明（本地能力目录元数据，不含凭据）
   capabilities(ctx: EngineProviderContext): readonly SourceCapability[]; // 必填；类别/召回声明
   requires?: readonly string[];    // secrets.… / secret:<name> / config:…（外部扩展的 requiresV2 归一化结果）
   available(ctx): boolean; // 前置条件（密钥 / 上游能力开关）
@@ -40,7 +41,7 @@ interface EngineProvider {
   /** 可选预检：返回当次已验证范围的 runtime、跳过原因、本地非法或提示。 */
   prepareSearch?(options: SourceSearchOptions, ctx: EngineProviderContext): Promise<SearchPreparation>;
   account?: string;        // 源级并发等分组标识；不形成跨请求额度/冷却状态
-  aliases?: readonly string[]; // 同一搜索源的别名
+  aliases?: readonly string[]; // 同一搜索源的别名（本地目录检索与源解析）
   timeoutMs?(ctx): number | undefined; // 源默认超时，服务层再与请求剩余预算取最小
   authHint?: string;
 }
@@ -370,6 +371,7 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
 | 运行状态（M-05） | 请求内执行状态（无跨请求状态模块） | 只允许请求内排队、取消、预算、并发槽与本次终态；无跨请求冷却、额度封禁、健康评分或累计账本 |
 | 请求执行计划（M-06） | `src/search/routing.ts → buildRoutePlan` | 每次请求生成候选、角色、批次、预算与跳过原因；可复现签名用于复现与观测 |
 | 执行记录（M-07/T-02..04） | `SearchMetrics.sourceMetrics / routePlan / criticalPath` | 测试与正式请求共用同一执行路径与回调 |
+| 本地能力目录查询 | `src/engines/capability-search.ts` / `src/engines/capability-tool.ts` | 只读匹配当前源目录，MCP 只读工具 `search_capabilities`；不访问上游、不走搜索 runtime |
 
 ### 6.2 内置来源
 
@@ -432,3 +434,39 @@ search:
 - `asg categories list|explain|route|clear` 与运行期共用 `buildSourceCatalog` / `buildRoutePlan`；
   冲突（同源多角色、纳入并排除、已知源不支持类别、未知/歧义源）报告配置路径与原因。
 - 运行期和 bench 统一用 `createRuntimeSearchService` 创建服务。`scripts/bench-timing.ts` 使用 `bench/runtime.ts` 的正式工厂，装配同一套扩展、对象注册表与插件基础设施服务（缓存/索引/HTTP/抓取/浏览器/文件按配置可用性注入）。
+
+### 6.5 本地能力目录与 `search_capabilities`
+
+网关 MCP 暴露只读工具 `search_capabilities`（参数、返回结构和匹配规则的完整契约见 [网关协议](gateway-protocol.md) 6.3）。它按当前设置与已加载 provider 重建只读源目录并做本地模糊匹配，不修改目录、不调用 `runtime.search` 或源预检；`query` 可选且省略/空白时列出全部，`limit` 为 1–50 的整数默认 10。返回 `structuredContent: { total, results }` 与单个精简 `text` 内容块（不回显 `query` 原文；超出文本预算时省略其余条目并提示查看 `structuredContent`）；结果项中的 `sourceId` 可直接填入 `search` 的 `engines`，`category` 可直接填入 `categories`。空白查询与所有匹配均按稳定顺序输出；`total` 是 `limit` 截断前的匹配总数。
+
+**元数据来源（均为本地声明，不向上游发现）：**
+
+| 目录字段 | 本地来源 |
+| --- | --- |
+| `sourceId` / `displayName` / `aliases` | `EngineProvider` 的 `id` / `displayName` / `aliases`；配置的 `search.sources.<id>` 还可用 `display_name` / `aliases` 覆盖本地展示名与别名（缺省时 MCP 用实例 ID，SearXNG 用适配器默认展示名）；`aliases` 除目录检索外也进入源目录参与源解析（显式 `engines`、路由与 CLI 源引用按精确 `sourceId` 优先，按源名 / 源 ID / 别名唯一匹配，歧义或未知拒绝）；V2 入口的 `displayName` / `aliases` 经 loader 归一化 |
+| 源 `description` | 配置的 MCP/SearXNG 的 `description`；V2 用 `manifest.search_engines[].description`（loader 缺省回退入口 `description` / `manifest.description`）；内置 provider 的 `description` |
+| `category` / `descriptionOfCapability` / `examples` / `requiresQuery` | `EngineProvider.capabilities(ctx)` 返回的 `SourceCapability`（`category` / `description` / `examples` / `requiresQuery`），以及 `src/search/categories.ts` 的原生类别定义（名称、别名、说明）；能力未提供 `description` 时 `descriptionOfCapability` 回退到类别定义说明 |
+| `available` | 当前本地目录计算的启用/可用状态（`enabled`、`available` 与跳过原因）；不是上游实时健康探测结果 |
+
+匹配范围包括源名、源 ID、别名、类别（含原生类别别名与说明）、源说明、能力说明与示例。实现使用本地文本归一化、跨字段多词 AND；中文词 3 字及以上允许 1 个字轻微错字或相邻换位，1–2 字中文只做子串匹配、不容错；英文词 4 字起有界拼写容错（4–6 字 1 错，7 字及以上 2 错）；词长超过 32 字符时仅精确/子串匹配，不做错字扫描；**不调用也不承诺语义模型或 embedding 语义召回**。结果按 `(sourceId, category)` 去重，优先 `available` 源与精确 `sourceId` / `sourceId:category` 命中，其后按匹配分及稳定的 `sourceId` / `category` 排序，与注册顺序无关。公开展示/说明文本（`displayName`、`description`、`descriptionOfCapability`、`examples`）单字段或单条示例最多 500 字，`examples` 最多 10 条，并清洗敏感值；但 `sourceId`、`name`、`category`、`aliases` 等标识/路由字段原样保留、不被脱敏覆盖。不暴露 `provider`、`account`、`authHint`、`requires`、`skipReason`、`recall` 或私有配置，也不回显 `query` 原文。
+
+短例（`structuredContent`）：
+
+```json
+{
+  "total": 1,
+  "results": [
+    {
+      "sourceId": "gateway.search:example",
+      "displayName": "示例搜索",
+      "category": "example",
+      "descriptionOfCapability": "示例关键词搜索",
+      "examples": ["数据库事务"],
+      "requiresQuery": true,
+      "available": true
+    }
+  ]
+}
+```
+
+**与 MCP 标准 `tools/list` 区分**：`tools/list` 是 MCP 客户端发现网关自身工具 schema 的协议方法；`search_capabilities` 是通过 `tools/call` 调用的网关只读工具，只返回搜索源/类别目录。它不枚举 MCP 工具，也不会对配置的 MCP 源自动调用 `tools/list` 或任何上游工具。

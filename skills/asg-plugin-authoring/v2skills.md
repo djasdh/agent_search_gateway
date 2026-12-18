@@ -106,8 +106,7 @@ export async function setup(ctx) { ... }
 - 文件名是 `asg-extension.json`；`api_version` 必须是 `2`。
 - `version` 必须等于 Release tag 去掉 `v`。
 - `fetch_channels[].id` 必须是 `platform:channel`；同一个扩展用同一个 platform 前缀。
-- `search_engines` 可省略；声明时仅用于展示，`id` 只能是 `gateway.search:<name>` 或
-  `gateway.reverse_image:<name>`。
+- `search_engines` 可省略；声明时用于本地展示名与能力目录说明（`description` 会进入 `search_capabilities`），`id` 只能是 `gateway.search:<name>` 或 `gateway.reverse_image:<name>`；运行时仍以入口 `engine` 为准，不探测上游、不自动调用 `tools/list`。
 - `objects` 可省略；非空时 `manifest.id` 不能是 `web` / `file`，`type` 必填且插件内唯一，`schema` 必填且仅作发现元数据（不走 `config_schema` 校验；数组类型须声明 `items`；当前不用于 Catalog/CLI 展示），入口需导出 `resolve`。
 - `services` 可省略或为 `[]`；元素只能是 `"cache"` / `"index"` / `"http"` / `"fetch"` / `"browser"` / `"files"`，重复元素或未知服务名会被拒绝；按需声明，不用的服务不要声明。
 - `backends[].id` / `aliases` 只描述身份，不写下载地址或版本。
@@ -332,20 +331,27 @@ export const engine = {
   group: "gateway.search",
   name: "example",
   displayName: "Example Search",
+  description: "示例搜索源：支持关键词与热榜",
+  aliases: ["示例搜索", "example-search"],
 
   // 必填：类别与召回能力直接声明，字段用 camelCase，没有 options 字段。
+  // description / examples 是本地能力目录元数据，供 search_capabilities 检索与展示。
   capabilities(ctx) {
     return [
       {
         category: "example",
         own: true,
         requiresQuery: true,
+        description: "示例关键词搜索",
+        examples: ["数据库事务", "示例查询"],
         recall: { mode: "count", defaultLimit: 10, maxLimit: 50 },
       },
       {
         category: "example_hot",
         own: true,
         requiresQuery: false,
+        description: "获取当前热榜",
+        examples: ["今日热榜"],
         recall: { mode: "source" },
       },
     ];
@@ -437,8 +443,10 @@ URL 输入不建立额外文件授权（未声明 `"files"` 时 `ctx.files` 缺�
 不凭状态或关键词推断额度耗尽。搜索无跨请求网关状态：429、余额耗尽或失败只影响本次请求，不封禁后续调用
 （插件可显式使用隔离缓存/文件/索引，但核心不自动读写历史结果）。
 
-`manifest.search_engines` 可选，仅用于展示：按 `id` 匹配入口 `engine` 补展示名；运行时仍以入口
-`engine.id` 为准。
+`manifest.search_engines` 可选，用于本地展示名与能力目录：按 `id` 匹配入口 `engine` 补展示名和说明
+（`search_engines[].description` 优先，缺省回退入口 `description` / `manifest.description`）；运行时仍以入口
+`engine.id` 为准。展示名优先级为入口 `displayName` > `search_engines[].name` > `manifest.name`，入口
+`aliases` 进入源目录，既用于目录检索，也参与显式选源/路由的源标识解析（精确 `sourceId` 优先，按源名 / 源 ID / 别名唯一匹配，歧义或未知拒绝）。`search_engines` 元数据不触发上游访问或 MCP `tools/list`。
 CLI 类别覆盖只能绑定 `capabilities(ctx)` 实际声明的类别，不会补造未声明类别。
 网关自身的搜索源实例（SearXNG、MCP HTTP/stdio）在 `gateway.yaml → search.sources.<id>` 显式配置，
 字段与 MCP 输入/输出映射见 `docs/gateway-protocol.md` 1.1；旧顶层 `searxng`、`search.routing.searxng_role` 等旧入口启动即拒绝。
@@ -479,6 +487,37 @@ export async function resolve(address, { version, signal }, ctx) {
 - 返回 `{ type, data, version? }`；请求了 `version` 时返回版本必须一致，否则 `OBJECT_VERSION_MISMATCH`。失败不转交 URL 抓取或其它插件，网关不猜测地址类型。
 - `fetch.timeout_ms` 是 `fetch` / `web@` / 第三方对象读取共用的整次总期限；第三方对象宿主总期限到期返回 `OBJECT_TIMEOUT`，`web@` 超时沿用 `FETCH_TIMEOUT`。只有真正调用方 `signal` 取消才返回 `OBJECT_ABORTED`；插件内部超时/中止/抛错仍按原契约透传非空 `code` 或返回 `OBJECT_RESOLVE_FAILED`，不会伪装成宿主超时或调用方取消。
 - `address` 不能包含 NUL（`\u0000`），否则返回 `OBJECT_INVALID_REF`；插件抛错可带非空字符串 `code`（建议 `OBJECT_*` 形式，如 `OBJECT_DENIED` / `OBJECT_DISABLED`）并去除首尾空白后作为失败码透传，否则返回 `OBJECT_RESOLVE_FAILED`。
+
+### 5.2 本地能力目录（`search_capabilities`）
+
+网关 MCP 还暴露只读工具 `search_capabilities`，用于模糊查询当前本地搜索源能力目录，帮助选择 `search` 的 `engines` / `categories`：
+
+- 参数：`query` 可选（省略或空白时列出全部）；`limit` 为 1–50 的整数，默认 10。
+- 返回：`structuredContent` 含 `total`（截断前匹配总数）与 `results`，同时有单个精简 `text` 摘要块（不回显 `query` 原文，超出文本预算时提示查看 `structuredContent`）。结果项 `sourceId` 可直接填入 `search` 的 `engines`，`category` 可直接填入 `categories`（多个用逗号分隔）。
+- 结果项字段：`sourceId`、`displayName`、`description?`、`category`、`descriptionOfCapability?`、`examples?`、`requiresQuery`、`available`；能力未提供说明时 `descriptionOfCapability` 回退到类别说明；公开展示/说明文本每项或单条示例最多 500 字，`examples` 最多 10 条；仅输出公开元数据，敏感文本会脱敏但不覆盖 `sourceId`、`name`、`category`、`aliases` 等标识/路由字段。
+- 匹配源名、源 ID、别名、类别与类别说明、源说明、能力说明与示例；中文词 3 字及以上允许 1 个字轻微错字或相邻换位，1–2 字中文仅子串匹配、不容错；英文词 4 字起有界拼写容错（4–6 字 1 错，7 字及以上 2 错）；词长超过 32 字符时仅精确/子串匹配，不做错字扫描；多词要求全部命中。**不访问上游**，不调用 SearXNG / MCP / 搜索 runtime，不执行源预检；本地模糊匹配**不依赖或承诺语义模型**。
+- 让插件可被发现：填好 `manifest.search_engines[].description`、入口 `displayName` / `description` / `aliases`、`capabilities` 返回项的 `description` / `examples`。
+- **与 MCP 标准 `tools/list` 区分**：`tools/list` 是 MCP 客户端发现网关工具 schema 的协议方法；`search_capabilities` 是通过 `tools/call` 调用的网关只读能力目录工具，不自动调用或枚举上游 MCP 的 `tools/list`。
+
+示例结果（`structuredContent`）：
+
+```json
+{
+  "total": 1,
+  "results": [
+    {
+      "sourceId": "gateway.search:example",
+      "displayName": "Example Search",
+      "description": "示例搜索源：支持关键词与热榜",
+      "category": "example_hot",
+      "descriptionOfCapability": "获取当前热榜",
+      "examples": ["今日热榜"],
+      "requiresQuery": false,
+      "available": true
+    }
+  ]
+}
+```
 
 ---
 
@@ -627,7 +666,8 @@ Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
 - [ ] `entry` 是单个 `.mjs` / `.js` 文件，不含路径
 - [ ] `provides` 与入口导出一致
 - [ ] `fetch_channels[].id` 是 `platform:channel`，platform 前缀一致
-- [ ] `search_engines` 可选、仅展示；声明时 `id` 是 `gateway.search:*` / `gateway.reverse_image:*`
+- [ ] `search_engines` 可选；声明时 `id` 是 `gateway.search:*` / `gateway.reverse_image:*`，并填 `description`（仅本地展示与能力目录元数据）
+- [ ] `engine` 的 `displayName` / `description` / `aliases` 与 `capabilities` 的 `description` / `examples` 完整准确，便于 `search_capabilities` 发现；不依赖上游 `tools/list` 或语义模型
 - [ ] 声明 `backends` 时导出了 `setup(ctx)`
 - [ ] setup 幂等，`install` / `status` / `uninstall` 都能重复跑
 - [ ] setup 只写 `ctx.paths.backendDir(id)` / `tempDir`
@@ -661,7 +701,8 @@ Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
 | --- | --- |
 | V2 字段没生效 | `api_version` 不是 `2` |
 | platform 不对 | `fetch_channels[0].id` 不是 `platform:channel` |
-| 搜索源展示名不对 | 入口 `engine.displayName` 优先于 `search_engines[].name` |
+| 搜索源展示名/说明不对 | 入口 `engine.displayName` 优先于 `search_engines[].name`；`search_engines[].description` 优先于入口 `description` 与 `manifest.description` |
+| 插件在 `search_capabilities` 搜不到或没有说明 | 未填 `search_engines[].description`、入口 `description` / `aliases` 或 `capabilities` 的 `description` / `examples`；工具只读本地元数据，不访问上游也不自动 `tools/list` |
 | 搜索返回旧网页字段 | 插件仍返回 `url/title/content/engine`；应改为 `SearchCandidate` + `display.items` |
 | 旧计费字段无效 | 不要返回 `calls` / `billedCalls` / `estimatedCostUsd` / `billingKnown`；改用 `upstreamCalls` / `usage[]` / `cost`，缺失保留缺项，勿写零 |
 | 源错误被当成调用者参数错误 | 插件自报 `invalid_request` 会被归一化为 `invalid_response` → `SEARCH_UPSTREAM`；参数错误只能来自网关入口 |

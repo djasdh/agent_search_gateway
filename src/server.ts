@@ -28,6 +28,10 @@ import {
 } from "./extensions/runtime-resources.js";
 import { createExtensionServices } from "./extensions/services.js";
 import { setExternalEngineProviders } from "./engines/registry.js";
+import {
+  capabilityErrorMessage,
+  searchCapabilityCatalog,
+} from "./engines/capability-tool.js";
 import { getHealth, type SemanticHealth } from "./health.js";
 import type { Logger } from "./logger.js";
 import { createRuntimeSearchService } from "./search/runtime-service.js";
@@ -69,6 +73,26 @@ function sanitizeLogText(text: string, secretValues: readonly string[], root: st
 export function stripAnsi(text: string): string {
   return text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
+
+const capabilityOutputSchema = z
+  .object({
+    total: z.number().int().nonnegative(),
+    results: z.array(
+      z
+        .object({
+          sourceId: z.string(),
+          displayName: z.string(),
+          description: z.string().optional(),
+          category: z.string(),
+          descriptionOfCapability: z.string().optional(),
+          examples: z.array(z.string()).optional(),
+          requiresQuery: z.boolean(),
+          available: z.boolean(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
 
 // 浏览器池全局单例（跨 MCP 会话共享，避免每个 session 各开浏览器进程）
 let sharedBrowserPool: BrowserPool | null = null;
@@ -403,11 +427,61 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
   );
 
   server.registerTool(
+    "search_capabilities",
+    {
+      description:
+        "只读查询已配置与已注册的搜索源能力目录（不访问上游、不执行搜索或预检）。query 可选，支持模糊匹配与多关键词（空格等分隔，需全部命中）；省略或空白时按 limit 列出能力，不表示无上限返回。limit 为 1-50 的整数，默认 10。返回结构化结果与精简文本；请用结果的 sourceId 作为 search 的 engines、category 作为 search 的 categories。",
+      inputSchema: {
+        query: z
+          .string()
+          .optional()
+          .describe(
+            "可选过滤关键词；支持模糊匹配与多关键词（空格等分隔，需全部命中）；省略或空白时按 limit 列出能力",
+          ),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .default(10)
+          .describe("最多返回条数，1-50，默认 10"),
+      },
+      outputSchema: capabilityOutputSchema,
+      annotations: {
+        title: "搜索能力目录",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        const { structuredContent, text } = await searchCapabilityCatalog({
+          settings,
+          secrets,
+          logger,
+          query: args.query,
+          limit: args.limit,
+        });
+        return {
+          content: [{ type: "text" as const, text }],
+          structuredContent: { ...structuredContent },
+        };
+      } catch {
+        return {
+          content: [{ type: "text" as const, text: capabilityErrorMessage() }],
+          isError: true,
+        };
+      }
+    },
+  );
+
+  server.registerTool(
     "search",
     {
       description:
-        "搜索网页，返回 markdown 文本结果。搜索源按类别路由策略调度（配置的搜索源实例与扩展注册源），自动过滤广告/垃圾域名，并置顶直接回答/建议等元数据。categories 指定类别（如 general、images、search_by_image）；images 返回图片直链（markdown 图片），可再交给 fetch 落盘。可用 engines 或“源标识:类别”（如 gateway.search:exa:news）限定显式源集合；fanout 只控制轮换批次宽度。以图搜图用 categories=search_by_image：query 给图片 URL 或 file@ 引用，或用 image_path 给本地图片路径；图源按类别策略与源能力调度，候选按 URL 合并去重。本地图仅在 publish 启用且本次实际选中需要公网图床的源时发布；与具名 SearXNG 引擎区分时可使用 searxng:<引擎名>（如 searxng:baidu）。\n\n" +
-        "平台能力由第三方扩展提供：安装对应扩展后，扩展注册的 categories 与抓取通道会自动生效；未安装时该类别会判为未知。",
+        "搜索网页，返回 markdown 文本结果。先调用 search_capabilities 查看可用源与类别，再把结果的 sourceId 填入 engines、category 填入 categories（多个用逗号分隔）；扩展注册的源与类别同样生效。支持以图搜图、自动过滤广告/垃圾域名，并置顶直接回答/建议等元数据。参数细节见各字段说明。",
       inputSchema: {
         query: z
           .string()
@@ -416,11 +490,11 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         image_path: z
           .string()
           .optional()
-          .describe("以图搜图：本地图片路径（网关可读），与 query 里的图片 URL / file@ 引用二选一；需配合 categories=search_by_image；仅 publish 启用且实际选中需要公网图床的源时发布"),
+          .describe("以图搜图：本地图片路径（网关可读），与 query 里的图片 URL / file@ 引用二选一；需配合 search_capabilities 中无需关键词的以图搜图类别；仅 publish 启用且实际选中需要公网图床的源时发布"),
         language: z.string().optional().describe("语言代码，如 en/zh-CN，省略时使用源默认值"),
         safesearch: z.enum(["0", "1", "2"]).optional().describe("安全搜索：0 无/1 中/2 严"),
-        categories: z.string().optional().describe("搜索类别，逗号分隔，如 general,news；images（图片直链）、science（学术）、search_by_image（以图搜图）；支持 源标识:类别 限定显式源（如 gateway.search:exa:news）；扩展注册的类别也可以直接使用"),
-        engines: z.string().optional().describe("显式源集合，逗号分隔，使用配置中的源 ID 或 SearXNG 具名引擎（如 searxng:baidu）；未知源 ID 显式选择会报错且不会回退到同名引擎"),
+        categories: z.string().optional().describe("搜索类别，逗号分隔；使用 search_capabilities 返回的 category，或“源标识:类别”限定显式源；扩展注册的类别也可直接使用"),
+        engines: z.string().optional().describe("显式源集合，逗号分隔，使用 search_capabilities 返回的 sourceId（支持具名子源）；未知或歧义源在出站前报错，不回退到同名引擎"),
         min_score: z.number().min(0).max(1).optional().describe("最低相关度分数 0-1"),
         num_results: z
           .number()

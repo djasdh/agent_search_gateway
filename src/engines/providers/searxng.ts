@@ -53,6 +53,9 @@ export interface SearxngRuntimeInput {
 interface NormalizedSearxngSettings {
   url: string;
   timeoutMs: number;
+  displayName?: string;
+  description?: string;
+  aliases: string[];
 }
 
 interface SearxngInstance {
@@ -67,9 +70,14 @@ function normalizeSearxngSettings(raw: SearxngSourceSettings | Record<string, un
   const settings = asObject(raw);
   const rawUrl = nonEmptyString(settings.url) ?? "";
   const timeout = numberOr(settings.timeout_ms, 5000);
+  const displayName = nonEmptyString(settings.display_name);
+  const description = nonEmptyString(settings.description);
   return {
     url: rawUrl.replace(/\/+$/, ""),
     timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 5000,
+    ...(displayName ? { displayName } : {}),
+    ...(description ? { description } : {}),
+    aliases: Array.isArray(settings.aliases) ? (settings.aliases as string[]) : [],
   };
 }
 
@@ -869,13 +877,19 @@ function makeProvider(
   fullId: string,
   engineName: string | undefined,
 ): EngineProvider {
-  const displayName = engineName ? `SearXNG ${engineName}` : `SearXNG (${fullId})`;
+  const displayName = engineName
+    ? `SearXNG ${engineName}`
+    : (instance.settings.displayName ?? `SearXNG (${fullId})`);
+  const description = instance.settings.description;
+  const aliases = engineName ? [] : instance.settings.aliases;
   const provider: EngineProvider = {
     id: fullId,
     group: "searxng",
     name: fullId,
     kind: "searxng",
     displayName,
+    ...(description ? { description } : {}),
+    ...(aliases.length > 0 ? { aliases } : {}),
     account: instance.baseId,
     capabilities: (ctx) => searxngCapabilities(ctx),
     available: () => instance.settings.url.length > 0,
