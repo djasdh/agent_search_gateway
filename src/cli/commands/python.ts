@@ -14,7 +14,8 @@ import { CliError, EXIT } from "../errors.js";
 import type { Reporter } from "../output.js";
 
 const USAGE =
-  "用法: asg python [--with <name[==version]>]... (-c <code> | - | <script.py>)\n\n" +
+  "用法: asg python [--with <name[==version]>]... (-c <code> | - | <script.py>)\n" +
+  "      asg python --mcp  启动本地 stdio 服务，仅供可信客户端使用\n\n" +
   "在调用目录执行本地 Python；首次调用 discover/search/fetch/resolve/publish 时才按 --root 装配网关。";
 
 function usage(message: string): never {
@@ -129,7 +130,16 @@ function finishRun(
   return { data, human: "", ok: false, error, exitCode: output.exitCode };
 }
 
+async function runMcp(root: string, reporter: Reporter, rest: string[]): Promise<CommandResult> {
+  if (rest.length > 1) usage(`--mcp 不接受额外参数\n${USAGE}`);
+  if (reporter.mode !== "human") usage(`--mcp 独占标准输出，不能与 --json/--jsonl 合用\n${USAGE}`);
+  const { servePythonMcp } = await import("../../python/mcp.js");
+  await servePythonMcp(root, process.cwd());
+  return { data: {}, human: "" };
+}
+
 export const run: CommandFn = async ({ root, reporter, rest }) => {
+  if (rest[0] === "--mcp") return await runMcp(root, reporter, rest);
   const parsed = parseWith(rest);
   const code = await loadCode(parsed.remaining);
   const session = createPythonSession(root, process.cwd());
