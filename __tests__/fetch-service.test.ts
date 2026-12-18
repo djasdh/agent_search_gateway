@@ -234,7 +234,7 @@ describe("createFetchService 路由", () => {
       platform: "custom",
       name: "custom",
       displayName: "Custom",
-      capabilities: ["page"],
+      capabilities: [{ name: "page" }],
       match: () => true,
       fetch: async () => ({
         ok: false,
@@ -351,7 +351,7 @@ describe("插件接管与缓存 / 降级隔离", () => {
       platform: "blocked",
       name: "blocked-plugin",
       displayName: "Blocked Plugin",
-      capabilities: ["page"],
+      capabilities: [{ name: "page" }],
       match: () => true,
       fetch: async () => ({
         ok: false,
@@ -387,7 +387,7 @@ describe("插件接管与缓存 / 降级隔离", () => {
       platform: "plugin",
       name: "plugin-html",
       displayName: "Plugin HTML",
-      capabilities: ["page"],
+      capabilities: [{ name: "page" }],
       match: () => true,
       fetch: async () => {
         calls += 1;
@@ -428,7 +428,7 @@ describe("插件接管与缓存 / 降级隔离", () => {
       platform: "takeover",
       name: "takeover-plugin",
       displayName: "Takeover Plugin",
-      capabilities: ["page"],
+      capabilities: [{ name: "page" }],
       match: (url) => url.href === pluginUrl,
       enabled: () => enabled,
       fetch: async () => {
@@ -640,7 +640,7 @@ describe("fetch.files_route=false 产物引用", () => {
         platform: "binary",
         name: "binary-plugin",
         displayName: "Binary Plugin",
-        capabilities: ["binary"],
+        capabilities: [{ name: "binary" }],
         match: () => true,
         fetch: async () => ({
           ok: true,
@@ -815,7 +815,7 @@ describe("对象读取 resolve", () => {
       platform: "intercept",
       name: "intercept",
       displayName: "Intercept",
-      capabilities: ["page"],
+      capabilities: [{ name: "page" }],
       match: () => true,
       fetch: async () => {
         providerCalls += 1;

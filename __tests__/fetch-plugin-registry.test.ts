@@ -92,7 +92,7 @@ describe("createFetchProviderRegistry 外部扩展合并", () => {
   it("外部 provider 按加载顺序注册", () => {
     const external = fakeProvider("weibo", () => true, {
       displayName: "外部微博",
-      capabilities: ["post"],
+      capabilities: [{ name: "post" }],
     });
 
     const registry = createFetchProviderRegistry([external]);

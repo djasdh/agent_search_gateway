@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { EngineProvider } from "../../src/engines/provider.js";
+import type { EngineProvider, SourceCapability } from "../../src/engines/provider.js";
 import { resetExternalEngineProvidersForTests, setExternalEngineProviders } from "../../src/engines/registry.js";
 import { buildSourceCatalog } from "../../src/engines/source-catalog.js";
 import type { Logger } from "../../src/logger.js";
@@ -47,7 +47,7 @@ function manifest(overrides: Record<string, unknown> = {}): Record<string, unkno
 const FETCH_ENTRY = [
   "export const fetch = {",
   '  platform: "example",',
-  '  capabilities: ["page"],',
+  '  capabilities: [{ name: "page" }],',
   "  match: (url) => url.hostname === 'example.com',",
   "  async fetch() { return { ok: true, status: 200 }; },",
   "};",
@@ -122,7 +122,7 @@ const CONTEXT_PROBE_ENGINE_ENTRY = [
 const CONFIG_FETCH_ENTRY = [
   "export const fetch = {",
   '  platform: "example",',
-  '  capabilities: ["page"],',
+  '  capabilities: [{ name: "page" }],',
   "  match: (url) => url.hostname === 'example.com',",
   "  enabled: (ctx) => ctx.pluginConfig?.disabled !== true,",
   "  available: (ctx) => ctx.pluginConfig?.maintenance !== true,",
@@ -149,6 +149,18 @@ const ABSENCE_FETCH_ENTRY = [
   "};",
   "",
 ].join("\n");
+
+function fetchMetadataEntry(fields: readonly string[]): string {
+  return [
+    "export const fetch = {",
+    '  platform: "example",',
+    ...fields,
+    "  match: () => true,",
+    "  async fetch() { return { ok: true, status: 200 }; },",
+    "};",
+    "",
+  ].join("\n");
+}
 
 interface ContextProbe {
   config: unknown;
@@ -217,7 +229,7 @@ describe("加载 fetch 扩展", () => {
       name: "demo-fetch",
       displayName: "Demo Fetch",
       platform: "example",
-      capabilities: ["page"],
+      capabilities: [{ name: "page" }],
     });
     expect(plugin.match(new URL("https://example.com/a"))).toBe(true);
     expect(plugin.match(new URL("https://other.com/a"))).toBe(false);
@@ -1814,5 +1826,143 @@ describe("反图扩展配置包装", () => {
     } finally {
       delete (globalThis as Record<string, unknown>)[seenKey];
     }
+  });
+});
+
+describe("能力元数据契约（SourceCapability / FetchProvider）", () => {
+  const ctx = { config: {}, secrets: {} } as const;
+
+  it("SourceCapability 保留 aliases，仅脱敏 description 与 examples", async () => {
+    const root = tempRoot();
+    const secret = "source-capability-secret";
+    const capabilities: readonly SourceCapability[] = [
+      {
+        category: "demo",
+        aliases: ["文章", "article"],
+        description: `能力说明 ${secret} 保留`,
+        examples: [`示例 ${secret} 保留`, "普通示例"],
+      },
+    ];
+    writeExtension(
+      root,
+      "demo-search",
+      manifest({ id: "demo-search", provides: ["search"] }),
+      "",
+    );
+    const loaded = await loadExtensions(root, {
+      extensionSecrets: { "demo-search": { token: secret } },
+      importModule: async () => ({
+        engine: {
+          id: "gateway.search:demo",
+          group: "gateway.search",
+          name: "demo",
+          kind: "gateway",
+          capabilities: () => capabilities,
+          available: () => true,
+          runtime: {
+            kind: "search",
+            search: async () => ({ ok: true, results: [], latencyMs: 0 }),
+          },
+        },
+      }),
+    });
+    expect(loaded.errors).toEqual([]);
+    expect(loaded.engines[0]!.capabilities(ctx)).toEqual([
+      {
+        category: "demo",
+        aliases: ["文章", "article"],
+        description: "能力说明 [REDACTED] 保留",
+        examples: ["示例 [REDACTED] 保留", "普通示例"],
+      },
+    ]);
+  });
+
+  it("FetchProvider 未声明 capabilities 时默认为空数组", async () => {
+    const root = tempRoot();
+    writeExtension(
+      root,
+      "demo-fetch",
+      manifest(),
+      fetchMetadataEntry(['  description: "公开抓取说明",']),
+    );
+    const loaded = await loadExtensions(root);
+    expect(loaded.errors).toEqual([]);
+    expect(loaded.fetch[0]!.description).toBe("公开抓取说明");
+    expect(loaded.fetch[0]!.capabilities).toEqual([]);
+  });
+
+  it("FetchProvider 接受结构化 capabilities，并脱敏 description 与 examples", async () => {
+    const root = tempRoot();
+    const secret = "fetch-metadata-secret";
+    writeExtension(
+      root,
+      "demo-fetch",
+      manifest(),
+      fetchMetadataEntry([
+        `  description: ${JSON.stringify(`抓取说明 ${secret} 保留`)},`,
+        "  capabilities: [",
+        "    {",
+        '      name: "page",',
+        `      description: ${JSON.stringify(`页面抓取 ${secret} 保留`)},`,
+        '      aliases: ["页面", "article"],',
+        `      examples: [${JSON.stringify(`抓取 ${secret} 示例`)}, "普通示例"],`,
+        "    },",
+        '    { name: "binary" },',
+        "  ],",
+      ]),
+    );
+    const loaded = await loadExtensions(root, {
+      extensionSecrets: { "demo-fetch": { token: secret } },
+    });
+    expect(loaded.errors).toEqual([]);
+    expect(loaded.fetch).toHaveLength(1);
+    const plugin = loaded.fetch[0]!;
+    expect(plugin.description).toBe("抓取说明 [REDACTED] 保留");
+    expect(plugin.capabilities).toEqual([
+      {
+        name: "page",
+        description: "页面抓取 [REDACTED] 保留",
+        aliases: ["页面", "article"],
+        examples: ["抓取 [REDACTED] 示例", "普通示例"],
+      },
+      { name: "binary" },
+    ]);
+  });
+
+  it("拒绝 capabilities 旧的非空字符串数组", async () => {
+    const root = tempRoot();
+    writeExtension(
+      root,
+      "demo-fetch",
+      manifest(),
+      fetchMetadataEntry(['  capabilities: ["page"],']),
+    );
+    const loaded = await loadExtensions(root);
+    expect(loaded.fetch).toEqual([]);
+    expect(loaded.errors).toEqual([
+      { id: "demo-fetch", error: expect.stringContaining("capabilities") },
+    ]);
+  });
+
+  it.each([
+    ["capabilities 不是数组", '  capabilities: "page",', "capabilities"],
+    ["capabilities 条目不是对象", "  capabilities: [null],", "capabilities"],
+    ["旧字符串与对象混合", '  capabilities: ["page", { name: "binary" }],', "capabilities"],
+    ["capability 缺少 name", "  capabilities: [{ description: 'x' }],", "capabilities"],
+    ["capability name 为空白", "  capabilities: [{ name: '   ' }],", "capabilities"],
+    ["capability description 非字符串", "  capabilities: [{ name: 'page', description: 1 }],", "capabilities"],
+    ["capability aliases 非数组", "  capabilities: [{ name: 'page', aliases: 'page' }],", "capabilities"],
+    ["capability aliases 含非字符串", "  capabilities: [{ name: 'page', aliases: [1] }],", "capabilities"],
+    ["capability examples 非数组", "  capabilities: [{ name: 'page', examples: 'x' }],", "capabilities"],
+    ["capability examples 含非字符串", "  capabilities: [{ name: 'page', examples: [1] }],", "capabilities"],
+    ["provider description 非字符串", "  description: 1,", "description"],
+  ] as const)("拒绝非法元数据：%s", async (_label, field, token) => {
+    const root = tempRoot();
+    writeExtension(root, "demo-fetch", manifest(), fetchMetadataEntry([field]));
+    const loaded = await loadExtensions(root);
+    expect(loaded.fetch).toEqual([]);
+    expect(loaded.errors).toHaveLength(1);
+    expect(loaded.errors[0]!.id).toBe("demo-fetch");
+    expect(loaded.errors[0]!.error).toContain(token);
   });
 });

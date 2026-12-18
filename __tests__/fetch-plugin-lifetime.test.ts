@@ -16,7 +16,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 function makeProvider(fetch: FetchProvider["fetch"]): FetchProvider {
-  return { id: "fake", platform: "fake", name: "fake", displayName: "Fake", capabilities: ["page"], match: () => true, fetch };
+  return { id: "fake", platform: "fake", name: "fake", displayName: "Fake", capabilities: [{ name: "page" }], match: () => true, fetch };
 }
 function expectContextAborted(ctx: FetchProviderContext | undefined, expected: boolean): void {
   expect(ctx?.signal?.aborted).toBe(expected);

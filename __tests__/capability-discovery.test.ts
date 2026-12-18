@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetExternalEngineProvidersForTests } from "../src/engines/registry.js";
 import { loadExtensions } from "../src/extensions/loader.js";
 import { closeGatewayRuntime } from "../src/server.js";
@@ -43,27 +43,66 @@ const DORMANT_SOURCE_ID = "gateway.search:dormant";
 const DORMANT_DESCRIPTION = "维护窗口期间开放的特殊预约通道";
 const DISTRICT = "静安寺";
 const LEAK_GUARD_SOURCE_ID = "gateway.search:leakguard";
+const LEAK_GUARD_ID = "leak_guard";
 const LEAK_GUARD_DISPLAY_NAME = "公开检索源";
 const LEAK_GUARD_DESCRIPTION = "公开可展示的中文用途说明，不含任何敏感值";
 const FAKE_PLUGIN_SECRET = "fake-plugin-secret-capability-marker";
+const FETCH_PLUGIN_ID = "dynamic_fetch";
+const FETCH_PLUGIN_DISPLAY_NAME = "动态抓取扩展";
+const FETCH_PLUGIN_DESCRIPTION = "按站点规则抓取论文与公告板的 V2 扩展";
+const FETCH_HOST = "dynamic.example";
+const FETCH_ARTICLE = "article_pdf";
+const FETCH_ARTICLE_DESCRIPTION = "抓取学术论文 PDF 并提取正文";
+const FETCH_ARTICLE_ALIASES = ["论文下载", "pdf全文"];
+const FETCH_ARTICLE_EXAMPLES = ["https://journal.example/paper.pdf"];
+const FETCH_BOARD = "live_board";
+const FETCH_BOARD_DESCRIPTION = "读取实时公告板与评论";
+const FETCH_BOARD_ALIASES = ["公告板"];
+const FETCH_BOARD_EXAMPLES = ["https://dynamic.example/board"];
+const LEAKY_FETCH_CAPABILITY = "leaky_fetch";
+const PUBLIC_FETCH_CAPABILITY = "public_fetch";
 
 const WEEKEND_DESCRIPTION = "汇总本周末的亲子展览、手作市集和户外活动";
 const LATE_NIGHT_DESCRIPTION = "推荐深夜营业的夜宵摊位和粤式茶餐厅，含排队时长与招牌菜";
+const COUPLE_ALIASES = ["约会餐厅", "情侣用餐"];
 const LEAKED_PUBLIC_DESCRIPTION = "公开中文用途：查找社区书店";
 const LEAKED_PUBLIC_EXAMPLE = "公开中文示例";
 const SAFE_PUBLIC_DESCRIPTION = "公开中文用途：查找社区咖啡馆与早餐店";
 
-interface CapabilityRow {
+interface SearchCapability {
+  category: string;
+  requiresQuery: boolean;
+  description?: string;
+  aliases?: string[];
+  examples?: string[];
+}
+
+interface FetchCapability {
+  name: string;
+  description?: string;
+  aliases?: string[];
+  examples?: string[];
+}
+
+interface BaseCapabilityRow {
+  tool: "search" | "fetch";
   sourceId: string;
   displayName: string;
   description?: string;
-  category: string;
-  descriptionOfCapability?: string;
-  examples?: string[];
-  requiresQuery: boolean;
   available: boolean;
-  [key: string]: unknown;
 }
+
+interface SearchCapabilityRow extends BaseCapabilityRow {
+  tool: "search";
+  capability: SearchCapability;
+}
+
+interface FetchCapabilityRow extends BaseCapabilityRow {
+  tool: "fetch";
+  capability: FetchCapability;
+}
+
+type CapabilityRow = SearchCapabilityRow | FetchCapabilityRow;
 
 interface CapabilityPayload {
   total: number;
@@ -82,12 +121,17 @@ interface PluginCall {
   categories: string[];
 }
 
+interface FetchCall {
+  url: string;
+}
+
 interface DiscoveryFixture {
   root: string;
   mcp: McpHttpFixture;
   searx: SearxngLoopback;
   gateway: GatewayHandle;
   pluginLogPath: string;
+  fetchLogPath: string;
 }
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -98,6 +142,7 @@ function defer(fn: () => Promise<void> | void): void {
 
 afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
+  vi.restoreAllMocks();
   resetExternalEngineProvidersForTests();
   await closeGatewayRuntime();
 });
@@ -167,6 +212,7 @@ function cityPluginSource(logPath: string): string {
     "        category: 'couple_date',",
     "        own: true,",
     "        requiresQuery: true,",
+    `        aliases: ${JSON.stringify(COUPLE_ALIASES)},`,
     "        description: '在' + district + '一带查找适合约会的餐厅与咖啡馆，可按菜系、人均预算和营业时间筛选',",
     `        examples: [district + ${JSON.stringify("适合约会的意大利餐厅")}, ${JSON.stringify("人均两百以内的咖啡馆")}],`,
     "      },",
@@ -231,7 +277,58 @@ function dormantPluginSource(): string {
   ].join("\n");
 }
 
+function dynamicFetchPluginSource(logPath: string): string {
+  const article = {
+    name: FETCH_ARTICLE,
+    description: FETCH_ARTICLE_DESCRIPTION,
+    aliases: FETCH_ARTICLE_ALIASES,
+    examples: FETCH_ARTICLE_EXAMPLES,
+  };
+  const board = {
+    name: FETCH_BOARD,
+    description: FETCH_BOARD_DESCRIPTION,
+    aliases: FETCH_BOARD_ALIASES,
+    examples: FETCH_BOARD_EXAMPLES,
+  };
+  return [
+    "import { appendFileSync } from 'node:fs';",
+    `const LOG = ${JSON.stringify(logPath)};`,
+    "export const fetch = {",
+    `  match: (url) => url.hostname === ${JSON.stringify(FETCH_HOST)},`,
+    "  available: () => true,",
+    "  enabled: () => true,",
+    `  capabilities: ${JSON.stringify([article, board])},`,
+    "  async fetch(url) {",
+    "    appendFileSync(LOG, JSON.stringify({ url: String(url) }) + '\\n', 'utf8');",
+    "    return {",
+    "      ok: true,",
+    "      status: 200,",
+    "      contentType: 'text/plain',",
+    "      bytes: Buffer.from('DYNAMIC_FETCH_HIT:' + String(url)),",
+    "    };",
+    "  },",
+    "};",
+    "",
+  ].join("\n");
+}
+
 function leakGuardPluginSource(): string {
+  const leakyDescription = `${LEAKED_PUBLIC_DESCRIPTION}；内部标记 ${FAKE_PLUGIN_SECRET}`;
+  const leakyExample = `${LEAKED_PUBLIC_EXAMPLE}：${FAKE_PLUGIN_SECRET}`;
+  const fetchCapabilities = [
+    {
+      name: LEAKY_FETCH_CAPABILITY,
+      description: leakyDescription,
+      aliases: ["抓取调试"],
+      examples: [leakyExample],
+    },
+    {
+      name: PUBLIC_FETCH_CAPABILITY,
+      description: SAFE_PUBLIC_DESCRIPTION,
+      aliases: ["社区抓取"],
+      examples: ["社区咖啡馆抓取"],
+    },
+  ];
   return [
     "export const engine = {",
     "  id: 'gateway.search:leakguard',",
@@ -262,8 +359,38 @@ function leakGuardPluginSource(): string {
     "  enabled: () => true,",
     "  runtime: { kind: 'search', async search() { throw new Error('LEAK_GUARD_SEARCH_UNUSED'); } },",
     "};",
+    "export const fetch = {",
+    "  match: (url) => url.hostname === 'leakguard.example',",
+    "  available: () => true,",
+    "  enabled: () => true,",
+    `  capabilities: ${JSON.stringify(fetchCapabilities)},`,
+    "  async fetch() { throw new Error('LEAK_GUARD_FETCH_UNUSED'); },",
+    "};",
     "",
   ].join("\n");
+}
+
+function fetchPluginManifest(): Record<string, unknown> {
+  return {
+    id: FETCH_PLUGIN_ID,
+    name: FETCH_PLUGIN_DISPLAY_NAME,
+    version: "1.0.0",
+    api_version: 2,
+    description: FETCH_PLUGIN_DESCRIPTION,
+    provides: ["fetch"],
+    entry: "index.mjs",
+    fetch_channels: [
+      {
+        id: "dynamic:page",
+        name: "动态页面",
+        description: "动态站点页面抓取",
+      },
+    ],
+  };
+}
+
+function installFetchPlugin(root: string, logPath: string): void {
+  writePlugin(root, FETCH_PLUGIN_ID, fetchPluginManifest(), dynamicFetchPluginSource(logPath));
 }
 
 function installCityPlugins(root: string, logPath: string): void {
@@ -378,8 +505,11 @@ async function setupDiscoveryFixture(): Promise<DiscoveryFixture> {
   const root = createTempRoot("asg-capability-discovery-");
   defer(() => removeTempRoot(root));
   const pluginLogPath = join(root, "city-plugin-calls.jsonl");
+  const fetchLogPath = join(root, "fetch-plugin-calls.jsonl");
   writeFileSync(pluginLogPath, "", "utf8");
+  writeFileSync(fetchLogPath, "", "utf8");
   installCityPlugins(root, pluginLogPath);
+  installFetchPlugin(root, fetchLogPath);
 
   const searx = await startSearxngLoopback({ respond: searxngReply });
   defer(() => searx.close());
@@ -394,9 +524,34 @@ async function setupDiscoveryFixture(): Promise<DiscoveryFixture> {
     extensionConfig: loaded.settings.extensions,
   });
   expect(plugins.errors).toEqual([]);
+  expect(plugins.fetch).toHaveLength(1);
+  vi.spyOn(process, "cwd").mockReturnValue(root);
   const gateway = await startGateway(loaded, plugins.engines);
   defer(() => gateway.close());
-  return { root, mcp, searx, gateway, pluginLogPath };
+  return { root, mcp, searx, gateway, pluginLogPath, fetchLogPath };
+}
+
+async function setupFetchOnlyFixture(): Promise<{
+  gateway: GatewayHandle;
+  fetchLogPath: string;
+  root: string;
+}> {
+  const root = createTempRoot("asg-capability-fetch-only-");
+  defer(() => removeTempRoot(root));
+  const fetchLogPath = join(root, "fetch-plugin-calls.jsonl");
+  writeFileSync(fetchLogPath, "", "utf8");
+  installFetchPlugin(root, fetchLogPath);
+  vi.spyOn(process, "cwd").mockReturnValue(root);
+  const port = await getFreeLoopbackPort();
+  const loaded = loadGatewayConfig(root, buildGatewayConfig(root, port, {}));
+  const plugins = await loadExtensions(root, {
+    extensionConfig: loaded.settings.extensions,
+  });
+  expect(plugins.errors).toEqual([]);
+  expect(plugins.fetch).toHaveLength(1);
+  const gateway = await startGateway(loaded, plugins.engines);
+  defer(() => gateway.close());
+  return { gateway, fetchLogPath, root };
 }
 
 async function setupLeakGuardFixture(): Promise<GatewayHandle> {
@@ -404,14 +559,15 @@ async function setupLeakGuardFixture(): Promise<GatewayHandle> {
   defer(() => removeTempRoot(root));
   writePlugin(
     root,
-    "leak_guard",
+    LEAK_GUARD_ID,
     {
-      id: "leak_guard",
+      id: LEAK_GUARD_ID,
       name: "脱敏校验插件",
       version: "1.0.0",
       api_version: 2,
-      provides: ["search"],
+      provides: ["search", "fetch"],
       entry: "index.mjs",
+      fetch_channels: [{ id: "leakguard:page", name: "脱敏抓取" }],
       search_engines: [
         {
           id: LEAK_GUARD_SOURCE_ID,
@@ -424,12 +580,14 @@ async function setupLeakGuardFixture(): Promise<GatewayHandle> {
   );
   const port = await getFreeLoopbackPort();
   const loaded = loadGatewayConfig(root, buildGatewayConfig(root, port, {}));
-  const plugins = await loadExtensions(root, {
-    extensionSecrets: {
-      leak_guard: { access_token: FAKE_PLUGIN_SECRET },
-    },
-  });
+  const extensionSecrets = {
+    [LEAK_GUARD_ID]: { access_token: FAKE_PLUGIN_SECRET },
+  };
+  loaded.secrets.extensions = extensionSecrets;
+  const plugins = await loadExtensions(root, { extensionSecrets });
   expect(plugins.errors).toEqual([]);
+  expect(plugins.fetch).toHaveLength(1);
+  vi.spyOn(process, "cwd").mockReturnValue(root);
   const gateway = await startGateway(loaded, plugins.engines);
   defer(() => gateway.close());
   return gateway;
@@ -451,15 +609,33 @@ async function callCapabilities(
   return { raw, text, payload };
 }
 
-function expectRow(
+function expectSearchRow(
   payload: CapabilityPayload,
   sourceId: string,
   category: string,
-): CapabilityRow {
+): SearchCapabilityRow {
   const row = payload.results.find(
-    (item) => item.sourceId === sourceId && item.category === category,
+    (item): item is SearchCapabilityRow =>
+      item.tool === "search" &&
+      item.sourceId === sourceId &&
+      item.capability.category === category,
   );
-  expect(row, `缺少能力 ${sourceId}/${category}`).toBeDefined();
+  expect(row, `缺少搜索能力 ${sourceId}/${category}`).toBeDefined();
+  return row!;
+}
+
+function expectFetchRow(
+  payload: CapabilityPayload,
+  sourceId: string,
+  name: string,
+): FetchCapabilityRow {
+  const row = payload.results.find(
+    (item): item is FetchCapabilityRow =>
+      item.tool === "fetch" &&
+      item.sourceId === sourceId &&
+      item.capability.name === name,
+  );
+  expect(row, `缺少抓取能力 ${sourceId}/${name}`).toBeDefined();
   return row!;
 }
 
@@ -478,6 +654,24 @@ function expectConciseText(reply: CapabilityCall): void {
   }
 }
 
+function expectRowShape(row: CapabilityRow): void {
+  expect(["search", "fetch"]).toContain(row.tool);
+  expect(typeof row.sourceId).toBe("string");
+  expect(row.sourceId.length).toBeGreaterThan(0);
+  expect(typeof row.displayName).toBe("string");
+  expect(row.displayName.length).toBeGreaterThan(0);
+  expect(typeof row.available).toBe("boolean");
+  if (row.tool === "search") {
+    expect(typeof row.capability.category).toBe("string");
+    expect(row.capability.category.length).toBeGreaterThan(0);
+    expect(typeof row.capability.requiresQuery).toBe("boolean");
+    return;
+  }
+  expect(typeof row.capability.name).toBe("string");
+  expect(row.capability.name.length).toBeGreaterThan(0);
+  expect(row.capability).not.toHaveProperty("requiresQuery");
+}
+
 function collectKeys(value: unknown, keys: string[] = []): string[] {
   if (Array.isArray(value)) {
     for (const item of value) collectKeys(item, keys);
@@ -491,29 +685,52 @@ function collectKeys(value: unknown, keys: string[] = []): string[] {
   return keys;
 }
 
-function expectNoSensitiveKeys(results: CapabilityRow[]): void {
-  const sensitive = /secret|token|password|passwd|authorization|credential|api[_-]?key|headers?|transport/i;
+function expectNoSensitiveKeys(results: readonly CapabilityRow[]): void {
+  const sensitive =
+    /secret|token|password|passwd|authorization|credential|api[_-]?key|headers?|transport/i;
   const badKeys = collectKeys(results).filter((key) => sensitive.test(key));
   expect(badKeys).toEqual([]);
 }
 
+interface SchemaProperty {
+  type?: unknown;
+  enum?: unknown[];
+  minimum?: unknown;
+  maximum?: unknown;
+}
+
+interface ToolInputSchema {
+  type?: unknown;
+  properties?: Record<string, SchemaProperty>;
+  required?: string[];
+}
+
+function expectEnumProperty(
+  prop: SchemaProperty | undefined,
+  values: readonly string[],
+): void {
+  expect(prop).toMatchObject({ type: "string" });
+  expect(prop?.enum).toEqual(expect.arrayContaining(values));
+  expect(prop?.enum).toHaveLength(values.length);
+}
+
+function expectOptionalFields(required: readonly string[], fields: readonly string[]): void {
+  for (const field of fields) expect(required).not.toContain(field);
+}
+
 function expectCapabilityToolSchema(tool: { description?: string; inputSchema: unknown }): void {
-  expect(tool.description ?? "").not.toBe("");
-  const schema = tool.inputSchema as {
-    type?: unknown;
-    properties?: Record<string, unknown>;
-    required?: string[];
-  };
+  const description = tool.description ?? "";
+  expect(description).not.toBe("");
+  const schema = tool.inputSchema as ToolInputSchema;
+  const props = schema.properties ?? {};
+  const required = schema.required ?? [];
   expect(schema.type).toBe("object");
-  expect(Object.keys(schema.properties ?? {}).sort()).toEqual(["limit", "query"]);
-  expect(schema.required ?? []).not.toContain("query");
-  expect(schema.required ?? []).not.toContain("limit");
-  expect(schema.properties?.query).toMatchObject({ type: "string" });
-  expect(schema.properties?.limit).toMatchObject({
-    type: "integer",
-    minimum: 1,
-    maximum: 50,
-  });
+  expect(Object.keys(props).sort()).toEqual(["limit", "match", "query", "tool"]);
+  expectOptionalFields(required, ["limit", "match", "query", "tool"]);
+  expect(props.query).toMatchObject({ type: "string" });
+  expect(props.limit).toMatchObject({ type: "integer", minimum: 1, maximum: 50 });
+  expectEnumProperty(props.match, ["exact", "regex", "fuzzy"]);
+  expectEnumProperty(props.tool, ["search", "fetch"]);
 }
 
 function expectSearchToolContract(tool: { description?: string; inputSchema: unknown }): void {
@@ -538,7 +755,7 @@ function expectSearchToolContract(tool: { description?: string; inputSchema: unk
 }
 
 describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
-  it("listTools 暴露 search_capabilities 并约束可选 query / limit，search 参数不变且文案指向发现工具、不硬编码平台", async () => {
+  it("listTools 暴露 search_capabilities 并约束可选 query/match/tool/limit，search 参数不变且文案指向发现工具、不硬编码平台", async () => {
     const gateway = await setupEmptyGateway();
     const listed = await gateway.client.listTools();
     expect(listed.tools.map((tool) => tool.name).sort()).toEqual([
@@ -554,65 +771,122 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     expectSearchToolContract(searchTool);
   });
 
-  it("省略或空白 query 列出全部来源，并返回 V2 manifest / 配置来源 / 动态 capability 描述与示例", async () => {
+  it("无插件无搜索源时仍可发现内建通用抓取 web 的 pdf 能力，tool 不限定包含 fetch、限定 search 为空", async () => {
+    const gateway = await setupEmptyGateway();
+    const exact = await callCapabilities(gateway.client, {
+      query: "pdf",
+      match: "exact",
+      limit: 50,
+    });
+    const row = expectFetchRow(exact.payload, "web", "pdf");
+    expect(row).toMatchObject({ tool: "fetch", available: true });
+    expect(row.displayName.length).toBeGreaterThan(0);
+    expect(row.capability.name).toBe("pdf");
+    expectConciseText(exact);
+
+    const all = await callCapabilities(gateway.client, { limit: 50 });
+    expectFetchRow(all.payload, "web", "pdf");
+    expect(all.payload.results.every((item) => item.tool === "fetch")).toBe(true);
+
+    const fetchOnly = await callCapabilities(gateway.client, { tool: "fetch", limit: 50 });
+    expectFetchRow(fetchOnly.payload, "web", "pdf");
+
+    const searchOnly = await callCapabilities(gateway.client, { tool: "search", limit: 50 });
+    expect(searchOnly.payload.total).toBe(0);
+    expect(searchOnly.payload.results).toEqual([]);
+    expectConciseText(searchOnly);
+  });
+
+  it("省略或空白 query 列出搜索与抓取全部来源，并返回 V2 manifest / 配置来源 / 动态 capability 描述与示例", async () => {
     const fixture = await setupDiscoveryFixture();
     const blank = await callCapabilities(fixture.gateway.client, { query: "   ", limit: 50 });
     const omitted = await callCapabilities(fixture.gateway.client, { limit: 50 });
     expect(blank.payload).toEqual(omitted.payload);
 
-    const mcp = expectRow(blank.payload, MCP_SOURCE_ID, "general");
+    const mcp = expectSearchRow(blank.payload, MCP_SOURCE_ID, "general");
     expect(mcp).toMatchObject({
+      tool: "search",
       displayName: MCP_DISPLAY_NAME,
       description: MCP_DESCRIPTION,
-      requiresQuery: true,
       available: true,
     });
+    expect(mcp.capability).toMatchObject({ category: "general", requiresQuery: true });
 
-    const searx = expectRow(blank.payload, SEARX_SOURCE_ID, "general");
+    const searx = expectSearchRow(blank.payload, SEARX_SOURCE_ID, "general");
     expect(searx).toMatchObject({
+      tool: "search",
       displayName: SEARX_DISPLAY_NAME,
       description: SEARX_DESCRIPTION,
-      requiresQuery: true,
       available: true,
     });
 
-    const date = expectRow(blank.payload, PLUGIN_SOURCE_ID, "couple_date");
-    expect(date.displayName).toBe(PLUGIN_DISPLAY_NAME);
-    expect(date.description).toBe(PLUGIN_MANIFEST_DESCRIPTION);
-    expect(date.descriptionOfCapability).toBe(coupleDescription(DISTRICT));
-    expect(date.examples).toEqual(coupleExamples(DISTRICT));
-    expect(date).toMatchObject({ requiresQuery: true, available: true });
-
-    const weekend = expectRow(blank.payload, PLUGIN_SOURCE_ID, "weekend_family");
-    expect(weekend).toMatchObject({
+    const date = expectSearchRow(blank.payload, PLUGIN_SOURCE_ID, "couple_date");
+    expect(date).toMatchObject({
       description: PLUGIN_MANIFEST_DESCRIPTION,
-      descriptionOfCapability: WEEKEND_DESCRIPTION,
+      available: true,
+    });
+    expect(date.capability).toMatchObject({
+      category: "couple_date",
+      requiresQuery: true,
+      description: coupleDescription(DISTRICT),
+      aliases: COUPLE_ALIASES,
+      examples: coupleExamples(DISTRICT),
+    });
+
+    const weekend = expectSearchRow(blank.payload, PLUGIN_SOURCE_ID, "weekend_family");
+    expect(weekend.capability).toMatchObject({
+      description: WEEKEND_DESCRIPTION,
       examples: ["本周亲子活动有哪些"],
       requiresQuery: false,
-      available: true,
     });
 
-    for (const row of blank.payload.results) {
-      expect(typeof row.sourceId).toBe("string");
-      expect(row.sourceId.length).toBeGreaterThan(0);
-      expect(typeof row.displayName).toBe("string");
-      expect(row.displayName.length).toBeGreaterThan(0);
-      expect(typeof row.category).toBe("string");
-      expect(row.category.length).toBeGreaterThan(0);
-      expect(typeof row.requiresQuery).toBe("boolean");
-      expect(typeof row.available).toBe("boolean");
-    }
+    const article = expectFetchRow(blank.payload, FETCH_PLUGIN_ID, FETCH_ARTICLE);
+    expect(article).toMatchObject({
+      tool: "fetch",
+      displayName: FETCH_PLUGIN_DISPLAY_NAME,
+      available: true,
+    });
+    expect(article.capability).toEqual({
+      name: FETCH_ARTICLE,
+      description: FETCH_ARTICLE_DESCRIPTION,
+      aliases: FETCH_ARTICLE_ALIASES,
+      examples: FETCH_ARTICLE_EXAMPLES,
+    });
+    expect(article.capability).not.toHaveProperty("requiresQuery");
+
+    const board = expectFetchRow(blank.payload, FETCH_PLUGIN_ID, FETCH_BOARD);
+    expect(board.capability).toMatchObject({
+      name: FETCH_BOARD,
+      description: FETCH_BOARD_DESCRIPTION,
+      aliases: FETCH_BOARD_ALIASES,
+      examples: FETCH_BOARD_EXAMPLES,
+    });
+
+    const webPdf = expectFetchRow(blank.payload, "web", "pdf");
+    expect(webPdf.available).toBe(true);
+    expectFetchRow(blank.payload, FETCH_PLUGIN_ID, FETCH_ARTICLE);
+    expect(blank.payload.results.some((item) => item.tool === "search")).toBe(true);
+
+    for (const row of blank.payload.results) expectRowShape(row);
     expectConciseText(blank);
+
+    const sourceName = await callCapabilities(fixture.gateway.client, {
+      query: FETCH_PLUGIN_DISPLAY_NAME,
+      limit: 50,
+    });
+    expectFetchRow(sourceName.payload, FETCH_PLUGIN_ID, FETCH_ARTICLE);
+    expectFetchRow(sourceName.payload, FETCH_PLUGIN_ID, FETCH_BOARD);
+    expectJsonFreeOfSecrets(sourceName, [MCP_SECRET, MCP_HEADER_SECRET]);
   });
 
-  it("中文用途模糊匹配：不连续词、manifest 描述、示例命中与拼写小错均可发现", async () => {
+  it("中文用途模糊匹配：不连续词、manifest 描述、示例命中、能力别名与拼写小错均可发现", async () => {
     const fixture = await setupDiscoveryFixture();
     const discontinuous = await callCapabilities(fixture.gateway.client, {
       query: "咖啡馆 营业时间",
       limit: 50,
     });
-    expectRow(discontinuous.payload, MCP_SOURCE_ID, "general");
-    expectRow(discontinuous.payload, PLUGIN_SOURCE_ID, "couple_date");
+    expectSearchRow(discontinuous.payload, MCP_SOURCE_ID, "general");
+    expectSearchRow(discontinuous.payload, PLUGIN_SOURCE_ID, "couple_date");
 
     const manifestPhrase = await callCapabilities(fixture.gateway.client, {
       query: "周末去处",
@@ -620,24 +894,43 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     });
     const manifestRows = rowsBySource(manifestPhrase.payload, PLUGIN_SOURCE_ID);
     expect(manifestRows.length).toBeGreaterThan(0);
-    expect(manifestRows.every((row) => row.description === PLUGIN_MANIFEST_DESCRIPTION)).toBe(true);
+    expect(
+      manifestRows.every((row) => row.description === PLUGIN_MANIFEST_DESCRIPTION),
+    ).toBe(true);
 
     const exampleMatch = await callCapabilities(fixture.gateway.client, {
       query: "意大利",
       limit: 50,
     });
-    expect(expectRow(exampleMatch.payload, PLUGIN_SOURCE_ID, "couple_date").examples).toContain(
-      `${DISTRICT}适合约会的意大利餐厅`,
-    );
+    const date = expectSearchRow(exampleMatch.payload, PLUGIN_SOURCE_ID, "couple_date");
+    expect(date.capability.examples).toContain(`${DISTRICT}适合约会的意大利餐厅`);
+
+    const aliasMatch = await callCapabilities(fixture.gateway.client, {
+      query: "情侣用餐",
+      limit: 50,
+    });
+    const aliasDate = expectSearchRow(aliasMatch.payload, PLUGIN_SOURCE_ID, "couple_date");
+    expect(aliasDate.capability.aliases).toEqual(COUPLE_ALIASES);
+
+    const fetchAlias = await callCapabilities(fixture.gateway.client, {
+      query: "论文下载",
+      limit: 50,
+    });
+    const fetched = expectFetchRow(fetchAlias.payload, FETCH_PLUGIN_ID, FETCH_ARTICLE);
+    expect(fetched.capability).toMatchObject({
+      description: FETCH_ARTICLE_DESCRIPTION,
+      aliases: FETCH_ARTICLE_ALIASES,
+      examples: FETCH_ARTICLE_EXAMPLES,
+    });
 
     const typo = await callCapabilities(fixture.gateway.client, {
       query: "咖啡管",
       limit: 50,
     });
-    expectRow(typo.payload, MCP_SOURCE_ID, "general");
-    expectRow(typo.payload, PLUGIN_SOURCE_ID, "couple_date");
+    expectSearchRow(typo.payload, MCP_SOURCE_ID, "general");
+    expectSearchRow(typo.payload, PLUGIN_SOURCE_ID, "couple_date");
 
-    for (const reply of [discontinuous, manifestPhrase, exampleMatch, typo]) {
+    for (const reply of [discontinuous, manifestPhrase, exampleMatch, aliasMatch, fetchAlias, typo]) {
       expectConciseText(reply);
     }
   });
@@ -648,14 +941,14 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
       query: "亲子乐园",
       limit: 50,
     });
-    const row = expectRow(reply.payload, MCP_SOURCE_ID, "general");
+    const row = expectSearchRow(reply.payload, MCP_SOURCE_ID, "general");
     expect(row.description).toBe(MCP_DESCRIPTION);
-    expect(row.descriptionOfCapability).toBe("通用网页搜索");
-    expect(row.description).not.toBe(row.descriptionOfCapability);
+    expect(row.capability.description).toBe("通用网页搜索");
+    expect(row.description).not.toBe(row.capability.description);
     expect(row.description!.length).toBeLessThan(80);
-    expect(row.descriptionOfCapability!.length).toBeLessThan(80);
+    expect(row.capability.description!.length).toBeLessThan(80);
     expect(reply.text).toContain(row.description!);
-    expect(reply.text).toContain(row.descriptionOfCapability!);
+    expect(reply.text).toContain(row.capability.description!);
     expectConciseText(reply);
   });
 
@@ -673,7 +966,10 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     expect(defaultLimit.payload.total).toBe(12);
     expect(defaultLimit.payload.results).toHaveLength(10);
     expect(
-      defaultLimit.payload.results.every((row) => /^service_\d{2}$/.test(row.category)),
+      defaultLimit.payload.results.every(
+        (row) =>
+          row.tool === "search" && /^service_\d{2}$/.test(row.capability.category),
+      ),
     ).toBe(true);
     expect(defaultLimit.text.length).toBeLessThan(JSON.stringify(defaultLimit.payload).length);
 
@@ -691,7 +987,10 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     });
     expect(all.payload.total).toBe(12);
     expect(all.payload.results).toHaveLength(12);
-    expect(new Set(all.payload.results.map((row) => row.category)).size).toBe(12);
+    const categories = all.payload.results.map((row) =>
+      row.tool === "search" ? row.capability.category : row.capability.name,
+    );
+    expect(new Set(categories).size).toBe(12);
 
     const repeated = await callCapabilities(fixture.gateway.client, {
       query: "便民",
@@ -702,36 +1001,194 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     for (const reply of [limited, all, repeated]) expectConciseText(reply);
   });
 
+  it("支持 tool 过滤、exact/regex/fuzzy 匹配与多源结果合并", async () => {
+    const fixture = await setupDiscoveryFixture();
+    const client = fixture.gateway.client;
+
+    const all = await callCapabilities(client, { limit: 50 });
+    expect(all.payload.results.some((row) => row.tool === "search")).toBe(true);
+    expect(all.payload.results.some((row) => row.tool === "fetch")).toBe(true);
+    expectFetchRow(all.payload, "web", "pdf");
+    expectFetchRow(all.payload, FETCH_PLUGIN_ID, FETCH_ARTICLE);
+
+    const searchOnly = await callCapabilities(client, { tool: "search", limit: 50 });
+    expect(searchOnly.payload.results.length).toBeGreaterThan(0);
+    expect(searchOnly.payload.results.every((row) => row.tool === "search")).toBe(true);
+    expect(searchOnly.payload.results.some((row) => row.sourceId === FETCH_PLUGIN_ID)).toBe(
+      false,
+    );
+    expect(searchOnly.payload.results.some((row) => row.sourceId === "web")).toBe(false);
+
+    const fetchOnly = await callCapabilities(client, { tool: "fetch", limit: 50 });
+    expect(fetchOnly.payload.results.every((row) => row.tool === "fetch")).toBe(true);
+    expectFetchRow(fetchOnly.payload, "web", "pdf");
+    expectFetchRow(fetchOnly.payload, FETCH_PLUGIN_ID, FETCH_ARTICLE);
+    expect(fetchOnly.payload.results.some((row) => row.sourceId === MCP_SOURCE_ID)).toBe(false);
+
+    const exact = await callCapabilities(client, {
+      tool: "search",
+      match: "exact",
+      query: "couple_date",
+      limit: 50,
+    });
+    expect(exact.payload.total).toBe(1);
+    expectSearchRow(exact.payload, PLUGIN_SOURCE_ID, "couple_date");
+
+    const exactPartial = await callCapabilities(client, {
+      tool: "search",
+      match: "exact",
+      query: "couple",
+      limit: 50,
+    });
+    expect(exactPartial.payload.total).toBe(0);
+    expect(exactPartial.payload.results).toEqual([]);
+
+    const exactFetch = await callCapabilities(client, {
+      tool: "fetch",
+      match: "exact",
+      query: FETCH_BOARD,
+      limit: 50,
+    });
+    expectFetchRow(exactFetch.payload, FETCH_PLUGIN_ID, FETCH_BOARD);
+
+    const fuzzyDefault = await callCapabilities(client, {
+      tool: "search",
+      query: "咖啡管",
+      limit: 50,
+    });
+    const fuzzyExplicit = await callCapabilities(client, {
+      tool: "search",
+      match: "fuzzy",
+      query: "咖啡管",
+      limit: 50,
+    });
+    expect(fuzzyExplicit.payload).toEqual(fuzzyDefault.payload);
+
+    const regex = await callCapabilities(client, {
+      tool: "search",
+      match: "regex",
+      query: "service_0[13]",
+      limit: 50,
+    });
+    const regexCategories = regex.payload.results
+      .filter((row): row is SearchCapabilityRow => row.tool === "search")
+      .map((row) => row.capability.category)
+      .sort();
+    expect(regexCategories).toEqual(["service_01", "service_03"]);
+
+    const regexMulti = await callCapabilities(client, {
+      match: "regex",
+      query: "咖啡馆|维护窗口",
+      limit: 50,
+    });
+    expectSearchRow(regexMulti.payload, MCP_SOURCE_ID, "general");
+    expectSearchRow(regexMulti.payload, PLUGIN_SOURCE_ID, "couple_date");
+    expectSearchRow(regexMulti.payload, DORMANT_SOURCE_ID, "maintenance_booking");
+
+    const fetchRegex = await callCapabilities(client, {
+      tool: "fetch",
+      match: "regex",
+      query: "live_board|公告板",
+      limit: 50,
+    });
+    expectFetchRow(fetchRegex.payload, FETCH_PLUGIN_ID, FETCH_BOARD);
+  });
+
+  it("非法正则表达式返回工具错误且不破坏后续查询", async () => {
+    const fixture = await setupDiscoveryFixture();
+    const raw = await fixture.gateway.client.callTool({
+      name: "search_capabilities",
+      arguments: { query: "(", match: "regex", limit: 50 },
+    });
+    const text = textOf(raw);
+    expect(raw.isError, text).toBe(true);
+    expect(text.trim().length).toBeGreaterThan(0);
+    expect(text).toMatch(/正则|表达式|无效|非法|失败|regex|invalid|regular/i);
+    expect(text).not.toContain(fixture.root);
+
+    const normal = await callCapabilities(fixture.gateway.client, {
+      tool: "search",
+      match: "exact",
+      query: "couple_date",
+      limit: 50,
+    });
+    expectSearchRow(normal.payload, PLUGIN_SOURCE_ID, "couple_date");
+  });
+
+  it("无搜索源时仍可查询 V2 fetch 插件与内建通用抓取，且发现过程不调用 fetch", async () => {
+    const fixture = await setupFetchOnlyFixture();
+    const listed = await callCapabilities(fixture.gateway.client, { limit: 50 });
+    expect(listed.payload.results.length).toBeGreaterThan(0);
+    expect(listed.payload.results.every((row) => row.tool === "fetch")).toBe(true);
+    expectFetchRow(listed.payload, "web", "pdf");
+    const article = expectFetchRow(listed.payload, FETCH_PLUGIN_ID, FETCH_ARTICLE);
+    expect(article).toMatchObject({
+      tool: "fetch",
+      displayName: FETCH_PLUGIN_DISPLAY_NAME,
+      available: true,
+    });
+    expect(article.capability).toEqual({
+      name: FETCH_ARTICLE,
+      description: FETCH_ARTICLE_DESCRIPTION,
+      aliases: FETCH_ARTICLE_ALIASES,
+      examples: FETCH_ARTICLE_EXAMPLES,
+    });
+    expect(readJsonLines<FetchCall>(fixture.fetchLogPath)).toEqual([]);
+
+    const byAlias = await callCapabilities(fixture.gateway.client, {
+      tool: "fetch",
+      query: "公告板",
+      limit: 50,
+    });
+    expectFetchRow(byAlias.payload, FETCH_PLUGIN_ID, FETCH_BOARD);
+    expect(readJsonLines<FetchCall>(fixture.fetchLogPath)).toEqual([]);
+
+    const searchOnly = await callCapabilities(fixture.gateway.client, {
+      tool: "search",
+      limit: 50,
+    });
+    expect(searchOnly.payload.total).toBe(0);
+    expect(searchOnly.payload.results).toEqual([]);
+    expect(readJsonLines<FetchCall>(fixture.fetchLogPath)).toEqual([]);
+  });
+
   it("不可用来源以 available=false 列出且发现过程不调用其运行时", async () => {
     const fixture = await setupDiscoveryFixture();
     const reply = await callCapabilities(fixture.gateway.client, {
       query: "维护窗口",
       limit: 50,
     });
-    const row = expectRow(reply.payload, DORMANT_SOURCE_ID, "maintenance_booking");
+    const row = expectSearchRow(reply.payload, DORMANT_SOURCE_ID, "maintenance_booking");
     expect(row).toMatchObject({
+      tool: "search",
       displayName: "维护预约源",
       description: "仅在维护窗口开放的预约能力",
-      descriptionOfCapability: DORMANT_DESCRIPTION,
-      requiresQuery: true,
       available: false,
     });
+    expect(row.capability).toMatchObject({
+      category: "maintenance_booking",
+      description: DORMANT_DESCRIPTION,
+      requiresQuery: true,
+    });
     expect(readJsonLines<PluginCall>(fixture.pluginLogPath)).toEqual([]);
+    expect(readJsonLines<FetchCall>(fixture.fetchLogPath)).toEqual([]);
     expect(fixture.searx.requests).toEqual([]);
     expect(fixture.mcp.requests).toEqual([]);
   });
 
-  it("发现过程零探测、零上游工具调用、不泄漏敏感字段，且返回的 sourceId/category 可实际搜索", async () => {
+  it("发现过程零探测、零上游工具调用、不泄漏敏感字段，且返回的 sourceId/category 可实际搜索/抓取", async () => {
     const fixture = await setupDiscoveryFixture();
     expect(fixture.mcp.requests).toEqual([]);
     expect(fixture.searx.requests).toEqual([]);
     expect(readJsonLines<PluginCall>(fixture.pluginLogPath)).toEqual([]);
+    expect(readJsonLines<FetchCall>(fixture.fetchLogPath)).toEqual([]);
 
     const listed = await callCapabilities(fixture.gateway.client, { limit: 50 });
     expect(fixture.mcp.requests).toEqual([]);
     expect(fixture.mcp.calls).toEqual([]);
     expect(fixture.searx.requests).toEqual([]);
     expect(readJsonLines<PluginCall>(fixture.pluginLogPath)).toEqual([]);
+    expect(readJsonLines<FetchCall>(fixture.fetchLogPath)).toEqual([]);
 
     const serialized = JSON.stringify(listed.raw);
     const forbidden = [
@@ -749,13 +1206,14 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     }
     expectNoSensitiveKeys(listed.payload.results);
 
-    const mcpRow = expectRow(listed.payload, MCP_SOURCE_ID, "general");
-    const searxRow = expectRow(listed.payload, SEARX_SOURCE_ID, "general");
-    const pluginRow = expectRow(listed.payload, PLUGIN_SOURCE_ID, "couple_date");
+    const mcpRow = expectSearchRow(listed.payload, MCP_SOURCE_ID, "general");
+    const searxRow = expectSearchRow(listed.payload, SEARX_SOURCE_ID, "general");
+    const pluginRow = expectSearchRow(listed.payload, PLUGIN_SOURCE_ID, "couple_date");
+    const fetchRow = expectFetchRow(listed.payload, FETCH_PLUGIN_ID, FETCH_ARTICLE);
 
     const mcpSearch = await callGatewaySearch(fixture.gateway.client, {
       query: "cap-mcp",
-      categories: mcpRow.category,
+      categories: mcpRow.capability.category,
       engines: mcpRow.sourceId,
     });
     expect(mcpSearch.isError, mcpSearch.text).toBe(false);
@@ -768,7 +1226,7 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
 
     const searxSearch = await callGatewaySearch(fixture.gateway.client, {
       query: "cap-searx",
-      categories: searxRow.category,
+      categories: searxRow.capability.category,
       engines: searxRow.sourceId,
     });
     expect(searxSearch.isError, searxSearch.text).toBe(false);
@@ -777,7 +1235,7 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
 
     const pluginSearch = await callGatewaySearch(fixture.gateway.client, {
       query: "cap-plugin",
-      categories: pluginRow.category,
+      categories: pluginRow.capability.category,
       engines: pluginRow.sourceId,
     });
     expect(pluginSearch.isError, pluginSearch.text).toBe(false);
@@ -785,23 +1243,45 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     expect(readJsonLines<PluginCall>(fixture.pluginLogPath)).toEqual([
       { query: "cap-plugin", categories: ["couple_date"] },
     ]);
+
+    expect(readJsonLines<FetchCall>(fixture.fetchLogPath)).toEqual([]);
+    const fetchUrl = `https://${FETCH_HOST}/cap-fetch`;
+    const fetched = await fixture.gateway.client.callTool({
+      name: "fetch",
+      arguments: { url: fetchUrl },
+    });
+    const fetchText = textOf(fetched);
+    expect(fetched.isError, fetchText).not.toBe(true);
+    expect(fetchText).toContain(`DYNAMIC_FETCH_HIT:${fetchUrl}`);
+    expect(fetchRow.sourceId).toBe(FETCH_PLUGIN_ID);
+    expect(readJsonLines<FetchCall>(fixture.fetchLogPath)).toEqual([{ url: fetchUrl }]);
   });
 
-  it("V2 插件 capabilities 回显的虚构 pluginSecrets 值不得经描述、示例、文本或 secret 查询泄漏", async () => {
+  it("V2 插件 capabilities 回显的虚构 pluginSecrets 值不得经搜索/抓取能力的描述、示例、文本或 secret 查询泄漏", async () => {
     const gateway = await setupLeakGuardFixture();
     const publicLookup = await callCapabilities(gateway.client, {
       query: "社区书店",
       limit: 50,
     });
-    const leakyRow = expectRow(publicLookup.payload, LEAK_GUARD_SOURCE_ID, "leaky_debug");
-    expect(leakyRow.displayName).toBe(LEAK_GUARD_DISPLAY_NAME);
-    expect(leakyRow.description).toBe(LEAK_GUARD_DESCRIPTION);
-    expect(leakyRow.descriptionOfCapability ?? "").toContain(LEAKED_PUBLIC_DESCRIPTION);
-    expect((leakyRow.examples ?? []).join(" ")).toContain(LEAKED_PUBLIC_EXAMPLE);
+    const leakySearch = expectSearchRow(
+      publicLookup.payload,
+      LEAK_GUARD_SOURCE_ID,
+      "leaky_debug",
+    );
+    expect(leakySearch.displayName).toBe(LEAK_GUARD_DISPLAY_NAME);
+    expect(leakySearch.description).toBe(LEAK_GUARD_DESCRIPTION);
+    expect(leakySearch.capability.description ?? "").toContain(LEAKED_PUBLIC_DESCRIPTION);
+    expect((leakySearch.capability.examples ?? []).join(" ")).toContain(LEAKED_PUBLIC_EXAMPLE);
+
+    const leakyFetch = expectFetchRow(publicLookup.payload, LEAK_GUARD_ID, LEAKY_FETCH_CAPABILITY);
+    expect(leakyFetch.capability.description ?? "").toContain(LEAKED_PUBLIC_DESCRIPTION);
+    expect((leakyFetch.capability.examples ?? []).join(" ")).toContain(LEAKED_PUBLIC_EXAMPLE);
 
     const all = await callCapabilities(gateway.client, { query: "社区", limit: 50 });
-    expectRow(all.payload, LEAK_GUARD_SOURCE_ID, "public_dining");
-    expectRow(all.payload, LEAK_GUARD_SOURCE_ID, "leaky_debug");
+    expectSearchRow(all.payload, LEAK_GUARD_SOURCE_ID, "public_dining");
+    expectSearchRow(all.payload, LEAK_GUARD_SOURCE_ID, "leaky_debug");
+    expectFetchRow(all.payload, LEAK_GUARD_ID, PUBLIC_FETCH_CAPABILITY);
+    expectFetchRow(all.payload, LEAK_GUARD_ID, LEAKY_FETCH_CAPABILITY);
     for (const reply of [publicLookup, all]) {
       expect(reply.text).not.toContain(FAKE_PLUGIN_SECRET);
       expect(JSON.stringify(reply.raw)).not.toContain(FAKE_PLUGIN_SECRET);
@@ -819,3 +1299,11 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     expectConciseText(bySecret);
   });
 });
+
+function expectJsonFreeOfSecrets(reply: CapabilityCall, secrets: readonly string[]): void {
+  const serialized = JSON.stringify(reply.raw);
+  for (const secret of secrets) {
+    expect(reply.text).not.toContain(secret);
+    expect(serialized).not.toContain(secret);
+  }
+}
