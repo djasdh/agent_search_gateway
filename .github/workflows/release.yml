@@ -81,6 +81,7 @@ jobs:
             node "$STAGE/dist/cli/asg.js" --root "$SMOKE" python --with asg-smoke==1.0 -c 'import asg_smoke; assert asg_smoke.answer == 42'
             if [ "$pass" = 1 ]; then rm "$SMOKE/wheels/"*.whl; fi
           done
+          node scripts/install/smoke-python-mcp.mjs "$STAGE" "$SMOKE"
           # 原生 searxng 安装所需资源（settings 模板 + 免费扩展引擎）
           mkdir -p "$STAGE/searxng-ext/searx/engines"
           cp searxng-ext/settings.template.yml "$STAGE/searxng-ext/"
