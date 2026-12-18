@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -20,15 +20,20 @@ interface ToyPackage {
 
 const TOY: ToyPackage = { dist: "asg-toy", module: "asg_toy" };
 const EXTRA: ToyPackage = { dist: "asg-extra", module: "asg_extra" };
+const FOO: ToyPackage = { dist: "asg-foo", module: "asg_foo" };
+const BAR: ToyPackage = { dist: "asg-bar", module: "asg_bar" };
 
 const WHEEL_BUILDER = [
-  "import base64, hashlib, pathlib, sys, zipfile",
-  "out_dir, dist, version, module = sys.argv[1:5]",
+  "import base64, hashlib, json, pathlib, sys, zipfile",
+  "out_dir, dist, version, module, raw_requires = sys.argv[1:6]",
+  "requires = json.loads(raw_requires)",
   'norm = dist.lower().replace("-", "_").replace(".", "_")',
   'dist_info = f"{norm}-{version}.dist-info"',
+  'metadata = f"Metadata-Version: 2.1\\nName: {dist}\\nVersion: {version}\\n"',
+  "metadata += ''.join(f'Requires-Dist: {dep}\\n' for dep in requires)",
   "files = {",
   '    f"{module}/__init__.py": f\'VERSION = "{version}"\\n\'.encode("utf-8"),',
-  '    f"{dist_info}/METADATA": f"Metadata-Version: 2.1\\nName: {dist}\\nVersion: {version}\\n".encode("utf-8"),',
+  '    f"{dist_info}/METADATA": metadata.encode("utf-8"),',
   '    f"{dist_info}/WHEEL": b"Wheel-Version: 1.0\\nGenerator: asg-test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n",',
   "}",
   "record = []",
@@ -68,11 +73,24 @@ function wheelName(dist: string, version: string): string {
   return `${dist.toLowerCase().replace(/[-.]/g, "_")}-${version}-py3-none-any.whl`;
 }
 
-function createWheel(wheelhouse: string, pkg: ToyPackage, version: string): string {
+function createWheel(
+  wheelhouse: string,
+  pkg: ToyPackage,
+  version: string,
+  requires: string[] = [],
+): string {
   mkdirSync(wheelhouse, { recursive: true });
   const result = spawnSync(
     PYTHON,
-    ["-c", WHEEL_BUILDER, wheelhouse, pkg.dist, version, pkg.module],
+    [
+      "-c",
+      WHEEL_BUILDER,
+      wheelhouse,
+      pkg.dist,
+      version,
+      pkg.module,
+      JSON.stringify(requires),
+    ],
     { encoding: "utf8", timeout: 10_000, windowsHide: true },
   );
   if (result.status !== 0) throw new Error(`生成 wheel 失败：${result.stderr}`);
@@ -117,6 +135,7 @@ function runAsg(options: {
   workspace: Workspace;
   args: string[];
   json?: boolean;
+  env?: Record<string, string>;
 }): { status: number | null; stdout: string; stderr: string } {
   const { workspace } = options;
   const env: NodeJS.ProcessEnv = {
@@ -130,6 +149,7 @@ function runAsg(options: {
     TMP: workspace.tmp,
     TEMP: workspace.tmp,
     PIP_DISABLE_PIP_VERSION_CHECK: "1",
+    ...options.env,
   };
   const result = spawnSync(
     process.execPath,
@@ -153,6 +173,10 @@ function runAsg(options: {
   return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
+function withArgs(requirements: string[], code: string): string[] {
+  return [...requirements.flatMap((item) => ["--with", item]), "-c", code];
+}
+
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -165,18 +189,14 @@ describe("asg python --with 本地 wheel 依赖", () => {
 
     const result = runAsg({
       workspace,
-      args: [
-        "--with",
-        "asg-toy==1.0.0",
-        "--with",
-        "asg-extra",
-        "-c",
+      args: withArgs(
+        ["asg-toy==1.0.0", "asg-extra"],
         [
           "import asg_toy, asg_extra",
           "print('toy=' + asg_toy.VERSION)",
           "print('extra=' + asg_extra.VERSION)",
         ].join("\n"),
-      ],
+      ),
     });
 
     expect(result.status, result.stderr).toBe(0);
@@ -184,15 +204,33 @@ describe("asg python --with 本地 wheel 依赖", () => {
     expect(result.stdout).toContain("extra=1.0.0");
   });
 
+  it("仅 --with foo 时从本地 wheel 目录自动安装并导入传递依赖 bar", { timeout: TEST_TIMEOUT }, () => {
+    const workspace = makeWorkspace();
+    createWheel(workspace.wheelhouse, BAR, "1.0.0");
+    createWheel(workspace.wheelhouse, FOO, "1.0.0", ["asg-bar==1.0.0"]);
+
+    const result = runAsg({
+      workspace,
+      args: withArgs(
+        ["asg-foo==1.0.0"],
+        [
+          "import asg_bar, asg_foo",
+          "print('foo=' + asg_foo.VERSION + ',bar=' + asg_bar.VERSION)",
+        ].join("\n"),
+      ),
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("foo=1.0.0,bar=1.0.0");
+  });
+
   it("删除 wheel 后同一 --with 仍从缓存复用", { timeout: TEST_TIMEOUT }, () => {
     const workspace = makeWorkspace();
     const wheel = createWheel(workspace.wheelhouse, TOY, "1.0.0");
-    const args = [
-      "--with",
-      "asg-toy==1.0.0",
-      "-c",
+    const args = withArgs(
+      ["asg-toy==1.0.0"],
       "import asg_toy; print('version=' + asg_toy.VERSION)",
-    ];
+    );
 
     const first = runAsg({ workspace, args });
     expect(first.status, first.stderr).toBe(0);
@@ -214,14 +252,10 @@ describe("asg python --with 本地 wheel 依赖", () => {
 
     const result = runAsg({
       workspace,
-      args: [
-        "--with",
-        "asg-toy==1.0.0",
-        "--with",
-        "asg-toy==2.0.0",
-        "-c",
+      args: withArgs(
+        ["asg-toy==1.0.0", "asg-toy==2.0.0"],
         "import pathlib\npathlib.Path('conflict-ran.txt').write_text('ran', encoding='utf-8')\nprint('ran')",
-      ],
+      ),
     });
 
     expect(result.status).not.toBe(0);
@@ -234,11 +268,11 @@ describe("asg python --with 本地 wheel 依赖", () => {
     createWheel(workspace.wheelhouse, TOY, "2.0.0");
     const code = "import asg_toy; print('version=' + asg_toy.VERSION)";
 
-    const first = runAsg({ workspace, args: ["--with", "asg-toy==1.0.0", "-c", code] });
+    const first = runAsg({ workspace, args: withArgs(["asg-toy==1.0.0"], code) });
     expect(first.status, first.stderr).toBe(0);
     expect(first.stdout).toContain("version=1.0.0");
 
-    const second = runAsg({ workspace, args: ["--with", "asg-toy==2.0.0", "-c", code] });
+    const second = runAsg({ workspace, args: withArgs(["asg-toy==2.0.0"], code) });
     expect(second.status, second.stderr).toBe(0);
     expect(second.stdout).toContain("version=2.0.0");
 
@@ -266,17 +300,15 @@ describe("asg python --with 本地 wheel 依赖", () => {
     const parked = join(workspace.parent, wheelName(TOY.dist, "1.0.0"));
     renameSync(wheel, parked);
     const marker = join(workspace.work, "ran.txt");
-    const args = [
-      "--with",
-      "asg-toy==1.0.0",
-      "-c",
+    const args = withArgs(
+      ["asg-toy==1.0.0"],
       [
         "import pathlib",
         "pathlib.Path('ran.txt').write_text('ran', encoding='utf-8')",
         "import asg_toy",
         "print('ran=' + asg_toy.VERSION)",
       ].join("\n"),
-    ];
+    );
 
     const missing = runAsg({ workspace, args });
     expect(missing.status).not.toBe(0);
@@ -318,17 +350,13 @@ describe("asg python --with 本地 wheel 依赖", () => {
     const result = runAsg({
       workspace,
       json: true,
-      args: [
-        "--with",
-        "asg-toy==1.0.0",
-        "--with",
-        "asg-extra",
-        "-c",
+      args: withArgs(
+        ["asg-toy==1.0.0", "asg-extra"],
         [
           "import asg_toy, asg_extra",
           "print('json-ok=' + asg_toy.VERSION + '/' + asg_extra.VERSION)",
         ].join("\n"),
-      ],
+      ),
     });
 
     expect(result.status, result.stderr).toBe(0);
