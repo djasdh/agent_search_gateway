@@ -22,7 +22,7 @@ import {
 const USAGE =
   "用法: asg search [query] [--categories <a,b>] [--engines <a,b>] [--language <code>] " +
   "[--safesearch 0|1|2] [--num-results <n>] [--recall-limit <n>] [--fanout 1-4] [--min-score 0-1] " +
-  "[--image-path <文件>] [--timeout <秒>]";
+  "[--match fuzzy] [--variants <a,b,c>] [--image-path <文件>] [--timeout <秒>]";
 
 const VALUE_FLAGS = [
   "--categories",
@@ -33,6 +33,8 @@ const VALUE_FLAGS = [
   "--recall-limit",
   "--fanout",
   "--min-score",
+  "--match",
+  "--variants",
   "--image-path",
   "--timeout",
 ] as const;
@@ -41,6 +43,24 @@ function validateSafesearch(safesearch: string | undefined): void {
   if (safesearch !== undefined && !["0", "1", "2"].includes(safesearch)) {
     usage(`--safesearch 只支持 0 / 1 / 2（当前：${safesearch}）`);
   }
+}
+
+function validateMatch(match: string | undefined): void {
+  if (match !== undefined && match !== "fuzzy") {
+    usage(`--match 只支持 fuzzy（当前：${match}）`);
+  }
+}
+
+function parseVariants(raw: string | undefined): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const variants = raw.split(",").map((item) => item.trim());
+  if (variants.some((item) => item === "")) {
+    usage("--variants 不能包含空项");
+  }
+  if (variants.length > 3) {
+    usage(`--variants 最多 3 个变体（当前：${variants.length}）`);
+  }
+  return variants;
 }
 
 function compactArgs(entries: Array<[string, unknown]>): Record<string, unknown> {
@@ -64,11 +84,14 @@ function parseSearchRequest(rest: string[]): { args: Record<string, unknown>; ti
   const recallLimit = optionInteger(values, "--recall-limit", 1, 1000);
   const fanout = optionInteger(values, "--fanout", 1, 4);
   const minScore = optionNumber(values, "--min-score", 0, 1);
+  const match = optionString(values, "--match");
+  const variants = parseVariants(optionString(values, "--variants"));
   const timeoutSeconds = optionTimeoutSeconds(values);
   const imagePathRaw = optionString(values, "--image-path");
   const imagePath = imagePathRaw === undefined ? undefined : resolve(imagePathRaw);
 
   validateSafesearch(safesearch);
+  validateMatch(match);
   if (!query && imagePath === undefined && categories === undefined) {
     usage(`search 需要 query，或 --image-path / --categories\n${USAGE}`);
   }
@@ -83,6 +106,8 @@ function parseSearchRequest(rest: string[]): { args: Record<string, unknown>; ti
     ["recall_limit", recallLimit],
     ["fanout", fanout],
     ["min_score", minScore],
+    ["match", match],
+    ["variants", variants],
     ["image_path", imagePath],
   ]);
   return { args, timeoutSeconds };

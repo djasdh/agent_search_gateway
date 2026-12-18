@@ -44,6 +44,8 @@ function fakeMcpServer(): McpServer {
         num_results: z.number().optional(),
         recall_limit: z.number().optional(),
         fanout: z.number().optional(),
+        match: z.enum(["fuzzy"]).optional(),
+        variants: z.array(z.string()).optional(),
       },
     },
     async (args) => {
@@ -206,6 +208,61 @@ describe("asg search / fetch 数据面命令", () => {
       min_score: 0.4,
     });
     expect(lastCall).toEqual({ tool: "search", args: JSON.parse(data.text) });
+  });
+
+  it("search 把 --match fuzzy 与 --variants 映射到 MCP 参数", async () => {
+    const root = makeRoot();
+    const result = await asSearch(root, [
+      "pyhton",
+      "--match",
+      "fuzzy",
+      "--variants",
+      "abc,xyz",
+    ]);
+
+    expect(JSON.parse((result.data as any).text)).toEqual({
+      query: "pyhton",
+      match: "fuzzy",
+      variants: ["abc", "xyz"],
+    });
+    expect(lastCall).toEqual({
+      tool: "search",
+      args: { query: "pyhton", match: "fuzzy", variants: ["abc", "xyz"] },
+    });
+  });
+
+  it("search 拒绝非 fuzzy 的 --match", async () => {
+    const root = makeRoot();
+    for (const match of ["exact", "regex"]) {
+      await expect(asSearch(root, ["x", "--match", match])).rejects.toMatchObject({
+        code: "UNEXPECTED",
+        exitCode: 2,
+        message: expect.stringContaining("--match"),
+      });
+    }
+    expect(lastCall).toBeUndefined();
+  });
+
+  it("search 拒绝 --variants 的空项", async () => {
+    const root = makeRoot();
+    for (const variants of ["abc,", "abc,,xyz", "abc, "]) {
+      await expect(asSearch(root, ["x", "--variants", variants])).rejects.toMatchObject({
+        code: "UNEXPECTED",
+        exitCode: 2,
+        message: expect.stringContaining("--variants"),
+      });
+    }
+    expect(lastCall).toBeUndefined();
+  });
+
+  it("search 拒绝超过 3 个 --variants", async () => {
+    const root = makeRoot();
+    await expect(asSearch(root, ["x", "--variants", "a,b,c,d"])).rejects.toMatchObject({
+      code: "UNEXPECTED",
+      exitCode: 2,
+      message: expect.stringContaining("--variants"),
+    });
+    expect(lastCall).toBeUndefined();
   });
 
   it("fetch 映射 url / max_chars", async () => {
