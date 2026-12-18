@@ -182,7 +182,7 @@ describe("FetchStore.put deadline guard", () => {
     expect(collectFiles(dir)).toEqual([paths.data]);
   });
 
-  it("侧车写失败沿用吞错告警约定", () => {
+  it("侧车写失败明确抛错并清理本次新建文件", () => {
     const logger = createSilentLogger();
     const warn = vi.spyOn(logger, "warn");
     const { dir, store } = tmpStore(logger);
@@ -191,11 +191,72 @@ describe("FetchStore.put deadline guard", () => {
     mkdirSync(paths.subdir, { recursive: true });
     mkdirSync(paths.sidecar);
 
-    const stored = store.put(bytes, meta);
-    expect(stored.deduped).toBe(false);
-    expect(existsSync(stored.path)).toBe(true);
+    expect(() => store.put(bytes, meta)).toThrow("侧车写入失败");
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("侧车写入失败"));
-    expect(collectFiles(dir)).toEqual([stored.path]);
+    expect(existsSync(paths.data)).toBe(false);
+    expect(store.get(paths.id)).toBeUndefined();
+    expect(collectFiles(dir)).toEqual([]);
+    expect(store.stats()).toEqual({ files: 0, bytes: 0 });
+  });
+
+  it("去重时侧车写失败明确抛错且不清理已有文件", () => {
+    const { dir, store } = tmpStore();
+    const bytes = Buffer.from("dedup-sidecar-write-failure");
+    const first = store.put(bytes, meta);
+    const sidecarPath = join(dir, first.id.slice(0, 2), `${first.id}.json`);
+    rmSync(sidecarPath);
+    mkdirSync(sidecarPath);
+
+    expect(() =>
+      store.put(bytes, {
+        contentType: "application/octet-stream",
+        sourceUrl: "https://example.com/a.bin",
+      }),
+    ).toThrow("侧车写入失败");
+    expect(readFileSync(first.path)).toEqual(bytes);
+    expect(existsSync(sidecarPath)).toBe(true);
+    expect(collectFiles(dir)).toEqual([first.path]);
+  });
+
+  it("去重写入失败时保留已有文件与插件授权", () => {
+    const { dir, store } = tmpStore();
+    const bytes = Buffer.from("dedup-preserve-grant");
+    const host = store.put(bytes, meta);
+    const scoped = store.putScoped(
+      bytes,
+      { name: "keep.txt", contentType: "text/plain" },
+      "scope-a",
+    );
+    expect(scoped.deduped).toBe(true);
+    const sidecarPath = join(dir, host.id.slice(0, 2), `${host.id}.json`);
+    const originalData = readFileSync(host.path);
+    const originalSidecar = readFileSync(sidecarPath);
+    let expired = false;
+    const guard = (): void => {
+      if (!expired && existsSync(sidecarPath) && !readFileSync(sidecarPath).equals(originalSidecar)) {
+        expired = true;
+        vi.setSystemTime(new Date(deadline));
+      }
+      if (Date.now() >= deadline) throw timeout;
+    };
+
+    expect(() =>
+      store.put(
+        bytes,
+        { contentType: "application/octet-stream", sourceUrl: "https://example.com/a.bin" },
+        guard,
+      ),
+    ).toThrow("FETCH_TIMEOUT");
+    expect(expired).toBe(true);
+    expect(readFileSync(host.path)).toEqual(originalData);
+    expect(readFileSync(sidecarPath)).toEqual(originalSidecar);
+    expect(store.get(host.id)).toMatchObject({ contentType: "image/png", size: bytes.length });
+    expect(store.getScoped(host.id, "scope-a")).toMatchObject({
+      name: "keep.txt",
+      contentType: "text/plain",
+      size: bytes.length,
+    });
+    expect(collectFiles(dir).sort()).toEqual([host.path, sidecarPath].sort());
   });
 
   it("GC 与 stats 忽略临时产物", () => {

@@ -60,6 +60,55 @@ describe("FetchStore", () => {
     expect(countFiles(dir)).toBe(1);
   });
 
+  it("宿主 put 与插件 putScoped 物理去重但元数据与授权隔离", () => {
+    const { dir, store } = tmpStore();
+    const bytes = Buffer.from("host-and-scoped");
+    const host = store.put(bytes, {
+      contentType: "image/png",
+      sourceUrl: "https://example.com/a.png",
+    });
+    const scoped = store.putScoped(
+      bytes,
+      { name: "doc.txt", contentType: "text/plain" },
+      "scope-a",
+    );
+    expect(host.deduped).toBe(false);
+    expect(scoped.deduped).toBe(true);
+    expect(scoped.id).toBe(host.id);
+    expect(store.get(host.id)).toMatchObject({ contentType: "image/png", size: bytes.length });
+    expect(store.getScoped(host.id, "scope-a")).toMatchObject({
+      name: "doc.txt",
+      contentType: "text/plain",
+      size: bytes.length,
+    });
+    expect(store.getScoped(host.id, "scope-b")).toBeUndefined();
+    expect(countFiles(dir)).toBe(1);
+
+    const rewrittenHost = store.put(bytes, {
+      contentType: "application/octet-stream",
+      sourceUrl: "https://example.com/a.bin",
+    });
+    expect(rewrittenHost.deduped).toBe(true);
+    expect(store.get(host.id)?.contentType).toBe("application/octet-stream");
+    expect(store.getScoped(host.id, "scope-a")).toMatchObject({
+      name: "doc.txt",
+      contentType: "text/plain",
+    });
+
+    const rewrittenScoped = store.putScoped(
+      bytes,
+      { name: "new.csv", contentType: "text/csv" },
+      "scope-a",
+    );
+    expect(rewrittenScoped.deduped).toBe(true);
+    expect(store.get(host.id)?.contentType).toBe("application/octet-stream");
+    expect(store.getScoped(host.id, "scope-a")).toMatchObject({
+      name: "new.csv",
+      contentType: "text/csv",
+    });
+    expect(countFiles(dir)).toBe(1);
+  });
+
   it("id 非法 / 不存在时 get 返回 undefined", () => {
     const { store } = tmpStore();
     expect(store.get("../../etc/passwd")).toBeUndefined();

@@ -195,7 +195,7 @@ describe("插件文件服务", () => {
     expect(await readAll(b.openReadStream(other.ref)!)).toEqual(bytes);
   });
 
-  it("普通 put 与作用域写入混用保留授权和旧元数据，GC 一并清理", async () => {
+  it("宿主写入与插件作用域写入隔离且物理去重，GC 一并清理", async () => {
     const { dir, store } = tmpStore({ ttlMs: 1000 });
     const bytes = Buffer.from("mixed-legacy-scoped");
     const signal = new AbortController().signal;
@@ -204,6 +204,9 @@ describe("插件文件服务", () => {
       sourceUrl: "https://example.test/a.png",
     });
     const files = bind(store, "scope-a", signal);
+    expect(files.get(`file@${legacy.id}`)).toBeUndefined();
+    expect(store.getScoped(legacy.id, "scope-a")).toBeUndefined();
+
     const scoped = await files.put(bytes, { name: "doc.txt", contentType: "text/plain" });
 
     expect(legacy.deduped).toBe(false);
@@ -223,6 +226,13 @@ describe("插件文件服务", () => {
     expect(updated.deduped).toBe(true);
     expect(store.get(legacy.id)?.contentType).toBe("application/octet-stream");
     expect(files.get(scoped.ref)).toEqual(scoped);
+
+    const rewritten = await files.put(bytes, { name: "note.md", contentType: "text/markdown" });
+    expect(rewritten.ref).toBe(scoped.ref);
+    expect(rewritten.name).toBe("note.md");
+    expect(rewritten.contentType).toBe("text/markdown");
+    expect(store.get(legacy.id)?.contentType).toBe("application/octet-stream");
+    expect(files.get(scoped.ref)).toEqual(rewritten);
     expect(dataFiles(dir)).toHaveLength(1);
     expect(store.stats()).toEqual({ files: 1, bytes: bytes.length });
 

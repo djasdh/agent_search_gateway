@@ -111,7 +111,6 @@ interface WriteRequest {
   scope: string | undefined;
   name: string | undefined;
   guard: () => void;
-  strictSidecar: boolean;
 }
 
 const ID_RE = /^[0-9a-f]{64}$/;
@@ -265,41 +264,6 @@ function buildGrant(
   };
 }
 
-function legacySidecar(
-  request: WriteRequest,
-  now: number,
-  ext: string,
-  grants: SidecarGrant[],
-): Sidecar {
-  const sidecar: Sidecar = {
-    contentType: request.contentType,
-    sourceUrl: request.sourceUrl,
-    createdAt: now,
-    size: request.bytes.length,
-    ext,
-  };
-  if (grants.length > 0) sidecar.files = grants;
-  return sidecar;
-}
-
-function pluginSidecar(
-  existing: Sidecar | undefined,
-  active: SidecarGrant[],
-  grant: SidecarGrant,
-  ext: string,
-): Sidecar {
-  const grants = active.filter((item) => item.scope !== grant.scope);
-  grants.push(grant);
-  return {
-    contentType: nonEmptyString(existing?.contentType, grant.contentType),
-    sourceUrl: nonEmptyString(existing?.sourceUrl, ""),
-    createdAt: typeof existing?.createdAt === "number" ? existing.createdAt : grant.createdAt,
-    size: typeof existing?.size === "number" ? existing.size : grant.size,
-    ext,
-    files: grants,
-  };
-}
-
 export class FetchStore {
   constructor(
     private readonly dir: string,
@@ -345,11 +309,11 @@ export class FetchStore {
     path: string,
     meta: Sidecar,
     guard: (() => void) | undefined,
-  ): boolean {
+  ): void {
     const original = readFileMaybe(path);
     const existed = existsSync(path);
     guard?.();
-    if (!this.writeSidecar(path, meta)) return false;
+    if (!this.writeSidecar(path, meta)) throw new Error("侧车写入失败");
     try {
       guard?.();
     } catch (err) {
@@ -357,7 +321,6 @@ export class FetchStore {
       else removeQuietly(path);
       throw err;
     }
-    return true;
   }
 
   /** 独占写入并返回；打开失败不触碰已有文件，写失败清理本次创建的文件。 */
@@ -438,9 +401,29 @@ export class FetchStore {
     const grant = buildGrant(request, id, ext, now);
     const active = activeGrants(existing, now, this.ttlMs);
     if (request.scope === undefined) {
-      return { sidecar: legacySidecar(request, now, ext, active), grant };
+      const sidecar: Sidecar = {
+        contentType: request.contentType,
+        sourceUrl: request.sourceUrl,
+        createdAt: now,
+        size: request.bytes.length,
+        ext,
+      };
+      if (active.length > 0) sidecar.files = active;
+      return { sidecar, grant };
     }
-    return { sidecar: pluginSidecar(existing, active, grant, ext), grant };
+    const files = active.filter((item) => item.scope !== grant.scope);
+    files.push(grant);
+    return {
+      sidecar: {
+        contentType: nonEmptyString(existing?.contentType, grant.contentType),
+        sourceUrl: nonEmptyString(existing?.sourceUrl, ""),
+        createdAt: typeof existing?.createdAt === "number" ? existing.createdAt : grant.createdAt,
+        size: typeof existing?.size === "number" ? existing.size : grant.size,
+        ext,
+        files,
+      },
+      grant,
+    };
   }
 
   private resolveWriteTarget(id: string, requestedExt: string): WriteTarget {
@@ -454,14 +437,6 @@ export class FetchStore {
     return { subdir, sidecarPath, existingSidecar, existing, ext, path };
   }
 
-  private canSkipLegacyWrite(request: WriteRequest, target: WriteTarget, now: number): boolean {
-    if (request.scope !== undefined) return false;
-    if (target.existingSidecar?.contentType !== request.contentType) return false;
-    return !readGrants(target.existingSidecar).some((grant) =>
-      isGrantExpired(grant, now, this.ttlMs)
-    );
-  }
-
   private storeDedupedData(
     request: WriteRequest,
     target: WriteTarget,
@@ -472,9 +447,7 @@ export class FetchStore {
     request.guard();
     this.refreshMtime(existing.path, now);
     request.guard();
-    if (this.canSkipLegacyWrite(request, target, now)) return;
-    const ok = this.writeSidecarGuarded(target.sidecarPath, sidecar, request.guard);
-    if (!ok && request.strictSidecar) throw new Error("侧车写入失败");
+    this.writeSidecarGuarded(target.sidecarPath, sidecar, request.guard);
   }
 
   private storeNewData(
@@ -490,8 +463,7 @@ export class FetchStore {
       this.writeExclusive(target.path, request.bytes);
       dataCreated = true;
       request.guard();
-      const ok = this.writeSidecarGuarded(target.sidecarPath, sidecar, request.guard);
-      if (!ok && request.strictSidecar) throw new Error("侧车写入失败");
+      this.writeSidecarGuarded(target.sidecarPath, sidecar, request.guard);
     } catch (err) {
       if (dataCreated) removeQuietly(target.path);
       throw err;
@@ -499,8 +471,8 @@ export class FetchStore {
   }
 
   /**
-   * 统一落盘核心。插件作用域写入走 strictSidecar，侧车失败时清理本次新建文件；
-   * 原有 FetchStore.put 保持侧车失败只告警并保留数据的既有约定。
+   * 统一落盘核心：公共 put 与插件 putScoped 统一生成元信息并写侧车；
+   * 侧车写入失败一律终止，新建数据回滚清理，去重则保留原产物与授权。
    */
   private storeContent(request: WriteRequest): { file: StoredFile; name: string } {
     const id = createHash("sha256").update(request.bytes).digest("hex");
@@ -543,7 +515,6 @@ export class FetchStore {
       scope: undefined,
       name: undefined,
       guard: guard ?? NOOP_GUARD,
-      strictSidecar: false,
     }).file;
   }
 
@@ -562,7 +533,6 @@ export class FetchStore {
       scope,
       name: meta.name,
       guard: guard ?? NOOP_GUARD,
-      strictSidecar: true,
     });
     return { ...file, name };
   }
