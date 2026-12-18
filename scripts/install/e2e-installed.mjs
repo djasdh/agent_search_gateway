@@ -1,5 +1,8 @@
 #!/usr/bin/env node
-/** 安装后真实 E2E：稳定入口 python --mcp，临时 V2 夹具，discover/search/resolve/fetch/publish。 */
+/**
+ * 安装后真实 E2E：稳定入口 python --mcp，临时 V2 夹具，discover/模糊 search/resolve/fetch/publish。
+ * 同时验证随包解释器无需 packages 即可导入 Polars、RapidFuzz、XlsxWriter，并交付 CSV 与分组 XLSX。
+ */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -12,8 +15,17 @@ const USAGE = "用法: node scripts/install/e2e-installed.mjs <installRoot> <wor
 const FIXTURE_ID = "e2e-fixture";
 const FIXTURE_SOURCE_ID = "gateway.search:e2efixture";
 const FIXTURE_REF = "e2e-fixture@item=42";
+const VARIANT_REF = "e2e-fixture@item=43";
+const EXTRA_REF = "e2e-fixture@item=44";
+const APPROXIMATE_SOURCE = "e2efixtrue";
+const APPROXIMATE_TITLE = "fixture:CSV 验受:default-label";
 const FIXTURE_URL = "https://asg-fixture.invalid/e2e";
 const FIXTURE_FETCH_TEXT = "fixture-fetch:default-label:/e2e";
+const FIXTURE_ITEMS = {
+  "item=42": { title: "CSV 验收报告", group: "验收", amount: "金额 1,234.50 元" },
+  "item=43": { title: "变体附加记录", group: "验收", amount: "金额 80.00 元" },
+  "item=44": { title: "补充核验记录", group: "变体", amount: "金额 99.00 元" },
+};
 
 const FIXTURE_MANIFEST = {
   id: FIXTURE_ID,
@@ -58,15 +70,22 @@ export const engine = {
     kind: "search",
     search: async (query, options, ctx) => {
       const label = ctx.pluginConfig?.label ?? "missing";
+      const results = [{
+        ref: "${FIXTURE_REF}",
+        text: "fixture:CSV 验收:" + label,
+        score: 0.99,
+      }];
+      if (query === "变体") {
+        results.push(
+          { ref: "${VARIANT_REF}", text: "变体附加记录", score: 0.98 },
+          { ref: "${EXTRA_REF}", text: "补充扩展记录", score: 0.97 },
+        );
+      }
       return {
         ok: true,
         latencyMs: 1,
-        results: [{
-          ref: "${FIXTURE_REF}",
-          text: "fixture:" + query + ":" + label,
-          score: 0.99,
-        }],
-        display: { items: [{ title: "Fixture", content: query, engines: ["e2efixture"] }] },
+        results,
+        display: { items: results.map((item) => ({ title: "Fixture", content: item.text, engines: ["e2efixture"] })) },
       };
     },
   },
@@ -90,12 +109,15 @@ export const fetch = {
   },
 };
 
+const items = ${JSON.stringify(FIXTURE_ITEMS)};
+
 export const resolve = async (address, options, ctx) => ({
   type: "e2efixture.item",
   data: {
     address,
     label: ctx.pluginConfig?.label ?? "missing",
     hasSignal: typeof options.signal?.aborted === "boolean",
+    ...(items[address] ?? {}),
   },
   version: "v1",
 });
@@ -139,8 +161,18 @@ function createFixture(root) {
 
 function pythonCode(root, work, pythonVersion) {
   return [
-    "import csv, hashlib, json, pathlib, platform, sqlite3, ssl, sys",
-    "from asg import discover, fetch, publish, resolve, search",
+    "import csv, hashlib, json, pathlib, platform, sqlite3, ssl, sys, zipfile",
+    "from decimal import Decimal",
+    "import polars as pl, rapidfuzz, xlsxwriter",
+    "from rapidfuzz import fuzz",
+    "from asg import discover, fetch, fuzzy_match, fuzzy_search, parse_text, publish, resolve, search",
+    "",
+    "def reject(label, fn, error_type):",
+    "    try:",
+    "        fn()",
+    "    except error_type as exc:",
+    "        return exc",
+    "    raise AssertionError(label + ' 未被拒绝')",
     "",
     `INSTALL_ROOT = pathlib.Path(${JSON.stringify(root)}).resolve()`,
     `WORK_DIR = pathlib.Path(${JSON.stringify(work)}).resolve()`,
@@ -149,6 +181,10 @@ function pythonCode(root, work, pythonVersion) {
     "parts = EXECUTABLE.relative_to(INSTALL_ROOT).parts",
     "assert any(parts[i:i + 3] == ('runtime', 'python', 'interpreter') for i in range(len(parts) - 2)), EXECUTABLE",
     `assert platform.python_version() == ${JSON.stringify(pythonVersion)}, platform.python_version()`,
+    "for module in (pl, rapidfuzz, xlsxwriter):",
+    "    location = pathlib.Path(module.__file__).resolve()",
+    "    assert location.is_relative_to(INSTALL_ROOT), (module.__name__, location)",
+    "assert fuzz.WRatio('验收', '验收') == 100, rapidfuzz.__version__",
     "ssl.create_default_context()",
     "conn = sqlite3.connect(':memory:')",
     "assert conn.execute('select 1').fetchone() == (1,)",
@@ -161,9 +197,15 @@ function pythonCode(root, work, pythonVersion) {
     `fetch_found = discover(${JSON.stringify(FIXTURE_ID)}, tool='fetch', match='exact')`,
     `assert any(item.get('sourceId') == ${JSON.stringify(FIXTURE_ID)} for item in fetch_found), fetch_found`,
     "",
-    `hits = search('CSV 验收', engines=matched, categories=[matched[0]])`,
+    `exact_hits = search('CSV 验收', engines=matched, categories=[matched[0]])`,
+    "assert isinstance(exact_hits, list) and len(exact_hits) == 1, exact_hits",
+    `assert [item['ref'] for item in exact_hits] == [${JSON.stringify(FIXTURE_REF)}], exact_hits`,
+    "",
+    `hits = search('CSV 验收', engines=[${JSON.stringify(APPROXIMATE_SOURCE)}], match='fuzzy', variants=['变体'])`,
     "assert isinstance(hits, list) and hits, hits",
-    "hit = hits[0]",
+    "refs = [item['ref'] for item in hits]",
+    `assert set(refs) == {${JSON.stringify(FIXTURE_REF)}, ${JSON.stringify(VARIANT_REF)}, ${JSON.stringify(EXTRA_REF)}}, refs`,
+    `hit = next(item for item in hits if item['ref'] == ${JSON.stringify(FIXTURE_REF)})`,
     `assert hit['ref'] == ${JSON.stringify(FIXTURE_REF)}, hit`,
     "assert 'fixture:' in hit['text'] and 'default-label' in hit['text'], hit",
     "obj = resolve(hit)",
@@ -175,6 +217,68 @@ function pythonCode(root, work, pythonVersion) {
     "assert data['address'] == 'item=42', data",
     "assert data['label'] == 'default-label', data",
     "assert data['hasSignal'] is True, data",
+    "",
+    `fuzzy_match_result = fuzzy_match(${JSON.stringify(APPROXIMATE_TITLE)}, hits, key='text')`,
+    "assert fuzzy_match_result is hit, (fuzzy_match_result, hit)",
+    `fuzzy_hits = fuzzy_search(${JSON.stringify(APPROXIMATE_TITLE)}, hits, key='text')`,
+    "assert fuzzy_hits and fuzzy_hits[0] is hit, fuzzy_hits",
+    "assert all(any(item is candidate for candidate in hits) for item in fuzzy_hits), fuzzy_hits",
+    `fuzzy_obj = resolve(${JSON.stringify(APPROXIMATE_TITLE)}, candidates=hits, match='fuzzy')`,
+    "assert isinstance(fuzzy_obj, dict), type(fuzzy_obj)",
+    "assert fuzzy_obj['ref'] == obj['ref'] and fuzzy_obj['type'] == obj['type'], fuzzy_obj",
+    "assert fuzzy_obj['version'] == obj['version'], fuzzy_obj",
+    "assert fuzzy_obj['data'] == obj['data'], fuzzy_obj",
+    "ambiguous = [",
+    `    {'ref': ${JSON.stringify(FIXTURE_REF)}, 'text': '同名对象'},`,
+    `    {'ref': ${JSON.stringify(VARIANT_REF)}, 'text': '同名对象'},`,
+    "]",
+    "reject('同名歧义 resolve', lambda: resolve('同名对象', candidates=ambiguous, match='fuzzy'), ValueError)",
+    "version_error = reject('resolve 版本不匹配', lambda: resolve(hit['ref'], version='v2'), RuntimeError)",
+    "assert getattr(version_error, 'code', None) == 'OBJECT_VERSION_MISMATCH', version_error",
+    "reject('resolve 映射版本冲突', lambda: resolve({**hit, 'version': 'v1'}, version='v2'), ValueError)",
+    "",
+    "amount = parse_text('金额 1,234.50 元', 'number')",
+    "assert type(amount) is Decimal and amount == Decimal('1234.50'), (type(amount), amount)",
+    "resolved_by_ref = {}",
+    "for item in hits:",
+    "    resolved = resolve(item)",
+    "    resolved_by_ref[resolved['ref']] = resolved",
+    `assert set(resolved_by_ref) == {${JSON.stringify(FIXTURE_REF)}, ${JSON.stringify(VARIANT_REF)}, ${JSON.stringify(EXTRA_REF)}}, resolved_by_ref`,
+    "rows = []",
+    "for ref, resolved in resolved_by_ref.items():",
+    "    item = resolved['data']",
+    "    rows.append({",
+    "        'ref': ref,",
+    "        'title': item['title'],",
+    "        'group': item['group'],",
+    "        'amount': item['amount'],",
+    "        'cents': int(parse_text(item['amount'], 'number') * 100),",
+    "    })",
+    "frame = pl.DataFrame({'group': [row['group'] for row in rows], 'cents': [row['cents'] for row in rows]})",
+    "summary = (",
+    "    frame.group_by('group')",
+    "    .agg(pl.col('cents').sum().alias('total_cents'), pl.len().alias('count'))",
+    "    .sort('group')",
+    ")",
+    "totals = {row['group']: row['total_cents'] for row in summary.to_dicts()}",
+    "counts = {row['group']: row['count'] for row in summary.to_dicts()}",
+    "assert totals == {'验收': 131450, '变体': 9900}, totals",
+    "assert counts == {'验收': 2, '变体': 1}, counts",
+    "with xlsxwriter.Workbook('verify.xlsx') as workbook:",
+    "    sheet = workbook.add_worksheet('分组汇总')",
+    "    sheet.write_row(0, 0, ['分组', '合计分', '笔数'])",
+    "    for index, row in enumerate(summary.to_dicts(), 1):",
+    "        sheet.write_row(index, 0, [row['group'], row['total_cents'], row['count']])",
+    "    detail = workbook.add_worksheet('明细')",
+    "    detail.write_row(0, 0, ['引用', '标题', '分组', '金额', '分'])",
+    "    for index, row in enumerate(rows, 1):",
+    "        detail.write_row(index, 0, [row['ref'], row['title'], row['group'], row['amount'], row['cents']])",
+    "with zipfile.ZipFile('verify.xlsx') as archive:",
+    "    assert archive.testzip() is None, 'verify.xlsx 损坏'",
+    "    workbook_xml = archive.read('xl/workbook.xml').decode('utf-8')",
+    "    assert '分组汇总' in workbook_xml and '明细' in workbook_xml, workbook_xml",
+    "    sheet_xml = archive.read('xl/worksheets/sheet1.xml')",
+    "    assert b'131450' in sheet_xml and b'9900' in sheet_xml, sheet_xml",
     "",
     `fetched = fetch(${JSON.stringify(FIXTURE_URL)})`,
     "assert isinstance(fetched, dict) and fetched.get('ok') is True, fetched",
@@ -193,7 +297,22 @@ function pythonCode(root, work, pythonVersion) {
     "assert file_obj.get('version') == expected, file_obj",
     "assert file_obj.get('type') == 'file', file_obj",
     "assert file_obj.get('data', {}).get('id') == expected, file_obj",
-    "print(json.dumps({'ref': published['ref'], 'version': file_obj['version']}))",
+    "expected_xlsx = hashlib.sha256(pathlib.Path('verify.xlsx').read_bytes()).hexdigest()",
+    "published_xlsx = publish('verify.xlsx')",
+    "assert isinstance(published_xlsx, dict) and published_xlsx.get('ref') == 'file@' + expected_xlsx, published_xlsx",
+    "xlsx_obj = resolve(published_xlsx)",
+    "assert isinstance(xlsx_obj, dict), type(xlsx_obj)",
+    "assert xlsx_obj.get('ref') == published_xlsx['ref'], xlsx_obj",
+    "assert xlsx_obj.get('version') == expected_xlsx, xlsx_obj",
+    "assert xlsx_obj.get('type') == 'file', xlsx_obj",
+    "assert xlsx_obj.get('data', {}).get('id') == expected_xlsx, xlsx_obj",
+    "print(json.dumps({",
+    "    'ref': published['ref'],",
+    "    'version': file_obj['version'],",
+    "    'xlsx': {'ref': published_xlsx['ref'], 'version': xlsx_obj['version']},",
+    "    'totals': totals,",
+    "    'counts': counts,",
+    "}))",
   ].join("\n");
 }
 
@@ -210,7 +329,7 @@ async function callPython(root, work, code) {
   client.onerror = (error) => {
     protocolError = error;
   };
-  // 不传 env，沿用 SDK 默认安全环境（不含 ASG_PYTHON 与 CI 密钥）。
+  // 不传 env，沿用 SDK 默认安全环境（不含 ASG_PYTHON 与 CI 密钥）；不传 packages，验证随包预装依赖。
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [join(root, "bin", "asg.mjs"), "python", "--mcp"],
@@ -249,7 +368,16 @@ async function main(argv) {
     assert.ok(text.includes("CSV 验收"), "CSV 缺少搜索查询");
     assert.ok(text.includes(FIXTURE_REF), "CSV 缺少对象引用");
     assert.ok(text.includes(FIXTURE_FETCH_TEXT), "CSV 缺少本地插件抓取内容");
-    console.log(`[e2e] CPython ${pythonVersion}: discover → search → resolve + fetch → CSV → publish → resolve: ${payload.ref}`);
+    const xlsx = readFileSync(join(work, "verify.xlsx"));
+    const xlsxDigest = createHash("sha256").update(xlsx).digest("hex");
+    assert.equal(xlsx.subarray(0, 2).toString("latin1"), "PK", "verify.xlsx 不是 ZIP 工作簿");
+    assert.equal(payload.xlsx?.ref, `file@${xlsxDigest}`, "发布引用与 XLSX 摘要不一致");
+    assert.equal(payload.xlsx?.version, xlsxDigest, "file 对象版本与 XLSX 摘要不一致");
+    assert.deepEqual(payload.totals, { 验收: 131450, 变体: 9900 }, "XLSX 分组汇总不一致");
+    assert.deepEqual(payload.counts, { 验收: 2, 变体: 1 }, "XLSX 分组计数不一致");
+    console.log(
+      `[e2e] CPython ${pythonVersion}: discover → fuzzy search → resolve/fetch → CSV + 分组 XLSX → publish → resolve: ${payload.ref} / ${payload.xlsx.ref}`,
+    );
   } finally {
     cleanup();
   }
