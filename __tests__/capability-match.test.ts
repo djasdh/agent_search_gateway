@@ -478,6 +478,54 @@ describe("discoverCapabilities 能力发现契约", () => {
     ).rejects.toThrow();
   });
 
+  it("regex 模式拒绝超过 256 字符的模式", async () => {
+    const catalog = buildCatalog({
+      sources: [
+        {
+          id: "gateway.search:regex_limit",
+          name: "regex_limit",
+          displayName: "Regex Limit",
+          capabilities: [{ category: "general", description: "限长正则源" }],
+        },
+      ],
+    });
+    await expect(
+      discoverCapabilities(
+        { search: catalog },
+        { query: "a".repeat(257), match: "regex" },
+      ),
+    ).rejects.toThrow();
+  });
+
+  it("regex 执行超时后下一次匹配仍正常", async () => {
+    const adversarialText = `${"a".repeat(300)}!`;
+    const catalog = buildCatalog({
+      sources: [
+        {
+          id: "gateway.search:regex_timeout",
+          name: "regex_timeout",
+          displayName: "Regex Timeout",
+          description: adversarialText,
+          capabilities: [{ category: "general", description: "可恢复正则源" }],
+        },
+      ],
+    });
+    await expect(
+      discoverCapabilities(
+        { search: catalog },
+        { query: "^(a+)+$", match: "regex" },
+      ),
+    ).rejects.toThrow();
+    const recovered = await discoverCapabilities(
+      { search: catalog },
+      { query: "可恢复正则源", match: "regex" },
+    );
+    expect(recovered.total).toBe(1);
+    expect(labelsOf(recovered.results)).toEqual([
+      "search|gateway.search:regex_timeout|general",
+    ]);
+  });
+
   it("tool 过滤与 fetch 静态目录：跨字段命中、可用性且不执行 match/fetch", async () => {
     const calls: ProviderCalls = { match: 0, fetch: 0 };
     const searchCatalog = buildCatalog({
