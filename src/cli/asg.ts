@@ -22,6 +22,7 @@ const USAGE = `用法: asg <命令> [选项]
   categories list|explain|route|clear   类别索引与类别路由策略
   extensions search|install|setup|list|remove|config|secret  第三方插件
   browser status|install       Playwright 浏览器
+  python (-c <code> | - | <file>)  在调用目录运行本地 Python 脚本
   adlist update               广告过滤列表
   update check|apply          自更新
   doctor                      环境与配置检查
@@ -50,6 +51,7 @@ const COMMANDS: Record<string, Loader> = {
   categories: () => import("./commands/categories.js").then((m) => m.run),
   extensions: () => import("./commands/extensions.js").then((m) => m.run),
   browser: () => import("./commands/browser.js").then((m) => m.run),
+  python: () => import("./commands/python.js").then((m) => m.run),
   adlist: () => import("./commands/adlist.js").then((m) => m.run),
   update: () => import("./commands/update.js").then((m) => m.run),
   doctor: () => import("./commands/doctor.js").then((m) => m.run),
