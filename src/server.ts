@@ -397,17 +397,12 @@ function getSemanticRuntime(settings: Settings, secrets: Secrets, logger: Logger
   return sharedSemantic;
 }
 
-export async function createServer(settings: Settings, secrets: Secrets, logger: Logger): Promise<McpServer> {
-  const server = new McpServer(
-    {
-      name: "agent-search-gateway",
-      version: GATEWAY_VERSION,
-    },
-    {
-      capabilities: { tools: {} },
-    },
-  );
-
+/** 网关运行期服务装配：server 与本地 Python 宿主共用同一份装配逻辑。 */
+export async function createGatewayServices(
+  settings: Settings,
+  secrets: Secrets,
+  logger: Logger,
+) {
   // 进程级资源：只初始化一次，所有 MCP 会话共享。
   // adlist 过滤器同步就绪、下载在后台进行，不让慢网阻塞会话初始化（见 startAdListRuntime）。
   startAdListRuntime(settings.ad_filter, logger);
@@ -438,6 +433,23 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     fetchStore,
     flareSolverr,
   );
+  return { semantic, browserPool, fetchStore, extensions, searchService, fetchService };
+}
+
+export async function createServer(settings: Settings, secrets: Secrets, logger: Logger): Promise<McpServer> {
+  const server = new McpServer(
+    {
+      name: "agent-search-gateway",
+      version: GATEWAY_VERSION,
+    },
+    {
+      capabilities: { tools: {} },
+    },
+  );
+
+  const { semantic, browserPool, extensions, searchService, fetchService } =
+    await createGatewayServices(settings, secrets, logger);
+
   const browserTools = new BrowserTools(browserPool, {
     browser: settings.browser,
     ssrf: ssrfOf(settings.fetch),
