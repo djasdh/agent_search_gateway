@@ -70,6 +70,17 @@ jobs:
           SMOKE="$(mktemp -d)"
           printf 'ad_filter: {enabled: false}\nbrowser: {enabled: false}\n' > "$SMOKE/gateway.yaml"
           node "$STAGE/dist/cli/asg.js" --root "$SMOKE" python -c "import asg, ssl, sqlite3, sys, platform; assert platform.python_version() == '$PY_VERSION'; assert any(x['sourceId'] == 'builtin:web' for x in asg.discover('pdf', tool='fetch', match='exact')); print(sys.executable)"
+          # 离线验证内嵌 pip、依赖导入及第二次执行的缓存复用。
+          PYTHON="$STAGE/runtime/python/interpreter/bin/python3"
+          if [ "${{ matrix.platform }}" = "win32-x64" ]; then
+            PYTHON="$STAGE/runtime/python/interpreter/python.exe"
+          fi
+          "$PYTHON" scripts/install/smoke-python.py "$SMOKE/wheels"
+          export ASG_PYTHON_WHEELHOUSE="$(node -p 'require("node:path").resolve(process.argv[1])' "$SMOKE/wheels")"
+          for pass in 1 2; do
+            node "$STAGE/dist/cli/asg.js" --root "$SMOKE" python --with asg-smoke==1.0 -c 'import asg_smoke; assert asg_smoke.answer == 42'
+            if [ "$pass" = 1 ]; then rm "$SMOKE/wheels/"*.whl; fi
+          done
           # 原生 searxng 安装所需资源（settings 模板 + 免费扩展引擎）
           mkdir -p "$STAGE/searxng-ext/searx/engines"
           cp searxng-ext/settings.template.yml "$STAGE/searxng-ext/"
