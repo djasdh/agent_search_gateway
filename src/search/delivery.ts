@@ -2,11 +2,9 @@ import type { SourceCatalog } from "../engines/source-catalog.js";
 import type { CleanedResult } from "./clean.js";
 import type { PublishResult } from "./image-publish.js";
 import type { SourceExecutionMetric } from "./metrics.js";
-import { normalizeCategory } from "./categories.js";
 import { renderSearchMarkdown } from "./render.js";
 import type { RoutePlan } from "./routing.js";
 import type { ScheduledSourceOutcome, ScheduleResult } from "./scheduler.js";
-import { unknownCategoryNote, zeroResultFilterNote } from "./searxng-config.js";
 import {
   analyzeScheduled,
   isReverseOutcome,
@@ -20,64 +18,176 @@ import type { ScheduledExecution } from "./execution.js";
 import {
   canceledOutcome,
   errorCodeForFailure,
-  errorRequiresAuth,
   isSearchFailure,
   outcomeForCode,
   skipReasonText,
+  splitList,
 } from "./service-helpers.js";
 import { ErrorCodes, withCode } from "../utils/errors.js";
+import { isSourceErrorCategory, type SourceErrorCategory } from "./source-error.js";
 import type {
   RequestMetricContext,
   RequestScope,
   SearchFailure,
   SearchMetrics,
   SearchOutcome,
+  SearchParams,
   SingleSourceResult,
 } from "./service-types.js";
 
-// ---- 单源调度结果判定 ----
+// ---- 公开错误分类与提示 ----
 
 type ScheduledError = NonNullable<ScheduledSourceOutcome["error"]>;
+type FailureCode = NonNullable<SearchOutcome["code"]>;
+type MetricError = NonNullable<SourceExecutionMetric["error"]> & {
+  category?: SourceErrorCategory;
+};
 
-function singleStatusAccepted(metric: SourceExecutionMetric | undefined): boolean {
-  return metric?.status === "success" || metric?.status === "empty";
+const AUTH_CATEGORIES = new Set<SourceErrorCategory>(["authentication", "permission_denied"]);
+
+const CATEGORY_HINTS: Record<SourceErrorCategory, string> = {
+  invalid_request: "请检查请求参数或搜索源配置。",
+  authentication: "请配置或更新凭据（API key 或登录状态）。",
+  permission_denied: "请检查该源凭据的权限或套餐是否支持此操作。",
+  rate_limited: "请稍后重试。",
+  quota_exhausted: "请检查账户额度、余额或套餐配置。",
+  timeout: "请稍后重试，或调整超时设置/更换关键词。",
+  cancelled: "请求已取消。",
+  network: "网络请求失败，请稍后重试。",
+  unsupported: "请检查工具或能力配置。",
+  unavailable: "上游暂时不可用，请稍后重试。",
+  protocol_error: "上游响应协议异常，请检查适配器配置或稍后重试。",
+  invalid_response: "上游响应结果无效，请检查源适配器配置或稍后重试。",
+  unknown: "上游返回未知错误，请稍后重试或检查源配置。",
+};
+
+const SKIP_CATEGORIES: Record<string, SourceErrorCategory> = {
+  missing_credentials: "authentication",
+  rate_limited: "rate_limited",
+  quota_exhausted: "quota_exhausted",
+  unavailable: "unavailable",
+  no_free_engine: "unavailable",
+  no_runtime: "unavailable",
+  config_timeout: "timeout",
+  timeout: "timeout",
+  budget_exhausted: "timeout",
+  image_not_published: "unsupported",
+  disabled: "unknown",
+  excluded: "unknown",
+  not_allowed: "unknown",
+  not_called: "unknown",
+};
+
+function skipCategory(reason: string | undefined): SourceErrorCategory {
+  return (reason && SKIP_CATEGORIES[reason]) || "unknown";
 }
 
-function singleTimedOut(
-  scheduled: ScheduleResult,
-  metric: SourceExecutionMetric | undefined,
-): boolean {
-  if (scheduled.timedOut) return true;
-  return metric?.status === "timeout";
+const STATUS_CATEGORIES: Record<number, SourceErrorCategory> = {
+  401: "authentication",
+  403: "permission_denied",
+  408: "timeout",
+  504: "timeout",
+  429: "rate_limited",
+  500: "unavailable",
+  502: "unavailable",
+  503: "unavailable",
+};
+
+function statusCategory(status: number | undefined): SourceErrorCategory | undefined {
+  return status === undefined ? undefined : STATUS_CATEGORIES[status];
 }
 
-function singleErrorMessage(
+function legacyCategory(error: ScheduledError): SourceErrorCategory {
+  if (error.quotaExhausted === true) return "quota_exhausted";
+  if (error.kind === "timeout") return "timeout";
+  if (error.kind === "network") return "network";
+  if (error.kind === "auth") return "authentication";
+  if (error.kind === "invalid") return "invalid_response";
+  return statusCategory(error.status) ?? "unknown";
+}
+
+function errorCategory(
   error: ScheduledError | undefined,
-  metric: SourceExecutionMetric | undefined,
-): string {
-  if (error?.message !== undefined) return error.message;
-  return skipReasonText(metric?.skipReason);
+  skipReason?: string,
+): SourceErrorCategory {
+  if (error?.category && isSourceErrorCategory(error.category)) return error.category;
+  if (skipReason) return skipCategory(skipReason);
+  if (!error) return "unknown";
+  return legacyCategory(error);
 }
 
-function evaluateSingleScheduled(
-  scope: RequestScope,
-  scheduled: ScheduleResult,
-  metric: SourceExecutionMetric | undefined,
-): SearchFailure | undefined {
-  if (scheduled.canceled) {
-    return canceledOutcome("cancelled", scope.budget.totalMs, scope.metrics.extra);
-  }
-  if (singleStatusAccepted(metric)) return undefined;
-  if (singleTimedOut(scheduled, metric)) {
-    return canceledOutcome("budget", scope.budget.totalMs, scope.metrics.extra);
-  }
-  const error = scheduled.outcomes[0]?.error;
-  return {
-    ok: false,
-    code: errorCodeForFailure(error, metric?.skipReason),
-    text: singleErrorMessage(error, metric),
-  };
+function categoryHint(category: SourceErrorCategory): string {
+  return CATEGORY_HINTS[category];
 }
+
+const STACK_LINE = /^\s*at\s+/;
+const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]+/g;
+const SECRET_PATTERNS: readonly RegExp[] = [
+  /Bearer\s+[^\s,;]+/gi,
+  /(?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*[^\s,;]+/gi,
+  /([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi,
+  /(^|[\s("'`=:])(?:\/(?:[^\s)"'`]+)|[A-Za-z]:\\[^\s)"'`]+)/g,
+];
+
+function sanitizeDetail(message: string): string {
+  const withoutStack = message
+    .split(/\r?\n/)
+    .filter((line) => !STACK_LINE.test(line))
+    .join(" ");
+  let text = withoutStack.replace(CONTROL_CHARS, " ");
+  for (const pattern of SECRET_PATTERNS) {
+    text = text.replace(pattern, (_match, prefix?: string) => {
+      if (typeof prefix !== "string") return "[已脱敏]";
+      return pattern.source.includes("://") ? `${prefix}[已脱敏]@` : `${prefix}[已脱敏]`;
+    });
+  }
+  text = text.replace(/\s+/g, " ").trim();
+  if (text.length === 0) return "";
+  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
+}
+
+function networkStageOf(error: ScheduledError | undefined): string | undefined {
+  if (!error) return undefined;
+  const stage = (error as ScheduledError & { networkStage?: unknown }).networkStage;
+  if (typeof stage !== "string") return undefined;
+  const trimmed = stage.trim();
+  return /^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(trimmed) ? trimmed : undefined;
+}
+
+function safeDetail(error: ScheduledError, category: SourceErrorCategory): string {
+  if (category === "unknown") return "上游返回未知错误";
+  if (category === "network") {
+    const stage = networkStageOf(error);
+    if (stage) return `网络故障（阶段：${stage}）`;
+  }
+  const detail = sanitizeDetail(error.message ?? "");
+  if (detail.length > 0) return detail;
+  return categoryHint(category).replace(/。$/, "");
+}
+
+function failureRetrySuffix(err: ScheduledError): string {
+  if (err.retryAfterMs === undefined) return "";
+  const seconds = Math.max(1, Math.ceil(err.retryAfterMs / 1000));
+  return `，建议约 ${seconds}s 后重试`;
+}
+
+function successRetrySuffix(err: ScheduledError): string {
+  if (err.retryAfterMs === undefined) return "";
+  const seconds = Math.max(1, Math.ceil(err.retryAfterMs / 1000));
+  return `（建议约 ${seconds}s 后重试）`;
+}
+
+function errorStatusSuffix(err: ScheduledError): string {
+  return err.status ? ` ${err.status}` : "";
+}
+
+function authHintText(catalog: SourceCatalog, sourceId: string, category: SourceErrorCategory): string {
+  if (!AUTH_CATEGORIES.has(category)) return "";
+  const hint = catalog.byId.get(sourceId)?.authHint;
+  return hint ? ` 处理：${hint}` : "";
+}
+
+// ---- 单源调度结果判定 ----
 
 function singlePhaseOutcome(
   scope: RequestScope,
@@ -86,7 +196,7 @@ function singlePhaseOutcome(
   if (!scope.metrics.single) return undefined;
   const firstMetric = scheduled.sourceMetrics[0];
   if (firstMetric) scope.metrics.single = firstMetric;
-  return evaluateSingleScheduled(scope, scheduled, scope.metrics.single);
+  return undefined;
 }
 
 // ---- 交付上下文与提示 ----
@@ -112,7 +222,8 @@ function publishNote(
   }
   if (!publish) return undefined;
   if (!publish.ok) {
-    return `反向图搜：图床发布失败（${publish.error.kind}），tineye 未参与 —— ${publish.error.message}`;
+    const detail = sanitizeDetail(publish.error.message) || "发布失败";
+    return `反向图搜：图床发布失败（${publish.error.kind}），tineye 未参与 —— ${detail}`;
   }
   return `反向图搜：本地图已发布到公网图床（${publish.url}，公网可见、到期由对方删除）。`;
 }
@@ -126,9 +237,7 @@ function reverseInputNotes(context: DeliveryContext): string[] {
     return note ? [note] : [];
   }
   if (!shape.imageUrl && !shape.fileRef) {
-    return [
-      "反向图搜：query 里没有图片 URL（http/https），且未提供 image_path，已跳过图源；searxng 也只在 query 含图片 URL 时触发 tineye。",
-    ];
+    return ["反向图搜：query 里没有图片 URL（http/https），且未提供 image_path，已跳过图源。"];
   }
   return [];
 }
@@ -136,10 +245,11 @@ function reverseInputNotes(context: DeliveryContext): string[] {
 function reverseOutcomeNotes(catalog: SourceCatalog, outcomes: readonly ScheduledSourceOutcome[]): string[] {
   const notes: string[] = [];
   for (const outcome of outcomes) {
-    const name = catalog.byId.get(outcome.sourceId)?.name ?? outcome.sourceId;
+    const name = catalog.byId.get(outcome.sourceId)?.displayName ?? outcome.sourceId;
     if (!outcome.ok) {
-      const error = outcome.error!;
-      notes.push(`反向图搜：网关侧图源 ${name} 不可用（${error.kind}）——${error.message}`);
+      const category = errorCategory(outcome.error, outcome.metric.skipReason);
+      const detail = outcome.error ? safeDetail(outcome.error, category) : "源不可用";
+      notes.push(`反向图搜：网关侧图源 ${name} 不可用（${category}）——${detail}`);
       continue;
     }
     if (outcome.cleaned.results.length === 0) {
@@ -174,77 +284,35 @@ function buildUnavailableUpstreamNotes(context: DeliveryContext): string[] {
   return notes;
 }
 
-// ---- 失败诊断 ----
-
-function skippedCredentialsOnly(view: ScheduledView): boolean {
-  if (view.failed.length > 0 || view.timedOutUncalled.length > 0) return false;
-  if (view.skippedRelevant.length === 0) return false;
-  return view.skippedRelevant.every((metric) => metric.skipReason === "missing_credentials");
-}
-
-function allFailedTimeout(view: ScheduledView): boolean {
-  if (view.failed.length > 0) {
-    return view.failed.every((outcome) => outcome.error?.kind === "timeout");
-  }
-  return view.timedOutUncalled.length > 0;
-}
-
-function failedOutcomeHasAuth(view: ScheduledView): boolean {
-  return view.failed.some((outcome) => errorRequiresAuth(outcome.error));
-}
-
-function searxngFailureOutcome(view: ScheduledView): ScheduledSourceOutcome | undefined {
-  if (!view.searxngOutcome || view.searxngOutcome.ok) return undefined;
-  return view.searxngOutcome;
-}
-
-function failureCode(view: ScheduledView): NonNullable<SearchOutcome["code"]> {
-  if (failedOutcomeHasAuth(view) || skippedCredentialsOnly(view)) {
-    return ErrorCodes.SEARCH_AUTH_REQUIRED;
-  }
-  if (view.failed.length === 1) return errorCodeForFailure(view.failed[0]!.error);
-  const searxngFailure = searxngFailureOutcome(view);
-  if (searxngFailure) return errorCodeForFailure(searxngFailure.error);
-  return allFailedTimeout(view) ? ErrorCodes.SEARCH_TIMEOUT : ErrorCodes.SEARCH_UPSTREAM;
-}
-
-function failureRetrySuffix(err: ScheduledError): string {
-  if (err.retryAfterMs === undefined) return "";
-  const seconds = Math.max(1, Math.ceil(err.retryAfterMs / 1000));
-  return `，建议约 ${seconds}s 后重试`;
-}
-
-function successRetrySuffix(err: ScheduledError): string {
-  if (err.retryAfterMs === undefined) return "";
-  const seconds = Math.max(1, Math.ceil(err.retryAfterMs / 1000));
-  return `（建议约 ${seconds}s 后重试）`;
-}
-
-function errorStatusSuffix(err: ScheduledError): string {
-  return err.status ? ` ${err.status}` : "";
-}
-
-function authHintText(catalog: SourceCatalog, sourceId: string, err: ScheduledError): string {
-  if (!errorRequiresAuth(err)) return "";
-  const hint = catalog.byId.get(sourceId)?.authHint;
-  return hint ? ` 处理：${hint}` : "";
-}
+// ---- 失败聚合 ----
 
 function failedReason(catalog: SourceCatalog, outcome: ScheduledSourceOutcome): string {
   const err = outcome.error!;
+  const category = errorCategory(err, outcome.metric.skipReason);
   const status = errorStatusSuffix(err);
   const wait = failureRetrySuffix(err);
-  const hint = authHintText(catalog, outcome.sourceId, err);
-  return `${outcome.displayName}（${err.kind}${status}${wait}）：${err.message}${hint}`;
+  const hint = authHintText(catalog, outcome.sourceId, category);
+  return `${outcome.displayName}（${category}${status}${wait}）：${safeDetail(err, category)}${hint}`;
 }
 
 function isAllSkippedMetric(metric: SourceExecutionMetric): boolean {
   return !metric.called && metric.status === "skipped" && metric.skipReason !== "not_triggered";
 }
 
+function skipDescription(metric: SourceExecutionMetric): string {
+  if (metric.skipReason === "budget_exhausted") return "请求预算耗尽";
+  if (metric.status === "timeout") {
+    return metric.skipReason && metric.skipReason !== "timeout"
+      ? skipReasonText(metric.skipReason)
+      : "请求超时";
+  }
+  return skipReasonText(metric.skipReason);
+}
+
 function skippedReasonLine(catalog: SourceCatalog, metric: SourceExecutionMetric): string {
   const label = catalog.byId.get(metric.sourceId)?.displayName ?? metric.sourceId;
-  return `${label}：${skipReasonText(metric.skipReason)}（已跳过）`;
+  const category = metric.status === "timeout" ? "timeout" : skipCategory(metric.skipReason);
+  return `${label}：${skipDescription(metric)}（${category}，已跳过）`;
 }
 
 function failureReasons(
@@ -254,15 +322,83 @@ function failureReasons(
 ): string[] {
   const allSkipped = sourceMetrics.filter(isAllSkippedMetric);
   const reasons = [
-    ...view.successful
-      .filter((outcome) => outcome.cleaned.results.length === 0)
-      .map((outcome) => `${outcome.displayName}：无结果`),
     ...view.failed.map((outcome) => failedReason(catalog, outcome)),
     ...allSkipped.map((metric) => skippedReasonLine(catalog, metric)),
     ...view.timedOutUncalled.map((metric) => skippedReasonLine(catalog, metric)),
   ];
   if (reasons.length === 0) reasons.push("没有可用的搜索源");
   return reasons;
+}
+
+function skippedMetricCode(metric: SourceExecutionMetric): FailureCode {
+  if (metric.status === "timeout") return ErrorCodes.SEARCH_TIMEOUT;
+  const category = skipCategory(metric.skipReason);
+  if (category === "timeout") return ErrorCodes.SEARCH_TIMEOUT;
+  if (category === "invalid_request") return ErrorCodes.SEARCH_INVALID;
+  return errorCodeForFailure(undefined, metric.skipReason);
+}
+
+function failurePublicCodes(view: ScheduledView): Set<FailureCode> {
+  const codes = new Set<FailureCode>();
+  for (const outcome of view.failed) {
+    codes.add(errorCodeForFailure(outcome.error));
+  }
+  for (const metric of view.timedOutUncalled) {
+    codes.add(ErrorCodes.SEARCH_TIMEOUT);
+  }
+  for (const metric of view.skippedRelevant) {
+    codes.add(skippedMetricCode(metric));
+  }
+  return codes;
+}
+
+function failureCode(view: ScheduledView): FailureCode {
+  const codes = failurePublicCodes(view);
+  if (codes.size === 1) return [...codes][0]!;
+  if (codes.size > 1) return ErrorCodes.SEARCH_UPSTREAM;
+  return view.timedOutUncalled.length > 0
+    ? ErrorCodes.SEARCH_TIMEOUT
+    : ErrorCodes.SEARCH_UPSTREAM;
+}
+
+function failureCategories(view: ScheduledView): Set<SourceErrorCategory> {
+  const categories = new Set<SourceErrorCategory>();
+  for (const outcome of view.failed) {
+    categories.add(errorCategory(outcome.error, outcome.metric.skipReason));
+  }
+  for (const metric of view.timedOutUncalled) {
+    categories.add("timeout");
+  }
+  for (const metric of view.skippedRelevant) {
+    categories.add(skipCategory(metric.skipReason));
+  }
+  return categories;
+}
+
+function failureAdvice(
+  code: FailureCode,
+  categories: ReadonlySet<SourceErrorCategory>,
+): string {
+  if (code === ErrorCodes.SEARCH_INVALID) return `\n\n${CATEGORY_HINTS.invalid_request}`;
+  if (code === ErrorCodes.SEARCH_AUTH_REQUIRED) {
+    if (categories.has("permission_denied") && !categories.has("authentication")) {
+      return `\n\n${CATEGORY_HINTS.permission_denied}`;
+    }
+    return `\n\n${CATEGORY_HINTS.authentication}`;
+  }
+  const order: SourceErrorCategory[] = [
+    "quota_exhausted",
+    "rate_limited",
+    "timeout",
+    "network",
+    "unsupported",
+    "protocol_error",
+    "invalid_response",
+    "unavailable",
+    "unknown",
+  ];
+  const chosen = order.find((category) => categories.has(category)) ?? "unknown";
+  return `\n\n${CATEGORY_HINTS[chosen]}`;
 }
 
 function formatNoteBlock(notes: readonly string[], separatorAfter: string): string {
@@ -283,28 +419,37 @@ function skippedRelevantNoteText(
 }
 
 function shouldReportFailure(view: ScheduledView): boolean {
-  if (view.successful.length === 0) return true;
-  return Boolean(view.searxngOutcome && !view.searxngOutcome.ok) && !view.usable;
+  return view.successful.length === 0;
 }
 
-function failureAdvice(code: NonNullable<SearchOutcome["code"]>): string {
-  if (code === ErrorCodes.SEARCH_AUTH_REQUIRED) return "\n\n请先按提示完成鉴权。";
-  if (code === ErrorCodes.SEARCH_INVALID) return "\n\n请检查请求参数或搜索源配置。";
-  return "\n\n请稍后重试，或更换关键词。";
+function deadlineOnlyFailure(view: ScheduledView): boolean {
+  if (view.skippedRelevant.some((metric) => skippedMetricCode(metric) !== ErrorCodes.SEARCH_TIMEOUT)) {
+    return false;
+  }
+  return view.failed.every(
+    (outcome) => errorCodeForFailure(outcome.error) === ErrorCodes.SEARCH_TIMEOUT,
+  );
 }
 
 function deliverFailure(state: DeliveryState): SearchFailure {
   const { catalog } = state.prepared;
   const { view, scope } = state;
   const code = failureCode(view);
+  const categories = failureCategories(view);
   const reasons = failureReasons(catalog, view, state.execution.scheduled.sourceMetrics);
-  const errText = `搜索失败：${reasons.join("；")}${failureAdvice(code)}`;
-  const errorNotes = [...state.reverseNotes, ...state.unavailableUpstreamNotes];
+  const errText = `搜索失败：${reasons.join("；")}${failureAdvice(code, categories)}`;
+  const errorNotes = [
+    ...sourceNotes([...view.successful, ...view.failed]),
+    ...state.reverseNotes,
+    ...state.unavailableUpstreamNotes,
+  ];
   const noteText = formatNoteBlock(errorNotes, "\n\n");
   const skippedText = skippedRelevantNoteText(catalog, view.skippedRelevant);
-  const noScheduledSource = view.failed.length === 0 &&
+  const noScheduledSource =
+    view.failed.length === 0 &&
     view.calledMetrics.length === 0 &&
-    view.timedOutUncalled.length === 0;
+    view.timedOutUncalled.length === 0 &&
+    view.skippedRelevant.length === 0;
   scope.metrics.extra.outcome = noScheduledSource ? "no_source" : outcomeForCode(code);
   scope.metrics.extra.errorCode = code;
   scope.metrics.extra.incomplete = true;
@@ -319,9 +464,26 @@ function deliverFailure(state: DeliveryState): SearchFailure {
 
 // ---- 成功交付提示 ----
 
+function outcomeNote(outcome: ScheduledSourceOutcome): string | undefined {
+  const raw = outcome.note;
+  if (typeof raw !== "string") return undefined;
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*>\s?/, "").trim())
+    .filter((line) => line.length > 0);
+  return lines.length > 0 ? lines.join("\n> ") : undefined;
+}
+
+function sourceNotes(outcomes: readonly ScheduledSourceOutcome[]): string[] {
+  return outcomes
+    .map((outcome) => outcomeNote(outcome))
+    .filter((note): note is string => note !== undefined);
+}
+
 function participationNote(catalog: SourceCatalog, metric: SourceExecutionMetric): string {
   const label = catalog.byId.get(metric.sourceId)?.displayName ?? metric.sourceId;
-  return `${label} 未参与本次搜索（${skipReasonText(metric.skipReason)}）；以下结果不含 ${label}。`;
+  const category = metric.status === "timeout" ? "timeout" : skipCategory(metric.skipReason);
+  return `${label} 未参与本次搜索（${skipDescription(metric)}，${category}）；以下结果不含 ${label}。`;
 }
 
 function failedSuccessNote(
@@ -330,13 +492,16 @@ function failedSuccessNote(
 ): string | undefined {
   if (isReverseOutcome(catalog, outcome)) return undefined;
   const err = outcome.error!;
-  const hint = authHintText(catalog, outcome.sourceId, err);
+  const category = errorCategory(err, outcome.metric.skipReason);
+  const hint = authHintText(catalog, outcome.sourceId, category);
+  const detail = safeDetail(err, category);
+  const advice = categoryHint(category);
   if (isUpstreamOutcome(catalog, outcome)) {
-    return `${outcome.displayName} 上游不可用（${err.kind}）——${err.message}；以下结果不含 ${outcome.displayName}。${hint}`;
+    return `${outcome.displayName} 上游不可用（${category}）——${detail}；以下结果不含 ${outcome.displayName}。${hint}${advice}`;
   }
   const status = errorStatusSuffix(err);
   const wait = successRetrySuffix(err);
-  return `${outcome.displayName} 搜索失败（${err.kind}${status}${wait}）——${err.message}；以下结果不含 ${outcome.displayName}。${hint}`;
+  return `${outcome.displayName} 搜索失败（${category}${status}${wait}）——${detail}；以下结果不含 ${outcome.displayName}。${hint}${advice}`;
 }
 
 function skippedRelevantSuccessNote(
@@ -352,21 +517,8 @@ function skippedRelevantSuccessNote(
   return participationNote(catalog, metric);
 }
 
-function searxngFallbackNote(catalog: SourceCatalog, view: ScheduledView): string | undefined {
-  if (!view.searxngOutcome || view.searxngOutcome.ok) return undefined;
-  const upstreamProvided = view.successful.some(
-    (outcome) => isUpstreamOutcome(catalog, outcome) && outcome.cleaned.results.length > 0,
-  );
-  if (upstreamProvided) return "searxng 未返回结果，以下结果来自通用上游。";
-  const reverseProvided = view.successful.some(
-    (outcome) => isReverseOutcome(catalog, outcome) && outcome.cleaned.results.length > 0,
-  );
-  if (reverseProvided) return "searxng 未返回结果，以下仅来自网关侧图源。";
-  return undefined;
-}
-
 function buildSuccessNotes(catalog: SourceCatalog, view: ScheduledView): string[] {
-  const notes = [
+  return [
     ...view.failed
       .map((outcome) => failedSuccessNote(catalog, outcome))
       .filter((note): note is string => note !== undefined),
@@ -374,10 +526,8 @@ function buildSuccessNotes(catalog: SourceCatalog, view: ScheduledView): string[
       .map((metric) => skippedRelevantSuccessNote(catalog, metric))
       .filter((note): note is string => note !== undefined),
     ...view.timedOutUncalled.map((metric) => participationNote(catalog, metric)),
+    ...sourceNotes([...view.successful, ...view.failed]),
   ];
-  const fallback = searxngFallbackNote(catalog, view);
-  if (fallback) notes.push(fallback);
-  return notes;
 }
 
 function displayQueryFor(prepared: PreparedSearch): string {
@@ -396,31 +546,21 @@ function displayQueryFor(prepared: PreparedSearch): string {
   return hot ? `${hot.displayName}热搜` : query;
 }
 
-function confirmedCategoryNote(state: DeliveryState): string | undefined {
-  const { prepared, execution, view } = state;
-  const { catalog, shape } = prepared;
-  if (!view.searxngOutcome?.metric.called) return undefined;
-  if (!execution.searxngConfig || shape.parsed.tokens.length === 0) return undefined;
-  const gatewayCategories = new Set([normalizeCategory(shape.reverseCategory)]);
-  for (const entry of catalog.categories) {
-    const hasGatewaySource = entry.sources.some(
-      (sourceId) => !catalog.byId.get(sourceId)?.isSearxng,
-    );
-    if (hasGatewaySource) gatewayCategories.add(entry.name);
-  }
-  const noteCategories = shape.parsed.tokens
-    .map((token) => (token.sourceId ? token.raw.slice(token.sourceId.length + 1) : token.raw))
-    .join(",");
-  const noteParams = { ...shape.effParams, categories: noteCategories };
-  return unknownCategoryNote(noteParams, execution.searxngConfig, gatewayCategories);
-}
-
 // ---- 渲染与终态聚合 ----
+
+function zeroResultFilterNote(params: SearchParams): string | undefined {
+  const parts: string[] = [];
+  const engines = splitList(params.engines);
+  const categories = splitList(params.categories);
+  if (engines.length > 0) parts.push(`engines=${engines.join(",")}`);
+  if (categories.length > 0) parts.push(`categories=${categories.join(",")}`);
+  if (parts.length === 0) return undefined;
+  return `> 注：已按 ${parts.join(" / ")} 过滤；0 结果可能是该来源未启用或无匹配。`;
+}
 
 interface Presentation {
   displayQuery: string;
   notes: readonly string[];
-  confirmedCategoryNote?: string;
 }
 
 function renderDelivery(
@@ -447,9 +587,6 @@ function renderDelivery(
     ? zeroResultFilterNote(prepared.shape.effParams)
     : undefined;
   if (filterNote) text = `${text}\n\n${filterNote}`;
-  if (presentation.confirmedCategoryNote) {
-    text = `${text}\n\n${presentation.confirmedCategoryNote}`;
-  }
   return { text, renderMs: performance.now() - tRender };
 }
 
@@ -497,17 +634,13 @@ async function deliverSuccess(state: DeliveryState): Promise<SearchOutcome> {
   }
   const notes = buildSuccessNotes(catalog, view);
   if (budget.canceled) return canceledOutcome("cancelled", budget.totalMs, metrics.extra);
-  if (budget.timedOut) notes.push("请求预算已耗尽，结果可能不完整。");
+  if (budget.timedOut) notes.unshift("请求预算已耗尽，结果可能不完整。");
+  else if (deliveryIncomplete(view, false)) notes.unshift("本次结果不完整（部分源失败或未完成）。");
   notes.push(...state.unavailableUpstreamNotes);
   notes.push(...state.reverseNotes);
   const displayQuery = displayQueryFor(prepared);
   metrics.extra.query = displayQuery;
-  const confirmedNote = confirmedCategoryNote(state);
-  const rendered = renderDelivery(scope, prepared, hits, {
-    displayQuery,
-    notes,
-    confirmedCategoryNote: confirmedNote,
-  });
+  const rendered = renderDelivery(scope, prepared, hits, { displayQuery, notes });
   metrics.extra.renderMs = rendered.renderMs;
   const incomplete = deliveryIncomplete(view, budget.timedOut);
   const allFiltered = allResultsFiltered(hits.ranked, view.successful);
@@ -550,7 +683,7 @@ export async function deliverSearch(
   if (scheduled.canceled) {
     return canceledOutcome("cancelled", budget.totalMs, metrics.extra);
   }
-  if (scheduled.timedOut && !view.usable) {
+  if (scheduled.timedOut && view.successful.length === 0 && deadlineOnlyFailure(view)) {
     return canceledOutcome("budget", budget.totalMs, metrics.extra);
   }
   if (shouldReportFailure(view)) return deliverFailure(state);
@@ -570,16 +703,63 @@ function singleErrorKind(
   return skipReason ?? "network";
 }
 
+const CODE_CATEGORIES: Partial<Record<string, SourceErrorCategory>> = {
+  SEARCH_INVALID: "invalid_request",
+  SEARCH_AUTH_REQUIRED: "authentication",
+  SEARCH_TIMEOUT: "timeout",
+};
+
+function existingErrorCategory(existing: MetricError | undefined): SourceErrorCategory | undefined {
+  if (!existing?.category || !isSourceErrorCategory(existing.category)) return undefined;
+  return existing.category;
+}
+
+function singleErrorCategory(
+  existing: MetricError | undefined,
+  ctx: RequestMetricContext,
+  outcome: SearchOutcome,
+  metric: SourceExecutionMetric,
+): SourceErrorCategory {
+  const known = existingErrorCategory(existing);
+  if (known) return known;
+  if (ctx.extra.outcome === "cancelled") return "cancelled";
+  if (metric.skipReason) return skipCategory(metric.skipReason);
+  return (outcome.code && CODE_CATEGORIES[outcome.code]) || "unknown";
+}
+
+function timedKind(kind: string): boolean {
+  return kind === "cancelled" || kind === "timeout";
+}
+
+function applyTimedStatus(
+  metric: SourceExecutionMetric,
+  existing: MetricError | undefined,
+  kind: string,
+): void {
+  if (existing || !timedKind(kind)) return;
+  metric.status = kind as "cancelled" | "timeout";
+}
+
 function finalizeSingleMetric(
   metric: SourceExecutionMetric,
   ctx: RequestMetricContext,
   outcome: SearchOutcome,
 ): SourceExecutionMetric {
-  if (outcome.ok || metric.error) return metric;
-  const kind = singleErrorKind(ctx.extra.outcome, outcome.code, metric.skipReason);
-  metric.error = { kind, message: outcome.text, source: metric.sourceId };
-  metric.skipReason ??= kind;
-  if (kind === "cancelled" || kind === "timeout") metric.status = kind;
+  if (outcome.ok) return metric;
+  const existing = metric.error as MetricError | undefined;
+  const kind = existing?.kind ?? singleErrorKind(ctx.extra.outcome, outcome.code, metric.skipReason);
+  const next: MetricError = {
+    ...(existing ?? {}),
+    kind,
+    message: outcome.text,
+    source: metric.sourceId,
+    category: singleErrorCategory(existing, ctx, outcome, metric),
+  };
+  metric.error = next;
+  if (!existing) {
+    metric.skipReason ??= kind;
+    applyTimedStatus(metric, existing, kind);
+  }
   return metric;
 }
 

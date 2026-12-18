@@ -1,4 +1,5 @@
-import { computeCriticalPath } from "./metrics.js";
+import { aggregateBilling, type BillingObservation } from "./billing.js";
+import { computeCriticalPath, type SourceExecutionMetric, type SourceMetricStatus } from "./metrics.js";
 import { parseCategories, normalizeCategory } from "./categories.js";
 import { outcomeForCode } from "./service-helpers.js";
 import type {
@@ -95,6 +96,37 @@ function attachCriticalPath(metrics: SearchMetrics, extra: Partial<SearchMetrics
   );
 }
 
+const TERMINAL_SOURCE_STATUSES: ReadonlySet<SourceMetricStatus> = new Set([
+  "success",
+  "empty",
+  "failed",
+  "timeout",
+  "cancelled",
+]);
+
+function billingOutcomeOf(status: SourceMetricStatus): string {
+  if (status === "failed" || status === "timeout") return "failed";
+  if (status === "cancelled") return "cancelled";
+  return "success";
+}
+
+function toBillingObservation(source: SourceExecutionMetric): BillingObservation {
+  const hasBillingData = source.billing !== undefined || source.billingDiagnostics !== undefined;
+  return {
+    sourceId: source.sourceId,
+    called: source.called,
+    terminal: TERMINAL_SOURCE_STATUSES.has(source.status),
+    outcome: billingOutcomeOf(source.status),
+    billing: source.billing,
+    ...(hasBillingData ? { billingDiagnostics: source.billingDiagnostics ?? [] } : {}),
+  };
+}
+
+function attachBillingSummary(metrics: SearchMetrics): void {
+  const observations = (metrics.sourceMetrics ?? []).map(toBillingObservation);
+  metrics.billing = aggregateBilling(observations);
+}
+
 function logMetricsSafely(scope: RequestScope, metrics: SearchMetrics): void {
   try {
     const { query, ...logged } = metrics;
@@ -124,6 +156,7 @@ export function emitMetricsSafe(scope: RequestScope, outcome: SearchOutcome): vo
   const base = buildMetricsBase(scope, outcome, totalMs);
   base.residualMs = Math.max(0, base.totalMs - stagedMs(base));
   attachCriticalPath(base, scope.metrics.extra);
+  attachBillingSummary(base);
   logMetricsSafely(scope, base);
   notifyMetricsSink(scope, base);
 }

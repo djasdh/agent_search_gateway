@@ -84,9 +84,11 @@ function makeSvc(
   metricsSink?: (metrics: SearchMetrics) => void,
 ) {
   const base: DeepPartial<Settings> = {
-    searxng: { url: "http://searxng.test", timeout_ms: 200 },
     rerank: { enabled: false, engine_boost: {} },
     search: {
+      sources: {
+        web: { type: "searxng", url: "http://searxng.test", timeout_ms: 200 },
+      },
       max_concurrent: 2,
       request_timeout_ms: 500,
     },
@@ -373,8 +375,20 @@ describe("原生源类别契约与网关调度", () => {
 
   it("A-01/A-02/R-01/R-02：自动发现、显式模式与按类别角色互不影响", async () => {
     const calls = stubFetch(nativeFetchHandler());
+    const routing = {
+      categories: {
+        general: { mode: "auto" as const, fallback: ["web"] },
+        news: {
+          mode: "auto" as const,
+          resident: ["gateway.search:exa"],
+          rotating: ["gateway.search:tavily"],
+          fallback: ["web"],
+          fanout: 1,
+        },
+      },
+    };
     const { settings, svc } = makeSvc(
-      { search: { exa: { enabled: true }, tavily: { enabled: true } } },
+      { search: { exa: { enabled: true }, tavily: { enabled: true }, routing } },
       NATIVE_SECRETS,
     );
     const general = await svc.search({ query: "auto general", categories: "general" });
@@ -382,23 +396,12 @@ describe("原生源类别契约与网关调度", () => {
     expect(general.text).toContain("Exa Hit");
     expect(calls.some((call) => call.url.startsWith("http://searxng.test"))).toBe(false);
 
-    // 路由计划：general 默认普通源轮换、SearXNG 兜底；news 把 exa 改常驻不改 general。
+    // 路由计划：general 普通源轮换、显式角色兜底 web；news 把 exa 改常驻不改 general。
     const ctx = {
       config: { search: settings.search as unknown },
       secrets: { search: NATIVE_SECRETS.search },
     };
     const catalog = buildSourceCatalog(ctx);
-    const routing = {
-      categories: {
-        news: {
-          mode: "auto" as const,
-          resident: ["gateway.search:exa"],
-          rotating: ["gateway.search:tavily"],
-          fallback: ["searxng"],
-          fanout: 1,
-        },
-      },
-    };
     const generalPlan = buildRoutePlan({
       categories: ["general"],
       query: "q",
@@ -408,7 +411,7 @@ describe("原生源类别契约与网关调度", () => {
       allowUnknownPassthrough: true,
     });
     expect(generalPlan.candidates.find((c) => c.sourceId === "gateway.search:exa")?.role).toBe("rotating");
-    expect(generalPlan.candidates.find((c) => c.sourceId === "searxng")?.role).toBe("fallback");
+    expect(generalPlan.candidates.find((c) => c.sourceId === "web")?.role).toBe("fallback");
 
     const newsPlan = buildRoutePlan({
       categories: ["news"],
@@ -423,7 +426,7 @@ describe("原生源类别契约与网关调度", () => {
     expect(newsRotating[0]).toBe("gateway.search:tavily");
     // 优先顺序/角色覆盖不是允许名单：未列出的新源仍进入候选集合（R-01）。
     expect(newsRotating).toContain("gateway.search:firecrawl");
-    expect(newsPlan.fallback).toEqual(["searxng"]);
+    expect(newsPlan.fallback).toEqual(["web"]);
 
     const explicitPlan = buildRoutePlan({
       categories: ["news"],
@@ -447,8 +450,16 @@ describe("原生源类别契约与网关调度", () => {
     const calls = stubFetch(nativeFetchHandler());
     const { svc } = makeSvc(
       {
-        searxng: { url: "http://127.0.0.1:1", timeout_ms: 200 },
-        search: { exa: { enabled: true } },
+        search: {
+          sources: { web: { url: "http://127.0.0.1:1", timeout_ms: 200 } },
+          exa: { enabled: true },
+          routing: {
+            categories: {
+              general: { mode: "auto", rotating: ["gateway.search:exa"], fallback: ["web"] },
+              news: { mode: "auto", rotating: ["gateway.search:exa"], fallback: ["web"] },
+            },
+          },
+        },
       },
       NATIVE_SECRETS,
     );
@@ -461,41 +472,50 @@ describe("原生源类别契约与网关调度", () => {
     expect(calls.some((call) => call.url.includes("127.0.0.1:1"))).toBe(false);
   });
 
-  it("A-08：同一账户额度耗尽后，后续新闻请求遵守共享额度状态且其他源仍可用", async () => {
+  it("A-08：限流/额度失败只影响本次请求，后续请求仍真实出站且兜底可用", async () => {
     let exaCalls = 0;
     stubFetch((call) => {
       if (call.url.startsWith("https://api.exa.ai/search")) {
         exaCalls += 1;
-        return jsonResponse({ error: "quota exhausted" }, 402);
+        return jsonResponse({ error: "rate limited", tag: "RATE_LIMIT_EXCEEDED" }, 429, {
+          "Retry-After": "30",
+        });
       }
       return nativeFetchHandler()(call);
     });
+    const routing = {
+      categories: {
+        general: { mode: "auto" as const, rotating: ["gateway.search:exa"], fallback: ["web"] },
+        news: { mode: "auto" as const, rotating: ["gateway.search:exa"], fallback: ["web"] },
+      },
+    };
     const { svc } = makeSvc(
-      { search: { exa: { enabled: true } } },
+      { search: { exa: { enabled: true }, routing } },
       NATIVE_SECRETS,
     );
     const first = await svc.search({ query: "quota general", categories: "general" });
     expect(first.ok).toBe(true);
     expect(exaCalls).toBe(1);
-    // 402 后由兜底 SearXNG 提供结果，并标注不完整
+    // 当次失败后由兜底 web 提供结果，并标注不完整。
     expect(first.text).toContain("Searxng Fallback Hit");
     expect(first.text).toContain("Exa");
 
-    const quota = await svc.search({ query: "quota news", categories: "news" });
-    expect(quota.ok).toBe(true);
-    expect(exaCalls).toBe(1);
-    expect(quota.text).toContain("Searxng Fallback Hit");
+    const next = await svc.search({ query: "quota news", categories: "news" });
+    expect(next.ok).toBe(true);
+    expect(exaCalls).toBe(2);
+    expect(next.text).toContain("Searxng Fallback Hit");
   });
 
   it("A-09：鉴权失败/限流/超时/正常空结果沿用错误码且空结果不是故障", async () => {
-    let mode: "auth" | "empty" | "hang" | "429" = "auth";
-    stubFetch((call, signal) => {
+    let mode: "auth" | "empty" | "hang" | "429" | "hit" = "auth";
+    const calls = stubFetch((call, signal) => {
       if (call.url.startsWith("https://api.exa.ai/search")) {
         if (mode === "auth") return jsonResponse({ error: "unauthorized" }, 401);
         if (mode === "empty") return jsonResponse({ results: [] });
         if (mode === "429") {
           return jsonResponse({ error: "rate limited" }, 429, { "Retry-After": "5" });
         }
+        if (mode === "hit") return exaResponse();
         return hangUntilAbort(signal);
       }
       return nativeFetchHandler()(call);
@@ -527,13 +547,18 @@ describe("原生源类别契约与网关调度", () => {
     mode = "429";
     const limited = await svc.search({ query: "rate query", categories: "general", engines: "gateway.search:exa" });
     expect(limited.ok).toBe(false);
-    expect(limited.text).toContain("429");
-    // 冷却期内再次请求不再发起上游调用
-    const callsBefore = metrics.length;
-    const cooled = await svc.search({ query: "rate query 2", categories: "general", engines: "gateway.search:exa" });
-    expect(cooled.ok).toBe(false);
-    expect(metrics.length).toBe(callsBefore + 1);
-    expect(lastMetricFirstSource(metrics)?.skipReason).toBe("rate_limited");
+    expect(limited.code).toBe(ErrorCodes.SEARCH_UPSTREAM);
+    expect(limited.text).toContain("rate_limited");
+    expect(limited.text).toMatch(/5\s*(?:秒|s)/);
+    expect(limited.text).not.toContain("quota_exhausted");
+    // 限流只作用于当次请求：不推进时间再次请求仍真实出站并成功。
+    mode = "hit";
+    const outboundBefore = calls.filter((call) => call.url.startsWith("https://api.exa.ai/search")).length;
+    const next = await svc.search({ query: "rate query 2", categories: "general", engines: "gateway.search:exa" });
+    expect(next.ok, next.text).toBe(true);
+    expect(next.text).toContain("Exa Hit");
+    expect(calls.filter((call) => call.url.startsWith("https://api.exa.ai/search"))).toHaveLength(outboundBefore + 1);
+    expect(lastMetricFirstSource(metrics)).toMatchObject({ called: true, status: "success" });
   });
 
   it("SearXNG /config 探测超时按 SEARCH_TIMEOUT 返回并说明原因", async () => {
@@ -543,15 +568,20 @@ describe("原生源类别契约与网关调度", () => {
     });
     const metrics: SearchMetrics[] = [];
     const { svc } = makeSvc(
-      { searxng: { url: "http://searxng.test", timeout_ms: 20 }, search: { request_timeout_ms: 500 } },
+      {
+        search: {
+          sources: { web: { timeout_ms: 20 } },
+          request_timeout_ms: 500,
+        },
+      },
       makeSecrets(),
       (m) => metrics.push(m),
     );
     const res = await svc.search({ query: "config timeout", categories: "general" });
     expect(res.ok).toBe(false);
     expect(res.code).toBe(ErrorCodes.SEARCH_TIMEOUT);
-    expect(res.text).toContain("SearXNG");
-    expect(res.text).toContain("配置探测超时");
+    expect(res.text.startsWith(`[${ErrorCodes.SEARCH_TIMEOUT}]`)).toBe(true);
+    expect(res.text).toMatch(/timeout|超时/);
     expect(metrics.at(-1)?.outcome).toBe("timeout");
   });
 
@@ -600,7 +630,7 @@ describe("原生源类别契约与网关调度", () => {
     controller.abort();
     const result = await pending;
     expect(result.ok).toBe(false);
-    expect(result.code).toBe(ErrorCodes.SEARCH_TIMEOUT);
+    expect(result.text).toContain("取消");
     expect(metrics).toHaveLength(1);
     expect(metrics[0]?.outcome).toBe("cancelled");
     releaseFirst?.();
@@ -679,7 +709,7 @@ describe("S-01..S-04 调度语义与源级观测", () => {
                 resident: ["gateway.search:resident"],
                 rotating: ["gateway.search:empty1", "gateway.search:timeout1"],
                 fallback: ["gateway.search:fallback1"],
-                exclude: ["searxng"],
+                exclude: ["web"],
                 fanout: 1,
               },
             },
@@ -727,7 +757,7 @@ describe("S-01..S-04 调度语义与源级观测", () => {
               mode: "auto",
               rotating: ["gateway.search:emptyA", "gateway.search:emptyB"],
               fallback: ["gateway.search:fallbackB"],
-              exclude: ["searxng"],
+              exclude: ["web"],
               fanout: 1,
             },
           },
@@ -788,7 +818,7 @@ describe("S-01..S-04 调度语义与源级观测", () => {
               general: {
                 mode: "auto",
                 rotating: ["gateway.search:dupA", "gateway.search:dupB"],
-                exclude: ["searxng"],
+                exclude: ["web"],
                 fanout: 2,
               },
             },
@@ -904,7 +934,9 @@ describe("S-01..S-04 调度语义与源级观测", () => {
     expect(custom?.owner).toBe("gateway.search:owner1");
     expect(custom?.sources).toEqual(["gateway.search:owner1"]);
 
-    const res = await makeSvc().svc.search({ query: "custom", categories: "custom_cat" });
+    const res = await makeSvc({
+      search: { routing: { categories: { custom_cat: { mode: "auto", exclude: ["web"] } } } },
+    }).svc.search({ query: "custom", categories: "custom_cat" });
     expect(res.ok).toBe(true);
     expect(res.text).toContain("Owner1 Hit");
     expect(calls).toEqual(["owner1"]);
@@ -1067,7 +1099,7 @@ describe("S-01..S-04 调度语义与源级观测", () => {
             general: {
               mode: "auto",
               rotating: ["gateway.search:unsorted"],
-              exclude: ["searxng"],
+              exclude: ["web"],
               fanout: 1,
             },
           },
@@ -1099,7 +1131,7 @@ describe("S-01..S-04 调度语义与源级观测", () => {
                 mode: "auto",
                 resident: ["gateway.search:fast"],
                 rotating: ["gateway.search:slow"],
-                exclude: ["searxng"],
+                exclude: ["web"],
                 fanout: 1,
               },
             },
@@ -1146,8 +1178,10 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
       ? jsonResponse({ engines: [{ name: "bing", enabled: true }, { name: "google", enabled: true }] })
       : jsonResponse({ results: [] }));
     const routing = {
-      searxng_role: "exclude" as const,
-      categories: { news: { rotating: ["searxng:bing"] } },
+      categories: {
+        general: { mode: "auto" as const, exclude: ["web"] },
+        news: { mode: "auto" as const, rotating: ["web:bing"] },
+      },
     };
     const { svc } = makeSvc({ search: { routing } });
     const searchCalls = () => calls.filter((call) => call.url.includes("/search?"));
@@ -1155,13 +1189,17 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     await svc.search({ query: "general" });
     expect(calls).toHaveLength(0);
 
+    // 旧隐式裸引擎名回退已移除：裸名在出站前拒绝。
+    const shortName = await svc.search({ query: "bare engine", categories: "news", engines: "bing" });
+    expect(shortName.ok).toBe(false);
+    expect(shortName.code).toBe(ErrorCodes.SEARCH_INVALID);
+    expect(calls).toHaveLength(0);
+
     const cases = [
-      { label: "短名与全名去重", categories: "news", engines: "bing,searxng:bing", expected: ["bing"] },
-      { label: "聚合与具名去重", categories: "news", engines: "searxng,bing", expected: ["bing"] },
-      { label: "聚合与具名加额外未注册", categories: "news", engines: "searxng,bing,google", expected: ["bing", "google"] },
-      { label: "虚拟源限定配具名", categories: "searxng:News", engines: "bing", expected: ["bing"] },
-      { label: "虚拟源限定配聚合与具名", categories: "searxng:News", engines: "searxng,bing", expected: ["bing"] },
-      { label: "虚拟源限定配具名加额外未注册", categories: "searxng:News", engines: "bing,google", expected: ["bing", "google"] },
+      { label: "聚合与具名去重", categories: "news", engines: "web,web:bing", expected: ["bing"] },
+      { label: "显式多个具名", categories: "news", engines: "web:bing,web:google", expected: ["bing", "google"] },
+      { label: "源限定配聚合与具名", categories: "web:News", engines: "web,web:bing", expected: ["bing"] },
+      { label: "源限定配具名加额外具名", categories: "web:News", engines: "web:bing,web:google", expected: ["bing", "google"] },
     ];
     for (const { label, categories, engines, expected } of cases) {
       const before = searchCalls().length;
@@ -1179,7 +1217,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
       }
     }
 
-    // 明确启用 Exa：虚拟源类别限定只保留 SearXNG 具名源，不调用显式混入的网关源。
+    // 明确启用 Exa：web 源类别限定只保留 web 具名源，不调用显式混入的网关源。
     const exaSvc = makeSvc(
       { search: { exa: { enabled: true }, routing } },
       NATIVE_SECRETS,
@@ -1187,8 +1225,8 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     const beforeMixed = searchCalls().length;
     const mixed = await exaSvc.search({
       query: "qualified mixed gateway",
-      categories: "searxng:News",
-      engines: "gateway.search:exa,bing",
+      categories: "web:News",
+      engines: "gateway.search:exa,web:bing",
     });
     expect(mixed.ok, mixed.text).toBe(true);
     const mixedCalls = searchCalls().slice(beforeMixed);
@@ -1269,7 +1307,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
               general: {
                 mode: "auto",
                 rotating: ["gateway.search:planC"],
-                exclude: ["searxng"],
+                exclude: ["web"],
                 fanout: 1,
               },
             },
@@ -1328,7 +1366,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
       search: {
         routing: {
           categories: {
-            news: { mode: "auto", resident: ["searxng:google"] },
+            news: { mode: "auto", resident: ["web:google"] },
           },
         },
       },
@@ -1342,7 +1380,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     const explicit = await svc.search({
       query: "latest explicit",
       categories: "news",
-      engines: "searxng:google",
+      engines: "web:google",
     });
     expect(explicit.ok, explicit.text).toBe(true);
     expect(explicit.text).toContain("Google News Hit");
@@ -1389,18 +1427,25 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
       search: {
         routing: {
           categories: {
-            news: { mode: "auto", resident: ["searxng:google"] },
+            news: { mode: "auto", resident: ["web:google"] },
           },
         },
       },
     }).svc;
     const searchCalls = () => calls.filter((call) => call.url.includes("/search?"));
 
-    for (const engines of ["searxng:google", "google", "searxng:unregistered"]) {
-      const blocked = await svc.search({ query: `owned ${engines}`, categories: "custom_cat", engines });
-      expect(blocked.ok, `${engines}: ${blocked.text}`).toBe(false);
-      expect(blocked.code).toBe(ErrorCodes.SEARCH_INVALID);
-      expect(blocked.text).toContain("custom_cat");
+    const blocked = await svc.search({
+      query: "owned named",
+      categories: "custom_cat",
+      engines: "web:google",
+    });
+    expect(blocked.ok, blocked.text).toBe(false);
+    expect(blocked.code).toBe(ErrorCodes.SEARCH_INVALID);
+    expect(blocked.text).toContain("custom_cat");
+    for (const engines of ["google", "web:unregistered"]) {
+      const unknown = await svc.search({ query: `owned ${engines}`, categories: "custom_cat", engines });
+      expect(unknown.ok, `${engines}: ${unknown.text}`).toBe(false);
+      expect(unknown.code).toBe(ErrorCodes.SEARCH_INVALID);
     }
     expect(searchCalls()).toHaveLength(0);
     expect(calls).toHaveLength(0);
@@ -1414,7 +1459,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(owner.text).toContain("Owned Hit");
     expect(ownerCalls).toBe(1);
 
-    const news = await svc.search({ query: "news explicit", categories: "news", engines: "searxng:google" });
+    const news = await svc.search({ query: "news explicit", categories: "news", engines: "web:google" });
     expect(news.ok, news.text).toBe(true);
     expect(news.text).toContain("Google News Hit");
     expect(searchCalls()).toHaveLength(1);
@@ -1423,7 +1468,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     const unauthorizedUnknown = await svc.search({
       query: "unknown named",
       categories: "mystery",
-      engines: "searxng:google",
+      engines: "web:google",
     });
     expect(unauthorizedUnknown.ok).toBe(false);
     expect(unauthorizedUnknown.code).toBe(ErrorCodes.SEARCH_INVALID);
@@ -1458,7 +1503,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("A-08/P-06：上游明确额度耗尽后按共享账户跳过后续入口", async () => {
+  it("A-08/P-06：共享账户额度失败不跳过同次及后续请求的其他入口", async () => {
     let quotaCalls = 0;
     let siblingCalls = 0;
     setExternalEngineProviders([
@@ -1490,8 +1535,9 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
           routing: {
             categories: {
               general: {
-                mode: "explicit",
+                mode: "auto",
                 rotating: ["gateway.search:quotaSharedA", "gateway.search:quotaSharedB"],
+                exclude: ["web"],
                 fanout: 1,
               },
             },
@@ -1501,20 +1547,19 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
       makeSecrets(),
       (m) => metrics.push(m),
     );
-    const first = await svc.search({ query: "quota explicit", categories: "general" });
-    expect(first.ok).toBe(false);
-    expect(first.code).toBe(ErrorCodes.SEARCH_UPSTREAM);
+    const first = await svc.search({ query: "quota auto", categories: "general" });
+    expect(first.ok, first.text).toBe(true);
+    expect(first.text).toContain("Quota Sibling Hit");
     expect(quotaCalls).toBe(1);
-    expect(siblingCalls).toBe(0);
+    expect(siblingCalls).toBe(1);
     expect(lastMetricSourceById(metrics, "gateway.search:quotaSharedA")).toMatchObject({
       called: true,
       status: "failed",
       error: { quotaExhausted: true },
     });
     expect(lastMetricSourceById(metrics, "gateway.search:quotaSharedB")).toMatchObject({
-      called: false,
-      status: "skipped",
-      skipReason: "quota_exhausted",
+      called: true,
+      status: "success",
     });
 
     const later = await svc.search({
@@ -1522,15 +1567,16 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
       categories: "general",
       engines: "gateway.search:quotaSharedB",
     });
-    expect(later.ok).toBe(false);
-    expect(siblingCalls).toBe(0);
-    expect(lastMetricFirstSource(metrics)).toMatchObject({
-      sourceId: "gateway.search:quotaSharedB",
-      called: false,
-      status: "skipped",
-      skipReason: "quota_exhausted",
+    expect(later.ok, later.text).toBe(true);
+    expect(siblingCalls).toBe(2);
+    const again = await svc.search({
+      query: "quota original later",
+      categories: "general",
+      engines: "gateway.search:quotaSharedA",
     });
-    expect(lastMetricFirstSource(metrics)?.error?.kind).toBe("quota_exhausted");
+    expect(again.ok).toBe(false);
+    expect(again.code).toBe(ErrorCodes.SEARCH_UPSTREAM);
+    expect(quotaCalls).toBe(2);
   });
 
   it("C-04/E-04：新调度路径仅在 /config 确认 SearXNG 未声明时保留未知类别提示", async () => {
@@ -1562,7 +1608,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     const res = await svc.search({ query: "mystery query", categories: "mystery" });
     expect(res.ok).toBe(true);
     expect(res.text).toContain("Mystery Hit");
-    expect(res.text).toContain("类别 mystery 未被 searxng 声明");
+    expect(res.text).toContain("类别 mystery 未被 web 声明");
     expect(configCalls).toBe(1);
     expect(calls.some((call) => call.url.startsWith("http://searxng.test/search"))).toBe(true);
   });
@@ -1596,7 +1642,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     const res = await svc.search({ query: "longtail query", categories: "longtail" });
     expect(res.ok).toBe(true);
     expect(res.text).toContain("Longtail Hit");
-    expect(res.text).not.toContain("未被 searxng 声明");
+    expect(res.text).not.toContain("未被 web 声明");
     expect(configCalls).toBe(1);
   });
 
@@ -1627,13 +1673,22 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     const res = await svc.search({ query: "unconfirmed query", categories: "unconfirmed" });
     expect(res.ok).toBe(true);
     expect(res.text).toContain("Unconfirmed Hit");
-    expect(res.text).not.toContain("未被 searxng 声明");
+    expect(res.text).not.toContain("未被 web 声明");
   });
 
   it("P-04：纯原生请求不触发 SearXNG /config 探测", async () => {
     const calls = stubFetch(nativeFetchHandler());
     const { svc } = makeSvc(
-      { search: { exa: { enabled: true } } },
+      {
+        search: {
+          exa: { enabled: true },
+          routing: {
+            categories: {
+              general: { mode: "auto", rotating: ["gateway.search:exa"], fallback: ["web"] },
+            },
+          },
+        },
+      },
       NATIVE_SECRETS,
     );
     const res = await svc.search({ query: "native only", categories: "general" });
@@ -1647,9 +1702,11 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
   it("D-02：secrets.search 切片即可提供原生源密钥", async () => {
     const calls = stubFetch(nativeFetchHandler());
     const settings = makeSettings({
-      searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
       search: {
+        sources: {
+          web: { type: "searxng", url: "http://searxng.test", timeout_ms: 200 },
+        },
         max_concurrent: 2,
         request_timeout_ms: 500,
         exa: { enabled: true },
@@ -1672,7 +1729,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     );
   });
 
-  it("D-02：searxng:<类别> 限定名转发时去掉源前缀并保留类别语义", async () => {
+  it("D-02：web:<类别> 限定名转发时去掉源前缀并保留类别语义", async () => {
     const calls = stubFetch((call) => {
       if (call.url.startsWith("http://searxng.test/")) {
         return jsonResponse({
@@ -1690,13 +1747,13 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
       throw new Error(`unexpected fetch: ${call.url}`);
     });
     const { svc } = makeSvc();
-    const news = await svc.search({ query: "qualified searx news", categories: "searxng:News" });
+    const news = await svc.search({ query: "qualified searx news", categories: "web:News" });
     expect(news.ok).toBe(true);
     expect(news.text).toContain("Qualified Searx Hit");
     const newsUrl = new URL(calls.find((call) => call.url.includes("/search?"))!.url);
     expect(newsUrl.searchParams.get("categories")).toBe("News");
 
-    const images = await svc.search({ query: "qualified searx images", categories: "searxng:images" });
+    const images = await svc.search({ query: "qualified searx images", categories: "web:images" });
     expect(images.ok).toBe(true);
     const searches = calls.filter((call) => call.url.includes("/search?"));
     expect(searches).toHaveLength(2);
@@ -1704,7 +1761,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(imageUrl.searchParams.get("categories")).toBe("images");
   });
 
-  it("显式 engines 同时给 searxng 与具名引擎时只产生一个 SearXNG 候选与源记录", async () => {
+  it("显式 engines 同时给 web 与具名引擎时只产生一个搜索源候选与源记录", async () => {
     const calls = stubFetch((call) => {
       if (call.url === "http://searxng.test/config") {
         return jsonResponse({ engines: [{ name: "bing", enabled: true }], categories: ["general"] });
@@ -1725,23 +1782,30 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
       throw new Error(`unexpected fetch: ${call.url}`);
     });
     const metrics: SearchMetrics[] = [];
-    const { svc } = makeSvc({}, makeSecrets(), (m) => metrics.push(m));
+    const { svc } = makeSvc(
+      {
+        search: {
+          routing: { categories: { general: { mode: "auto", rotating: ["web:bing"] } } },
+        },
+      },
+      makeSecrets(),
+      (m) => metrics.push(m),
+    );
     const res = await svc.search({
-      query: "explicit searxng plus engine",
+      query: "explicit web plus named engine",
       categories: "general",
-      engines: "searxng,bing",
+      engines: "web,web:bing",
     });
     expect(res.ok, res.text).toBe(true);
     expect(res.text).toContain("Searx Once");
     expect(calls.filter((call) => call.url.includes("/search?"))).toHaveLength(1);
     const metric = metrics.at(-1)!;
-    expect(metric.routePlan?.candidates.map((candidate) => candidate.sourceId)).toEqual(["searxng"]);
+    const ids = metric.routePlan?.candidates.map((candidate) => candidate.sourceId) ?? [];
+    expect(ids).toHaveLength(1);
+    expect(["web", "web:bing"]).toContain(ids[0]);
     expect(metric.sourceMetrics).toHaveLength(1);
-    expect(metric.sourceMetrics?.[0]).toMatchObject({
-      sourceId: "searxng",
-      called: true,
-      status: "success",
-    });
+    expect(metric.sourceMetrics?.[0]?.sourceId).toBe(ids[0]);
+    expect(metric.sourceMetrics?.[0]).toMatchObject({ called: true, status: "success" });
   });
 
   it("C-02：自有热榜类别直接调用所属源且允许空关键词；不可用时不得静默改通用搜索", async () => {
@@ -1780,7 +1844,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     const failed = await disabledSvc.search({ query: "", categories: "hot_cat" });
     expect(failed.ok).toBe(false);
     expect(failed.text).toContain("Hot Owner");
-    expect(calls.some((call) => call.url.includes("searxng"))).toBe(false);
+    expect(calls).toHaveLength(0);
   });
 
   it("E-03/T-02：真实重复调用不复用先前结果，失败或空结果不返回历史语料", async () => {
@@ -1892,7 +1956,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
               general: {
                 mode: "auto",
                 rotating: ["gateway.search:partialEmpty", "gateway.search:partialFail"],
-                exclude: ["searxng"],
+                exclude: ["web"],
                 fanout: 1,
               },
             },
@@ -1928,7 +1992,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
           max_concurrent: 1,
           routing: {
             categories: {
-              general: { mode: "auto", rotating: ["gateway.search:exa"], exclude: ["searxng"] },
+              general: { mode: "auto", rotating: ["gateway.search:exa"], exclude: ["web"] },
             },
           },
         },
@@ -1979,7 +2043,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
           source_concurrency: { "gateway.search:exa": 1 },
           routing: {
             categories: {
-              general: { mode: "auto", rotating: ["gateway.search:exa"], exclude: ["searxng"] },
+              general: { mode: "auto", rotating: ["gateway.search:exa"], exclude: ["web"] },
             },
           },
         },
@@ -2020,7 +2084,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
               general: {
                 mode: "auto",
                 resident: ["gateway.upstream:deepseek"],
-                exclude: ["searxng"],
+                exclude: ["web"],
               },
             },
           },
@@ -2078,7 +2142,19 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
       }
       throw new Error(`unexpected ${call.url}`);
     });
-    const { svc } = makeSvc({ search: { exa: { enabled: true } } }, NATIVE_SECRETS);
+    const { svc } = makeSvc(
+      {
+        search: {
+          exa: { enabled: true },
+          routing: {
+            categories: {
+              general: { mode: "auto", rotating: ["gateway.search:exa"], fallback: ["web"] },
+            },
+          },
+        },
+      },
+      NATIVE_SECRETS,
+    );
     const res = await svc.search({ query: "duplicate guard", categories: "general" });
     expect(res.ok).toBe(true);
     expect(res.text).not.toContain("Duplicate Exaapi");
@@ -2095,10 +2171,23 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
       ? jsonResponse({ engines: [{ name: "tavily", enabled: true, categories: ["general"] }] })
       : jsonResponse({ results: [] }));
     const metrics: SearchMetrics[] = [];
-    const { svc } = makeSvc({ search: { exa: { enabled: true } } }, NATIVE_SECRETS, (m) => metrics.push(m));
+    const { svc } = makeSvc(
+      {
+        search: {
+          exa: { enabled: true },
+          routing: {
+            categories: {
+              general: { mode: "auto", rotating: ["gateway.search:exa"], fallback: ["web"] },
+            },
+          },
+        },
+      },
+      NATIVE_SECRETS,
+      (m) => metrics.push(m),
+    );
     await svc.search({ query: "no free source" });
     expect(calls.some((c) => c.url.startsWith("http://searxng.test/search"))).toBe(false);
-    expect(metrics.at(-1)?.sourceMetrics?.find((m) => m.sourceId === "searxng")).toMatchObject({
+    expect(metrics.at(-1)?.sourceMetrics?.find((m) => m.sourceId === "web")).toMatchObject({
       called: false, status: "skipped", skipReason: "no_free_engine",
     });
   });

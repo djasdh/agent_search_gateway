@@ -7,6 +7,9 @@ import {
 import {
   buildSourceCatalog,
 } from "../src/engines/source-catalog.js";
+import { defaultSettings } from "../src/settings/index.js";
+import { settingsSchema } from "../src/settings/schema.js";
+import { configureWeb, makeSettings } from "./helpers/settings.js";
 
 afterEach(() => {
   resetExternalEngineProvidersForTests();
@@ -113,8 +116,8 @@ describe("source-catalog recall 声明", () => {
       expect(warning).toContain("gateway.search:recall_bad");
       expect(warning).toContain("recall");
     }
-    // 目录其余部分不受影响。
-    expect(catalog.byId.get("searxng")?.enabled).toBe(true);
+    // 目录其余部分不受影响；未配置 search.sources 时不隐式注册 SearXNG。
+    expect(catalog.byId.has("searxng")).toBe(false);
   });
 
   it("缺失或抛错的 capabilities 被隔离并记录警告，不按旧 routing / plan 推导", () => {
@@ -162,9 +165,23 @@ describe("source-catalog recall 声明", () => {
     ).toBe(true);
   });
 
-  it("SearXNG 虚拟源与具名虚拟源显式声明 page", () => {
+  it("默认 search.sources 为 {}，未配置时不注册也不探测 SearXNG", () => {
+    expect(defaultSettings().search.sources).toEqual({});
+    const catalog = buildSourceCatalog({ config: { search: {} }, secrets: {} });
+    expect(catalog.byId.has("searxng")).toBe(false);
+    expect(catalog.sources.some((source) => source.kind === "searxng")).toBe(false);
+  });
+
+  it("显式注册 SearXNG 后虚拟源与具名虚拟源声明 page", () => {
     const catalog = buildSourceCatalog({
-      config: { search: { routing: { categories: { general: { resident: ["searxng:brave", "searxng:"] } } } } },
+      config: {
+        search: {
+          sources: {
+            searxng: { type: "searxng", url: "http://searxng.test", timeout_ms: 5000 },
+          },
+          routing: { categories: { general: { resident: ["searxng:brave", "searxng:"] } } },
+        },
+      },
       secrets: {},
     });
     const searxng = catalog.byId.get("searxng")!;
@@ -174,9 +191,71 @@ describe("source-catalog recall 声明", () => {
     }
 
     const named = catalog.byId.get("searxng:brave")!;
-    expect(named.searxngEngine).toBe("brave");
-    expect(named.capabilities).toHaveLength(1);
-    expect(named.capabilities[0]!.recall).toEqual({ mode: "page" });
+    expect(named.parentId).toBe("searxng");
+    expect(named.kind).toBe("searxng");
+    expect(named.capabilities.length).toBeGreaterThan(0);
+    expect(named.capabilities.every((cap) => cap.recall?.mode === "page")).toBe(true);
     expect(catalog.byId.has("searxng:")).toBe(false);
+  });
+
+  it("search.sources 按实例 ID 注册，具名引擎使用 <id>:引擎 且不生成固定 searxng", () => {
+    const catalog = buildSourceCatalog({
+      config: {
+        search: {
+          sources: {
+            web: { type: "searxng", url: "http://web.test", timeout_ms: 5000 },
+          },
+          routing: { categories: { general: { resident: ["web:google"] } } },
+        },
+      },
+      secrets: {},
+    });
+    const web = catalog.byId.get("web");
+    expect(web).toMatchObject({ id: "web", kind: "searxng" });
+    expect(catalog.byId.get("web:google")?.parentId).toBe("web");
+    expect(catalog.byId.has("searxng")).toBe(false);
+    expect(catalog.byId.has("searxng:google")).toBe(false);
+  });
+
+  it("旧顶层 searxng 与 routing.searxng_role 配置被严格拒绝并指出字段", () => {
+    expect(() =>
+      settingsSchema.parse({ searxng: { url: "http://searxng.test", timeout_ms: 5000 } }),
+    ).toThrow(/searxng/);
+    expect(() =>
+      settingsSchema.parse({ search: { routing: { searxng_role: "fallback" } } }),
+    ).toThrow(/searxng_role/);
+  });
+});
+
+describe("configureWeb 测试助手", () => {
+  it("默认注册 searxng 实例并配置类别角色，已有实例配置保持不变", () => {
+    const settings = makeSettings({
+      search: {
+        sources: {
+          searxng: { type: "searxng", url: "http://custom.test", timeout_ms: 123 },
+        },
+      },
+    });
+    configureWeb(settings, "resident");
+    expect(settings.search.sources.searxng).toEqual({
+      type: "searxng",
+      url: "http://custom.test",
+      timeout_ms: 123,
+    });
+    expect(settings.search.routing.categories.general?.resident).toContain("searxng");
+    expect(settings.search.routing.categories.images?.resident).toContain("searxng");
+  });
+
+  it("未预置实例时按默认连接配置注册，exclude 时删除实例及引用", () => {
+    const settings = makeSettings();
+    configureWeb(settings);
+    expect(settings.search.sources.searxng).toMatchObject({
+      type: "searxng",
+      timeout_ms: 5000,
+    });
+    expect(settings.search.routing.categories.general?.fallback).toContain("searxng");
+    configureWeb(settings, "exclude");
+    expect(settings.search.sources.searxng).toBeUndefined();
+    expect(settings.search.routing.categories.general?.fallback ?? []).not.toContain("searxng");
   });
 });

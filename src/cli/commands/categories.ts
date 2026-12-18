@@ -15,7 +15,7 @@ import {
   buildSourceCatalog,
   lookupSource,
   sourceSupportsCategories,
-  addNamedSearxngSource,
+  addNamedSource,
   type SourceCatalog,
   type SourceDescriptor,
 } from "../../engines/source-catalog.js";
@@ -62,6 +62,72 @@ function extensionLogger(reporter: Reporter): Logger {
   } as unknown as Logger;
 }
 
+function existingNamedRefs(configPlain: Record<string, unknown>): string[] {
+  const search = asObject(configPlain.search);
+  const routing = asObject(search.routing);
+  const categories = asObject(routing.categories);
+  const refs: string[] = [];
+  const seen = new Set<string>();
+  for (const rawPolicy of Object.values(categories)) {
+    const policy = asObject(rawPolicy);
+    for (const key of ["resident", "rotating", "fallback", "exclude", "order"]) {
+      for (const ref of stringArray(policy[key])) {
+        const trimmed = ref.trim();
+        if (!trimmed.includes(":") || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        refs.push(trimmed);
+      }
+    }
+  }
+  return refs;
+}
+
+/**
+ * 兼容已有配置中仍被引用的具名 SearXNG 引擎（例如已退出商业源）：核心适配器不再为其创建
+ * 可执行子源，但 CLI 清理/校验既有路由引用时仍需要目录中的只读占位描述。
+ */
+function placeholderDescriptor(
+  parent: SourceDescriptor,
+  ref: string,
+  engine: string,
+): SourceDescriptor {
+  return {
+    id: ref,
+    group: parent.group,
+    name: ref,
+    displayName: `SearXNG ${engine}`,
+    kind: parent.kind,
+    account: parent.account,
+    aliases: [],
+    capabilities: parent.capabilities,
+    enabled: parent.enabled,
+    available: parent.available,
+    parentId: parent.id,
+    ...(parent.acceptsUnknownCategory !== undefined
+      ? { acceptsUnknownCategory: parent.acceptsUnknownCategory }
+      : {}),
+    ...(parent.requiresPublicImage !== undefined
+      ? { requiresPublicImage: parent.requiresPublicImage }
+      : {}),
+  };
+}
+
+function addExistingNamedRefPlaceholders(
+  catalog: SourceCatalog,
+  configPlain: Record<string, unknown>,
+): void {
+  for (const ref of existingNamedRefs(configPlain)) {
+    if (catalog.byId.has(ref)) continue;
+    const colon = ref.indexOf(":");
+    if (colon <= 0) continue;
+    const parent = catalog.byId.get(ref.slice(0, colon));
+    if (!parent || parent.kind !== "searxng") continue;
+    const descriptor = placeholderDescriptor(parent, ref, ref.slice(colon + 1));
+    catalog.sources.push(descriptor);
+    catalog.byId.set(descriptor.id, descriptor);
+  }
+}
+
 async function loadCatalog(root: string, reporter: Reporter): Promise<{
   ctx: ReturnType<typeof loadEngineContext>;
   catalog: SourceCatalog;
@@ -92,6 +158,7 @@ async function loadCatalog(root: string, reporter: Reporter): Promise<{
     secrets: ctx.secrets,
   };
   const catalog = buildSourceCatalog(providerCtx, { reverseCategory });
+  addExistingNamedRefPlaceholders(catalog, ctx.configPlain);
   return { ctx, catalog };
 }
 
@@ -150,6 +217,7 @@ async function runList(root: string, reporter: Reporter, args: string[]): Promis
       enabled: source.enabled,
       available: source.available,
       ...(source.skipReason ? { skip_reason: source.skipReason } : {}),
+      ...(source.parentId ? { parent_id: source.parentId } : {}),
       account: source.account,
       categories: source.capabilities.map((cap) => cap.category),
     })),
@@ -203,7 +271,6 @@ function explainPolicy(
   return {
     mode: policy.mode,
     default_role: policy.defaultRole,
-    searxng_role: policy.searxngRole,
     roles: policy.roles,
     exclude: [...policy.exclude],
     order: policy.order,
@@ -286,43 +353,42 @@ function requireCategoryName(categoryRaw: string): string {
   return category;
 }
 
-function searxngEngineName(ref: string): string | undefined {
+/** 具名源引用 `<父源 id>:<引擎名>` 的引擎名；网关组不是 SearXNG 具名源。 */
+function namedEngineName(ref: string): string | undefined {
   const trimmed = ref.trim();
-  if (!trimmed.startsWith("searxng:")) return undefined;
-  const name = trimmed.slice("searxng:".length).trim();
+  const colon = trimmed.indexOf(":");
+  if (colon <= 0) return undefined;
+  const parent = trimmed.slice(0, colon).trim();
+  if (!parent || parent.startsWith("gateway.")) return undefined;
+  const name = trimmed.slice(colon + 1).trim();
   return name.length > 0 ? name : undefined;
 }
 
 function assertRequestedSearxngRouteActive(
-  requestedSearxng: string | undefined,
+  sourceRaw: string,
+  requestedEngine: string | undefined,
   clear: boolean,
 ): void {
   if (
     clear ||
-    requestedSearxng === undefined ||
-    !isRetiredCommercialSearxngEngine(requestedSearxng)
+    requestedEngine === undefined ||
+    !isRetiredCommercialSearxngEngine(requestedEngine)
   ) {
     return;
   }
+  const ref = sourceRaw.trim();
   throw new CliError(
     "CONFIG_INVALID",
     EXIT.INVALID,
-    `SearXNG 商业源 searxng:${requestedSearxng} 已退出，不再支持类别路由；请改用网关原生源`,
-    { engine: `searxng:${requestedSearxng}` },
+    `SearXNG 商业源 ${ref} 已退出，不再支持类别路由；请改用网关原生源`,
+    { engine: ref },
   );
 }
 
-function addLocalSearxngSource(
-  catalog: SourceCatalog,
-  ctx: ReturnType<typeof loadEngineContext>,
-  requestedSearxng: string | undefined,
-): void {
-  if (requestedSearxng === undefined) return;
-  // 首次为本地 SearXNG 已有引擎写策略时，catalog 中尚无其描述；
-  // 仅按请求的具体引用补充，避免把 settings.yml 里的旧商业源一并引入。
-  if (catalog.byId.has(`searxng:${requestedSearxng}`)) return;
-  if (!ctx.searxng.some((engine) => engine.name === requestedSearxng)) return;
-  addNamedSearxngSource(catalog, requestedSearxng);
+function addNamedEngineSource(catalog: SourceCatalog, sourceRaw: string): void {
+  // 具名 SearXNG 引擎首次写入策略时目录尚未包含子源；只按请求的具体引用补充，
+  // 不把 settings.yml 或远端默认列表中的旧商业源一并引入。
+  addNamedSource(catalog, sourceRaw);
 }
 
 function resolveCategorySource(catalog: SourceCatalog, sourceRaw: string): SourceDescriptor {
@@ -342,8 +408,9 @@ function resolveCategorySource(catalog: SourceCatalog, sourceRaw: string): Sourc
 }
 
 function assertCategorySourceActive(source: SourceDescriptor, clear: boolean): void {
-  if (clear || !source.id.startsWith("searxng:")) return;
-  if (!isRetiredCommercialSearxngEngine(source.id.slice("searxng:".length))) return;
+  if (clear || !source.parentId || source.kind !== "searxng") return;
+  const engine = namedEngineName(source.id);
+  if (!engine || !isRetiredCommercialSearxngEngine(engine)) return;
   throw new CliError(
     "CONFIG_INVALID",
     EXIT.INVALID,
@@ -375,15 +442,28 @@ function assertCategoryOwnership(
   );
 }
 
+function acceptsUnknownCategory(
+  catalog: SourceCatalog,
+  source: SourceDescriptor,
+  knownCategory: SourceCatalog["categories"][number] | undefined,
+): boolean {
+  const parent = source.parentId ? catalog.byId.get(source.parentId) : undefined;
+  const declared =
+    source.acceptsUnknownCategory === true || parent?.acceptsUnknownCategory === true;
+  if (!declared) return false;
+  return !knownCategory || knownCategory.kind === "native";
+}
+
 function sourceAcceptsCategory(
+  catalog: SourceCatalog,
   source: SourceDescriptor,
   category: string,
   knownCategory: SourceCatalog["categories"][number] | undefined,
 ): boolean {
-  return (
-    sourceSupportsCategories(source, [category]) ||
-    Boolean(source.isSearxng && (source.searxngEngine !== undefined || !knownCategory))
-  );
+  if (sourceSupportsCategories(source, [category])) return true;
+  const parent = source.parentId ? catalog.byId.get(source.parentId) : undefined;
+  if (parent && sourceSupportsCategories(parent, [category])) return true;
+  return acceptsUnknownCategory(catalog, source, knownCategory);
 }
 
 function assertCategorySupport(
@@ -395,7 +475,7 @@ function assertCategorySupport(
 ): void {
   if (clear || role === "exclude") return;
   const knownCategory = catalog.categoryByName.get(category);
-  if (sourceAcceptsCategory(source, category, knownCategory)) return;
+  if (sourceAcceptsCategory(catalog, source, category, knownCategory)) return;
   throw new CliError(
     "CONFIG_INVALID",
     EXIT.INVALID,
@@ -428,6 +508,7 @@ function categoryRoleLists(current: CategoryRoutingPolicy): CategoryRoleLists {
 }
 
 function refMatchesSource(catalog: SourceCatalog, sourceId: string, ref: string): boolean {
+  if (ref.trim() === sourceId) return true;
   const foundRef = lookupSource(catalog, ref);
   return foundRef.ok && foundRef.source.id === sourceId;
 }
@@ -542,9 +623,9 @@ export async function applyCategoryRoute(
   const category = requireCategoryName(categoryRaw);
 
   const { ctx, catalog } = await loadCatalog(root, reporter);
-  const requestedSearxng = searxngEngineName(sourceRaw);
-  assertRequestedSearxngRouteActive(requestedSearxng, clear);
-  addLocalSearxngSource(catalog, ctx, requestedSearxng);
+  const requestedEngine = namedEngineName(sourceRaw);
+  assertRequestedSearxngRouteActive(sourceRaw, requestedEngine, clear);
+  addNamedEngineSource(catalog, sourceRaw);
   const source = resolveCategorySource(catalog, sourceRaw);
   assertCategorySourceActive(source, clear);
   assertCategoryOwnership(catalog, source, category, role, clear);

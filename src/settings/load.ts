@@ -3,7 +3,7 @@ import { dirname, resolve } from "node:path";
 import YAML from "yaml";
 import { settingsSchema } from "./schema.js";
 import { applySecretEnv, defaultSecrets, secretsPermissionWarning, secretsSchema, type Secrets } from "./secrets.js";
-import { resolveSecretTree } from "./secret-ref.js";
+import { resolveSecretTree, resolveSecretValue } from "./secret-ref.js";
 import type { Settings } from "./types.js";
 
 function stripTrailingSlashes(url: string): string {
@@ -45,6 +45,20 @@ const LEGACY_SEARCH_CONFIG_FIELDS = [
   ["search", "quota_tight_threshold"],
 ] as const;
 
+/** 旧 SearXNG 固定入口与协议专有角色；任何形态（含空值/空对象）均拒绝。 */
+const LEGACY_SEARXNG_CONFIG_FIELDS: Array<{ path: string[]; message: string }> = [
+  {
+    path: ["searxng"],
+    message:
+      "检测到旧版顶层 searxng 配置：当前版本已移除该段，请改用 search.sources.<id> 显式配置 SearXNG 实例。",
+  },
+  {
+    path: ["search", "routing", "searxng_role"],
+    message:
+      "检测到旧版搜索路由字段 search.routing.searxng_role：当前版本已移除协议专有角色，请改用 search.routing.categories 按源 ID 配置角色。",
+  },
+];
+
 /** secrets.yaml 里 0.4.0 已删除的旧段。 */
 function assertNoLegacySecrets(raw: JsonObject, secretsPath: string): void {
   if (!Object.prototype.hasOwnProperty.call(raw, "bilibili")) return;
@@ -67,33 +81,52 @@ function hasPath(obj: unknown, path: string[]): boolean {
   return true;
 }
 
-/**
- * 拒绝旧版配置：
- * - 旧密钥字段（任何形态，包括空值）→ 直接报错（绝不能静默忽略，否则网关可能变成未鉴权）；
- * - 旧平台配置段 → 直接报错；
- * - 旧搜索路由字段（任何形态，包括空列表/空对象）→ 直接拒绝。
- */
-function rejectLegacyFormat(raw: JsonObject): void {
+function rejectLegacySecretPaths(raw: JsonObject): void {
   for (const { path, hint } of LEGACY_SECRET_PATHS) {
     if (!hasPath(raw, path)) continue;
     throw new Error(
       `检测到旧版密钥字段 ${path.join(".")}：gateway.yaml 不再接受密钥，请改用 ${hint}。`,
     );
   }
+}
 
+function rejectLegacyPlatformSections(raw: JsonObject): void {
   for (const { path, target } of LEGACY_PLATFORM_SECTIONS) {
     if (!hasPath(raw, path)) continue;
     throw new Error(
       `检测到旧版平台配置段 ${path.join(".")}：当前版本已移除该段，请改用 ${target}。`,
     );
   }
+}
 
+function rejectLegacySearchFields(raw: JsonObject): void {
   for (const path of LEGACY_SEARCH_CONFIG_FIELDS) {
     if (!hasPath(raw, [...path])) continue;
     throw new Error(
       `检测到旧版搜索配置字段 ${path.join(".")}（包括空列表、空对象与空值等任何旧形态）；当前版本已不再接受旧版搜索路由配置，请改用 search.routing.categories。`,
     );
   }
+}
+
+function rejectLegacySearxngFields(raw: JsonObject): void {
+  for (const { path, message } of LEGACY_SEARXNG_CONFIG_FIELDS) {
+    if (!hasPath(raw, path)) continue;
+    throw new Error(message);
+  }
+}
+
+/**
+ * 拒绝旧版配置：
+ * - 旧密钥字段（任何形态，包括空值）→ 直接报错（绝不能静默忽略，否则网关可能变成未鉴权）；
+ * - 旧平台配置段 → 直接报错；
+ * - 旧搜索路由字段（任何形态，包括空列表/空对象）→ 直接拒绝；
+ * - 旧顶层 searxng 与 search.routing.searxng_role（含新旧混用）→ 直接拒绝。
+ */
+function rejectLegacyFormat(raw: JsonObject): void {
+  rejectLegacySecretPaths(raw);
+  rejectLegacyPlatformSections(raw);
+  rejectLegacySearchFields(raw);
+  rejectLegacySearxngFields(raw);
 }
 
 function formatIssues(issues: Array<{ path: PropertyKey[]; message: string }>): string {
@@ -114,9 +147,27 @@ function readYaml(path: string, required: boolean): unknown {
   return raw;
 }
 
-/** 归一化：URL 去尾斜杠。 */
-function normalizeSettings(settings: Settings): Settings {
-  settings.searxng.url = stripTrailingSlashes(settings.searxng.url);
+function resolveCredentialRecord(
+  record: Record<string, string> | undefined,
+  env: NodeJS.ProcessEnv,
+): void {
+  if (!record) return;
+  for (const key of Object.keys(record)) {
+    record[key] = resolveSecretValue(record[key] ?? "", env);
+  }
+}
+
+/** 归一化：URL 去尾斜杠；MCP 连接凭据支持显式 `env:NAME` 引用。 */
+function normalizeSettings(settings: Settings, env: NodeJS.ProcessEnv): Settings {
+  for (const source of Object.values(settings.search.sources)) {
+    if (source.type === "searxng") {
+      source.url = stripTrailingSlashes(source.url);
+    } else if (source.transport.type === "http") {
+      resolveCredentialRecord(source.transport.headers, env);
+    } else {
+      resolveCredentialRecord(source.transport.env, env);
+    }
+  }
   settings.flaresolverr.url = stripTrailingSlashes(settings.flaresolverr.url);
   settings.search.reverse_image.tracemoe_url = stripTrailingSlashes(
     settings.search.reverse_image.tracemoe_url,
@@ -167,7 +218,7 @@ export function loadSettings(options: LoadSettingsOptions = {}): LoadedSettings 
   return loadSettingsFrom(configPath, secretsPath, options.env ?? process.env);
 }
 
-function loadConfigSettings(configPath: string): Settings {
+function loadConfigSettings(configPath: string, env: NodeJS.ProcessEnv): Settings {
   const raw = readYaml(configPath, true);
   if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error(`${configPath} 内容为空或格式非法`);
@@ -178,7 +229,7 @@ function loadConfigSettings(configPath: string): Settings {
   if (!parsed.success) {
     throw new Error(`${configPath} 校验失败: ${formatIssues(parsed.error.issues)}`);
   }
-  return normalizeSettings(parsed.data);
+  return normalizeSettings(parsed.data, env);
 }
 
 function parseSecretsObject(
@@ -218,7 +269,7 @@ export function loadSettingsFrom(
   secretsPath: string,
   env: NodeJS.ProcessEnv = process.env,
 ): LoadedSettings {
-  const settings = loadConfigSettings(configPath);
+  const settings = loadConfigSettings(configPath, env);
   const secrets = loadSecrets(secretsPath, env);
   applySecretEnv(secrets, env);
   const warnings = collectSecretsWarnings(secretsPath);

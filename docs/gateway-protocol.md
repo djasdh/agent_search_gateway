@@ -2,6 +2,8 @@
 
 本文描述统一对象与搜索协议及当前落地边界。以下字段表采用协议层示意命名（snake_case）；现行运行期 TypeScript 契约使用 camelCase（如 `sourceId`、`requestId`），V2 manifest 以 `asg-extension.json` 为准，详见 [Extension V2 接口契约](extension-v2-contract.md)。
 
+搜索语义是**无状态**的：一次搜索只取决于本次请求、显式配置、源能力、外部输入和本次执行条件。429、余额耗尽和失败记录只影响本次请求；网关不保留跨请求冷却、额度封禁、健康评分、轮换游标或累计账本。允许请求内排队、取消、截止、去重和连接池/重连；插件可显式使用隔离的缓存、文件和索引，核心不自动读写历史结果。状态与验收契约见[无状态搜索网关需求](stateless-search-requirements.md)。
+
 复杂度检查、虚拟时钟和 fuzz 反例重放见[网关回归检查](testing.md)。
 
 | 字段 | 类型 | 含义 |
@@ -112,6 +114,83 @@
 | `description` | string | 否 | 能力及使用说明 |
 | `aliases` | string[] | 否 | 搜索源别名 |
 | `capabilities` | SourceCapability[] | 是 | 搜索能力声明 |
+
+### 1.1 显式配置 `search.sources`
+
+搜索源实例在 `search.sources.<id>` 显式声明，键名即实例 ID；可选的 `id` 字段不替代键名。默认 `search.sources: {}`：未配置时不注册、不探测任何 SearXNG。旧顶层 `searxng`、`search.routing.searxng_role`、`search.engines` 等旧入口启动时明确拒绝并指出字段路径，不静默忽略或回退。
+
+| 类型 | 字段 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `type: searxng` | `url` | 是 | 合法 http/https 地址；加载时去除尾部 `/` |
+| | `timeout_ms` | 否 | 正整数，默认 5000 |
+| `type: mcp` | `transport.type` | 是 | `http`（Streamable HTTP）或 `stdio`（本地子进程） |
+| | `transport.url` | http 时是 | 合法 http/https 地址 |
+| | `transport.headers` | 否 | 请求头名 → 字符串；值支持 `env:NAME`，加载时解析，缺失为空串 |
+| | `transport.command` / `args` / `env` | stdio 时是/否/否 | 可执行文件非空；`args` 为字符串数组；`env` 为环境变量名 → 字符串，值支持 `env:NAME` |
+| | `tool` | 是 | 只调用该工具名 |
+| | `categories` | 是 | 非空且不重复的类别声明 |
+| | `input.query` | 是 | 点号路径，把查询映射到工具参数 |
+| | `input.limit` | 否 | 点号路径，把召回目标映射到工具参数 |
+| | `output.items` | 是 | 点号路径，指向候选数组 |
+| | `output.ref` / `output.text` | 是 | 点号路径，指向候选项的引用与正文 |
+| | `output.score` | 否 | 点号路径，来源分 |
+| | `output.billing` | 否 | 点号路径，可选计费对象 |
+| | `timeout_ms` | 否 | 正整数 |
+
+映射路径由点号分隔的段组成：段非空且不含空白，禁止 `__proto__` / `prototype` / `constructor`；只读取对象自有属性。搜索源配置均为 strict 对象，未知字段拒绝。
+
+正式支持范围与真实边界：
+
+- 每个 `search.sources.<id>` 构建独立源实例，支持 `type: searxng` 与 `type: mcp`。未配置 SearXNG 时启动、健康检查、搜索与 bench 均不注册、不探测它。
+- SearXNG 支持多个并存实例按 ID 隔离；显式选择实例内具名引擎写作 `<实例ID>:<引擎名>`（如 `web:google`），由该实例的 `/config` 快照校验，不按引擎名隐式回退。`/config` 探测在单次请求内按实例复用、不跨请求缓存；正文读取上限取 `fetch.max_bytes`（缺省 5 MiB），超限归 `invalid_response`。
+- MCP 支持 Streamable HTTP（`transport.type: http`）与本地 stdio（`transport.type: stdio`）。每次搜索创建独立 MCP `Client` 与 transport，结束、失败或取消均关闭；仅调用配置的 `tool`。`timeout_ms` 缺省 15000 ms，并与请求剩余预算取最小值；传输不跟随 HTTP 重定向（3xx 归 `protocol_error`）、不自动重试/重连；HTTP 与 stdio 响应上限均为 4 MiB，超限归 `invalid_response`。stdio 只传配置解析后的显式 `env` 副本，`stderr` 忽略，不继承宿主未配置环境变量或密钥。
+- 凭据只来自配置：`transport.headers` 与 `transport.env` 的值支持 `env:NAME`，由配置加载器解析一次；环境变量缺失解析为空串。传输层直接复制已解析值，不再次读取宿主环境，也不递归解析值中的 `env:` 文本。
+- MCP 输入映射只写 `input.query`（必填）与可选的 `input.limit`（有召回目标时写入），不传递任意额外工具参数。输出只读取 `result.structuredContent` 对象，不解析 `content` 自由文本：`output.items` 必须指向数组，每项由 `output.ref` 读取公开 http/https URL（可带 `web@` 前缀，拒绝凭据与其它协议）并规范为 `web@<url>`，`output.text` 必须为字符串，`output.score` 可选且为有限数字（路径存在但类型非法则整源失败）；`output.billing` 可选，先读响应根字段，缺失时取首个包含该字段的条目的值。通用映射不表达 `key` / `version` / `range` / `display` / 对象引用，也不拆分段落。
+- MCP 工具 `isError: true` 归 `unknown`，不透传原始工具错误文本，但仍按配置的 `billing` 路径提取可能的费用。传输与协议分类：HTTP 401→`authentication`、403→`permission_denied`、408/504→`timeout`、429→`rate_limited`（解析有效 `Retry-After`）、500/502/503→`unavailable`、3xx→`protocol_error`、其它状态→`unknown`；缺少 tools 能力或 MCP `-32601`→`unsupported`；`-32001`→`timeout`、`-32000`→`unavailable`、`-32600`/`-32700`→`protocol_error`；传输层网络异常→`network`；未映射错误→`unknown`。最终仍由公共分类端口归一化一次，输出映射不合法或缺 `structuredContent` 归 `invalid_response`。
+
+```yaml
+search:
+  sources:
+    web:
+      type: searxng
+      url: http://127.0.0.1:8888
+      timeout_ms: 5000
+    vendor:
+      type: mcp
+      transport:
+        type: http
+        url: https://mcp.example.com/rpc
+        headers:
+          Authorization: "env:VENDOR_MCP_TOKEN"
+      tool: lookup
+      categories: [general]
+      input:
+        query: q
+        limit: count
+      output:
+        items: hits
+        ref: url
+        text: summary
+        score: weight
+        billing: billing
+      timeout_ms: 15000
+    local:
+      type: mcp
+      transport:
+        type: stdio
+        command: node
+        args: ["./vendor-mcp.mjs"]
+        env:
+          VENDOR_KEY: "env:VENDOR_KEY"
+      tool: lookup
+      categories: [general]
+      input:
+        query: q
+      output:
+        items: hits
+        ref: url
+        text: summary
+```
 
 ## 2. 搜索能力 SourceCapability
 
@@ -224,6 +303,8 @@ search(query: string, options: SourceSearchOptions, ctx)
 
 网关不根据查询内容猜测输入类型，由搜索源根据类别解释。现有 MCP 参数由网关入口负责映射。
 
+源输入只来自本次请求（查询、类别、可选召回目标、取消信号）与显式配置：一次请求内每个选中源最多启动一次，跳过不计调用；准备、排队、传输与正文读取共享请求总期限，单源不得延长。429、余额耗尽或失败只影响本次请求；连接断开可重连，但不得据此把源从后续请求计划中剔除，实例替换或重启不改变后续请求的判定。
+
 ## 5. 搜索候选 SearchCandidate
 
 | 字段 | 类型 | 必填 | 含义 |
@@ -307,6 +388,34 @@ type GatewaySearchResult =
       billing?: GatewayBillingInfo;
     };
 
+interface GatewayBillingInfo {
+  /** 非负整数上游调用次数。 */
+  upstreamCalls?: number;
+  /** 用量项：单位非空，数量有限且非负。 */
+  usage?: Array<{ unit: string; amount: number }>;
+  /** 费用：币种非空，金额有限且非负，估算必须显式标识。 */
+  cost?: { currency: string; amount: number; estimated: boolean };
+}
+
+type SourceErrorCategory =
+  | "invalid_request" | "authentication" | "permission_denied"
+  | "rate_limited" | "quota_exhausted" | "timeout" | "cancelled"
+  | "network" | "unsupported" | "unavailable"
+  | "protocol_error" | "invalid_response" | "unknown";
+
+interface GatewaySearchError {
+  kind: "timeout" | "network" | "api" | "auth" | "invalid";
+  message: string;
+  category?: SourceErrorCategory;
+  source?: string;
+  status?: number;
+  upstreamCode?: string;
+  retryable?: boolean;
+  retryAfterMs?: number;
+  quotaExhausted?: boolean;
+  networkStage?: string;
+}
+
 interface SearchDisplay {
   items?: (SearchDisplayItem | null)[];
   answers?: (string | { answer: string; url?: string })[];
@@ -336,13 +445,47 @@ interface SearchDisplayItem {
 - 清洗后只有一个来源提供有效候选时，关闭轻量重排保留源内顺序；开启后，有分候选按 `score × engine_boost` 稳定降序排列，缺分候选保持原位。
 - 至少两个来源提供有效候选时，所有类别（含反图）统一按源内名次计算融合分，缺少原始 `score` 的候选也参与。按融合分降序排列，只有 `rerank.enabled=true` 时才乘以真实来源的 `engine_boost`。同分按计划顺序、源内顺序排列。文本候选还可独立进行语义重排。
 
+### 6.1 可选用量契约
+
+- 成功与失败结果都可带 `billing`；源可不报告，无需实现价格接口。字段只有 `upstreamCalls`、`usage[]`、`cost` 三种（见上）；**缺项不等于零**，显式零原样保留。
+- `upstreamCalls` 必须是 `0..Number.MAX_SAFE_INTEGER` 的整数；数量与金额必须有限且非负；`unit`、`currency` 非空；`estimated` 必须是布尔值。旧字段（如 `calls`、`billedCalls`、`estimatedCostUsd`、`billingKnown`）不解释为已知用量。
+- 归一化纯函数（`src/search/billing.ts`）按字段校验，非法项不入账并生成 `{ field, code, sourceId? }` 诊断，保留同一 `billing` 中的合法项，不丢弃合法候选，也不改写原对象。
+- 只有已调用且已终态的源参与当次汇总，每个源只计首次终态；跳过源不计，终态后的迟到重复回包不重复计量。失败可以有费用，取消不推断免费。
+- 只按相同单位、相同币种、相同实报/估算口径汇总；部分已知时标明覆盖范围（`coveredSources` / `totalSources` / `complete`，以及缺失与非法源列表）。汇总只输出到本次请求观测，不跨请求累计。
+
+### 6.2 错误分类与 MCP 交付
+
+适配器只提取事实（来源 ID、类别证据、合法 HTTP 状态、脱敏有界上游码、明确的重试提示与等待时间、网络阶段、取消/期限事实）；公共分类只执行一次（`src/search/source-error.ts`），不透出原始响应体、凭据、路径或堆栈。来源自报的 `invalid_request` 不会冒充调用者参数错误，归一化为 `invalid_response`。
+
+| 输入证据 | 标准类别 | 公开码与处理 |
+| --- | --- | --- |
+| 调用者参数非法、显式选源不合法 | `invalid_request` | `SEARCH_INVALID`，零出站 |
+| 缺必需凭据、401、明确登录失效 | `authentication` | `SEARCH_AUTH_REQUIRED`，提示配置或更新凭据 |
+| 403 且无更具体证据 | `permission_denied` | `SEARCH_AUTH_REQUIRED`，提示权限或套餐，不断言重新登录有效 |
+| 429，无明确额度证据 | `rate_limited` | `SEARCH_UPSTREAM`，显示有效的 `Retry-After`，不封禁后续请求 |
+| 明确余额/额度耗尽（含协议明确业务错误） | `quota_exhausted` | `SEARCH_UPSTREAM`，提示额度；仅凭 402/429 或关键词不推断 |
+| 期限到达、408/504、明确超时 | `timeout` | `SEARCH_TIMEOUT`，停止该调用并释放资源 |
+| 调用者取消 | `cancelled` | 内部只保留取消终态，不强行向已关闭会话写错误；不映射公开码 |
+| DNS、连接拒绝、TLS 失败、连接中断 | `network` | `SEARCH_UPSTREAM`，可保留安全的有界 `networkStage` |
+| 明确工具不存在、能力不支持 | `unsupported` | `SEARCH_UPSTREAM`，提示检查工具或能力配置 |
+| 500/502/503、进程退出 | `unavailable` | `SEARCH_UPSTREAM`，按本次路由决定是否兜底 |
+| 非法 JSON、畸形 MCP 消息、协议不匹配 | `protocol_error` | `SEARCH_UPSTREAM`，不解释为无结果 |
+| 结构错误、非法候选、超出读取限制 | `invalid_response` | `SEARCH_UPSTREAM`，不归咎调用者参数 |
+| 无明确映射的上游错误、工具失败或异常 | `unknown` | `SEARCH_UPSTREAM`，安全兜底，不猜测可重试性 |
+
+判定顺序：先固定本地终态（调用者取消优先于期限；到达期限对迟到结果保持终态），再看已验证的类别证据，最后按 HTTP 状态与 `unknown` 兜底。100–399 默认非终态，但明确类别证据可覆盖（HTTP 200 不覆盖业务失败）；未列状态按 `unknown`。上游 400/422 不自动等于调用者非法，402 单独不等于额度耗尽。状态码仅接受 100–599 的整数，非法值忽略。
+
+MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: true`，文本首段为 `[公开码]`，并包含标准类别与可行动提示，而非 MCP 协议级错误；官方依据见 [MCP 工具结果](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)（`isError` 与 `structuredContent` 在协议中分别是工具失败与结构化输出）。网关 `search` 交付 text content 与 `isError`，不输出 `structuredContent`。
+
+多源聚合只看结果集合：存在合法结果（含合法空数组）则成功，但实际失败或应执行却未完成的源须标明不完整并逐源列出原因；全部失败且公开码相同则返回该码，公开码不同返回 `SEARCH_UPSTREAM` 并逐源列因；全部因期限未执行返回 `SEARCH_TIMEOUT`；取消优先终止请求。交换适配器、注册顺序或完成顺序不改变上述判定。
+
 ---
 
 整个搜索协议的核心就是：
 
 ```text
-输入：query + categories + recallLimit
-输出：ref + text + 可选定位信息
+输入：query + categories + recallLimit + 可选 language / safesearch + signal
+输出：ref + text + 可选定位信息与展示字段
 ```
 
 搜索源内部使用商业 API、网页抓取、App 接口、私有后端还是本地向量索引，均由搜索源自行决定。
@@ -482,7 +625,7 @@ ctx.pluginBackends.state(id)
 
 ## 8. 基础设施数据流转图
 
-网关只排序当次返回的候选，不自动缓存或回放最终结果，不自动写入或召回历史索引。正式服务和 bench 共用运行期装配；插件服务不增加 MCP 工具或参数。
+网关只排序当次返回的候选，不保留跨请求选源历史或运营状态，不自动缓存或回放最终结果，不自动写入或召回历史索引。正式服务和 bench 共用运行期装配；插件服务不增加 MCP 工具或参数。
 
 ```mermaid
 flowchart TD

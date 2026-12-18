@@ -174,24 +174,23 @@ function validateToggleArgs(action: "enable" | "disable", args: string[]): void 
 function remoteToggleTarget(
   raw: string,
   localIds: ReadonlySet<string>,
-  localNames: ReadonlySet<string>,
 ): { raw: string; name: string } | undefined {
   const ref = parseEngineRef(raw);
   if (!ref.name) return undefined;
-  if (ref.group && ref.group !== "searxng") return undefined;
-  const localHit = ref.group ? localIds.has(`${ref.group}:${ref.name}`) : localNames.has(ref.name);
-  return localHit ? undefined : { raw, name: ref.name };
+  // 旧裸名不再回退为远端 SearXNG 默认引擎；只有显式 searxng:<name> 才做在线确认。
+  if (ref.group !== "searxng") return undefined;
+  if (localIds.has(`${ref.group}:${ref.name}`)) return undefined;
+  return { raw, name: ref.name };
 }
 
-// 只有 searxng 组（含裸名）可能落在远端默认列表；gateway 组不做远端兜底。
+// 只有显式 searxng: 组可能落在远端默认列表；裸名与 gateway 组均不做远端兜底。
 function collectRemoteToggleTargets(
   args: string[],
   localIds: ReadonlySet<string>,
-  localNames: ReadonlySet<string>,
 ): Array<{ raw: string; name: string }> {
   const needsRemote: Array<{ raw: string; name: string }> = [];
   for (const raw of args) {
-    const target = remoteToggleTarget(raw, localIds, localNames);
+    const target = remoteToggleTarget(raw, localIds);
     if (target) needsRemote.push(target);
   }
   return needsRemote;
@@ -259,8 +258,7 @@ async function runToggle(
   await applyExtensions(root, reporter);
   const local = readLocalEngines(root);
   const localIds = new Set(local.map((engine) => engine.id));
-  const localNames = new Set(local.map((engine) => engine.name));
-  const needsRemote = collectRemoteToggleTargets(args, localIds, localNames);
+  const needsRemote = collectRemoteToggleTargets(args, localIds);
   const knownSearxng = await resolveKnownSearxng(root, needsRemote);
 
   const { changed } = setEngines(root, args, action === "enable", { knownSearxng });

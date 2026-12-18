@@ -1,8 +1,8 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Logger } from "../src/logger.js";
-import { createServer, startHttpServer } from "../src/server.js";
+import { closeGatewayRuntime, createServer, startHttpServer } from "../src/server.js";
 import { makeSecrets, makeSettings } from "./helpers/settings.js";
 
 const silentLogger = new Logger("error");
@@ -40,11 +40,50 @@ afterAll(() => {
 });
 
 describe("GET /health 与 MCP health 共用语义层状态", () => {
-  it("embedding 启用且探针成功时报告 up", async () => {
+  it("未配置搜索源时 GET /health 不探测默认 SearXNG 8888", async () => {
     const settings = makeSettings({
       gateway: { port: 0 },
-      searxng: { url: "http://127.0.0.1:1" },
-      flaresolverr: { url: "http://127.0.0.1:1" },
+      flaresolverr: { url: `http://127.0.0.1:${embedPort}` },
+      embedding: { enabled: false },
+      ad_filter: { enabled: false, level: "off" },
+    });
+    const nativeFetch = globalThis.fetch.bind(globalThis);
+    const probed: string[] = [];
+    vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) => {
+      probed.push(String(input));
+      return nativeFetch(input, init);
+    });
+    const http = await startHttpServer(
+      { settings, secrets: makeSecrets(), logger: silentLogger },
+      createServer,
+    );
+    const { port } = new URL(http.url);
+    try {
+      const res = await nativeFetch(`http://127.0.0.1:${port}/health`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { searxng?: { status?: string } };
+      expect(body.searxng?.status).not.toBe("up");
+      expect(probed.some((url) => /:8888(\/|$)/.test(url))).toBe(false);
+    } finally {
+      await http.close();
+      await closeGatewayRuntime();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("embedding 启用且探针成功时报告 up（配置显式 search.sources）", async () => {
+    const settings = makeSettings({
+      gateway: { port: 0 },
+      search: {
+        sources: {
+          web: {
+            type: "searxng",
+            url: `http://127.0.0.1:${embedPort}`,
+            timeout_ms: 5000,
+          },
+        },
+      },
+      flaresolverr: { url: `http://127.0.0.1:${embedPort}` },
       embedding: {
         enabled: true,
         provider: "openai",
@@ -53,9 +92,13 @@ describe("GET /health 与 MCP health 共用语义层状态", () => {
         dim: 0,
         timeout_ms: 3000,
       },
+      ad_filter: { enabled: false, level: "off" },
     });
 
-    const http = await startHttpServer({ settings, secrets: makeSecrets(), logger: silentLogger }, createServer);
+    const http = await startHttpServer(
+      { settings, secrets: makeSecrets(), logger: silentLogger },
+      createServer,
+    );
     const { port } = new URL(http.url);
     try {
       const res = await fetch(`http://127.0.0.1:${port}/health`);
@@ -68,6 +111,7 @@ describe("GET /health 与 MCP health 共用语义层状态", () => {
       expect(body.corpus).toBeUndefined();
     } finally {
       await http.close();
+      await closeGatewayRuntime();
     }
   });
 });

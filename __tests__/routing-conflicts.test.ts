@@ -19,6 +19,7 @@ import { createSearchService } from "../src/search/service.js";
 import type { Settings } from "../src/settings/index.js";
 import { ErrorCodes } from "../src/utils/errors.js";
 import {
+  configureWeb,
   deepMerge,
   makeSecrets,
   makeSettings,
@@ -88,11 +89,17 @@ function makeSvc(
   secrets = makeSecrets(),
 ) {
   const base: DeepPartial<Settings> = {
-    searxng: { url: "http://searxng.test", timeout_ms: 200 },
     rerank: { enabled: false, engine_boost: {} },
-    search: { max_concurrent: 2, request_timeout_ms: 500 },
+    search: {
+      max_concurrent: 2,
+      request_timeout_ms: 500,
+      sources: {
+        searxng: { type: "searxng", url: "http://searxng.test", timeout_ms: 200 },
+      },
+    },
   };
   const settings = makeSettings(deepMerge(base, overrides));
+  configureWeb(settings, "fallback");
   return createSearchService(searchServiceDeps(settings, secrets), domainFilter, silentLogger);
 }
 
@@ -209,6 +216,9 @@ describe("P09 源标识解析：短名与别名统一消歧", () => {
 
 describe("P08 插件自有类别所有权校验", () => {
   const configSearch = {
+    sources: {
+      searxng: { type: "searxng", url: "http://searxng.test", timeout_ms: 5000 },
+    },
     routing: {
       categories: {
         news: { resident: ["searxng:google"] },
@@ -315,7 +325,15 @@ describe("配置表读取仅接受显式自有属性", () => {
       throw new Error(`unexpected fetch: ${url}`);
     });
     vi.stubGlobal("fetch", fetchMock);
-    const svc = makeSvc();
+    const svc = makeSvc({
+      search: {
+        routing: {
+          categories: {
+            ["constructor"]: { mode: "auto" as const, resident: ["searxng"] },
+          },
+        },
+      },
+    });
 
     const result = await svc.search({ query: "dynamic category", categories: "constructor" });
 

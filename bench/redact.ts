@@ -5,9 +5,19 @@
  * 不保存 secrets.yaml、鉴权头、环境变量值与完整查询词。
  */
 
-import { collectSecretStrings, redactString } from "../src/utils/redact.js";
+import {
+  collectSecretStrings,
+  redactString as redactSharedString,
+} from "../src/utils/redact.js";
 
-export { collectSecretStrings, redactString };
+export { collectSecretStrings };
+
+const URL_USERINFO_RE = /(https?:\/\/)[^/\s@]+@/gi;
+
+/** 在共享脱敏基础上去掉所有 URL userinfo（含只有用户名/令牌的凭据形态）。 */
+export function redactString(value: string, secretValues: readonly string[] = []): string {
+  return redactSharedString(value, secretValues).replace(URL_USERINFO_RE, "$1[REDACTED]@");
+}
 
 const SENSITIVE_KEY_PATTERNS = [
   /^api[_-]?key$/i,
@@ -27,6 +37,8 @@ const SENSITIVE_KEY_PATTERNS = [
   /^access[_-]?key$/i,
   /^session[_-]?id$/i,
   /^secrets$/i,
+  /^args$/i,
+  /^env$/i,
 ];
 
 const SENSITIVE_HEADER_NAMES = new Set([

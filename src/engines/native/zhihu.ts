@@ -16,6 +16,7 @@ import {
   parseRetryAfter,
   requestJson,
   sanitizeDetail,
+  sanitizeUpstreamCode,
   type NativeSearchError,
   type NativeSearchFailure,
   type NativeSearchOptions,
@@ -145,42 +146,57 @@ function zhihuDetail(parsed: Record<string, unknown> | undefined, text: string):
   return optionalString(text);
 }
 
+type ZhihuCategory = NonNullable<NativeSearchError["category"]>;
+
 interface ZhihuCodeSpec {
   kind: NativeSearchError["kind"];
+  category: ZhihuCategory;
   text: string;
   retryable: boolean;
   quotaExhausted?: boolean;
 }
 
 const ZHIHU_CODE_SPECS = new Map<string, ZhihuCodeSpec>([
-  ["10001", { kind: "invalid", text: "请求参数错误", retryable: false }],
-  ["20001", { kind: "auth", text: "鉴权失败", retryable: false }],
-  ["30001", { kind: "api", text: "请求限流", retryable: true }],
-  ["30002", { kind: "api", text: "额度已耗尽", retryable: false, quotaExhausted: true }],
-  ["30003", { kind: "api", text: "请求被风控拒绝", retryable: false }],
-  ["50002", { kind: "api", text: "上游搜索失败", retryable: true }],
-  ["90001", { kind: "api", text: "上游内部错误", retryable: true }],
+  ["10001", { kind: "invalid", category: "unknown", text: "请求参数错误", retryable: false }],
+  ["20001", { kind: "auth", category: "authentication", text: "鉴权失败", retryable: false }],
+  ["30001", { kind: "api", category: "rate_limited", text: "请求限流", retryable: true }],
+  ["30002", {
+    kind: "api", category: "quota_exhausted", text: "额度已耗尽", retryable: false, quotaExhausted: true,
+  }],
+  ["30003", { kind: "api", category: "unknown", text: "请求被风控拒绝", retryable: false }],
+  ["50002", { kind: "api", category: "unavailable", text: "上游搜索失败", retryable: true }],
+  ["90001", { kind: "api", category: "unavailable", text: "上游内部错误", retryable: true }],
 ]);
+
+type ZhihuMappedFailure = Pick<
+  NativeSearchError,
+  "kind" | "message" | "retryable" | "category" | "upstreamCode"
+> & { quotaExhausted?: boolean };
 
 function mapZhihuCode(
   label: string,
   code: string,
   detail: string | undefined,
   apiKey: string,
-): Pick<NativeSearchError, "kind" | "message" | "retryable" | "quotaExhausted"> {
+): ZhihuMappedFailure {
   const suffix = detail ? `：${sanitizeDetail(detail, apiKey)}` : "";
-  const spec = ZHIHU_CODE_SPECS.get(code);
+  const safeCode = sanitizeUpstreamCode(code, apiKey) ?? "UNKNOWN";
+  const spec = ZHIHU_CODE_SPECS.get(safeCode);
   if (!spec) {
     return {
       kind: "api",
-      message: `${label} 返回错误（Code ${code}）${suffix}`,
+      category: "unknown",
+      message: `${label} 返回错误（Code ${safeCode}）${suffix}`,
       retryable: false,
+      upstreamCode: safeCode,
     };
   }
-  const result: Pick<NativeSearchError, "kind" | "message" | "retryable" | "quotaExhausted"> = {
+  const result: ZhihuMappedFailure = {
     kind: spec.kind,
-    message: `${label} ${spec.text}（Code ${code}）${suffix}`,
+    category: spec.category,
+    message: `${label} ${spec.text}（Code ${safeCode}）${suffix}`,
     retryable: spec.retryable,
+    upstreamCode: safeCode,
   };
   if (spec.quotaExhausted) result.quotaExhausted = true;
   return result;
@@ -191,6 +207,55 @@ function zhihuCodeOf(rawCode: unknown): string | undefined {
   return undefined;
 }
 
+function zhihuStatusCategory(status: number): ZhihuCategory {
+  if (status === 500 || status === 502 || status === 503) return "unavailable";
+  return "unknown";
+}
+
+function zhihuAuthFailure(
+  source: NativeSearchSource,
+  label: string,
+  status: number,
+  code: string | undefined,
+  suffix: string,
+  retryAfterMs: number | undefined,
+  started: number,
+): NativeSearchFailure {
+  const permissionDenied = status === 403;
+  return failure(source, started, {
+    kind: "auth",
+    category: permissionDenied ? "permission_denied" : "authentication",
+    message: `${label} ${permissionDenied ? "权限不足" : "鉴权失败"}（HTTP ${status}）${suffix}`,
+    status,
+    upstreamCode: code,
+    retryAfterMs,
+    retryable: false,
+  });
+}
+
+function zhihuTimeoutFailure(
+  source: NativeSearchSource,
+  label: string,
+  status: number,
+  code: string | undefined,
+  suffix: string,
+  retryAfterMs: number | undefined,
+  started: number,
+): NativeSearchFailure {
+  return failure(source, started, {
+    kind: "timeout",
+    category: "timeout",
+    message: `${label} 请求超时（HTTP ${status}）${suffix}`,
+    status,
+    upstreamCode: code,
+    retryAfterMs,
+    retryable: true,
+  });
+}
+
+const ZHIHU_AUTH_STATUSES = new Set([401, 403]);
+const ZHIHU_TIMEOUT_STATUSES = new Set([408, 504]);
+
 function zhihuStatusFailure(
   source: NativeSearchSource,
   label: string,
@@ -200,48 +265,29 @@ function zhihuStatusFailure(
   retryAfterMs: number | undefined,
   started: number,
 ): NativeSearchFailure {
-  if (status === 401 || status === 403) {
-    return failure(source, started, {
-      kind: "auth",
-      message: `${label} 鉴权失败（HTTP ${status}）${suffix}`,
-      status,
-      upstreamCode: code,
-      retryAfterMs,
-      retryable: false,
-    });
-  }
-  if (status === 402) {
-    return failure(source, started, {
-      kind: "api",
-      message: `${label} 额度受限（HTTP 402）${suffix}`,
-      status,
-      retryAfterMs,
-      retryable: false,
-      quotaExhausted: true,
-    });
+  if (ZHIHU_AUTH_STATUSES.has(status)) {
+    return zhihuAuthFailure(source, label, status, code, suffix, retryAfterMs, started);
   }
   if (status === 429) {
     return failure(source, started, {
       kind: "api",
+      category: "rate_limited",
       message: `${label} 请求限流（HTTP 429）${suffix}`,
       status,
+      upstreamCode: code,
       retryAfterMs,
       retryable: true,
     });
   }
-  if (status === 408 || status === 504) {
-    return failure(source, started, {
-      kind: "timeout",
-      message: `${label} 请求超时（HTTP ${status}）${suffix}`,
-      status,
-      retryAfterMs,
-      retryable: true,
-    });
+  if (ZHIHU_TIMEOUT_STATUSES.has(status)) {
+    return zhihuTimeoutFailure(source, label, status, code, suffix, retryAfterMs, started);
   }
   return failure(source, started, {
     kind: "api",
+    category: zhihuStatusCategory(status),
     message: `${label} HTTP ${status}${suffix}`,
     status,
+    upstreamCode: code,
     retryAfterMs,
     retryable: status >= 500,
   });
@@ -258,7 +304,7 @@ function zhihuHttpFailure(
 ): NativeSearchFailure {
   const parsed = parseJsonObject(text);
   const detail = zhihuDetail(parsed, text);
-  const code = zhihuCodeOf(parsed?.Code);
+  const code = sanitizeUpstreamCode(zhihuCodeOf(parsed?.Code), apiKey);
   const retryAfterMs = parseRetryAfter(headers);
   const suffix = detail ? `：${sanitizeDetail(detail, apiKey)}` : "";
 
@@ -266,7 +312,6 @@ function zhihuHttpFailure(
     return failure(source, started, {
       ...mapZhihuCode(label, code, detail, apiKey),
       status,
-      upstreamCode: code,
       retryAfterMs,
     });
   }
@@ -283,6 +328,7 @@ function zhihuInvalidFailure(
   const suffix = reason ? `：${reason}` : "";
   return failure(source, started, {
     kind: "invalid",
+    category: "invalid_response",
     message: `${label} 返回格式异常${suffix}`,
     status,
     retryable: false,
@@ -318,13 +364,15 @@ function zhihuCodeFailure(
   if (codeRaw === undefined || codeRaw === null) {
     return zhihuInvalidFailure(source, label, "缺少 Code", status, started);
   }
-  const code = String(codeRaw);
+  const code = sanitizeUpstreamCode(String(codeRaw), apiKey);
   if (code === "0") return undefined;
+  if (code === undefined) {
+    return zhihuInvalidFailure(source, label, "Code 无效", status, started);
+  }
   const detail = zhihuDetail(payload, "");
   return failure(source, started, {
     ...mapZhihuCode(label, code, detail, apiKey),
     status,
-    upstreamCode: code,
   });
 }
 

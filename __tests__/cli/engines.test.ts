@@ -58,9 +58,12 @@ function gatewayConfig(searxngUrl: string, extra: string[] = []): string {
   return [
     "gateway:",
     "  port: 3000",
-    "searxng:",
-    `  url: ${searxngUrl}`,
     "search:",
+    "  sources:",
+    "    searxng:",
+    "      type: searxng",
+    `      url: ${searxngUrl}`,
+    "      timeout_ms: 5000",
     "  routing:",
     "    categories:",
     "      general:",
@@ -529,6 +532,7 @@ describe("parseEngineRef", () => {
       name: "deepseek",
     });
     expect(parseEngineRef("searxng:google")).toEqual({ group: "searxng", name: "google" });
+    expect(parseEngineRef("searxng")).toEqual({ name: "searxng" });
     expect(parseEngineRef("google")).toEqual({ name: "google" });
   });
 });

@@ -10,6 +10,7 @@ import {
   delayWithSignal,
   hangUntilAbort,
   makeFetchStub,
+  responseWithStream,
   type FetchCall,
 } from "./helpers/network.js";
 
@@ -633,6 +634,7 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
       const err = expectFailure(await nativeSearch("exa", "q", options()));
       expect(err).toMatchObject({
         kind: "auth",
+        category: status === 401 ? "authentication" : "permission_denied",
         status,
         retryable: false,
         upstreamCode: "INVALID_API_KEY",
@@ -650,6 +652,7 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
     const err = expectFailure(await nativeSearch("exa", "q", options()));
     expect(err).toMatchObject({
       kind: "api",
+      category: "rate_limited",
       status: 429,
       retryAfterMs: 5000,
       retryable: true,
@@ -665,11 +668,28 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
     const tavily = expectFailure(await nativeSearch("tavily", "q", options()));
     expect(tavily).toMatchObject({
       kind: "api",
+      category: "rate_limited",
       status: 429,
       retryAfterMs: 2000,
       retryable: true,
     });
     expect(tavily.quotaExhausted).not.toBe(true);
+
+    installFetchStub(() =>
+      jsonResponse({ success: false, code: "RATE_LIMITED", error: "too many requests" }, 429, {
+        "Retry-After": "7",
+      }),
+    );
+    const firecrawl = expectFailure(await nativeSearch("firecrawl", "q", options()));
+    expect(firecrawl).toMatchObject({
+      kind: "api",
+      category: "rate_limited",
+      status: 429,
+      retryAfterMs: 7000,
+      retryable: true,
+      upstreamCode: "RATE_LIMITED",
+    });
+    expect(firecrawl.quotaExhausted).not.toBe(true);
   });
 
   it("Retry-After 支持 HTTP-date", async () => {
@@ -687,6 +707,7 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
     );
     expect(expectFailure(await nativeSearch("exa", "q", options()))).toMatchObject({
       kind: "api",
+      category: "quota_exhausted",
       status: 402,
       upstreamCode: "NO_MORE_CREDITS",
       quotaExhausted: true,
@@ -696,6 +717,7 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
     installFetchStub(() => jsonResponse({ detail: { error: "plan usage limit exceeded" } }, 432));
     expect(expectFailure(await nativeSearch("tavily", "q", options()))).toMatchObject({
       kind: "api",
+      category: "quota_exhausted",
       status: 432,
       quotaExhausted: true,
       retryable: false,
@@ -704,11 +726,39 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
     installFetchStub(() => jsonResponse({ success: false, code: "INSUFFICIENT_CREDITS", error: "no credits" }, 402));
     expect(expectFailure(await nativeSearch("firecrawl", "q", options()))).toMatchObject({
       kind: "api",
+      category: "quota_exhausted",
       status: 402,
       upstreamCode: "INSUFFICIENT_CREDITS",
       quotaExhausted: true,
       retryable: false,
     });
+  });
+
+  it("402 无明确协议额度证据：仅有响应关键词时不推断 quotaExhausted", async () => {
+    const cases: Array<{ source: NativeSearchSource; body: unknown; upstreamCode?: string }> = [
+      { source: "exa", body: { error: "quota exhausted: insufficient credits" } },
+      { source: "tavily", body: { detail: { error: "quota exhausted: No more credits" } } },
+      {
+        source: "firecrawl",
+        body: { success: false, code: "BAD_REQUEST", error: "quota exhausted: no credits" },
+        upstreamCode: "BAD_REQUEST",
+      },
+      { source: "zhihu", body: { Message: "quota exhausted: No more credits" } },
+    ];
+    for (const item of cases) {
+      installFetchStub(() => jsonResponse(item.body, 402));
+      const err = expectFailure(await nativeSearch(item.source, "q", options()));
+      expect(err).toMatchObject({
+        kind: "api",
+        category: "unknown",
+        status: 402,
+        retryable: false,
+        source: item.source,
+      });
+      expect(err.quotaExhausted).not.toBe(true);
+      expect(err.message).toContain("quota exhausted");
+      if (item.upstreamCode !== undefined) expect(err.upstreamCode).toBe(item.upstreamCode);
+    }
   });
 
   it("超时：虚拟时钟推进到边界前挂起，到点返回 timeout 且释放计时器", async () => {
@@ -731,8 +781,7 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
 
     await vi.advanceTimersByTimeAsync(1);
     const err = expectFailure(await pending);
-    expect(err.kind).toBe("timeout");
-    expect(err.retryable).toBe(true);
+    expect(err).toMatchObject({ kind: "timeout", category: "timeout", retryable: true });
     expect(err.message).toContain("超时");
     expect(calls).toHaveLength(1);
     expect(calls[0].init.signal?.aborted).toBe(true);
@@ -755,8 +804,14 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
     controller.abort();
 
     const err = expectFailure(await pending);
-    expect(err.kind).toBe("timeout");
-    expect(err.retryable).toBe(false);
+    expect(err).toMatchObject({
+      kind: "timeout",
+      category: "cancelled",
+      retryable: false,
+      source: "tavily",
+    });
+    expect(err.status).toBeUndefined();
+    expect(err.quotaExhausted).not.toBe(true);
     expect(err.message).toContain("取消");
     expect(calls[0].init.signal?.aborted).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
@@ -768,21 +823,117 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
     const err2 = expectFailure(
       await nativeSearch("tavily", "q2", options({ signal: aborted.signal })),
     );
-    expect(err2.kind).toBe("timeout");
+    expect(err2).toMatchObject({
+      kind: "timeout",
+      category: "cancelled",
+      retryable: false,
+      source: "tavily",
+    });
     expect(calls).toHaveLength(before);
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("网络异常 → network，非 JSON → invalid", async () => {
+  it("头后取消正文读取 → cancelled；响应体断流 → 可重试 network 而非 protocol_error", async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const { calls } = installFetchStub((_url, init) =>
+      responseWithStream(init.signal, {
+        headers: { "Content-Type": "application/json" },
+        chunks: [{ text: '{"results":[' }],
+        hang: true,
+      }),
+    );
+    const pending = nativeSearch(
+      "exa",
+      "q",
+      options({ signal: controller.signal, timeoutMs: 5000 }),
+    );
+    expect(calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    controller.abort();
+    const cancelled = expectFailure(await pending);
+    expect(cancelled).toMatchObject({
+      kind: "timeout",
+      category: "cancelled",
+      retryable: false,
+      source: "exa",
+    });
+    expect(cancelled.status).toBeUndefined();
+    expect(cancelled.quotaExhausted).not.toBe(true);
+    expect(calls[0].init.signal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    const streamStub = installFetchStub(() =>
+      responseWithStream(null, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+        chunks: [{ text: '{"results":[' }],
+        error: { delayMs: 1, error: new TypeError("terminated") },
+      }),
+    );
+    const streaming = nativeSearch("tavily", "q", options({ timeoutMs: 5000 }));
+    await vi.advanceTimersByTimeAsync(1);
+    const broken = expectFailure(await streaming);
+    expect(broken).toMatchObject({
+      kind: "network",
+      category: "network",
+      retryable: true,
+      source: "tavily",
+    });
+    expect(broken.status).toBeUndefined();
+    expect(broken.message).toContain("terminated");
+    expect(broken.quotaExhausted).not.toBe(true);
+    expect(streamStub.calls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("非 JSON 的 401 仍为 auth，200 为 protocol_error；网络异常保留 network 事实", async () => {
     installFetchStub(() => {
       throw new TypeError("fetch failed: ECONNRESET");
     });
     const network = expectFailure(await nativeSearch("exa", "q", options()));
-    expect(network).toMatchObject({ kind: "network", retryable: true });
+    expect(network).toMatchObject({
+      kind: "network",
+      category: "network",
+      retryable: true,
+      source: "exa",
+    });
+    expect(network.status).toBeUndefined();
     expect(network.message).toContain("ECONNRESET");
 
-    installFetchStub(() => new Response("oops", { status: 200 }));
-    expect(expectFailure(await nativeSearch("tavily", "q", options())).kind).toBe("invalid");
+    const sources: NativeSearchSource[] = ["exa", "tavily", "firecrawl", "zhihu", "zhihu-web"];
+    for (const source of sources) {
+      installFetchStub(() => new Response("Unauthorized: quota exhausted", {
+        status: 401,
+        headers: { "Content-Type": "text/plain" },
+      }));
+      const unauthorized = expectFailure(await nativeSearch(source, "q", options()));
+      expect(unauthorized).toMatchObject({
+        kind: "auth",
+        category: "authentication",
+        status: 401,
+        retryable: false,
+        source,
+      });
+      expect(unauthorized.quotaExhausted).not.toBe(true);
+      expect(unauthorized.upstreamCode).toBeUndefined();
+      expect(unauthorized.message).toContain("Unauthorized");
+
+      installFetchStub(() => new Response("<html>not json</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      }));
+      const malformed = expectFailure(await nativeSearch(source, "q", options()));
+      expect(malformed).toMatchObject({
+        kind: "invalid",
+        category: "protocol_error",
+        status: 200,
+        retryable: false,
+        source,
+      });
+      expect(malformed.quotaExhausted).not.toBe(true);
+      expect(malformed.message).toContain("非 JSON");
+    }
   });
 
   it("安全脱敏：上游错误体或网络异常中回显的密钥不会泄露", async () => {
@@ -822,6 +973,7 @@ describe("通用错误、限流、超时、取消与安全脱敏", () => {
     const err = expectFailure(await nativeSearch("zhihu", "q", options()));
     expect(err).toMatchObject({
       kind: "api",
+      category: "rate_limited",
       status: 429,
       retryAfterMs: 3000,
       retryable: true,

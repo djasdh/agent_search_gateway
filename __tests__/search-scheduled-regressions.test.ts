@@ -44,12 +44,12 @@ describe("新调度器结果处理回归", () => {
     });
     vi.stubGlobal("fetch", stub.fetch);
     const settings = makeSettings({
-      searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: true, engine_boost: { bing: 3 } },
       search: {
+        sources: { web: { type: "searxng", url: "http://searxng.test", timeout_ms: 200 } },
         routing: {
           categories: {
-            general: { mode: "auto", fallback: ["searxng"] },
+            general: { mode: "auto", fallback: ["web"] },
           },
         },
       },
@@ -65,7 +65,7 @@ describe("新调度器结果处理回归", () => {
     expect(res.ok).toBe(true);
     expect(res.text.indexOf("Bing Boosted")).toBeGreaterThan(0);
     expect(res.text.indexOf("Bing Boosted")).toBeLessThan(res.text.indexOf("Mock First"));
-    expect(metrics.at(-1)?.resultSources).toEqual(["searxng"]);
+    expect(metrics.at(-1)?.resultSources).toEqual(["web"]);
   });
 });
 
@@ -133,9 +133,9 @@ describe("新调度器独立贡献统计（T-03/T-09）", () => {
       fakeProvider("emptyC", async () => ({ ok: true, latencyMs: 1, results: [] })),
     ]);
     const settings = makeSettings({
-      searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
       search: {
+        sources: { web: { type: "searxng", url: "http://searxng.test", timeout_ms: 200 } },
         routing: {
           categories: {
             general: {
@@ -193,9 +193,9 @@ describe("源级并发上限按账户覆盖共享（S-06/P-06）", () => {
       fakeProvider("accountB", slow("Account B"), { account: "shared-acct" }),
     ]);
     const settings = makeSettings({
-      searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
       search: {
+        sources: { web: { type: "searxng", url: "http://searxng.test", timeout_ms: 200 } },
         max_concurrent: 4,
         source_concurrency: { "shared-acct": 1 },
         routing: {
@@ -241,15 +241,15 @@ describe("源组件边界结果校验（E-02）", () => {
       }),
     ]);
     const settings = makeSettings({
-      searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
       search: {
+        sources: { web: { type: "searxng", url: "http://searxng.test", timeout_ms: 200 } },
         routing: {
           categories: {
             general: {
               mode: "auto",
               rotating: ["gateway.search:malformed"],
-              exclude: ["searxng"],
+              exclude: ["web"],
               fanout: 1,
             },
           },
@@ -331,7 +331,6 @@ describe("源组件边界结果校验（E-02）", () => {
       }),
     ]);
     const settings = makeSettings({
-      searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
     });
     const metrics: SearchMetrics[] = [];

@@ -24,6 +24,7 @@ import {
   parseRenderedResults,
 } from "./helpers/source-rerank.js";
 import {
+  configureWeb,
   deepMerge,
   makeSecrets,
   makeSettings,
@@ -84,15 +85,33 @@ function jsonResponse(body: unknown): Response {
   });
 }
 
+interface FixtureSearchSources {
+  sources?: Record<string, { type: "searxng"; url: string; timeout_ms: number }>;
+}
+
+function registerImageFixtureWeb(settings: Settings): void {
+  const search = settings.search as unknown as FixtureSearchSources;
+  search.sources ??= {};
+  search.sources.searxng = {
+    type: "searxng",
+    url: "http://searxng.test",
+    timeout_ms: 5000,
+  };
+  configureWeb(settings, "resident");
+}
+
 function makeSvc(options: {
   search?: DeepPartial<Settings["search"]>;
   rerank?: DeepPartial<Settings["rerank"]>;
   metricsSink?: (metrics: SearchMetrics) => void;
 } = {}) {
   const base: DeepPartial<Settings> = {
-    searxng: { url: "http://searxng.test", timeout_ms: 300 },
     rerank: { enabled: false, engine_boost: {} },
-    search: { max_concurrent: 4, request_timeout_ms: 1000 },
+    search: {
+      max_concurrent: 4,
+      request_timeout_ms: 1000,
+      routing: { default_role: "resident" },
+    },
   };
   const settings = makeSettings(
     deepMerge(base, {
@@ -100,6 +119,7 @@ function makeSvc(options: {
       ...(options.rerank ? { rerank: options.rerank } : {}),
     }),
   );
+  registerImageFixtureWeb(settings);
   return createSearchService(
     searchServiceDeps(settings, makeSecrets()),
     domainFilter,

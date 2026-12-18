@@ -8,6 +8,7 @@
 import type { PluginFileReader, PluginFiles } from "../extensions/files.js";
 import type { PluginContext } from "../extensions/services.js";
 import type { Logger } from "../logger.js";
+import type { SourceErrorCategory } from "../search/source-error.js";
 import type { EngineGroup, EngineKind } from "./types.js";
 
 export interface EngineProviderContext extends Omit<PluginContext, "files"> {
@@ -59,11 +60,17 @@ export interface SourceSearchOptions {
   recallLimit?: number;
   categories: readonly string[];
   signal: AbortSignal;
+  /** 请求语言；源适配器按自身协议解释。 */
+  language?: string;
+  /** 请求安全等级；源适配器按自身协议解释。 */
+  safesearch?: string;
 }
 
 export interface GatewaySearchError {
   kind: "timeout" | "network" | "api" | "auth" | "invalid";
   message: string;
+  /** 公共分类结果；由适配器事实或 normalizeSourceError 归一化产生。 */
+  category?: SourceErrorCategory;
   /** 可选诊断字段（E-01）：源标识、HTTP 状态、上游错误码、可重试、等待时间、额度耗尽。 */
   source?: string;
   status?: number;
@@ -71,16 +78,18 @@ export interface GatewaySearchError {
   retryable?: boolean;
   retryAfterMs?: number;
   quotaExhausted?: boolean;
+  /** 网络故障阶段（仅 network 类别保留，有界安全标识）。 */
+  networkStage?: string;
 }
 
-/** 计费信息（P-06）：区分实际调用、供应商确认计费量与估算成本；未知时不要伪造 0。 */
+/** 计费信息（P-06）：源可只报告已知部分；缺失不等于零，未知时不要伪造 0。 */
 export interface GatewayBillingInfo {
-  calls?: number;
-  billedCalls?: number;
-  estimatedCostUsd?: number;
-  currency?: string;
-  /** 供应商是否返回了计费信息；缺省按 false（未知）处理。 */
-  billingKnown?: boolean;
+  /** 非负整数上游调用次数。 */
+  upstreamCalls?: number;
+  /** 用量项（单位与有限非负数量）。 */
+  usage?: Array<{ unit: string; amount: number }>;
+  /** 费用（币种、有限非负金额与是否估算）。 */
+  cost?: { currency: string; amount: number; estimated: boolean };
 }
 
 /** 原始检索文本中的行号，从零开始，首尾都包含。 */
@@ -135,6 +144,14 @@ export interface EngineRuntime {
   ): Promise<GatewaySearchResult>;
 }
 
+/** 适配器在本次源调用前返回的预检结果；runtime 闭包携带已验证的当次范围。 */
+export interface SearchPreparation {
+  runtime?: EngineRuntime;
+  skipReason?: string;
+  invalid?: string;
+  note?: string;
+}
+
 export interface EngineProvider {
   /** `${group}:${name}` */
   id: string;
@@ -159,6 +176,11 @@ export interface EngineProvider {
   /** gateway.search / gateway.upstream 源的启用布尔值在 gateway.yaml 中的路径；由 GatewayStore 写回。 */
   enabledPath?: readonly string[];
   runtime?: EngineRuntime;
+  /** 本次调用前的可选预检：可返回已验证范围的 runtime、跳过原因、本地非法或提示。 */
+  prepareSearch?(
+    options: SourceSearchOptions,
+    ctx: EngineProviderContext,
+  ): Promise<SearchPreparation>;
   /** auth 错误时追加的提示，如微博需要登录。 */
   authHint?: string;
 }

@@ -29,6 +29,7 @@ import path, { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { parseLaunchConfig } from "../../src/cli/runtime/launch.js";
+import { loadSettings } from "../../src/settings/index.js";
 
 const ROOT = process.cwd();
 const dirs: string[] = [];
@@ -271,7 +272,41 @@ describe("searxng 安装资源", () => {
 });
 
 describe("配置生成", () => {
-  it("写入端口、依赖 URL、随机 token，并保留已有 token", async () => {
+  it("本地托管安装模板使用 id searxng，不写旧顶层 searxng 与 searxng_role", () => {
+    const template = parse(readFileSync(join(ROOT, "gateway.yaml.example"), "utf8")) as {
+      searxng?: unknown;
+      search?: {
+        sources?: Record<string, { type?: string; url?: string }>;
+        routing?: { searxng_role?: unknown };
+      };
+    };
+    expect("searxng" in template).toBe(false);
+    expect(template.search?.routing?.searxng_role).toBeUndefined();
+    expect(template.search?.sources?.searxng).toMatchObject({
+      type: "searxng",
+      url: expect.stringMatching(/^http:\/\//),
+    });
+  });
+
+  it("模板示例本身可作为新配置加载（无旧顶层 searxng/searxng_role）", () => {
+    const templateDir = tmp();
+    copyFileSync(join(ROOT, "gateway.yaml.example"), join(templateDir, "gateway.yaml"));
+    copyFileSync(join(ROOT, "secrets.yaml.example"), join(templateDir, "secrets.yaml"));
+    const config = parse(readFileSync(join(templateDir, "gateway.yaml"), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(config.searxng).toBeUndefined();
+    expect((config.search as { sources?: Record<string, unknown> }).sources?.searxng).toBeTruthy();
+    const loaded = loadSettings({
+      configPath: join(templateDir, "gateway.yaml"),
+      secretsPath: join(templateDir, "secrets.yaml"),
+      env: {},
+    });
+    expect(loaded.settings.search.sources.searxng).toMatchObject({ type: "searxng" });
+  });
+
+  it("写入端口、依赖 URL、随机 token，并保留已有 token（显式 search.sources）", async () => {
     const currentDir = tmp();
     copyFileSync(join(ROOT, "gateway.yaml.example"), join(currentDir, "gateway.yaml.example"));
     copyFileSync(join(ROOT, "secrets.yaml.example"), join(currentDir, "secrets.yaml.example"));
@@ -286,9 +321,18 @@ describe("配置生成", () => {
       flaresolverrEnabled: false,
     });
 
-    const config = parse(readFileSync(first.configPath, "utf8"));
+    const config = parse(readFileSync(first.configPath, "utf8")) as {
+      gateway: { port: number };
+      searxng?: unknown;
+      search?: { sources?: Record<string, Record<string, unknown>> };
+      flaresolverr: { url: string; enabled: boolean };
+    };
     expect(config.gateway.port).toBe(3100);
-    expect(config.searxng.url).toBe("http://127.0.0.1:18888");
+    expect(config.searxng).toBeUndefined();
+    expect(config.search?.sources?.searxng).toMatchObject({
+      type: "searxng",
+      url: "http://127.0.0.1:18888",
+    });
     expect(config.flaresolverr.url).toBe("http://127.0.0.1:18192");
     expect(config.flaresolverr.enabled).toBe(false);
 
@@ -307,9 +351,16 @@ describe("配置生成", () => {
     expect(second.token).toBe(first.token);
 
     // 升级/重装不再覆盖首次安装写入的值。
-    const configAfter = parse(readFileSync(second.configPath, "utf8"));
+    const configAfter = parse(readFileSync(second.configPath, "utf8")) as {
+      gateway: { port: number };
+      search?: { sources?: Record<string, Record<string, unknown>> };
+      flaresolverr: { url: string; enabled: boolean };
+    };
     expect(configAfter.gateway.port).toBe(3100);
-    expect(configAfter.searxng.url).toBe("http://127.0.0.1:18888");
+    expect(configAfter.search?.sources?.searxng).toMatchObject({
+      type: "searxng",
+      url: "http://127.0.0.1:18888",
+    });
     expect(configAfter.flaresolverr.url).toBe("http://127.0.0.1:18192");
     expect(configAfter.flaresolverr.enabled).toBe(false);
   });
@@ -325,8 +376,12 @@ describe("配置生成", () => {
       [
         "gateway:",
         "  port: 4321",
-        "searxng:",
-        "  url: http://127.0.0.1:19999",
+        "search:",
+        "  sources:",
+        "    searxng:",
+        "      type: searxng",
+        "      url: http://127.0.0.1:19999",
+        "      timeout_ms: 5000",
         "flaresolverr:",
         "  enabled: false",
         "",
@@ -342,12 +397,120 @@ describe("配置生成", () => {
       flaresolverrEnabled: true,
     });
 
-    const config = parse(readFileSync(result.configPath, "utf8"));
+    const config = parse(readFileSync(result.configPath, "utf8")) as {
+      gateway: { port: number };
+      searxng?: unknown;
+      search?: { sources?: Record<string, Record<string, unknown>> };
+      flaresolverr: { url: string; enabled: boolean };
+    };
     expect(config.gateway.port).toBe(4321);
-    expect(config.searxng.url).toBe("http://127.0.0.1:19999");
+    expect(config.searxng).toBeUndefined();
+    expect(config.search?.sources?.searxng).toMatchObject({
+      type: "searxng",
+      url: "http://127.0.0.1:19999",
+    });
     expect(config.flaresolverr.enabled).toBe(false);
     // 缺失的键用 CLI 参数补齐。
     expect(config.flaresolverr.url).toBe("http://127.0.0.1:18192");
+  });
+
+  it("已有仅 MCP 源的配置重装时不静默注入 searxng", async () => {
+    const currentDir = tmp();
+    copyFileSync(join(ROOT, "gateway.yaml.example"), join(currentDir, "gateway.yaml.example"));
+    copyFileSync(join(ROOT, "secrets.yaml.example"), join(currentDir, "secrets.yaml.example"));
+
+    const installRoot = tmp();
+    writeFileSync(
+      join(installRoot, "gateway.yaml"),
+      [
+        "gateway:",
+        "  port: 4321",
+        "search:",
+        "  sources:",
+        "    vendor:",
+        "      type: mcp",
+        "      transport:",
+        "        type: http",
+        "        url: https://mcp.example.com/rpc",
+        "      tool: lookup",
+        "      categories: [general]",
+        "      input:",
+        "        query: q",
+        "        limit: count",
+        "      output:",
+        "        items: hits",
+        "        ref: url",
+        "        text: summary",
+        "        score: weight",
+        "        billing: billing",
+        "flaresolverr:",
+        "  enabled: false",
+        "",
+      ].join("\n"),
+    );
+
+    const result = await prepareConfig({
+      installRoot,
+      currentDir,
+      port: 3100,
+      searxngUrl: "http://127.0.0.1:18888",
+      flaresolverrUrl: "http://127.0.0.1:18192",
+      flaresolverrEnabled: true,
+    });
+
+    const config = parse(readFileSync(result.configPath, "utf8")) as {
+      searxng?: unknown;
+      search?: { sources?: Record<string, Record<string, unknown>> };
+    };
+    expect(config.searxng).toBeUndefined();
+    expect(Object.keys(config.search?.sources ?? {})).toEqual(["vendor"]);
+    expect(config.search?.sources?.searxng).toBeUndefined();
+    expect(config.search?.sources?.vendor).toMatchObject({
+      type: "mcp",
+      tool: "lookup",
+    });
+
+    const loaded = loadSettings({
+      configPath: result.configPath,
+      secretsPath: result.secretsPath,
+      env: {},
+    });
+    expect(Object.keys(loaded.settings.search.sources)).toEqual(["vendor"]);
+  });
+
+  it("显式 search.sources: {} 重装时保持为空，不注入 searxng", async () => {
+    const currentDir = tmp();
+    copyFileSync(join(ROOT, "gateway.yaml.example"), join(currentDir, "gateway.yaml.example"));
+    copyFileSync(join(ROOT, "secrets.yaml.example"), join(currentDir, "secrets.yaml.example"));
+
+    const installRoot = tmp();
+    writeFileSync(
+      join(installRoot, "gateway.yaml"),
+      ["gateway:", "  port: 4321", "search:", "  sources: {}", ""].join("\n"),
+    );
+
+    const result = await prepareConfig({
+      installRoot,
+      currentDir,
+      port: 3100,
+      searxngUrl: "http://127.0.0.1:18888",
+      flaresolverrUrl: "http://127.0.0.1:18192",
+      flaresolverrEnabled: true,
+    });
+
+    const config = parse(readFileSync(result.configPath, "utf8")) as {
+      searxng?: unknown;
+      search?: { sources?: Record<string, unknown> };
+    };
+    expect(config.searxng).toBeUndefined();
+    expect(config.search?.sources).toEqual({});
+
+    const loaded = loadSettings({
+      configPath: result.configPath,
+      secretsPath: result.secretsPath,
+      env: {},
+    });
+    expect(loaded.settings.search.sources).toEqual({});
   });
 
   it("读取 gateway.port：合法值生效，非法/缺失回退", async () => {

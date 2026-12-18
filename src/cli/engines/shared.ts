@@ -15,12 +15,11 @@ function routingCategories(
   return asObject(routing.categories);
 }
 
-/** `search.routing.categories` 中 `searxng:<name>` 被分配的角色列表。 */
-export function routingFor(
+/** `search.routing.categories` 中指定完整源引用（如 `searxng:google` / `web:bing`）被分配的角色列表。 */
+export function routingForRef(
   configPlain: Record<string, unknown>,
-  name: string,
+  ref: string,
 ): string[] {
-  const ref = `searxng:${name}`;
   const roles: string[] = [];
   for (const rawPolicy of Object.values(routingCategories(configPlain))) {
     const policy = asObject(rawPolicy);
@@ -31,4 +30,12 @@ export function routingFor(
     }
   }
   return roles;
+}
+
+/** 本地托管 SearXNG 实例（id `searxng`）的具名引擎角色列表。 */
+export function routingFor(
+  configPlain: Record<string, unknown>,
+  name: string,
+): string[] {
+  return routingForRef(configPlain, `searxng:${name}`);
 }

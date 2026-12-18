@@ -1,19 +1,29 @@
-/** 只读端口/URL：给 status 与探针用，失败时回退默认值。 */
+/** 只读端口/URL：给 status 与探针用，失败时只回退网关/FlareSolverr 默认值。 */
 
 import fs from "node:fs";
 import YAML from "yaml";
 import { rootPaths } from "./root.js";
 
+export interface SearxngEndpoint {
+  /** `search.sources.<id>` 的实例 ID。 */
+  id: string;
+  url: string;
+  /** 本地托管实例固定使用 ID `searxng`；其余配置视为远端/外部实例。 */
+  local: boolean;
+}
+
 export interface Endpoints {
   gatewayPort: number;
-  searxngUrl: string;
+  /** 第一个显式配置的 SearXNG 实例；未配置时不提供默认地址，也不隐式探测。 */
+  searxngUrl?: string;
+  /** 显式配置的全部 SearXNG 实例（含本地 id `searxng` 与远端实例）。 */
+  searxng: SearxngEndpoint[];
   flaresolverrUrl: string;
   warnings: string[];
 }
 
 const DEFAULTS = {
   gatewayPort: 3000,
-  searxngUrl: "http://127.0.0.1:8888",
   flaresolverrUrl: "http://127.0.0.1:8192",
 };
 
@@ -27,8 +37,10 @@ function parseConfigDoc(file: string, warnings: string[]): Record<string, unknow
   }
 }
 
-function section(doc: Record<string, unknown>, key: string): Record<string, unknown> {
-  return (doc[key] ?? {}) as Record<string, unknown>;
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
 }
 
 function readPort(value: unknown): number {
@@ -41,16 +53,46 @@ function readUrl(value: unknown, fallback: string): string {
   return fallback;
 }
 
+function readSearxngEndpoints(doc: Record<string, unknown>): SearxngEndpoint[] {
+  const search = asRecord(doc.search);
+  const sources = asRecord(search.sources);
+  const endpoints: SearxngEndpoint[] = [];
+  for (const [id, raw] of Object.entries(sources)) {
+    const source = asRecord(raw);
+    if (source.type !== "searxng") continue;
+    if (typeof source.url !== "string" || !source.url.trim()) continue;
+    endpoints.push({
+      id,
+      url: source.url.replace(/\/+$/, ""),
+      local: id === "searxng",
+    });
+  }
+  return endpoints;
+}
+
 export function readEndpoints(root: string): Endpoints {
   const warnings: string[] = [];
   const doc = parseConfigDoc(rootPaths(root).config, warnings);
-  if (!doc) return { ...DEFAULTS, warnings };
+  if (!doc) {
+    return {
+      gatewayPort: DEFAULTS.gatewayPort,
+      searxng: [],
+      flaresolverrUrl: DEFAULTS.flaresolverrUrl,
+      warnings,
+    };
+  }
 
-  const gatewayPort = readPort(section(doc, "gateway").port);
-  const searxngUrl = readUrl(section(doc, "searxng").url, DEFAULTS.searxngUrl);
-  const flaresolverrUrl = readUrl(section(doc, "flaresolverr").url, DEFAULTS.flaresolverrUrl);
+  const gatewayPort = readPort(asRecord(doc.gateway).port);
+  const searxng = readSearxngEndpoints(doc);
+  const flaresolverrUrl = readUrl(asRecord(doc.flaresolverr).url, DEFAULTS.flaresolverrUrl);
 
-  return { gatewayPort, searxngUrl, flaresolverrUrl, warnings };
+  return {
+    gatewayPort,
+    ...(searxng[0] ? { searxngUrl: searxng[0].url } : {}),
+    searxng,
+    flaresolverrUrl,
+    warnings,
+  };
 }
 
 export function gatewayHealthUrl(port: number): string {

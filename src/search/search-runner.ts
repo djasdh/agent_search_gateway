@@ -20,6 +20,29 @@ import type {
   SingleSourceResult,
 } from "./service-types.js";
 
+const STANDARD_CATEGORIES = [
+  "invalid_request",
+  "authentication",
+  "permission_denied",
+  "rate_limited",
+  "quota_exhausted",
+  "timeout",
+  "cancelled",
+  "network",
+  "unsupported",
+  "unavailable",
+  "protocol_error",
+  "invalid_response",
+  "unknown",
+] as const;
+
+const CODE_FALLBACK_CATEGORY: Record<string, (typeof STANDARD_CATEGORIES)[number]> = {
+  SEARCH_INVALID: "invalid_request",
+  SEARCH_AUTH_REQUIRED: "authentication",
+  SEARCH_TIMEOUT: "timeout",
+  SEARCH_UPSTREAM: "unknown",
+};
+
 function createRequestScope(runtime: SearchRuntime, params: SearchParams): RequestScope {
   const metrics = {
     requestId: randomUUID(),
@@ -35,26 +58,72 @@ function createRequestScope(runtime: SearchRuntime, params: SearchParams): Reque
 }
 
 function exceptionOutcome(logger: Logger, err: unknown): SearchOutcome {
-  const message = err instanceof Error ? err.message : String(err);
-  logger.warn(`搜索执行异常: ${message}`);
+  const name = err instanceof Error ? err.name : typeof err;
+  logger.warn(`搜索执行异常: ${name}`);
   return {
     ok: false,
     code: ErrorCodes.SEARCH_UPSTREAM,
     text: withCode(
       ErrorCodes.SEARCH_UPSTREAM,
-      `搜索失败（exception）：${message}\n\n请稍后重试，或更换关键词。`,
+      "搜索失败（unknown）：搜索执行异常，请稍后重试或检查源配置。",
     ),
   };
+}
+
+function hasStandardCategory(text: string): boolean {
+  return STANDARD_CATEGORIES.some((category) => text.includes(`（${category}）`));
+}
+
+function fallbackCategory(code: NonNullable<SearchOutcome["code"]>, text: string): string {
+  if (code === ErrorCodes.SEARCH_TIMEOUT && text.includes("取消")) return "cancelled";
+  return CODE_FALLBACK_CATEGORY[code] ?? "unknown";
+}
+
+function ensureCategory(code: NonNullable<SearchOutcome["code"]>, text: string): string {
+  if (hasStandardCategory(text)) return text;
+  const category = fallbackCategory(code, text);
+  const body = text.replace(/^\[[^\]]+\]\s*/, "");
+  return withCode(code, `搜索失败（${category}）：${body}`);
+}
+
+function ensureCancelledCategory(
+  code: NonNullable<SearchOutcome["code"]>,
+  text: string,
+): string {
+  const cancelled = code === ErrorCodes.SEARCH_TIMEOUT && text.includes("请求已取消");
+  if (!cancelled || text.includes("（cancelled）")) return text;
+  return text.replace(/（[a-z_]+）/, "（cancelled）");
+}
+
+function ensureInvalidAdvice(
+  code: NonNullable<SearchOutcome["code"]>,
+  text: string,
+): string {
+  if (code !== ErrorCodes.SEARCH_INVALID || text.includes("请")) return text;
+  return `${text}\n\n请检查请求参数或搜索源配置。`;
+}
+
+function withFailureCategory(outcome: SearchOutcome): SearchOutcome {
+  if (outcome.ok || !outcome.code) return outcome;
+  let text = withCode(outcome.code, outcome.text ?? "");
+  text = ensureCategory(outcome.code, text);
+  text = ensureCancelledCategory(outcome.code, text);
+  text = ensureInvalidAdvice(outcome.code, text);
+  return { ...outcome, text };
 }
 
 async function runRequest(scope: RequestScope): Promise<SearchOutcome> {
   const { runtime, metrics, budget } = scope;
   let outcome: SearchOutcome;
   try {
-    outcome = await runUnifiedSearch(scope);
+    outcome = withFailureCategory(await runUnifiedSearch(scope));
   } catch (err) {
-    outcome = exceptionOutcome(runtime.logger, err);
+    outcome = withFailureCategory(exceptionOutcome(runtime.logger, err));
     metrics.extra.outcome = "exception";
+    metrics.extra.errorCode = ErrorCodes.SEARCH_UPSTREAM;
+    metrics.extra.incomplete = true;
+    metrics.extra.finalCount = 0;
+    metrics.extra.resultSources = [];
   } finally {
     budget.dispose();
   }

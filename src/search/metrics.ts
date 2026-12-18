@@ -1,5 +1,7 @@
 /** 观测类型（T-02 / T-03 / T-04）：请求级、源级与关键路径。 */
 
+import type { BillingDiagnostic, NormalizedBilling } from "./billing.js";
+
 export type SourceMetricStatus =
   | "skipped"
   | "not_triggered"
@@ -20,18 +22,12 @@ export interface SourceErrorMetric {
   source?: string;
 }
 
-export interface SourceBillingMetric {
-  /** 实际调用次数（含失败/取消；未知计费仍计数）。 */
-  calls: number;
-  billedCalls?: number;
-  estimatedCostUsd?: number;
-  billingKnown: boolean;
-  quotaExhausted?: boolean;
-}
+/** 源级计费结构；缺项表示源未报告，不伪造为零。 */
+export type SourceBillingMetric = NormalizedBilling;
 
 export interface SourceExecutionMetric {
   sourceId: string;
-  role: "resident" | "rotating" | "fallback" | "explicit" | "searxng";
+  role: "resident" | "rotating" | "fallback" | "explicit";
   batch?: number;
   planned: boolean;
   called: boolean;
@@ -53,6 +49,7 @@ export interface SourceExecutionMetric {
   sharedCandidates?: number;
   error?: SourceErrorMetric;
   billing?: SourceBillingMetric;
+  billingDiagnostics?: BillingDiagnostic[];
 }
 
 export interface CriticalPathMetric {

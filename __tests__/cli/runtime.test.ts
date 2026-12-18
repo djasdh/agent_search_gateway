@@ -63,10 +63,28 @@ function writeConfig(root: string, values: { gatewayPort: number; searxngUrl: st
     [
       "gateway:",
       `  port: ${values.gatewayPort}`,
-      "searxng:",
-      `  url: ${values.searxngUrl}`,
+      "search:",
+      "  sources:",
+      "    searxng:",
+      "      type: searxng",
+      `      url: ${values.searxngUrl}`,
+      "      timeout_ms: 5000",
       "flaresolverr:",
       `  url: ${values.flaresolverrUrl}`,
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+}
+
+function writeUnconfiguredConfig(root: string, flaresolverrUrl: string): void {
+  fs.writeFileSync(
+    path.join(root, "gateway.yaml"),
+    [
+      "gateway:",
+      `  port: ${gatewayDownPort}`,
+      "flaresolverr:",
+      `  url: ${flaresolverrUrl}`,
       "",
     ].join("\n"),
     "utf8",
@@ -148,6 +166,27 @@ beforeEach(() => {
 });
 
 describe("status 探测", () => {
+  it("未配置搜索源时 gateway 不可达也不探测默认 SearXNG 8888", async () => {
+    const root = tempRoot();
+    writeUnconfiguredConfig(root, `http://127.0.0.1:${flaresolverrPort}`);
+    const nativeFetch = globalThis.fetch.bind(globalThis);
+    const probed: string[] = [];
+    vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) => {
+      probed.push(String(input));
+      return nativeFetch(input, init);
+    });
+    try {
+      const status = await probeStack(root);
+      expect(status.services.gateway.up).toBe(false);
+      expect(probed.some((url) => /:8888(\/|$)/.test(url))).toBe(false);
+      expect(probed.some((url) => url.startsWith(`http://127.0.0.1:${flaresolverrPort}`))).toBe(true);
+      const searxng = (status.services as Record<string, { up?: boolean } | undefined>).searxng;
+      expect(searxng?.up ?? false).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("gateway 不可访问时并发直探 searxng 与 flaresolverr", async () => {
     const root = tempRoot();
     writeConfig(root, {

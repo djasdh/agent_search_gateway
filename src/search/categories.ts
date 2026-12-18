@@ -17,8 +17,8 @@ export interface NativeCategoryDefinition {
 /**
  * 首期原生类别清单（D-01）。
  *
- * 保留既有 SearXNG 标准类别与网关以图搜图类别；`science` 与 `academic` 语义不同，
- * 不合并（ADR-0013 决定 CNKI 并入 science，但旧调用 `academic` 仍按原生类别保留透传）。
+ * 保留通用网页检索标准类别与网关以图搜图类别；`science` 与 `academic` 语义不同，
+ * 不合并（ADR-0013 决定 CNKI 并入 science，但旧调用 `academic` 仍按原生类别保留）。
  */
 export const NATIVE_CATEGORIES: readonly NativeCategoryDefinition[] = [
   { name: "general", description: "通用网页搜索", requiresQuery: true },
@@ -66,7 +66,7 @@ export function isKnownNativeAlias(name: string): boolean {
 export interface ParsedCategoryToken {
   /** 规范化后的类别名；已注册源限定缺少类别时为空，由调用方显式校验拒绝。 */
   category: string;
-  /** 原始请求 token（保留大小写，转发 SearXNG 时用）。 */
+  /** 原始请求 token（保留调用方写法）。 */
   raw: string;
   /** 通过 `${sourceId}:${category}` 限定到某个已注册源时的源标识。 */
   sourceId?: string;
@@ -79,6 +79,25 @@ export interface ParsedCategories {
   /** 限定到的源（若有多个相互冲突的限定则列入 ambiguousSources）。 */
   sourceFilters: string[];
   ambiguousSources: string[];
+}
+
+/** 取 token 去掉源限定前缀后的原始类别写法；仅用于通用参数透传。 */
+export function tokenCategoryRaw(token: ParsedCategoryToken): string {
+  const raw = token.raw.trim();
+  if (!token.sourceId) return raw;
+  return raw.slice(token.sourceId.length + 1).trim();
+}
+
+/** 请求中的原始类别写法（按规范化类别去重，保持首次出现的原始写法）。 */
+export function requestedCategoryNames(parsed: ParsedCategories): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const token of parsed.tokens) {
+    if (!token.category || seen.has(token.category)) continue;
+    seen.add(token.category);
+    names.push(tokenCategoryRaw(token) || token.category);
+  }
+  return names;
 }
 
 function splitRaw(value: string | undefined): string[] {

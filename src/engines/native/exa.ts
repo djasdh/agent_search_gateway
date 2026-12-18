@@ -12,6 +12,7 @@ import {
   parseRetryAfter,
   requestJson,
   sanitizeDetail,
+  sanitizeUpstreamCode,
   type NativeSearchError,
   type NativeSearchFailure,
   type NativeSearchOptions,
@@ -22,7 +23,7 @@ const LABEL = "Exa";
 const ENDPOINT = "https://api.exa.ai/search";
 const MAX_RESULTS = 100;
 
-type ExaFailureFields = Pick<NativeSearchError, "kind" | "message" | "retryable"> & {
+type ExaFailureFields = Pick<NativeSearchError, "kind" | "message" | "retryable" | "category"> & {
   quotaExhausted?: boolean;
 };
 
@@ -38,25 +39,47 @@ function joinHighlights(value: unknown): string | undefined {
   return parts.length > 0 ? parts.join("\n") : undefined;
 }
 
-function exaStatusFields(status: number, suffix: string): ExaFailureFields {
-  if (status === 401 || status === 403) {
-    return {
-      kind: "auth",
-      message: `${LABEL} 鉴权失败（HTTP ${status}）${suffix}`,
-      retryable: false,
-    };
-  }
-  if (status === 402) {
-    return {
-      kind: "api",
-      message: `${LABEL} 额度或支付受限（HTTP 402）${suffix}`,
-      retryable: false,
-      quotaExhausted: true,
-    };
-  }
+function isExaQuotaCode(code: string | undefined): boolean {
+  return code !== undefined && /(?:quota|credit|payment|billing|balance|usage[_-]?limit)/i.test(code);
+}
+
+function exaQuotaFields(status: number, suffix: string): ExaFailureFields {
+  return {
+    kind: "api",
+    category: "quota_exhausted",
+    message: `${LABEL} 额度或支付受限（HTTP ${status}）${suffix}`,
+    retryable: false,
+    quotaExhausted: true,
+  };
+}
+
+function exaAuthFields(status: number, suffix: string): ExaFailureFields {
+  const permissionDenied = status === 403;
+  return {
+    kind: "auth",
+    category: permissionDenied ? "permission_denied" : "authentication",
+    message: `${LABEL} ${permissionDenied ? "权限不足" : "鉴权失败"}（HTTP ${status}）${suffix}`,
+    retryable: false,
+  };
+}
+
+function exaDefaultFields(status: number, suffix: string): ExaFailureFields {
+  const unavailable = status === 500 || status === 502 || status === 503;
+  return {
+    kind: "api",
+    category: unavailable ? "unavailable" : "unknown",
+    message: `${LABEL} HTTP ${status}${suffix}`,
+    retryable: status >= 500,
+  };
+}
+
+function exaStatusFields(status: number, code: string | undefined, suffix: string): ExaFailureFields {
+  if (isExaQuotaCode(code)) return exaQuotaFields(status, suffix);
+  if (status === 401 || status === 403) return exaAuthFields(status, suffix);
   if (status === 429) {
     return {
       kind: "api",
+      category: "rate_limited",
       message: `${LABEL} 请求限流（HTTP 429）${suffix}`,
       retryable: true,
     };
@@ -64,15 +87,12 @@ function exaStatusFields(status: number, suffix: string): ExaFailureFields {
   if (status === 408 || status === 504) {
     return {
       kind: "timeout",
+      category: "timeout",
       message: `${LABEL} 请求超时（HTTP ${status}）${suffix}`,
       retryable: true,
     };
   }
-  return {
-    kind: "api",
-    message: `${LABEL} HTTP ${status}${suffix}`,
-    retryable: status >= 500,
-  };
+  return exaDefaultFields(status, suffix);
 }
 
 function exaFailure(
@@ -84,14 +104,14 @@ function exaFailure(
 ): NativeSearchFailure {
   const parsed = parseJsonObject(text);
   const detail = optionalString(parsed?.error) ?? (text.trim().length > 0 ? text : undefined);
-  const tag = optionalString(parsed?.tag);
+  const tag = sanitizeUpstreamCode(optionalString(parsed?.tag), apiKey);
   const suffix = detail ? `：${sanitizeDetail(detail, apiKey)}` : "";
   const retryAfterMs = parseRetryAfter(headers);
   return failure("exa", started, {
     status,
     upstreamCode: tag,
     retryAfterMs,
-    ...exaStatusFields(status, suffix),
+    ...exaStatusFields(status, tag, suffix),
   });
 }
 
@@ -149,6 +169,7 @@ function exaResults(data: unknown, status: number, started: number): ExaResultsR
       ok: false,
       failure: failure("exa", started, {
         kind: "invalid",
+        category: "invalid_response",
         message: `${LABEL} 返回格式异常`,
         status,
         retryable: false,
@@ -160,6 +181,7 @@ function exaResults(data: unknown, status: number, started: number): ExaResultsR
       ok: false,
       failure: failure("exa", started, {
         kind: "invalid",
+        category: "invalid_response",
         message: `${LABEL} 返回格式异常：results 不是数组`,
         status,
         retryable: false,

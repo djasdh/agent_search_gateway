@@ -62,11 +62,14 @@ export interface SearchRequest {
   categories?: string;
   engines?: string;
   pageno?: number;
+  /** 适配器读取正文的字节上限；超出直接失败，不吞成空结果。 */
+  maxBytes?: number;
 }
 
 export interface SearchCallError {
-  kind: "timeout" | "http" | "network" | "invalid_json" | "invalid";
+  kind: "timeout" | "http" | "network" | "invalid_json" | "invalid" | "invalid_response" | "too_large";
   status?: number;
+  retryAfterMs?: number;
   message: string;
 }
 
@@ -82,6 +85,21 @@ export function normalizeSafeSearch(value: string | undefined): string | undefin
 export function normalizeLanguage(value: string | undefined): string | undefined {
   if (!value || value === "all" || value.trim() === "") return undefined;
   return value.trim();
+}
+
+/** 解析 Retry-After（秒数或 HTTP-date），返回非负毫秒或 undefined。 */
+export function parseRetryAfter(headers: Headers): number | undefined {
+  const raw = headers.get("retry-after");
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds)) return Math.max(0, Math.round(seconds * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) return Math.max(0, Math.round(dateMs - Date.now()));
+  return undefined;
 }
 
 interface ExternalAbortBinding {
@@ -206,20 +224,160 @@ async function cancelBody(res: Response): Promise<void> {
   await res.body?.cancel().catch(() => {});
 }
 
+async function cancelReader(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> {
+  try {
+    await reader.cancel().catch(() => {});
+  } catch {
+    // 流可能已关闭或处于错误态。
+  }
+}
+
+interface TextReadResult {
+  ok: true;
+  text: string;
+}
+
+interface TextReadFailure {
+  ok: false;
+  maxBytes: number;
+  message: string;
+}
+
+function releaseReader(reader: ReadableStreamDefaultReader<Uint8Array>): void {
+  try {
+    reader.releaseLock();
+  } catch {
+    // 锁可能随取消释放。
+  }
+}
+
+function abortReadError(): Error {
+  const err = new Error("searxng 响应读取已中止");
+  err.name = "AbortError";
+  return err;
+}
+
+function readChunkWithAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (signal.aborted) return Promise.reject(abortReadError());
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      reject(abortReadError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    reader.read().then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function overLimitFailure(maxBytes: number): TextReadFailure {
+  return {
+    ok: false,
+    maxBytes,
+    message: `searxng 响应超过读取上限（>${maxBytes} 字节）`,
+  };
+}
+
+async function collectLimitedText(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<TextReadResult | TextReadFailure> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await readChunkWithAbort(reader, signal);
+    if (done) return { ok: true, text: Buffer.concat(chunks).toString("utf8") };
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) return overLimitFailure(maxBytes);
+    chunks.push(value);
+  }
+}
+
+async function readLimitedBody(
+  res: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<TextReadResult | TextReadFailure> {
+  if (signal.aborted) throw abortReadError();
+  const body = res.body;
+  if (!body) return { ok: true, text: await res.text() };
+  const reader = body.getReader();
+  const result = await collectLimitedText(reader, maxBytes, signal);
+  if (!result.ok) void cancelReader(reader);
+  else releaseReader(reader);
+  return result;
+}
+
+async function readResponseText(
+  res: Response,
+  maxBytes: number | undefined,
+  signal: AbortSignal,
+): Promise<{ ok: true; text: string } | TextReadFailure> {
+  if (maxBytes === undefined || !Number.isFinite(maxBytes) || maxBytes <= 0) {
+    return { ok: true, text: await res.text() };
+  }
+  return readLimitedBody(res, Math.floor(maxBytes), signal);
+}
+
+function parseJsonResponse(text: string): { ok: true; data: SearxngResponse } | { ok: false; kind: "invalid_json" | "invalid_response" } {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return { ok: false, kind: "invalid_json" };
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return { ok: false, kind: "invalid_json" };
+  }
+  const parsed = data as SearxngResponse;
+  if (!Array.isArray(parsed.results)) return { ok: false, kind: "invalid_response" };
+  return { ok: true, data: parsed };
+}
+
 async function parseResponse(
   res: Response,
   latencyMs: number,
   recallLimit: number | undefined,
+  maxBytes: number | undefined,
+  signal: AbortSignal,
 ): Promise<SearchCallResult> {
-  const text = await res.text();
-  let data: SearxngResponse;
-  try {
-    data = JSON.parse(text) as SearxngResponse;
-  } catch {
-    return invalidJsonResult();
+  const body = await readResponseText(res, maxBytes, signal);
+  if (!body.ok) {
+    return {
+      ok: false,
+      error: { kind: "too_large", message: body.message },
+    };
   }
-  if (!data || typeof data !== "object") return invalidJsonResult();
-  if (!Array.isArray(data.results)) data.results = [];
+  const parsed = parseJsonResponse(body.text);
+  if (!parsed.ok) {
+    return parsed.kind === "invalid_json"
+      ? invalidJsonResult()
+      : {
+          ok: false,
+          error: { kind: "invalid_response", message: "searxng 返回结构非法：results 必须是数组" },
+        };
+  }
+  const data = parsed.data;
   const limit = normalizeRecallCount(recallLimit);
   if (limit !== undefined) {
     // 仅截取本地单页候选：远端原始条数以 SearXNG 响应体为准，不向上游发送数量参数，
@@ -234,19 +392,29 @@ async function fetchSearxng(
   signal: AbortSignal,
   start: number,
   recallLimit: number | undefined,
+  maxBytes: number | undefined,
 ): Promise<SearchCallResult> {
   const res = await fetch(url, { signal, redirect: "follow" });
   const latencyMs = Date.now() - start;
   if (!res.ok) {
+    const retryAfterMs = parseRetryAfter(res.headers);
     await cancelBody(res);
-    return { ok: false, error: { kind: "http", status: res.status, message: `searxng HTTP ${res.status}` } };
+    return {
+      ok: false,
+      error: {
+        kind: "http",
+        status: res.status,
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        message: `searxng HTTP ${res.status}`,
+      },
+    };
   }
-  return parseResponse(res, latencyMs, recallLimit);
+  return parseResponse(res, latencyMs, recallLimit, maxBytes, signal);
 }
 
 /**
  * 调用 searxng JSON API。
- * 失败不抛裸异常，返回结构化错误（timeout/http/network/invalid_json）。
+ * 失败不抛裸异常，返回结构化错误（timeout/http/network/invalid_json/too_large）。
  */
 export async function searchSearxng(
   baseUrl: string,
@@ -263,7 +431,13 @@ export async function searchSearxng(
 
   try {
     if (guard.controller.signal.aborted) return cancelledResult();
-    return await fetchSearxng(url, guard.controller.signal, start, req.recallLimit);
+    return await fetchSearxng(
+      url,
+      guard.controller.signal,
+      start,
+      req.recallLimit,
+      req.maxBytes,
+    );
   } catch (err) {
     return requestFailure(err, guard, timeoutMs);
   } finally {

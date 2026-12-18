@@ -82,6 +82,8 @@ export interface BlackboxGatewayOptions {
   extraSearchYaml?: string[];
   /** 追加到临时 gateway.yaml 顶层的扩展段（如 extensions 配置）。 */
   extraConfigLines?: string[];
+  /** 是否显式注册 SearXNG 源（默认 true）；false 时保持 search.sources 默认空对象。 */
+  searxng?: boolean;
 }
 
 async function observeSearxngRequest(req: IncomingMessage, url: URL): Promise<SearxngObservation> {
@@ -166,12 +168,36 @@ async function startMockSearxngServer(
   return { server: searxngServer, url: `http://127.0.0.1:${port}` };
 }
 
+function searxngSourceLines(searxngUrl: string): string[] {
+  return [
+    "  sources:",
+    "    searxng:",
+    "      type: searxng",
+    `      url: ${searxngUrl}`,
+    "      timeout_ms: 5000",
+  ];
+}
+
+function searxngRoutingLines(): string[] {
+  return [
+    "  routing:",
+    "    categories:",
+    "      general:",
+    "        fallback: [searxng]",
+    "      images:",
+    "        fallback: [searxng]",
+    "      mystery:",
+    "        fallback: [searxng]",
+  ];
+}
+
 function writeGatewayConfig(
   root: string,
   port: number,
   searxngUrl: string,
   options: BlackboxGatewayOptions,
 ): void {
+  const withSearxng = options.searxng !== false;
   writeFileSync(
     path.join(root, "gateway.yaml"),
     [
@@ -181,13 +207,12 @@ function writeGatewayConfig(
       "logging:",
       "  level: error",
       "  file: \"\"",
-      "searxng:",
-      `  url: ${searxngUrl}`,
-      "  timeout_ms: 3000",
       "flaresolverr:",
       "  enabled: false",
       "search:",
       "  max_results: 5",
+      ...(withSearxng ? searxngSourceLines(searxngUrl) : []),
+      ...(withSearxng ? searxngRoutingLines() : []),
       ...(options.extraSearchYaml ?? []),
       "  reverse_image:",
       "    enabled: false",

@@ -34,8 +34,12 @@ function makeRoot(options: { secrets?: boolean; config?: string } = {}): string 
         "gateway:",
         "  host: 127.0.0.1",
         "  port: 3000 # 端口注释",
-        "searxng:",
-        "  url: http://127.0.0.1:8888",
+        "search:",
+        "  sources:",
+        "    web:",
+        "      type: searxng",
+        "      url: http://127.0.0.1:8888",
+        "      timeout_ms: 5000",
         "ad_filter:",
         "  level: ads",
         "",
@@ -257,6 +261,78 @@ describe("config validate", () => {
     await expect(configRun({ root, reporter, rest: ["validate"] })).rejects.toMatchObject({
       code: "CONFIG_INVALID",
       exitCode: 4,
+    });
+    expect(read(root)).toBe(before);
+    expect(restartCalls).toHaveLength(0);
+  });
+
+  it("config validate 接受显式 search.sources（SearXNG 与 MCP HTTP/stdio）", async () => {
+    const root = makeRoot({
+      config: [
+        "gateway:",
+        "  port: 3000",
+        "search:",
+        "  sources:",
+        "    web:",
+        "      type: searxng",
+        "      url: http://127.0.0.1:8888",
+        "      timeout_ms: 5000",
+        "    remote:",
+        "      type: mcp",
+        "      transport:",
+        "        type: http",
+        "        url: https://mcp.example.com/rpc",
+        "      tool: lookup",
+        "      categories: [general]",
+        "      input:",
+        "        query: q",
+        "        limit: count",
+        "      output:",
+        "        items: hits",
+        "        ref: url",
+        "        text: summary",
+        "        score: weight",
+        "        billing: billing",
+        "    local:",
+        "      type: mcp",
+        "      transport:",
+        "        type: stdio",
+        "        command: node",
+        "        args: [lookup-server.mjs]",
+        "      tool: lookup",
+        "      categories: [general]",
+        "      input:",
+        "        query: q",
+        "        limit: count",
+        "      output:",
+        "        items: hits",
+        "        ref: url",
+        "        text: summary",
+        "        score: weight",
+        "        billing: billing",
+        "",
+      ].join("\n"),
+    });
+
+    const result = await configRun({ root, reporter, rest: ["validate"] });
+    expect(result.data).toMatchObject({ valid: true });
+  });
+
+  it.each([
+    ["旧顶层 searxng", "searxng:\n  url: http://127.0.0.1:8888\n", /searxng/],
+    [
+      "旧 routing.searxng_role",
+      "search:\n  routing:\n    searxng_role: fallback\n",
+      /searxng_role/,
+    ],
+  ])("config validate 拒绝旧配置：%s", async (_name, config, pattern) => {
+    const root = makeRoot({ config });
+    const before = read(root);
+
+    await expect(configRun({ root, reporter, rest: ["validate"] })).rejects.toMatchObject({
+      code: "CONFIG_INVALID",
+      exitCode: 4,
+      message: expect.stringMatching(pattern),
     });
     expect(read(root)).toBe(before);
     expect(restartCalls).toHaveLength(0);

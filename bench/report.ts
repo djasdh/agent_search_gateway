@@ -346,24 +346,17 @@ function appendWarningsAndEnabledSources(lines: string[], manifest: RunManifest)
 function appendRuntimeSourcesTable(lines: string[], manifest: RunManifest): void {
   lines.push(
     ...table(
-      ["源", "组", "启用", "可用", "路由", "来源"],
+      ["源", "组", "启用", "可用", "路由", "提供者"],
       manifest.runtime.sources.map((source) => [
         source.id,
         source.group,
         String(source.enabled),
         String(source.available),
         (source.routing ?? []).join(",") || "—",
-        source.origin ?? "—",
+        source.provider ?? "—",
       ]),
     ),
   );
-}
-
-function searxngDependencyRow(dep: RuntimeDependencies): unknown[] {
-  return [
-    "searxng",
-    `configured=${dep.searxng?.configured ?? "N/A"} url=${dep.searxng?.url ?? "—"} probed=${dep.searxng?.probed ?? "N/A"}`,
-  ];
 }
 
 function searchDependencyRow(dep: RuntimeDependencies): unknown[] {
@@ -422,7 +415,6 @@ function secretsDependencyRow(dep: RuntimeDependencies): unknown[] {
 
 function dependencyRows(dep: RuntimeDependencies): unknown[][] {
   return [
-    searxngDependencyRow(dep),
     searchDependencyRow(dep),
     embeddingDependencyRow(dep),
     extensionsDependencyRow(dep),

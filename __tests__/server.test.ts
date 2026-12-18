@@ -21,8 +21,12 @@ const silentLogger = createSilentLogger();
 function makeConfig(overrides: DeepPartial<Settings> = {}): Settings {
   const base: DeepPartial<Settings> = {
     gateway: { port: 0 },
-    // 测试不依赖本机 searxng：显式指向不可达端口，保证「搜索失败」分支稳定。
-    searxng: { url: "http://127.0.0.1:1" },
+    // 测试不依赖本机 searxng：显式指向不可达的已配置源，保证「搜索失败」分支稳定。
+    search: {
+      sources: {
+        searxng: { type: "searxng", url: "http://127.0.0.1:1", timeout_ms: 5000 },
+      },
+    },
     fetch: {
       download_dir: DOWNLOAD_DIR,
       download_ttl_ms: 604800000,
@@ -76,6 +80,37 @@ async function postRaw(
     clearTimeout(timer);
   }
 }
+
+describe("未配置搜索源", () => {
+  it("启动与 GET /health 不探测默认 SearXNG 8888", async () => {
+    const nativeFetch = globalThis.fetch.bind(globalThis);
+    const probed: string[] = [];
+    vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) => {
+      probed.push(String(input));
+      return nativeFetch(input, init);
+    });
+    const settings = makeSettings({
+      gateway: { port: 0 },
+      flaresolverr: { url: "http://127.0.0.1:1" },
+      ad_filter: { enabled: false, level: "off" },
+      fetch: { download_dir: DOWNLOAD_DIR },
+    });
+    let http: Awaited<ReturnType<typeof startHttpServer>> | undefined;
+    try {
+      http = await startHttpServer(
+        { settings, secrets: makeSecrets(), logger: silentLogger },
+        createServer,
+      );
+      const { port } = new URL(http.url);
+      const res = await nativeFetch(`http://127.0.0.1:${port}/health`);
+      expect(res.status).toBe(200);
+      expect(probed.some((url) => /:8888(\/|$)/.test(url))).toBe(false);
+    } finally {
+      await http?.close();
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe("MCP HTTP server", () => {
   let base = "";

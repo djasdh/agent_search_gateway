@@ -11,9 +11,23 @@ import {
   searxngApiKeyRequirement,
   type SearxngEngineState,
 } from "../../config/searxng.js";
-import { routingFor, searxngRoutingEngineNames } from "../shared.js";
+import {
+  asObject,
+  routingFor,
+  routingForRef,
+  searxngRoutingEngineNames,
+  stringArray,
+} from "../shared.js";
 import { isAbortLikeError, startTimeout } from "../../../utils/timeout.js";
-import type { EngineChange, EngineContext, EngineGroup, EnginePlan, EngineRecord, EngineStore } from "../types.js";
+import type {
+  EngineChange,
+  EngineContext,
+  EngineGroup,
+  EnginePlan,
+  EngineRecord,
+  EngineStore,
+  SearxngInstance,
+} from "../types.js";
 
 interface RemoteEngine {
   name: string;
@@ -119,6 +133,55 @@ function searxngRecord(engine: SearxngEngineState, ctx: EngineContext): EngineRe
   };
 }
 
+function remoteInstanceIds(ctx: EngineContext): Set<string> {
+  const ids = new Set<string>();
+  for (const instance of ctx.searxngInstances ?? []) {
+    if (!instance.local) ids.add(instance.id);
+  }
+  return ids;
+}
+
+function remoteRoutingRefs(
+  ctx: EngineContext,
+  remoteIds: ReadonlySet<string>,
+): string[] {
+  const refs = new Set<string>();
+  const policies = asObject(asObject(asObject(ctx.configPlain.search).routing).categories);
+  for (const rawPolicy of Object.values(policies)) {
+    const policy = asObject(rawPolicy);
+    for (const key of ["resident", "rotating", "fallback", "exclude", "order"]) {
+      for (const rawRef of stringArray(policy[key])) {
+        const ref = rawRef.trim();
+        const colon = ref.indexOf(":");
+        if (colon > 0 && remoteIds.has(ref.slice(0, colon))) refs.add(ref);
+      }
+    }
+  }
+  return [...refs];
+}
+
+function remoteRoutingRecords(
+  ctx: EngineContext,
+  seen: Set<string>,
+  result: EngineRecord[],
+): void {
+  const remoteIds = remoteInstanceIds(ctx);
+  if (remoteIds.size === 0) return;
+  for (const ref of remoteRoutingRefs(ctx, remoteIds)) {
+    if (seen.has(ref)) continue;
+    seen.add(ref);
+    result.push({
+      id: ref,
+      group: "searxng",
+      name: ref,
+      kind: "searxng",
+      enabled: true,
+      available: true,
+      routing: routingForRef(ctx.configPlain, ref),
+    });
+  }
+}
+
 function localRecords(ctx: EngineContext): EngineRecord[] {
   const result: EngineRecord[] = [];
   const seen = new Set<string>();
@@ -142,7 +205,67 @@ function localRecords(ctx: EngineContext): EngineRecord[] {
     });
   }
 
+  remoteRoutingRecords(ctx, seen, result);
   return result;
+}
+
+function configuredInstances(ctx: EngineContext): SearxngInstance[] {
+  if (ctx.searxngInstances && ctx.searxngInstances.length > 0) return ctx.searxngInstances;
+  // 兼容测试注入的单一地址上下文；真实加载未配置实例时两者都不存在，绝不隐式探测默认端口。
+  if (ctx.searxngUrl) return [{ id: "searxng", url: ctx.searxngUrl, local: true }];
+  return [];
+}
+
+function remoteRecord(
+  instance: SearxngInstance,
+  engine: RemoteEngine,
+  configPlain: Record<string, unknown>,
+): EngineRecord {
+  if (instance.local) {
+    return {
+      id: `searxng:${engine.name}`,
+      group: "searxng",
+      name: engine.name,
+      kind: "searxng",
+      enabled: engine.enabled,
+      available: true,
+      routing: routingFor(configPlain, engine.name),
+      source: "default",
+    };
+  }
+  const id = `${instance.id}:${engine.name}`;
+  return {
+    id,
+    group: "searxng",
+    name: id,
+    kind: "searxng",
+    enabled: engine.enabled,
+    available: true,
+    routing: routingForRef(configPlain, id),
+    source: "default",
+  };
+}
+
+function mergeRemoteEngines(
+  records: EngineRecord[],
+  instance: SearxngInstance,
+  remote: RemoteEngine[],
+  configPlain: Record<string, unknown>,
+): void {
+  const knownNames = new Set(
+    records
+      .filter((record) =>
+        instance.local
+          ? record.group === "searxng" && record.id === `searxng:${record.name}`
+          : record.id.startsWith(`${instance.id}:`),
+      )
+      .map((record) => record.name),
+  );
+  for (const engine of remote) {
+    if (knownNames.has(engine.name)) continue;
+    knownNames.add(engine.name);
+    records.push(remoteRecord(instance, engine, configPlain));
+  }
 }
 
 export class SearxngStore implements EngineStore {
@@ -158,30 +281,33 @@ export class SearxngStore implements EngineStore {
       ...engine,
       source: "local" as const,
     }));
-    const remote = await fetchSearxngEngines(ctx.searxngUrl);
+    const instances = configuredInstances(ctx);
+    if (instances.length === 0) return local;
 
-    const known = new Set(local.map((engine) => engine.name));
-    for (const engine of remote) {
-      if (known.has(engine.name)) continue;
-      known.add(engine.name);
-      local.push({
-        id: `searxng:${engine.name}`,
-        group: "searxng",
-        name: engine.name,
-        kind: "searxng",
-        enabled: engine.enabled,
-        available: true,
-        routing: routingFor(ctx.configPlain, engine.name),
-        source: "default",
-      });
+    const fetched = await Promise.all(
+      instances.map(async (instance) => ({
+        instance,
+        remote: await fetchSearxngEngines(instance.url),
+      })),
+    );
+    for (const { instance, remote } of fetched) {
+      mergeRemoteEngines(local, instance, remote, ctx.configPlain);
     }
-
     return local;
   }
 
   plan(changes: readonly EngineChange[], ctx: EngineContext): EnginePlan {
     const own = changes.filter((change) => change.group === "searxng");
     if (own.length === 0) return { changed: [], writes: [] };
+    const remote = own.find((change) => change.name.includes(":"));
+    if (remote) {
+      throw new CliError(
+        "CONFIG_INVALID",
+        EXIT.INVALID,
+        `远端 SearXNG 实例引擎 ${remote.name} 不支持本地启停；请修改远端实例配置`,
+        { engine: remote.name },
+      );
+    }
 
     const rendered = renderSearxngEngineStates(
       ctx.paths.searxngSettings,

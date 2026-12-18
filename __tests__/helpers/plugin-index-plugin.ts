@@ -25,7 +25,7 @@ function routingFor(ids: readonly string[]): SearchRouting {
       fallback: [], exclude: [], order: [sourceId], fanout: 1,
     };
   }
-  return { default_role: "rotating", searxng_role: "exclude", categories };
+  return { default_role: "rotating", categories };
 }
 
 /** 索引夹具共用的网关设置：受控 embedding、显式索引开关与按插件类别的路由。 */
@@ -38,7 +38,6 @@ export function makeIndexFixtureSettings(options: IndexSettingsOptions): Setting
     ad_filter: { enabled: false, level: "off" },
     browser: { enabled: false },
     flaresolverr: { enabled: false },
-    searxng: { url: "http://127.0.0.1:1", timeout_ms: 200 },
     fetch: {
       timeout_ms: 2000, max_bytes: 65536, block_private_ips: false,
       download_dir: join(options.root, "downloads"),

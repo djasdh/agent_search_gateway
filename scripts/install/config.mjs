@@ -22,6 +22,20 @@ const LEGACY_SEARCH_CONFIG_PATHS = [
   ['search', 'quota_tight_threshold'],
 ];
 
+/** 已移除的固定单例 SearXNG 配置入口与协议专有角色；含空值/空对象/新旧混用均拒绝。 */
+const LEGACY_SEARXNG_CONFIG = [
+  {
+    path: ['searxng'],
+    message:
+      '检测到旧版顶层 searxng 配置：当前版本已移除固定单例 searxng 入口，请改用 search.sources.<id> 显式配置 SearXNG 实例。',
+  },
+  {
+    path: ['search', 'routing', 'searxng_role'],
+    message:
+      '检测到旧版搜索路由字段 search.routing.searxng_role：当前版本已移除协议专有角色，请改用 search.routing.categories 按源 ID 配置角色。',
+  },
+];
+
 const RETIRED_STORAGE_PATHS = [
   ['search', 'quota_enabled'],
   ['search', 'quota_ledger_path'],
@@ -75,21 +89,33 @@ async function readYamlIfPresent(file) {
   return doc.toJS() ?? undefined;
 }
 
+function collectLegacySearxngHits(gatewayConfig) {
+  return LEGACY_SEARXNG_CONFIG
+    .filter((entry) => hasPathOwn(gatewayConfig, entry.path))
+    .map((entry) => entry.message);
+}
+
+function collectLegacySecretHits(gatewayConfig) {
+  return LEGACY_SECRET_PATHS
+    .filter(({ path: segments }) => hasPathOwn(gatewayConfig, segments))
+    .map(({ path: segments, hint }) => `gateway.yaml 的 ${segments.join('.')}（请改用 ${hint}）`);
+}
+
 function collectGatewayHits(gatewayConfig) {
   const searchHits = [];
   const secretHits = [];
-  if (gatewayConfig === undefined) return { searchHits, secretHits };
+  const searxngHits = [];
+  if (gatewayConfig === undefined) return { searchHits, secretHits, searxngHits };
   for (const segments of LEGACY_SEARCH_CONFIG_PATHS) {
     if (hasPathOwn(gatewayConfig, segments)) {
       searchHits.push(`gateway.yaml 的 ${segments.join('.')}`);
     }
   }
-  for (const { path: segments, hint } of LEGACY_SECRET_PATHS) {
-    if (hasPathOwn(gatewayConfig, segments)) {
-      secretHits.push(`gateway.yaml 的 ${segments.join('.')}（请改用 ${hint}）`);
-    }
-  }
-  return { searchHits, secretHits };
+  return {
+    searchHits,
+    secretHits: collectLegacySecretHits(gatewayConfig),
+    searxngHits: collectLegacySearxngHits(gatewayConfig),
+  };
 }
 
 async function collectLegacyHits(installRoot) {
@@ -113,7 +139,7 @@ async function collectLegacyHits(installRoot) {
   return { gatewayConfig, platformHits, ...collectGatewayHits(gatewayConfig) };
 }
 
-function buildLegacyErrors({ gatewayConfig, platformHits, searchHits, secretHits }) {
+function buildLegacyErrors({ gatewayConfig, platformHits, searchHits, secretHits, searxngHits }) {
   const errors = [];
   const storageHits = RETIRED_STORAGE_PATHS.filter((segments) => hasPathOwn(gatewayConfig, segments));
   if (storageHits.length > 0) {
@@ -134,6 +160,7 @@ function buildLegacyErrors({ gatewayConfig, platformHits, searchHits, secretHits
       `检测到旧版密钥字段（含空值）：${secretHits.join('；')}。gateway.yaml 不再接受密钥，请改用 secrets.yaml。`,
     );
   }
+  errors.push(...searxngHits);
   return errors;
 }
 
@@ -217,6 +244,22 @@ function resolveSecretToken(currentToken) {
   return generateToken();
 }
 
+const DEFAULT_SEARXNG_TIMEOUT_MS = 5000;
+
+function applySearxngSourceDefault(configDoc, searxngUrl, overwrite) {
+  // 仅首次从模板创建配置时显式写入；已有配置（含空 sources / 纯 MCP）重装时绝不注入。
+  if (!overwrite) return;
+  const base = ['search', 'sources', 'searxng'];
+  const existingType = configDoc.getIn([...base, 'type']);
+  // 同 ID 若是其他类型，也绝不覆盖。
+  if (existingType !== undefined && existingType !== 'searxng') return;
+  configDoc.setIn(base, configDoc.createNode({
+    type: 'searxng',
+    url: searxngUrl,
+    timeout_ms: DEFAULT_SEARXNG_TIMEOUT_MS,
+  }));
+}
+
 export async function prepareConfig({
   installRoot,
   currentDir,
@@ -251,11 +294,12 @@ export async function prepareConfig({
   // 首次从 example 复制时写入 CLI 默认值；升级/重装只补缺失键，保留用户已有配置。
   const defaults = [
     [['gateway', 'port'], port],
-    [['searxng', 'url'], searxngUrl],
     [['flaresolverr', 'url'], flaresolverrUrl],
     [['flaresolverr', 'enabled'], Boolean(flaresolverrEnabled)],
   ];
   applyConfigDefaults(configDoc, defaults, configCreated);
+  // 本地托管实例固定写入 search.sources.searxng；不再写旧顶层固定单例配置。
+  applySearxngSourceDefault(configDoc, searxngUrl, configCreated);
   await writeAtomic(configPath, String(configDoc));
 
   const secretsDoc = parseDocument(await fs.readFile(secretsPath, 'utf8'));

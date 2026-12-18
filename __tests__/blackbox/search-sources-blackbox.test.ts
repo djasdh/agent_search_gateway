@@ -10,13 +10,13 @@ let env: BlackboxEnv;
 
 beforeAll(async () => {
   env = await startBlackboxGateway({
+    searxng: false,
     extraSearchYaml: [
       "  routing:",
       "    categories:",
       "      bbdemo:",
       "        mode: auto",
       "        resident: [gateway.search:bbdemo]",
-      "        exclude: [searxng]",
     ],
   });
 }, 30_000);

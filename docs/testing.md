@@ -27,6 +27,18 @@ npm run build
 | Chromium 渲染隔离、逐跳访问控制、资源回收 | `browser-isolated.test.ts`、`extensions/pages.test.ts` |
 | 正式调度与单源诊断使用同一批服务 | `bench-plugin-services.test.ts` |
 
+## 无状态搜索与契约测试
+
+当前工作区已包含以下目标验收文件；它们用于核验契约，端到端能力是否完成以实际执行结果为准，不因文件存在而视为已实现：
+
+| 路径（`__tests__/` 下） | 核验内容 |
+| --- | --- |
+| `settings.test.ts`、`cli/config.test.ts` | 显式 `search.sources`（SearXNG、MCP HTTP/stdio）schema 与归一化；旧顶层 `searxng`、`search.routing.searxng_role`、`search.engines` 等拒绝并指出路径 |
+| `stateless-contract.test.ts` | `source-error` 13 类穷尽、状态 100–599、优先级与字段脱敏；`billing` 新字段校验、诊断与当次汇总（零/未知/混合单位币种/重复回包/不跨请求累计） |
+| `stateless-errors.test.ts` | T1 历史无关、T2 来源置换、T4 截止与取消、单源/正式/最终 MCP 端口 `isError` 与首码/类别一致 |
+| `stateless-ports.test.ts` | 真实 MCP HTTP/stdio 字段映射、三方融合与坏 JSON 不吞结果、双 SearXNG 隔离、零配置零探测、旧配置拒绝、未知源零出站 |
+| `stateless-chaos.test.ts` | 连接/正文故障、迟到响应、并发/取消终态、无重复计量与资源清理 |
+
 ## 虚拟时钟和 fuzz
 
 `npm test` 包含属性测试。单独执行 `npm run test:fuzz` 时，默认每个属性运行 50 次并打印种子；指定 `--property` 可只运行一组。
@@ -45,7 +57,8 @@ npm run test:fuzz -- --property plugin.http --seed 20261218 --runs 100
 | `plugin.http` | 多跳重定向与逐跳故障、整次超时、请求与宿主取消、大小上限、迟到响应释放和计时器清理 |
 | `fetch.deadline` | 多跳延迟、挂起、整次超时、调用方取消和迟到响应释放 |
 | `search.candidates` | 原始行范围、非法引用、候选身份、多图合并、跨源分数尺度和展示追溯 |
-| `search.stateful`、`search.connection` | 搜索故障恢复、重复出站、并发槽和终态指标 |
+| `search.stateful` | 请求序列与故障模式、预算/超时、终态唯一、无跨请求历史与遗留计时器 |
+| `search.connection` | 并发槽、排队与取消、重复出站、终态指标与资源回收 |
 | `flaresolverr.stateful` | 共享队列、失败释放及恢复 |
 | `network.searxng`、`network.direct`、`network.flaresolverr` | 响应头和响应体的延迟、断流、挂起与错误分类 |
 

@@ -90,9 +90,9 @@ export interface ManifestInput {
   resumeInfo?: RunManifest["resumeInfo"];
 }
 
-export function configDigestOf(settings: Settings, secrets: LoadedSettings["secrets"]): string {
-  const secretValues = collectSecretStrings(secrets);
-  return sha256Hex(stableStringify(redactValue(settings, { secretValues })));
+export function configDigestOf(settings: Settings, _secrets?: LoadedSettings["secrets"]): string {
+  // 摘要只输出哈希，用于识别任何有效配置变化（含凭据/传输参数）；不落原值。
+  return sha256Hex(stableStringify(settings));
 }
 
 export function createManifest(input: ManifestInput): RunManifest {
@@ -129,11 +129,11 @@ export function createManifest(input: ManifestInput): RunManifest {
     },
     redaction: {
       applied: true,
-      policyVersion: 1,
+      policyVersion: 2,
       notes: [
         "密钥/鉴权头/查询正文与结果正文不落盘；查询只保存摘要与字符数",
-        "配置树按键名与常见凭据格式脱敏，secrets 只记录路径是否已配置",
-        "错误文案经过密钥值替换与常见 Bearer/URL 凭据擦除",
+        "配置树按键名与常见凭据格式脱敏，MCP transport 的 args/env 与 URL 凭据一并擦除",
+        "secrets 只记录路径是否已配置；错误文案经过密钥值替换与常见 Bearer/URL 凭据擦除",
       ],
     },
     runtime: {

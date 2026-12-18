@@ -19,11 +19,9 @@ import type {
 } from "../engines/provider.js";
 import type { SourceCatalog } from "../engines/source-catalog.js";
 import type { Logger } from "../logger.js";
-import type { SearchSettings, SearxngSettings } from "../settings/index.js";
+import type { SearchSettings } from "../settings/index.js";
 import type { CleanResult } from "./clean.js";
 import type { RequestBudget } from "./budget.js";
-import type { SourceRuntimeState } from "./source-state.js";
-import type { SearxngScope } from "../engines/searxng-policy.js";
 import type { PlanCandidate, RoutePlan, RoutePlanBatch } from "./routing.js";
 import type { SourceExecutionMetric } from "./metrics.js";
 import type { Semaphore } from "../utils/semaphore.js";
@@ -36,14 +34,10 @@ export interface SchedulerRequest {
   safeSearch?: string;
   /** 请求的显式单源召回数量；未提供时由源能力与网关默认值解析。 */
   recallLimit?: number;
-  /** 转发给 SearXNG 的原始类别串（保留大小写/顺序）。 */
-  searxngCategories?: string;
-  /** 显式指定的 SearXNG 引擎名（由路由计划传入）。 */
-  searxngEngines?: string[];
-  /** 公网图床仅在 SearXNG 实际被调度时使用。 */
-  queryForSearxng?: () => Promise<string | undefined>;
-  /** 本地图片未取得公网 URL 时跳过 SearXNG（tineye 不参与）。 */
-  disableSearxng?: boolean;
+  /** 本地图片输入需要转换为公网 URL 才能被要求公网图片的源使用。 */
+  imageNeedsPublish?: boolean;
+  /** 仅在调度到需要公网图片的源时按需发布本地图片。 */
+  publicImageUrl?: () => Promise<string | undefined>;
   /** 正式请求入口捕获的 performance.now() 单调时钟起点，源时间线相对该点记录。 */
   requestStartMs: number;
 }
@@ -61,6 +55,8 @@ export interface ScheduledSourceOutcome {
   metric: SourceExecutionMetric;
   /** 响应级展示元数据（answers/corrections/suggestions/infoboxes）；逐条 items 不重复回传。 */
   display?: SearchDisplay;
+  /** 适配器在本次调用准备阶段产生的提示，由交付方展示。 */
+  note?: string;
 }
 
 export interface ScheduleResult {
@@ -78,11 +74,9 @@ export interface ScheduleResult {
 export interface SchedulerDeps {
   catalog: SourceCatalog;
   settings: SearchSettings;
-  searxng: SearxngSettings;
   providerCtx: EngineProviderContext;
   logger: Logger;
   budget: RequestBudget;
-  state: SourceRuntimeState;
   sourceSemaphores: Map<string, Semaphore>;
   clean: (
     sourceId: string,
@@ -91,8 +85,6 @@ export interface SchedulerDeps {
   ) => CleanResult;
   /** 外部对象插件注册表；用于校验候选引用。 */
   objectPlugins?: ReadonlyMap<string, unknown>;
-  /** 仅在 SearXNG 实际被调度前调用（用于配置探测/校验；纯原生请求不触发）。 */
-  prepareSearxng: () => Promise<SearxngScope | undefined>;
 }
 
 function orderOutcomesByPlan(outcomes: ScheduledSourceOutcome[], plan: RoutePlan): ScheduledSourceOutcome[] {
@@ -122,7 +114,7 @@ function metricForCandidate(candidate: PlanCandidate): SourceExecutionMetric {
   const isExcluded = candidate.skipReason === "excluded" || candidate.skipReason === "not_allowed";
   return {
     sourceId: candidate.sourceId,
-    role: candidate.isSearxng ? "searxng" : candidate.role,
+    role: candidate.role,
     batch: candidate.batch,
     planned: !isExcluded,
     called: false,

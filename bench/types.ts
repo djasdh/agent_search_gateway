@@ -51,12 +51,16 @@ export interface SourceDescriptor {
   enabled: boolean | null;
   available: boolean | null;
   routing?: string[];
-  origin?: "provider" | "configured-searxng";
-  notes?: string[];
+  /** 通用源协议/提供者标识，不区分固定 SearXNG 等旧专属模型。 */
+  provider?: string;
+  skipReason?: string;
+  parentId?: string;
+  acceptsUnknownCategory?: boolean;
+  requiresPublicImage?: boolean;
+  timeoutMs?: number;
 }
 
 export interface DependencyStatus {
-  searxng?: { url?: string; timeoutMs?: number; configured: boolean; probed?: boolean };
   search?: {
     maxResults?: number;
     maxResultsCap?: number;

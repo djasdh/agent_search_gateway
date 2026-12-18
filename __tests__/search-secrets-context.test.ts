@@ -36,7 +36,6 @@ function exaFetchRecorder(calls: Array<{ url: string; headers: Record<string, st
 
 function exaSettings() {
   return makeSettings({
-    searxng: { url: "http://searxng.test", timeout_ms: 200 },
     rerank: { enabled: false, engine_boost: {} },
     search: {
       exa: { enabled: true },
@@ -53,9 +52,9 @@ describe("SearchService secrets.search 上下文", () => {
     const deps: SearchSettingsDeps = {
       search: settings.search,
       rerank: settings.rerank,
-      searxng: settings.searxng,
       secrets: { search: secrets.search },
     };
+    expect("searxng" in deps).toBe(false);
     const svc = createSearchService(deps, domainFilter, silentLogger);
     const res = await svc.search({
       query: "secret context",

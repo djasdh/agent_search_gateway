@@ -26,9 +26,59 @@ function load(dir: string, env: NodeJS.ProcessEnv = {}) {
   });
 }
 
+function loadYaml(yaml: string) {
+  const d = tempDir();
+  writeFile(d, "gateway.yaml", yaml);
+  return load(d);
+}
+
+function rejectionMessage(yaml: string): string {
+  try {
+    return String(loadYaml(yaml));
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+function expectRejected(yaml: string, pattern: RegExp): void {
+  const d = tempDir();
+  writeFile(d, "gateway.yaml", yaml);
+  expect(() => load(d), yaml).toThrow(pattern);
+}
+
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
+
+const MCP_HTTP_SOURCE = {
+  type: "mcp",
+  transport: { type: "http", url: "https://mcp.example.com/rpc" },
+  tool: "lookup",
+  categories: ["general"],
+  input: { query: "q", limit: "count" },
+  output: {
+    items: "hits",
+    ref: "url",
+    text: "summary",
+    score: "weight",
+    billing: "billing",
+  },
+};
+
+const MCP_STDIO_SOURCE = {
+  type: "mcp",
+  transport: { type: "stdio", command: "node", args: ["lookup-server.mjs"] },
+  tool: "lookup",
+  categories: ["general"],
+  input: { query: "q", limit: "count" },
+  output: {
+    items: "hits",
+    ref: "url",
+    text: "summary",
+    score: "weight",
+    billing: "billing",
+  },
+};
 
 describe("loadSettings (gateway.yaml + secrets.yaml)", () => {
   it("配置文件不存在时抛错", () => {
@@ -42,13 +92,15 @@ describe("loadSettings (gateway.yaml + secrets.yaml)", () => {
     expect(() => load(d)).toThrow();
   });
 
-  it("使用默认值当配置省略", () => {
+  it("使用默认值当配置省略：search.sources 默认空对象，无旧 searxng 设置", () => {
     const d = tempDir();
     writeFile(d, "gateway.yaml", "gateway:\n  host: 127.0.0.1\n");
     const { settings, secrets } = load(d);
     expect(settings.gateway.host).toBe("127.0.0.1");
     expect(settings.gateway.port).toBe(3000);
-    expect(settings.searxng.url).toBe("http://127.0.0.1:8888");
+    expect("searxng" in settings).toBe(false);
+    expect(settings.search.sources).toEqual({});
+    expect("searxng_role" in settings.search.routing).toBe(false);
     expect(settings.flaresolverr.url).toBe("http://127.0.0.1:8192");
     expect(settings.search.max_results).toBe(10);
     expect(settings.ad_filter.level).toBe("ads");
@@ -61,7 +113,6 @@ describe("loadSettings (gateway.yaml + secrets.yaml)", () => {
     expect(settings.search.category_timeout_ms).toEqual({});
     expect(settings.search.fanout_default).toBe(1);
     expect(settings.search.routing.default_role).toBe("rotating");
-    expect(settings.search.routing.searxng_role).toBe("fallback");
     expect(settings.search.routing.categories).toEqual({});
     expect(settings.search.reverse_image.sources).toEqual(["tracemoe", "saucenao", "baidu"]);
     expect("engines" in settings.search).toBe(false);
@@ -74,7 +125,14 @@ describe("loadSettings (gateway.yaml + secrets.yaml)", () => {
     expect(secrets.browser.proxy_password).toBe("");
   });
 
-  it("读取完整配置", () => {
+  it("defaultSettings 与空配置一致：无顶层 searxng、sources 为空", () => {
+    const defaults = defaultSettings();
+    expect(defaults.search.sources).toEqual({});
+    expect("searxng" in defaults).toBe(false);
+    expect("searxng_role" in defaults.search.routing).toBe(false);
+  });
+
+  it("读取完整配置（显式 search.sources）", () => {
     const d = tempDir();
     writeFile(
       d,
@@ -83,16 +141,17 @@ describe("loadSettings (gateway.yaml + secrets.yaml)", () => {
 gateway:
   host: 0.0.0.0
   port: 4000
-searxng:
-  url: http://localhost:9999/
-  timeout_ms: 5000
 search:
   max_results: 20
   max_result_chars: 300
   fanout_default: 3
+  sources:
+    web:
+      type: searxng
+      url: http://localhost:9999/
+      timeout_ms: 5000
   routing:
     default_role: resident
-    searxng_role: exclude
     categories:
       general:
         mode: explicit
@@ -111,13 +170,15 @@ ad_filter:
     const { settings } = load(d);
     expect(settings.gateway.host).toBe("0.0.0.0");
     expect(settings.gateway.port).toBe(4000);
-    expect(settings.searxng.url).toBe("http://localhost:9999");
-    expect(settings.searxng.timeout_ms).toBe(5000);
+    expect(settings.search.sources.web).toEqual({
+      type: "searxng",
+      url: "http://localhost:9999",
+      timeout_ms: 5000,
+    });
     expect(settings.search.max_results).toBe(20);
     expect(settings.search.max_result_chars).toBe(300);
     expect(settings.search.fanout_default).toBe(3);
     expect(settings.search.routing.default_role).toBe("resident");
-    expect(settings.search.routing.searxng_role).toBe("exclude");
     expect(settings.search.routing.categories.general).toEqual({
       mode: "explicit",
       resident: ["searxng:zhihu"],
@@ -130,6 +191,69 @@ ad_filter:
     expect(settings.ad_filter.level).toBe("full");
     expect(settings.ad_filter.extra_domains).toEqual(["spam.com"]);
     expect(settings.ad_filter.allowlist).toEqual(["good.com"]);
+  });
+
+  it("显式 SearXNG 源：默认 timeout_ms=5000，URL 去尾斜杠", () => {
+    const { settings } = loadYaml(
+      [
+        "search:",
+        "  sources:",
+        "    web:",
+        "      type: searxng",
+        "      url: http://localhost:9999///",
+        "",
+      ].join("\n"),
+    );
+    expect(settings.search.sources.web).toEqual({
+      type: "searxng",
+      url: "http://localhost:9999",
+      timeout_ms: 5000,
+    });
+  });
+
+  it("显式 MCP 源（Streamable HTTP 与本地 stdio）读取配置", () => {
+    const { settings } = loadYaml(
+      [
+        "search:",
+        "  sources:",
+        "    remote:",
+        "      type: mcp",
+        "      transport:",
+        "        type: http",
+        "        url: https://mcp.example.com/rpc",
+        "      tool: lookup",
+        "      categories: [general]",
+        "      input:",
+        "        query: q",
+        "        limit: count",
+        "      output:",
+        "        items: hits",
+        "        ref: url",
+        "        text: summary",
+        "        score: weight",
+        "        billing: billing",
+        "    local:",
+        "      type: mcp",
+        "      transport:",
+        "        type: stdio",
+        "        command: node",
+        "        args: [lookup-server.mjs]",
+        "      tool: lookup",
+        "      categories: [general]",
+        "      input:",
+        "        query: q",
+        "        limit: count",
+        "      output:",
+        "        items: hits",
+        "        ref: url",
+        "        text: summary",
+        "        score: weight",
+        "        billing: billing",
+        "",
+      ].join("\n"),
+    );
+    expect(settings.search.sources.remote).toMatchObject(MCP_HTTP_SOURCE);
+    expect(settings.search.sources.local).toMatchObject(MCP_STDIO_SOURCE);
   });
 
   it("读取 secrets.yaml（与设置分离）", () => {
@@ -237,15 +361,91 @@ browser:
       const d = tempDir();
       writeFile(d, "gateway.yaml", text);
       expect(() => load(d), text).toThrow(field);
-      let message = "";
-      try {
-        load(d);
-      } catch (error) {
-        message = error instanceof Error ? error.message : String(error);
-      }
+      const message = rejectionMessage(text);
       expect(message, text).toMatch(/search\.routing\.categories/);
       expect(message, text).not.toMatch(/离线迁移|asg migrate search-sources/);
     }
+  });
+
+  it("顶层 searxng 旧配置（含空对象/空值/明文 URL）→ 明确拒绝并指出字段", () => {
+    const cases = [
+      "searxng:\n  url: http://127.0.0.1:8888\n",
+      "searxng:\n  url: http://127.0.0.1:8888\n  timeout_ms: 5000\n",
+      "searxng:\n  url:\n",
+      "searxng: {}\n",
+      "searxng:\n",
+      "searxng: null\n",
+    ];
+    for (const text of cases) {
+      expectRejected(text, /searxng/);
+    }
+  });
+
+  it("search.routing.searxng_role 旧字段（任何形态）→ 明确拒绝并指出字段", () => {
+    const cases = [
+      "search:\n  routing:\n    searxng_role: fallback\n",
+      "search:\n  routing:\n    searxng_role: exclude\n",
+      "search:\n  routing:\n    searxng_role: resident\n",
+      "search:\n  routing:\n    searxng_role: null\n",
+      "search:\n  routing:\n    searxng_role:\n",
+      "search:\n  routing:\n    searxng_role: \"\"\n",
+    ];
+    for (const text of cases) {
+      expectRejected(text, /searxng_role/);
+    }
+  });
+
+  it("新旧混用：显式 search.sources 同时保留旧 searxng 或 searxng_role → 拒绝", () => {
+    const withLegacyTopLevel = [
+      "searxng:",
+      "  url: http://127.0.0.1:8888",
+      "search:",
+      "  sources:",
+      "    web:",
+      "      type: searxng",
+      "      url: http://127.0.0.1:9999",
+      "",
+    ].join("\n");
+    expectRejected(withLegacyTopLevel, /searxng/);
+
+    const withLegacyRole = [
+      "search:",
+      "  sources:",
+      "    web:",
+      "      type: searxng",
+      "      url: http://127.0.0.1:9999",
+      "  routing:",
+      "    searxng_role: fallback",
+      "",
+    ].join("\n");
+    expectRejected(withLegacyRole, /searxng_role/);
+  });
+
+  it("search.sources 新源类型校验：未知类型、缺字段与 strict 未知字段均拒绝", () => {
+    const cases = [
+      "search:\n  sources:\n    web:\n      type: nope\n      url: http://127.0.0.1:8888\n",
+      "search:\n  sources:\n    web:\n      type: searxng\n",
+      "search:\n  sources:\n    web:\n      type: searxng\n      url: not-a-url\n",
+      "search:\n  sources:\n    web:\n      type: searxng\n      url: http://127.0.0.1:8888\n      bogus: 1\n",
+      "search:\n  sources:\n    web:\n      type: mcp\n      transport:\n        type: http\n      tool: lookup\n",
+      "search:\n  sources:\n    web:\n      type: mcp\n      transport:\n        type: stdio\n        command: node\n      tool: lookup\n      categories: [general]\n      input:\n        query: q\n      output:\n        items: hits\n        ref: url\n        text: summary\n        bogus: 1\n",
+      "search:\n  sources:\n    web:\n      type: mcp\n      transport: {type: grpc, url: http://127.0.0.1:1}\n      tool: lookup\n",
+      "search:\n  sources:\n    web:\n      type: mcp\n      transport:\n        type: http\n        url: https://mcp.example.com/rpc\n      tool: 123\n",
+    ];
+    for (const text of cases) {
+      expectRejected(text, /校验失败/);
+    }
+  });
+
+  it("search.sources 显式空对象合法且不注入默认源", () => {
+    const { settings } = loadYaml("search:\n  sources: {}\n");
+    expect(settings.search.sources).toEqual({});
+    expect(settings.search.routing).not.toHaveProperty("searxng_role");
+  });
+
+  it("未知 search.sources 字段被 strict 拒绝（含 routing.searxng_role 之外的旧字段）", () => {
+    expectRejected("search:\n  sources: []\n", /校验失败/);
+    expectRejected("search:\n  sources:\n", /search\.sources/);
   });
 
   it("reverse_image.sources 接受合法反向图搜插件名，拒绝空名与非字符串", () => {
@@ -364,20 +564,27 @@ embedding:
     expect(settings.embedding.concurrency).toBe(2);
   });
 
-  it("URL 去尾斜杠", () => {
+  it("URL 去尾斜杠（显式 SearXNG 源与 embedding）", () => {
     const d = tempDir();
     writeFile(
       d,
       "gateway.yaml",
       `
-searxng:
-  url: http://localhost:8888///
+search:
+  sources:
+    web:
+      type: searxng
+      url: http://localhost:8888///
 embedding:
   base_url: http://embed:11434///
 `,
     );
     const { settings } = load(d);
-    expect(settings.searxng.url).toBe("http://localhost:8888");
+    expect(settings.search.sources.web).toEqual({
+      type: "searxng",
+      url: "http://localhost:8888",
+      timeout_ms: 5000,
+    });
     expect(settings.embedding.base_url).toBe("http://embed:11434");
   });
 

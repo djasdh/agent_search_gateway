@@ -193,10 +193,24 @@ describe("搜索源结果契约校验", () => {
     const result = validateResult({ ok: true, latencyMs: 1, results: [candidate] }, source, plugins);
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.error.kind).toBe("invalid");
-    expect(result.error.source).toBe(source.id);
+    expect(result.error).toMatchObject({
+      kind: "invalid",
+      category: "invalid_response",
+      source: source.id,
+    });
     expect(result.error.message).toContain("results.0");
     expect(result.error.message).toContain(message);
+  });
+
+  it("畸形外层协议结构标记 protocol_error，与非法候选的 invalid_response 区分", () => {
+    const result = validateResult({ ok: true, latencyMs: 1, results: "not-an-array" }, source, plugins);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toMatchObject({
+      kind: "invalid",
+      category: "protocol_error",
+      source: source.id,
+    });
   });
 
   it("空 ranges 合法但不产出单元，range 指向原文本行不按片段行解释", () => {
@@ -241,7 +255,7 @@ describe("搜索候选的跨源合并与追溯", () => {
       search: {
         routing: {
           categories: {
-            general: { mode: "auto", resident: ["gateway.search:mixed"], exclude: ["searxng"] },
+            general: { mode: "auto", resident: ["gateway.search:mixed"] },
           },
         },
       },
@@ -321,7 +335,6 @@ describe("搜索候选的跨源合并与追溯", () => {
             general: {
               mode: "auto",
               resident: ["gateway.search:single_semantic"],
-              exclude: ["searxng"],
             },
           },
         },
@@ -461,7 +474,6 @@ describe("搜索候选的跨源合并与追溯", () => {
             general: {
               mode: "auto",
               rotating: ["gateway.search:alpha", "gateway.search:beta"],
-              exclude: ["searxng"],
               order: ["gateway.search:alpha", "gateway.search:beta"],
               fanout: 2,
             },
@@ -509,7 +521,7 @@ describe("搜索候选的跨源合并与追溯", () => {
       search: {
         routing: {
           categories: {
-            general: { mode: "auto", resident: ["gateway.search:invalid_candidate"], exclude: ["searxng"] },
+            general: { mode: "auto", resident: ["gateway.search:invalid_candidate"] },
           },
         },
       },
@@ -528,18 +540,22 @@ describe("搜索候选的跨源合并与追溯", () => {
     );
     const outcome = await service.search({ query: "invalid candidate", categories: "general" });
     expect(outcome.ok).toBe(false);
-    expect(outcome.code).toBe("SEARCH_INVALID");
+    expect(outcome.code).toBe("SEARCH_UPSTREAM");
     expect(outcome.results).toBeUndefined();
-    expect(outcome.text).toContain("[SEARCH_INVALID]");
+    expect(outcome.text).toContain("[SEARCH_UPSTREAM]");
+    expect(outcome.text).toContain("invalid_response");
     expect(outcome.text).toContain(message);
     expect(outcome.text).not.toContain("有效候选");
-    expect(outcome.text).not.toContain("请稍后重试");
     expect(metrics.at(-1)).toMatchObject({
-      outcome: "invalid",
-      errorCode: "SEARCH_INVALID",
+      outcome: "upstream_error",
+      errorCode: "SEARCH_UPSTREAM",
       finalCount: 0,
       resultSources: [],
     });
+    const sourceMetric = metrics.at(-1)?.sourceMetrics?.find(
+      (item) => item.sourceId === "gateway.search:invalid_candidate",
+    );
+    expect(sourceMetric?.error).toMatchObject({ category: "invalid_response" });
 
     const single = await service.single({
       sourceId: "gateway.search:invalid_candidate",
@@ -548,9 +564,15 @@ describe("搜索候选的跨源合并与追溯", () => {
       numResults: 10,
     });
     expect(single.ok).toBe(false);
-    expect(single.code).toBe("SEARCH_INVALID");
+    expect(single.code).toBe("SEARCH_UPSTREAM");
     expect(single.finalCount).toBeUndefined();
-    expect(single.metric).toMatchObject({ called: true, rawCount: 0, cleanedCount: 0, status: "failed" });
+    expect(single.metric).toMatchObject({
+      called: true,
+      rawCount: 0,
+      cleanedCount: 0,
+      status: "failed",
+      error: { category: "invalid_response" },
+    });
     expect(calls).toBe(2);
   });
 });
@@ -562,7 +584,7 @@ describe("普通 search 与 single 统一失败码映射", () => {
         search: {
           routing: {
             categories: {
-              general: { mode: "explicit", rotating: [sourceId], exclude: ["searxng"], fanout: 1 },
+              general: { mode: "explicit", rotating: [sourceId], fanout: 1 },
             },
           },
         },
@@ -582,16 +604,16 @@ describe("普通 search 与 single 统一失败码映射", () => {
   }
 
   it.each([
-    ["auth", { kind: "auth", message: "需要登录" }, "SEARCH_AUTH_REQUIRED", "auth_required", "failed"],
-    ["HTTP 401", { kind: "api", status: 401, message: "unauthorized" }, "SEARCH_AUTH_REQUIRED", "auth_required", "failed"],
-    ["HTTP 403", { kind: "api", status: 403, message: "forbidden" }, "SEARCH_AUTH_REQUIRED", "auth_required", "failed"],
-    ["invalid", { kind: "invalid", message: "源拒绝该请求" }, "SEARCH_INVALID", "invalid", "failed"],
-    ["timeout", { kind: "timeout", message: "slow" }, "SEARCH_TIMEOUT", "timeout", "timeout"],
-    ["network", { kind: "network", message: "down" }, "SEARCH_UPSTREAM", "upstream_error", "failed"],
-    ["api", { kind: "api", message: "bad gateway" }, "SEARCH_UPSTREAM", "upstream_error", "failed"],
+    ["auth", { kind: "auth", message: "需要登录" }, "SEARCH_AUTH_REQUIRED", "auth_required", "failed", "authentication"],
+    ["HTTP 401", { kind: "api", status: 401, message: "unauthorized" }, "SEARCH_AUTH_REQUIRED", "auth_required", "failed", "authentication"],
+    ["HTTP 403", { kind: "api", status: 403, message: "forbidden" }, "SEARCH_AUTH_REQUIRED", "auth_required", "failed", "permission_denied"],
+    ["invalid", { kind: "invalid", message: "源拒绝该请求" }, "SEARCH_UPSTREAM", "upstream_error", "failed", "invalid_response"],
+    ["timeout", { kind: "timeout", message: "slow" }, "SEARCH_TIMEOUT", "timeout", "timeout", "timeout"],
+    ["network", { kind: "network", message: "down" }, "SEARCH_UPSTREAM", "upstream_error", "failed", "network"],
+    ["api", { kind: "api", message: "bad gateway" }, "SEARCH_UPSTREAM", "upstream_error", "failed", "unknown"],
   ] as const)(
     "%s 单失败源 search/single 同码且指标正确",
-    async (_label, error, code, outcomeName, metricStatus) => {
+    async (_label, error, code, outcomeName, metricStatus, category) => {
       setExternalEngineProviders([sourceErrorProvider("failing", error)]);
       const metrics: SearchMetrics[] = [];
       const service = createSearchService(
@@ -604,12 +626,17 @@ describe("普通 search 与 single 统一失败码映射", () => {
       expect(outcome.ok).toBe(false);
       expect(outcome.code).toBe(code);
       expect(outcome.text).toContain(`[${code}]`);
+      expect(outcome.text).toContain(category);
       expect(metrics.at(-1)).toMatchObject({
         outcome: outcomeName,
         errorCode: code,
         finalCount: 0,
         resultSources: [],
       });
+      const failing = metrics.at(-1)?.sourceMetrics?.find(
+        (item) => item.sourceId === "gateway.search:failing",
+      );
+      expect(failing?.error).toMatchObject({ category });
       const single = await service.single({
         sourceId: "gateway.search:failing",
         query: "mapping",
@@ -617,11 +644,15 @@ describe("普通 search 与 single 统一失败码映射", () => {
       });
       expect(single.ok).toBe(false);
       expect(single.code).toBe(code);
-      expect(single.metric).toMatchObject({ called: true, status: metricStatus });
+      expect(single.metric).toMatchObject({
+        called: true,
+        status: metricStatus,
+        error: { category },
+      });
     },
   );
 
-  it("auth/invalid 不附固定稍后重试建议且保留鉴权提示", async () => {
+  it("auth 不附固定稍后重试建议且保留鉴权提示", async () => {
     const auth = {
       ...sourceErrorProvider("auth_hint", { kind: "api", status: 403, message: "denied" }),
       authHint: "请更新 API 凭据。",
@@ -636,18 +667,31 @@ describe("普通 search 与 single 统一失败码映射", () => {
     expect(denied.code).toBe("SEARCH_AUTH_REQUIRED");
     expect(denied.text).toContain("处理：请更新 API 凭据。");
     expect(denied.text).not.toContain("请稍后重试");
+  });
 
+  it("源返回 kind invalid → SEARCH_UPSTREAM / invalid_response，不冒充调用者参数非法", async () => {
     setExternalEngineProviders([
       sourceErrorProvider("invalid_hint", { kind: "invalid", message: "请求内容不合法" }),
     ]);
+    const metrics: SearchMetrics[] = [];
     const invalid = await createSearchService(
       mappingDeps("gateway.search:invalid_hint"),
       { enabled: false, blocked: new Set(), allowlist: new Set(), count: 0 },
       logger,
+      { metricsSink: (metric) => metrics.push(metric) },
     ).search({ query: "invalid", categories: "general" });
-    expect(invalid.code).toBe("SEARCH_INVALID");
+    expect(invalid.code).toBe("SEARCH_UPSTREAM");
+    expect(invalid.text).toContain("[SEARCH_UPSTREAM]");
+    expect(invalid.text).toContain("invalid_response");
     expect(invalid.text).toContain("请求内容不合法");
-    expect(invalid.text).not.toContain("请稍后重试");
+    expect(metrics.at(-1)).toMatchObject({
+      outcome: "upstream_error",
+      errorCode: "SEARCH_UPSTREAM",
+    });
+    const failing = metrics.at(-1)?.sourceMetrics?.find(
+      (item) => item.sourceId === "gateway.search:invalid_hint",
+    );
+    expect(failing?.error).toMatchObject({ category: "invalid_response" });
   });
 });
 
@@ -709,7 +753,7 @@ describe("V2 插件对象发现、读取与搜索引用贯通", () => {
       search: {
         routing: {
           categories: {
-            comments: { mode: "auto", resident: ["gateway.search:video_example"], exclude: ["searxng"] },
+            comments: { mode: "auto", resident: ["gateway.search:video_example"] },
           },
         },
       },

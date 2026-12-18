@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -39,6 +40,17 @@ export { GATEWAY_VERSION };
 
 /** 进程启动时间：health.uptimeSec 按进程计算，而不是按 MCP 会话。 */
 const PROCESS_STARTED_AT = Date.now();
+
+/**
+ * 当前 HTTP 请求的客户端断开信号。MCP SDK 的 extra.signal 只响应协议级
+ * notifications/cancelled；把 Node 层的连接关闭也桥接到正式搜索的取消信号。
+ */
+const clientRequestSignal = new AsyncLocalStorage<AbortSignal | undefined>();
+
+function toolSignal(protocolSignal: AbortSignal): AbortSignal {
+  const httpSignal = clientRequestSignal.getStore();
+  return httpSignal ? AbortSignal.any([protocolSignal, httpSignal]) : protocolSignal;
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -371,15 +383,21 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "health",
     {
       description:
-        "检查网关与各后端（searxng、FlareSolverr）的连通状态。返回 JSON，包含每个后端的 up/down、延迟和错误信息。",
+        "检查网关与已配置后端的连通状态（FlareSolverr、embedding 与显式配置的 SearXNG 实例）。返回 JSON，包含每个后端的 up/down、延迟和错误信息；未配置的搜索源不会被探测。",
     },
     async () => {
       const report = await getHealth(
-        { searxng: settings.searxng, flaresolverr: settings.flaresolverr, embedding: settings.embedding },
+        {
+          search: settings.search,
+          flaresolverr: settings.flaresolverr,
+          embedding: settings.embedding,
+        },
         PROCESS_STARTED_AT,
         semanticHealthSnapshot(settings, semantic),
       );
-      logger.debug(`health probe: searxng=${report.searxng.status} flaresolverr=${report.flaresolverr.status}`);
+      logger.debug(
+        `health probe: searxng=${report.searxng?.status ?? "unconfigured"} flaresolverr=${report.flaresolverr.status}`,
+      );
       return { content: [{ type: "text" as const, text: JSON.stringify(report, null, 2) }] };
     },
   );
@@ -388,7 +406,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "search",
     {
       description:
-        "搜索网页，返回 markdown 文本结果。搜索源按类别路由策略调度（searxng 与网关注册源），自动过滤广告/垃圾域名，并置顶直接回答/建议等元数据。categories 指定类别（如 general、images、search_by_image）；images 返回图片直链（markdown 图片），可再交给 fetch 落盘。可用 engines 或“源标识:类别”（如 gateway.search:exa:news）限定显式源集合；fanout 只控制轮换批次宽度。以图搜图用 categories=search_by_image：query 给图片 URL 或 file@ 引用，或用 image_path 给本地图片路径；searxng 的 tineye 与网关附加源（trace.moe、SauceNAO、百度识图）按类别策略调度，候选按 URL 合并去重。本地图仅在 publish 启用且本次实际选中可用 SearXNG 时发布到公网图床供 tineye 拉取；与网关源同名时用 searxng:<引擎名>（如 searxng:baidu）指定。\n\n" +
+        "搜索网页，返回 markdown 文本结果。搜索源按类别路由策略调度（配置的搜索源实例与扩展注册源），自动过滤广告/垃圾域名，并置顶直接回答/建议等元数据。categories 指定类别（如 general、images、search_by_image）；images 返回图片直链（markdown 图片），可再交给 fetch 落盘。可用 engines 或“源标识:类别”（如 gateway.search:exa:news）限定显式源集合；fanout 只控制轮换批次宽度。以图搜图用 categories=search_by_image：query 给图片 URL 或 file@ 引用，或用 image_path 给本地图片路径；图源按类别策略与源能力调度，候选按 URL 合并去重。本地图仅在 publish 启用且本次实际选中需要公网图床的源时发布；与具名 SearXNG 引擎区分时可使用 searxng:<引擎名>（如 searxng:baidu）。\n\n" +
         "平台能力由第三方扩展提供：安装对应扩展后，扩展注册的 categories 与抓取通道会自动生效；未安装时该类别会判为未知。",
       inputSchema: {
         query: z
@@ -398,11 +416,11 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         image_path: z
           .string()
           .optional()
-          .describe("以图搜图：本地图片路径（网关可读），与 query 里的图片 URL / file@ 引用二选一；需配合 categories=search_by_image；仅 publish 启用且实际选中可用 SearXNG 时才发布到公网图床"),
-        language: z.string().optional().describe("语言代码，如 en/zh-CN，默认按 searxng 实例"),
+          .describe("以图搜图：本地图片路径（网关可读），与 query 里的图片 URL / file@ 引用二选一；需配合 categories=search_by_image；仅 publish 启用且实际选中需要公网图床的源时发布"),
+        language: z.string().optional().describe("语言代码，如 en/zh-CN，省略时使用源默认值"),
         safesearch: z.enum(["0", "1", "2"]).optional().describe("安全搜索：0 无/1 中/2 严"),
         categories: z.string().optional().describe("搜索类别，逗号分隔，如 general,news；images（图片直链）、science（学术）、search_by_image（以图搜图）；支持 源标识:类别 限定显式源（如 gateway.search:exa:news）；扩展注册的类别也可以直接使用"),
-        engines: z.string().optional().describe("显式源集合，逗号分隔；可为网关源标识或 SearXNG 引擎名，同名时用 searxng:<引擎名> 区分（如 searxng:baidu）"),
+        engines: z.string().optional().describe("显式源集合，逗号分隔，使用配置中的源 ID 或 SearXNG 具名引擎（如 searxng:baidu）；未知源 ID 显式选择会报错且不会回退到同名引擎"),
         min_score: z.number().min(0).max(1).optional().describe("最低相关度分数 0-1"),
         num_results: z
           .number()
@@ -423,7 +441,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     },
     async (args, { signal }) => {
       const result = await searchService.search({
-        signal,
+        signal: toolSignal(signal),
         query: args.query ?? "",
         imagePath: args.image_path,
         language: args.language,
@@ -722,7 +740,7 @@ async function handleHealthRequest(runtime: HttpRuntime, res: ServerResponse): P
   // 这样探针与 MCP health 看到同一份 embedding 状态，不会一边 up 一边 down。
   const semantic = await getSemanticRuntime(settings, secrets, logger);
   const report = await getHealth(
-    { searxng: settings.searxng, flaresolverr: settings.flaresolverr, embedding: settings.embedding },
+    { search: settings.search, flaresolverr: settings.flaresolverr, embedding: settings.embedding },
     PROCESS_STARTED_AT,
     semanticHealthSnapshot(settings, semantic),
   );
@@ -913,9 +931,25 @@ async function forwardToTransport(
   sessionId: string | undefined,
   errorPrefix: string,
 ): Promise<void> {
+  const abort = new AbortController();
+  const abortOnClose = (): void => {
+    if (!res.writableEnded && !abort.signal.aborted) abort.abort();
+  };
+  const onResClose = (): void => {
+    abortOnClose();
+    cleanup();
+  };
+  const cleanup = (): void => {
+    res.off("close", onResClose);
+    req.off("aborted", abortOnClose);
+  };
+  res.once("close", onResClose);
+  req.once("aborted", abortOnClose);
   try {
     // 注入 sessionId 到 AsyncLocalStorage：browser_* 工具据此隔离上下文
-    await mcpSessionContext.run(sessionId ?? undefined, () => transport.handleRequest(req, res, body));
+    await mcpSessionContext.run(sessionId ?? undefined, () =>
+      clientRequestSignal.run(abort.signal, () => transport.handleRequest(req, res, body)),
+    );
   } catch (err) {
     logger.error(`${errorPrefix}${String(err)}`);
     if (!res.headersSent) {

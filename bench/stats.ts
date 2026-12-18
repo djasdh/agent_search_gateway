@@ -320,14 +320,12 @@ export function isSourceRateLimited(source: SourceExecutionMetric): boolean {
 }
 
 function isQuotaExhaustedError(error: NonNullable<SourceExecutionMetric["error"]>): boolean {
-  if (error.kind === "quota_exhausted" || error.quotaExhausted === true) return true;
-  return error.status === 402;
+  return error.kind === "quota_exhausted" || error.quotaExhausted === true;
 }
 
 export function isSourceQuotaExhausted(source: SourceExecutionMetric): boolean {
   if (source.skipReason === "quota_exhausted") return true;
-  if (source.error && isQuotaExhaustedError(source.error)) return true;
-  return source.billing?.quotaExhausted === true;
+  return source.error ? isQuotaExhaustedError(source.error) : false;
 }
 
 interface SourceEntry {

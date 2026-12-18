@@ -54,18 +54,21 @@ const display = z.object({
 });
 const common = {
   latencyMs: z.number("延迟必须是有限数字").nonnegative("延迟不能为负"),
-  billing: z.object({
-    calls: z.int().nonnegative().optional(), billedCalls: z.int().nonnegative().optional(),
-    estimatedCostUsd: z.number().nonnegative().optional(), currency: z.string().optional(),
-    billingKnown: z.boolean().optional(),
-  }).optional(),
+  // 计费原值不在此处丢弃；保留任意输入供归一化纯函数校验并记录诊断。
+  billing: z.any().optional(),
 };
 const resultSchema = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), ...common, results: z.array(searchCandidateSchema), display: display.optional().catch(undefined) }),
   z.object({ ok: z.literal(false), ...common, error: z.object({
     kind: z.enum(["timeout", "network", "api", "auth", "invalid"]), message: z.string(),
+    category: z.enum([
+      "invalid_request", "authentication", "permission_denied", "rate_limited",
+      "quota_exhausted", "timeout", "cancelled", "network", "unsupported",
+      "unavailable", "protocol_error", "invalid_response", "unknown",
+    ]).optional(),
     source: z.string().optional(), status: z.number().optional(), upstreamCode: z.string().optional(),
     retryable: z.boolean().optional(), retryAfterMs: z.number().optional(), quotaExhausted: z.boolean().optional(),
+    networkStage: z.string().optional(),
   }) }),
 ]);
 
@@ -119,6 +122,7 @@ function invalidResult(
 ): GatewaySearchResult {
   const error = {
     kind: "invalid" as const,
+    category: malformedEnvelope ? ("protocol_error" as const) : ("invalid_response" as const),
     source: source.id,
     retryable: false,
     message: `源 ${source.displayName} 返回了无效结果：${reason}`,

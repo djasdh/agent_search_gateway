@@ -15,9 +15,7 @@ description: 为 agent-search-gateway（asg）编写或发布 V2 插件时使用
   manifest 模板、`FetchProvider` / `EngineProvider`、`setup(ctx)`、配置与密钥、CI 发布。
 - **Q&A 与示例**：V2 的 fetch 示例见 [`examples/fetch-plugin.ts`](examples/fetch-plugin.ts)，
   搜索源示例见 [`examples/search-engine.ts`](examples/search-engine.ts)。两个模板均需在 manifest 声明 `services: ["http"]`。
-- **旧 V1 文档**：[`legacy/`](legacy/) 只适用于 0.3.x，0.4.0 起不要再按它新建或发布插件。
-  - [`legacy/v1skills.md`](legacy/v1skills.md)：V1 完整指南；
-  - [`legacy/references/`](legacy/references/)：V1 manifest / setup / release 等细节。
+  不再提供 V1 教程或旧版 manifest 入口。
 
 ## 关键边界
 
@@ -38,13 +36,21 @@ description: 为 agent-search-gateway（asg）编写或发布 V2 插件时使用
 4. 配置只写 `gateway.yaml → extensions.<manifest id>.config`；密钥只写
    `secrets.yaml → extensions.<manifest id>.<name>`；键都按 manifest id，不是 engineId。
 5. 搜索源必填 `capabilities(ctx)` 与 `runtime.search(query, options, ctx)`，`id` 必须是
-   `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`；`options` 仅
-   `categories` / `recallLimit` / `signal`，没有 `routing()` / `runtime.plan()`。
+   `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`；`options` 为
+   `categories` / `recallLimit?` / `signal` / `language?` / `safesearch?`，没有 `routing()` / `runtime.plan()`。
    成功返回 `results` 为 `SearchCandidate[]`（不再返回旧网页字段），展示放可选 `display.items`
-   并按 `results` 原始下标对齐，仅用于渲染。`manifest.search_engines` 可选且仅用于展示；外部元数据只写 `requiresV2`
+   并按 `results` 原始下标对齐，仅用于渲染。成功/失败结果均可带可选 `billing`：
+   `upstreamCalls?` / `usage?[] { unit, amount }` / `cost? { currency, amount, estimated }`；
+   缺项不等于零，旧计费字段不被解释为已知用量，非法项由网关记录诊断而不丢弃合法候选。
+   插件只报告错误事实，网关统一分类（13 类标准类别，公开码 `SEARCH_INVALID` / `SEARCH_AUTH_REQUIRED` /
+   `SEARCH_TIMEOUT` / `SEARCH_UPSTREAM`）；自报 `invalid_request` 不冒充调用者错误，非法候选/畸形响应为
+   `invalid_response` → `SEARCH_UPSTREAM`。搜索无跨请求网关状态：429、额度或失败不影响后续请求。
+   `manifest.search_engines` 可选且仅用于展示；外部元数据只写 `requiresV2`
    （限 `secret:<name>` 或 `config:extensions.<manifest id>.config.<path>`）与
    `enabledPathV2`（指向 `extensions.<manifest id>.config.<path>`），加载时归一化为
-   `requires` / `enabledPath`。
+   `requires` / `enabledPath`。网关自身搜索源实例（SearXNG、MCP HTTP/stdio）在
+   `gateway.yaml → search.sources.<id>` 显式配置；旧顶层 `searxng` 与
+   `search.routing.searxng_role` 等旧入口启动即拒绝。
 6. fetch 插件接管后的自身失败结果直接返回，不再回退通用抓取或升级浏览器渲染；`fetch.timeout_ms` 是 `fetch` / `web@` / 第三方对象读取共用的整次总期限，宿主超时或调用方取消返回 `FETCH_TIMEOUT`；插件自身异常仍走原契约（错误码透传或不回退失败）。对象读取宿主超时返回 `OBJECT_TIMEOUT`（`web@` 为 `FETCH_TIMEOUT`），`resolve` 仅真正调用方取消返回 `OBJECT_ABORTED`。
 7. `manifest.objects` 可声明业务对象；非空时入口导出 `resolve(address, { version?, signal }, ctx)`（`provides` 可为 `[]`），`type`/`schema` 必填且 `type` 插件内唯一，`schema` 仅作发现元数据（不走 `config_schema` 校验，当前不用于校验或 Catalog/CLI 展示）。对象按 `manifest.id@address` 寻址，网关保留 `web` / `file`；失败不转交、不猜测；插件自身异常仍按原契约透传 `code` 或 `OBJECT_RESOLVE_FAILED`。
 

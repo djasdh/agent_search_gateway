@@ -202,7 +202,7 @@ function systemdQuote(value, { exec = false } = {}) {
 
 function renderSystemdUnit({ root, nodePath, launcherPath }) {
   return `[Unit]
-Description=Agent Search Gateway（searxng / flaresolverr / gateway）
+Description=Agent Search Gateway（gateway / 已配置搜索源）
 After=network.target
 
 [Service]

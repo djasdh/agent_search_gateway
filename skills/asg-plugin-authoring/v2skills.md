@@ -368,7 +368,7 @@ export const engine = {
   runtime: {
     kind: "search",
 
-    // 统一签名；options 只有 categories / recallLimit? / signal，没有 limit / hot / timeoutMs。
+    // 统一签名；options 包含 categories / recallLimit? / language? / safesearch? / signal，没有 limit / hot / timeoutMs。
     async search(query, options, ctx) {
       // 搜索端可使用可选的 ctx.logger；fetch 上下文没有 logger。
       ctx.logger?.info("example search");
@@ -378,8 +378,8 @@ export const engine = {
       );
       const limit = options.recallLimit ?? 10;
 
-      // 成功返回 { ok: true, results, latencyMs, display? } 或
-      // { ok: false, error: { kind, message }, latencyMs }。
+      // 成功返回 { ok: true, results, latencyMs, display?, billing? } 或
+      // { ok: false, error: { kind, message, category?, ... }, latencyMs, billing? }。
       // results 只含 SearchCandidate 的七个字段：ref / text / key? / version? / score? / range | ranges；
       // 展示信息放 display.items，按 results 原始下标对齐，仅用于渲染，缺失不伪造。
       const ref = `web@https://example.com/search?q=${encodeURIComponent(query)}`;
@@ -421,9 +421,27 @@ URL 输入不建立额外文件授权（未声明 `"files"` 时 `ctx.files` 缺�
 `engine`）；展示字段只能放可选的 `display`（`items` 按 `results` 原始下标对齐），仅用于渲染，不参与
 身份、去重、排序或 `engine_boost`。既有搜索入口接口保持不变。
 
+**可选 `billing`（新契约）**：成功与失败结果都可带 `billing`，源可不报告；缺失不等于零，显式零保留。
+字段仅 `upstreamCalls?: number`（非负整数）、`usage?: Array<{ unit: string; amount: number }>`（单位非空、数量有限且非负）、
+`cost?: { currency: string; amount: number; estimated: boolean }`（币种非空、金额有限且非负、`estimated` 必填）。
+非法字段/项由网关丢弃并记录诊断，不丢弃合法候选；旧字段 `calls` / `billedCalls` / `estimatedCostUsd` /
+`billingKnown` 不解释为已知用量。汇总只按相同单位、相同币种、相同实报/估算口径，部分已知标明覆盖；
+只用于本次请求观测，不跨请求累计。
+
+**错误分类**：插件只提取事实（状态码、明确的类别证据、脱敏有界上游码、明确重试提示、网络阶段等），
+网关统一归一化一次并输出标准类别与公开码：`invalid_request`→`SEARCH_INVALID`；
+`authentication`/`permission_denied`→`SEARCH_AUTH_REQUIRED`；`timeout`→`SEARCH_TIMEOUT`；
+`rate_limited`/`quota_exhausted`/`network`/`unsupported`/`unavailable`/`protocol_error`/`invalid_response`/`unknown`→`SEARCH_UPSTREAM`；
+`cancelled` 是内部取消终态。插件自报的 `invalid_request` 按 `invalid_response` 处理；非法候选/畸形响应归
+`invalid_response`，不归咎调用者参数。HTTP 200 不覆盖业务失败，400/422 不自动等于调用者非法，402/429
+不凭状态或关键词推断额度耗尽。搜索无跨请求网关状态：429、余额耗尽或失败只影响本次请求，不封禁后续调用
+（插件可显式使用隔离缓存/文件/索引，但核心不自动读写历史结果）。
+
 `manifest.search_engines` 可选，仅用于展示：按 `id` 匹配入口 `engine` 补展示名；运行时仍以入口
 `engine.id` 为准。
 CLI 类别覆盖只能绑定 `capabilities(ctx)` 实际声明的类别，不会补造未声明类别。
+网关自身的搜索源实例（SearXNG、MCP HTTP/stdio）在 `gateway.yaml → search.sources.<id>` 显式配置，
+字段与 MCP 输入/输出映射见 `docs/gateway-protocol.md` 1.1；旧顶层 `searxng`、`search.routing.searxng_role` 等旧入口启动即拒绝。
 
 ### 5.1 可选：对象声明与 resolve
 
@@ -614,9 +632,11 @@ Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
 - [ ] setup 幂等，`install` / `status` / `uninstall` 都能重复跑
 - [ ] setup 只写 `ctx.paths.backendDir(id)` / `tempDir`
 - [ ] 搜索返回 `results` 为 `SearchCandidate[]`（不再返回旧网页字段），展示信息放可选 `display.items` 且按 `results` 原始下标对齐
+- [ ] 如报告用量，只用新 `billing` 字段（`upstreamCalls` / `usage[] { unit, amount }` / `cost { currency, amount, estimated }`），不伪造缺失为零、不跨请求累计、不依赖旧计费字段
+- [ ] 错误只提供事实；不把源侧错误标成 `invalid_request`，非法候选/畸形响应走 `invalid_response` → `SEARCH_UPSTREAM`；不假设网关保存跨请求冷却/额度/健康状态
 - [ ] 声明 `objects` 时 `type` 唯一、`schema` 按规则声明且不走 `config_schema` 校验，入口导出 `resolve`；`manifest.id` 不为 `web` / `file`
 - [ ] `engine` 必填 `capabilities(ctx)` 与 `runtime.search`，`id` 为 `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`
-- [ ] 没有 `routing()` / `runtime.plan()`；`options` 只用 `categories` / `recallLimit` / `signal`
+- [ ] 没有 `routing()` / `runtime.plan()`；`options` 只用 `categories` / `recallLimit` / `signal` / `language` / `safesearch`
 - [ ] 外部元数据只写 `requiresV2`（限 `secret:<name>` 或 `config:extensions.<manifest id>.config.<path>`）/ `enabledPathV2`（指向 `extensions.<manifest id>.config.<path>`）
 - [ ] `services` 只声明实际使用的六种服务之一或多个（`cache` / `index` / `http` / `fetch` / `browser` / `files`，无重复/未知项）；代码对每个 `ctx.*` 缺省判空，仅在 `runtime.search` / `fetch` / `resolve` 实际调用中使用、不跨调用保存句柄；元数据钩子、`match` 与 `setup` 不依赖任何服务
 - [ ] 使用缓存时 `remember` 使用传入的 `sharedSignal`，失败/取消/抛错不缓存且不重复 `set` / `delete`；共享 loader 内其他服务默认跟随共享任务，普通调用受请求生命周期与关闭约束；loader 内外部触发的异步回调若继续调用缓存/服务，已用 `AsyncResource.bind` 保留上下文（或回到 loader 异步链）
@@ -643,6 +663,9 @@ Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
 | platform 不对 | `fetch_channels[0].id` 不是 `platform:channel` |
 | 搜索源展示名不对 | 入口 `engine.displayName` 优先于 `search_engines[].name` |
 | 搜索返回旧网页字段 | 插件仍返回 `url/title/content/engine`；应改为 `SearchCandidate` + `display.items` |
+| 旧计费字段无效 | 不要返回 `calls` / `billedCalls` / `estimatedCostUsd` / `billingKnown`；改用 `upstreamCalls` / `usage[]` / `cost`，缺失保留缺项，勿写零 |
+| 源错误被当成调用者参数错误 | 插件自报 `invalid_request` 会被归一化为 `invalid_response` → `SEARCH_UPSTREAM`；参数错误只能来自网关入口 |
+| 网关配置报旧搜索字段 | 搜索源改为 `gateway.yaml → search.sources.<id>`；旧顶层 `searxng`、`search.routing.searxng_role`、`search.engines` 会被拒绝 |
 | 对象读取失败 | 入口没导出 `resolve`、返回了未声明 `type`、`data` 缺失，或 `version` 与请求不一致 |
 | 后端目录拿不到 | manifest 没声明 `backends`，`pluginBackends` 为 `undefined` |
 | 后端显示已安装但不可用 | 只复制了文件，没写 `backendState`，`enabled` 为 false |

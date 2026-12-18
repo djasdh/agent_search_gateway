@@ -200,6 +200,10 @@ platform 从 `fetch_channels[].id` 前缀派生。
 该插件会被跳过并在日志中告警，不影响其它插件与内置实现。成功搜索返回的 `results` 是
 `SearchCandidate[]`，可另带可选 `display`（详见 [`extension-v2-contract.md`](extension-v2-contract.md)）。
 
+搜索插件结果无跨请求状态：失败、429 或额度信息只影响当次调用，网关不保存冷却、封禁、健康分或累计账本。成功/失败结果均可带可选 `billing`（`upstreamCalls?`、`usage?[]`、`cost?{currency, amount, estimated}`）；缺项不等于零、旧计费字段不被解释为已知用量，非法项只记录诊断而不丢弃合法候选。错误由插件提供事实、网关统一归一化为标准类别；插件自报的 `invalid_request` 不冒充调用者错误，非法候选/畸形响应归 `invalid_response` → `SEARCH_UPSTREAM`；公开码与类别表见 [网关协议](gateway-protocol.md) 6.1–6.2。
+
+网关搜索源实例（含 SearXNG 与 MCP HTTP/stdio）在 `gateway.yaml → search.sources.<id>` 显式配置，不通过插件 manifest 配置；字段与字段映射见 [网关协议](gateway-protocol.md) 1.1。旧顶层 `searxng`、`search.routing.searxng_role` 等旧入口启动即拒绝。
+
 `setup` 是**独立于 `provides` 的可选导出**：只在 CLI 的 setup 相关操作（安装/更新/卸载及 `extensions setup`）
 中由 setup worker 读取和执行，网关运行时不调用它，也不因缺少它而影响 `search` / `fetch` 加载。
 
@@ -887,7 +891,7 @@ export GITHUB_TOKEN=ghp_xxx
      扩展入口元数据只读 `enabledPathV2`（指向 `extensions.<manifest id>.config.<path>`）与
      `requiresV2`（限 `secret:<name>` 或 `config:extensions.<manifest id>.config.<path>`），
      加载时归一化为内部 `enabledPath` / `requires`。成功结果必须为 `SearchCandidate[]`，可另带可选
-     `display`；网关不双读旧网页数据项。
+     `display`；网关不双读旧网页数据项。结果可带可选 `billing`，错误由网关统一分类；插件不使用跨请求网关历史。
 7. 声明了 `backends` 时，构造 `pluginBackends`（`ids` / `dir` / `state`）；
 8. 注入上下文：包装 `enabled` / `available` / `fetch` / `runtime`，把递归冻结的 `pluginConfig`、
    `pluginSecrets` 与 `pluginBackends` 放进私有上下文，再传给 `FetchProviderContext` /

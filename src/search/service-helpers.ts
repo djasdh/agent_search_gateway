@@ -7,28 +7,55 @@ import type { RequestBudget } from "./budget.js";
 import type { RoutePlan } from "./routing.js";
 import type { SearchFailure, SearchMetrics, SearchOutcome } from "./service-types.js";
 import { isMalformedEnvelopeError } from "./candidate.js";
+import { publicCodeForCategory } from "./source-error.js";
 
 export function errorRequiresAuth(error: GatewaySearchError | undefined): boolean {
   if (!error) return false;
+  if (error.category) {
+    return error.category === "authentication" || error.category === "permission_denied";
+  }
   return error.kind === "auth" || error.status === 401 || error.status === 403;
+}
+
+function categoryFailureCode(
+  error: GatewaySearchError,
+): NonNullable<SearchOutcome["code"]> | undefined {
+  if (!error.category) return undefined;
+  const code = publicCodeForCategory(error.category);
+  if (code) return code;
+  return error.category === "cancelled" ? ErrorCodes.SEARCH_TIMEOUT : undefined;
+}
+
+function isLegacyAuthError(error: GatewaySearchError): boolean {
+  return error.kind === "auth" || error.status === 401 || error.status === 403;
+}
+
+function isLegacyTimeoutError(error: GatewaySearchError): boolean {
+  return error.kind === "timeout" || error.status === 408 || error.status === 504;
+}
+
+function legacyFailureCode(
+  error: GatewaySearchError,
+): NonNullable<SearchOutcome["code"]> {
+  if (isMalformedEnvelopeError(error)) return ErrorCodes.SEARCH_UPSTREAM;
+  if (isLegacyAuthError(error)) return ErrorCodes.SEARCH_AUTH_REQUIRED;
+  if (isLegacyTimeoutError(error)) return ErrorCodes.SEARCH_TIMEOUT;
+  // 源方返回的 invalid / 4xx 不得冒充调用者级非法输入。
+  return ErrorCodes.SEARCH_UPSTREAM;
 }
 
 /**
  * 源实际失败类型 → 对外错误码；普通 search 与 single 共用。
- * `auth` 是不可恢复的（需要用户登录），不能混进 `SEARCH_UPSTREAM`（语义是“稍后重试”）。
+ * 已归一化的分类直接映射公开码；显式本地 invalid_request 保留 SEARCH_INVALID。
  * 畸形结果外层按上游协议故障处理。
  */
 export function errorCodeForFailure(
   error: GatewaySearchError | undefined,
   skipReason?: string,
 ): NonNullable<SearchOutcome["code"]> {
-  if (skipReason === "missing_credentials" || errorRequiresAuth(error)) {
-    return ErrorCodes.SEARCH_AUTH_REQUIRED;
-  }
-  if (!error || isMalformedEnvelopeError(error)) return ErrorCodes.SEARCH_UPSTREAM;
-  if (error.kind === "timeout") return ErrorCodes.SEARCH_TIMEOUT;
-  if (error.kind === "invalid") return ErrorCodes.SEARCH_INVALID;
-  return ErrorCodes.SEARCH_UPSTREAM;
+  if (skipReason === "missing_credentials") return ErrorCodes.SEARCH_AUTH_REQUIRED;
+  if (!error) return ErrorCodes.SEARCH_UPSTREAM;
+  return categoryFailureCode(error) ?? legacyFailureCode(error);
 }
 
 export function invalidSearchOutcome(message: string): SearchFailure {

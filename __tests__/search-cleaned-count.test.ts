@@ -9,7 +9,7 @@ import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { Logger } from "../src/logger.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
 import { makeFetchStub } from "./helpers/network.js";
-import { makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
+import { configureWeb, makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
 
 const silentLogger = new Logger("error");
 silentLogger.debug = () => {};
@@ -40,10 +40,12 @@ function searxngResult(index: number, host = "ok.example") {
 }
 
 function searxngSettings(extraSearch: Record<string, unknown> = {}) {
-  return makeSettings({
-    searxng: { url: "http://searxng.test", timeout_ms: 200 },
+  const settings = makeSettings({
     rerank: { enabled: false, engine_boost: {} },
     search: {
+      sources: {
+        searxng: { type: "searxng", url: "http://searxng.test", timeout_ms: 200 },
+      },
       routing: {
         categories: {
           general: { mode: "explicit", rotating: ["searxng"], fanout: 1 },
@@ -52,6 +54,8 @@ function searxngSettings(extraSearch: Record<string, unknown> = {}) {
       ...extraSearch,
     },
   });
+  configureWeb(settings, "rotating");
+  return settings;
 }
 
 function makeSvc(
@@ -278,12 +282,23 @@ describe("SearXNG 清洗后条数与来源独立计数（T-09）", () => {
     );
     const metrics: SearchMetrics[] = [];
     const settings = makeSettings({
-      searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
       search: {
+        sources: {
+          searxng: { type: "searxng", url: "http://searxng.test", timeout_ms: 200 },
+        },
         reverse_image: { enabled: true, category: "search_by_image", sources: ["baidu"] },
+        routing: {
+          categories: {
+            search_by_image: {
+              mode: "auto",
+              resident: ["searxng", "gateway.reverse_image:baidu"],
+            },
+          },
+        },
       },
     });
+    configureWeb(settings, "resident");
     const svc = makeSvc(settings, { metrics });
     const outcome = await svc.search({
       query: "https://img.example/source.jpg",

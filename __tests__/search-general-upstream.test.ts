@@ -5,7 +5,7 @@ import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { Logger } from "../src/logger.js";
 import { createSearchService, type SearchMetrics, type SearchParams, type SearchSettingsDeps } from "../src/search/service.js";
 import type { Settings } from "../src/settings/index.js";
-import { deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
+import { configureWeb, deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
 
 const silentLogger = new Logger("error");
 silentLogger.error = () => {};
@@ -210,8 +210,10 @@ function makeDeps(
   secrets = makeSecrets({ search: { deepseek: { api_key: "test-key" } } }),
 ): SearchSettingsDeps {
   const base: DeepPartial<Settings> = {
-    searxng: { url: baseUrl, timeout_ms: 3000 },
     search: {
+      sources: {
+        searxng: { type: "searxng", url: baseUrl, timeout_ms: 3000 },
+      },
       routing: { categories: { general: { resident: ["searxng", "gateway.upstream:deepseek"], order: ["searxng", "gateway.upstream:deepseek"] } } },
       deepseek: {
         enabled: true,
@@ -223,7 +225,9 @@ function makeDeps(
     },
     rerank: { enabled: false, engine_boost: {} },
   };
-  return searchServiceDeps(makeSettings(deepMerge(base, overrides)), secrets);
+  const settings = makeSettings(deepMerge(base, overrides));
+  configureWeb(settings, "fallback");
+  return searchServiceDeps(settings, secrets);
 }
 
 function harnessBlock(results: Array<Record<string, unknown>>): Record<string, unknown> {
@@ -456,17 +460,30 @@ describe("searxng + DeepSeek 通用上游融合", () => {
     expect(r.text).toContain("DeepSeek 上游不可用（timeout）");
   });
 
-  it("searxng 失败但 DeepSeek 成功 → DeepSeek 结果 + 提示", async () => {
+  it("searxng HTTP 500 但 DeepSeek 成功 → 不计为未返回结果，标记不完整与失败源 unavailable", async () => {
     mock.searxngStatus = 500;
     mock.rawResults = [
       { url: "https://deepseek.example/only", title: "DeepSeek Only", summary: "only", rerank_score: 2.4 },
     ];
 
-    const svc = createSearchService(makeDeps(), domainFilter, silentLogger);
+    const metrics: SearchMetrics[] = [];
+    const svc = createSearchService(makeDeps(), domainFilter, silentLogger, {
+      metricsSink: (metric) => metrics.push(metric),
+    });
     const r = await svc.search({ query: "searxng down" });
     expect(r.ok).toBe(true);
     expect(r.text).toContain("DeepSeek Only");
-    expect(r.text).toContain("searxng 未返回结果");
+    expect(r.text).toContain("本次结果不完整");
+    expect(r.text).toContain("SearXNG (searxng)");
+    expect(r.text).toContain("unavailable");
+    expect(r.text).not.toContain("未返回结果");
+    const metric = metrics.at(-1)!;
+    expect(metric.incomplete).toBe(true);
+    expect(metric.sourceMetrics?.find((item) => item.sourceId === "searxng")).toMatchObject({
+      called: true,
+      status: "failed",
+      error: { category: "unavailable", status: 500 },
+    });
   });
 
   it("两边都失败 → ok:false，错误文本包含双方原因", async () => {
@@ -498,7 +515,7 @@ describe("DeepSeek 通用上游参与条件", () => {
   });
 
   it("显式 engines=mock 不调用 DeepSeek", async () => {
-    await expectSkipped({ query: "explicit", engines: "mock" });
+    await expectSkipped({ query: "explicit", engines: "searxng:mock" });
   });
 
   it("空 query 按 C-02 拒绝且不产生任何出站请求", async () => {
@@ -533,7 +550,7 @@ describe("DeepSeek 通用上游参与条件", () => {
 
       resetMock();
       mock.searxngResults = [searchResult("https://searxng.example/mock", "Searxng Explicit", { score: 0.9 })];
-      const explicit = await svc.search({ query: "explicit unavailable upstream", engines: "mock" });
+      const explicit = await svc.search({ query: "explicit unavailable upstream", engines: "searxng:mock" });
       expect(explicit.ok).toBe(true);
       expect(explicit.text).not.toContain("DeepSeek 上游已启用但不可用");
     } finally {
@@ -609,7 +626,11 @@ describe("DeepSeek 通用上游重复请求、指标与部分失败", () => {
       rawCount: 2,
       cleanedCount: 2,
     });
-    expect(upstream?.billing?.calls).toBe(1);
+    expect(upstream?.billing).toBeUndefined();
+    expect(captured[0].billing?.coverage).toMatchObject({
+      knownSources: 0,
+      complete: false,
+    });
     expect(captured[0].incomplete).toBe(false);
   });
 

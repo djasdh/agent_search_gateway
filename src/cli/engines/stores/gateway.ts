@@ -115,6 +115,8 @@ export class GatewayStore implements EngineStore {
     const records: EngineRecord[] = [];
     for (const source of catalog.sources) {
       if (!source.provider) continue;
+      // 配置的 SearXNG 实例与具名引擎由 SearxngStore 管理，这里不重复产出。
+      if (!this.groups.includes(source.provider.group as EngineGroup)) continue;
       records.push(toEngineRecord(source, source.provider));
     }
     return records;

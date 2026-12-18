@@ -1,33 +1,42 @@
 /**
  * 单源执行器：正式调度器与 Bench 单源共用同一条执行路径。
  *
- * 只负责单个源的执行边界：状态/限流与计费、源级并发槽、统一预算与取消、超时、
- * SearXNG 范围注入、结果校验与清洗。调度顺序、批次与兜底由 scheduler 决定。
+ * 只负责单个源的执行边界：源级并发槽、统一预算与取消、超时、公网图片按需准备、
+ * 结果校验与清洗、当次错误分类与用量归一化。调度顺序、批次与兜底由 scheduler 决定。
  */
 
 import type {
+  EngineProvider,
   EngineRuntime,
+  GatewaySearchError,
   GatewaySearchResult,
   SearchDisplay,
+  SearchPreparation,
   SourceSearchOptions,
 } from "../engines/provider.js";
 import type { SourceDescriptor } from "../engines/source-catalog.js";
-import type { SearchSettings, SearxngSettings } from "../settings/index.js";
+import { engineLabelsFor } from "../engines/trusted-labels.js";
+import type { SearchSettings } from "../settings/index.js";
 import type { CleanResult } from "./clean.js";
+import { normalizeCategory } from "./categories.js";
 import { abortError, raceWithAbort, refreshDeadline } from "../utils/timeout.js";
-import { billingMetric } from "./source-state.js";
+import { normalizeSourceError } from "./source-error.js";
+import { normalizeResultBilling } from "./billing.js";
 import { resolveSourceRecall } from "./recall.js";
-import { restrictSearxngRequest } from "../engines/searxng-policy.js";
-import { createSearxngRuntime, type SearxngRuntimeInput } from "../engines/providers/searxng.js";
 import { validateResult } from "./candidate.js";
 import type { SourceExecutionMetric, SourceMetricStatus } from "./metrics.js";
 import { Semaphore } from "../utils/semaphore.js";
 import type { SchedulerDeps, SchedulerRequest, ScheduledSourceOutcome } from "./scheduler.js";
 import type { BudgetChild } from "./budget.js";
 
-type SearxngRestriction = ReturnType<typeof restrictSearxngRequest>;
 type SuccessfulSearchResult = Extract<GatewaySearchResult, { ok: true }>;
 type FailedSearchResult = Extract<GatewaySearchResult, { ok: false }>;
+type PrepareSearch = NonNullable<EngineProvider["prepareSearch"]>;
+
+type PrepareDecision =
+  | { kind: "continue" }
+  | { kind: "stop"; skipReason: string }
+  | { kind: "invalid"; message: string };
 
 /** 单源请求级上下文，贯穿准备、排队与调用阶段。 */
 interface SourceRun {
@@ -43,7 +52,9 @@ interface PreparedSourceCall extends SourceRun {
   callTimeout: number;
   callChild: BudgetChild;
   options: SourceSearchOptions;
-  searxng: { scope: SearxngRestriction; query: string };
+  query: string;
+  runtime?: EngineRuntime;
+  note?: string;
   engineLabels?: string[][];
 }
 
@@ -59,16 +70,17 @@ function ownEntry<T>(record: Record<string, T> | undefined, key: string): T | un
   return record[key];
 }
 
-export function searxngTimeoutForCategory(
+function firstCategoryTimeout(
   settings: SearchSettings,
-  searxng: SearxngSettings,
-  categories: string[],
-): number {
+  categories: readonly string[],
+): number | undefined {
   for (const category of categories) {
-    const configured = ownEntry(settings.category_timeout_ms, category);
+    const configured =
+      ownEntry(settings.category_timeout_ms, category) ??
+      ownEntry(settings.category_timeout_ms, normalizeCategory(category));
     if (configured !== undefined) return configured;
   }
-  return searxng.timeout_ms;
+  return undefined;
 }
 
 /** 响应级展示元数据：逐条 items 已由 page.results + display.items 表达，不重复回传。 */
@@ -80,12 +92,6 @@ function responseDisplayOf(display: SearchDisplay | undefined): SearchDisplay | 
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
-}
-
-function applySourceRole(run: SourceRun): void {
-  const { source, metric } = run;
-  const role = source.isSearxng ? "searxng" : metric.role;
-  if (role !== metric.role) metric.role = role;
 }
 
 function markSkipped(run: SourceRun, reason: string): void {
@@ -121,24 +127,6 @@ function markBudgetUnavailable(run: SourceRun): boolean {
   return false;
 }
 
-function applyStateSkip(run: SourceRun): boolean {
-  const skip = run.deps.state.check(run.source.account, Date.now());
-  if (!skip) return false;
-  const { metric } = run;
-  metric.status = "skipped";
-  metric.skipReason = skip.reason;
-  const base = { kind: skip.reason, message: skip.message };
-  metric.error =
-    skip.retryAfterMs === undefined
-      ? base
-      : {
-          ...base,
-          retryAfterMs: skip.retryAfterMs,
-          retryable: skip.reason === "rate_limited",
-        };
-  return true;
-}
-
 function unavailableReason(source: SourceDescriptor): string | undefined {
   if (source.enabled && source.available && !source.skipReason) return undefined;
   return source.skipReason ?? (source.enabled ? "unavailable" : "disabled");
@@ -147,25 +135,22 @@ function unavailableReason(source: SourceDescriptor): string | undefined {
 function ineligibleReason(source: SourceDescriptor, req: SchedulerRequest): string | undefined {
   const unavailable = unavailableReason(source);
   if (unavailable !== undefined) return unavailable;
-  if (source.isSearxng) {
-    return req.disableSearxng ? "image_not_published" : undefined;
+  if (!source.provider?.runtime) return "no_runtime";
+  if (source.requiresPublicImage && req.imageNeedsPublish && !req.publicImageUrl) {
+    return "image_not_published";
   }
-  return source.provider?.runtime ? undefined : "no_runtime";
+  return undefined;
 }
 
 function skipBeforeQueue(run: SourceRun): boolean {
   const { source, req, metric } = run;
-  if (metric.skipReason && metric.skipReason !== "rate_limited" && metric.skipReason !== "quota_exhausted") {
-    return true;
-  }
-  if (applyStateSkip(run)) return true;
+  if (metric.skipReason) return true;
   const reason = ineligibleReason(source, req);
   if (reason !== undefined) {
     markSkipped(run, reason);
     return true;
   }
-  if (markBudgetUnavailable(run)) return true;
-  return false;
+  return markBudgetUnavailable(run);
 }
 
 /** 解析源级并发槽限额与键，优先按源 id，其次共享账户，再其次源名。 */
@@ -224,11 +209,13 @@ async function acquireSourceSlot(
 
 function readConfiguredTimeout(run: SourceRun): number {
   const { source, req, deps } = run;
-  const provider = source.provider;
-  if (source.isSearxng || !provider) {
-    return searxngTimeoutForCategory(deps.settings, deps.searxng, req.categories);
-  }
-  return provider.timeoutMs?.(deps.providerCtx) ?? deps.settings.request_timeout_ms;
+  const providerTimeout =
+    source.timeoutMs ?? source.provider?.timeoutMs?.(deps.providerCtx);
+  return (
+    firstCategoryTimeout(deps.settings, req.categories) ??
+    providerTimeout ??
+    deps.settings.request_timeout_ms
+  );
 }
 
 function resolveCallTimeout(run: SourceRun): number | undefined {
@@ -248,94 +235,95 @@ function resolveCallTimeout(run: SourceRun): number | undefined {
 
 function applyRecallLimit(run: SourceRun): number | undefined {
   const { source, req, deps, metric } = run;
-  const category = source.capabilities.find((cap) => cap.category === req.categories[0]);
-  // SearXNG 普通/具名/未知类别统一按 page 处理：没有匹配能力的未知类别也不补默认召回量。
-  const capability = category?.recall ?? (source.isSearxng ? { mode: "page" as const } : undefined);
-  const limit = resolveSourceRecall(capability, req.recallLimit, deps.settings.recall_limit);
+  const wanted = normalizeCategory(req.categories[0] ?? "");
+  const category = source.capabilities.find((cap) => cap.category === wanted);
+  const limit = resolveSourceRecall(category?.recall, req.recallLimit, deps.settings.recall_limit);
   if (limit !== undefined) metric.recallLimit = limit;
   return limit;
 }
 
-type SearxngScopeLoad =
-  | { ok: true; scope: SearxngRestriction }
-  | { ok: false };
-
-async function loadSearxngScope(call: PreparedSourceCall): Promise<SearxngScopeLoad> {
-  const { source, req, deps, callChild } = call;
-  try {
-    // 先确认存在可用的免费引擎范围，再触发本地图公网发布。
-    const config = await raceWithAbort(deps.prepareSearxng(), callChild.signal);
-    const engineSpec = source.searxngEngine ?? req.searxngEngines?.join(",");
-    const categorySpec = source.searxngEngine ? undefined : req.searxngCategories;
-    return { ok: true, scope: restrictSearxngRequest(config, engineSpec, categorySpec) };
-  } catch {
-    return { ok: false };
-  }
+function recordPrepareNote(call: PreparedSourceCall, note: string | undefined): void {
+  if (typeof note === "string" && note.length > 0) call.note = note;
 }
 
-async function resolveSearxngQuery(
+function applyPrepareOutcome(
   call: PreparedSourceCall,
-  scope: SearxngRestriction,
-): Promise<{ scope: SearxngRestriction; query: string } | undefined> {
-  const { req, callChild } = call;
-  if (!req.queryForSearxng) return { scope, query: req.query };
+  outcome: SearchPreparation,
+): PrepareDecision {
+  recordPrepareNote(call, outcome.note);
+  if (typeof outcome.skipReason === "string" && outcome.skipReason.length > 0) {
+    return { kind: "stop", skipReason: outcome.skipReason };
+  }
+  if (typeof outcome.invalid === "string" && outcome.invalid.length > 0) {
+    return { kind: "invalid", message: outcome.invalid };
+  }
+  if (outcome.runtime) call.runtime = outcome.runtime;
+  return { kind: "continue" };
+}
+
+async function loadPreparedOutcome(
+  call: PreparedSourceCall,
+  prepareSearch: PrepareSearch,
+): Promise<SearchPreparation | undefined> {
   try {
-    const resolved = await raceWithAbort(req.queryForSearxng(), callChild.signal, callChild.timedOut);
-    if (resolved === undefined) {
-      callChild.dispose();
-      markSkipped(call, "image_not_published");
+    const raw = await raceWithAbort(
+      Promise.resolve(prepareSearch(call.options, call.deps.providerCtx)),
+      call.callChild.signal,
+      call.callChild.timedOut,
+    );
+    if (callStopped(call)) {
+      call.callChild.dispose();
+      markTimeoutOrCancel(call, "budget_exhausted");
       return undefined;
     }
-    return { scope, query: resolved };
+    return raw && typeof raw === "object" ? raw : {};
   } catch {
-    callChild.dispose();
+    call.callChild.dispose();
     markTimeoutOrCancel(call, "timeout");
     return undefined;
   }
 }
 
-async function prepareSearxngCall(call: PreparedSourceCall): Promise<boolean> {
-  if (!call.source.isSearxng) return true;
-  const loaded = await loadSearxngScope(call);
-  if (!loaded.ok) {
+async function prepareSourceRuntime(call: PreparedSourceCall): Promise<PrepareDecision> {
+  const prepareSearch = call.source.provider?.prepareSearch;
+  if (!prepareSearch) return { kind: "continue" };
+  const outcome = await loadPreparedOutcome(call, prepareSearch);
+  if (!outcome) return { kind: "stop", skipReason: call.metric.skipReason ?? "timeout" };
+  const decision = applyPrepareOutcome(call, outcome);
+  if (decision.kind === "stop") {
     call.callChild.dispose();
-    markTimeoutOrCancel(call, "config_timeout");
-    return false;
-  }
-  if (!loaded.scope) {
+    markSkipped(call, decision.skipReason);
+  } else if (decision.kind === "invalid") {
     call.callChild.dispose();
-    markSkipped(call, "no_free_engine");
-    return false;
   }
-  const prepared = await resolveSearxngQuery(call, loaded.scope);
-  if (!prepared) return false;
-  call.searxng = prepared;
-  return true;
+  return decision;
 }
 
-function searxngRuntimeInput(call: PreparedSourceCall): SearxngRuntimeInput {
-  const { req } = call;
-  const input: SearxngRuntimeInput = {
-    url: call.deps.searxng.url,
-    timeoutMs: call.callTimeout,
-    onEngines: (labels) => {
-      call.engineLabels = labels;
-    },
-  };
-  if (req.language !== undefined) input.language = req.language;
-  if (req.safeSearch !== undefined) input.safeSearch = req.safeSearch;
-  const scope = call.searxng.scope;
-  if (scope) {
-    if (scope.engines !== undefined) input.engines = scope.engines;
-    if (scope.categories !== undefined) input.categories = scope.categories;
+async function resolvePublicImageQuery(call: PreparedSourceCall): Promise<boolean> {
+  const { source, req, callChild } = call;
+  if (!source.requiresPublicImage || !req.imageNeedsPublish) return true;
+  if (!req.publicImageUrl) {
+    markSkipped(call, "image_not_published");
+    return false;
   }
-  return input;
-}
-
-function runtimeForSource(call: PreparedSourceCall): EngineRuntime | undefined {
-  if (!call.source.isSearxng) return call.source.provider?.runtime;
-  // SearXNG 也走统一 EngineRuntime 协议；范围限制后的 engines/categories 一并注入。
-  return createSearxngRuntime(searxngRuntimeInput(call));
+  try {
+    const resolved = await raceWithAbort(
+      req.publicImageUrl(),
+      callChild.signal,
+      callChild.timedOut,
+    );
+    if (resolved === undefined) {
+      callChild.dispose();
+      markSkipped(call, "image_not_published");
+      return false;
+    }
+    call.query = resolved;
+    return true;
+  } catch {
+    callChild.dispose();
+    markTimeoutOrCancel(call, "timeout");
+    return false;
+  }
 }
 
 /** 同步刷新子信号期限并判断调用是否已因超时/取消终止。 */
@@ -380,15 +368,21 @@ function buildCallError(
           : `${source.displayName} 请求超时（>${callTimeout}ms）`,
         source: source.id,
         retryable: !canceled,
+        ...(canceled ? { category: "cancelled" as const } : {}),
       },
       latencyMs,
     };
   }
   return {
     ok: false,
-    error: { kind: "network", message: errorMessage(err), source: source.id, retryable: true },
+    error: { kind: "api", message: errorMessage(err), source: source.id },
     latencyMs,
   };
+}
+
+function runtimeForCall(call: PreparedSourceCall): EngineRuntime | undefined {
+  if (call.runtime) return call.runtime;
+  return call.source.provider?.runtime;
 }
 
 async function invokeSourceOnce(
@@ -396,11 +390,11 @@ async function invokeSourceOnce(
   startedPerf: number,
 ): Promise<GatewaySearchResult> {
   try {
-    const runtime = runtimeForSource(call);
+    const runtime = runtimeForCall(call);
     if (!runtime) throw new Error(`源 ${call.source.id} 缺少执行实现`);
-    const query = call.source.isSearxng ? call.searxng.query : call.req.query;
-    const pending = Promise.resolve(runtime.search(query, call.options, call.deps.providerCtx));
+    const pending = Promise.resolve(runtime.search(call.query, call.options, call.deps.providerCtx));
     const raw = await raceWithAbort(pending, call.callChild.signal, call.callChild.timedOut);
+    call.engineLabels = engineLabelsFor(raw);
     const result = validateResult(raw, call.source, call.deps.objectPlugins);
     throwIfCallStopped(call);
     return result;
@@ -409,6 +403,22 @@ async function invokeSourceOnce(
   } finally {
     call.callChild.dispose();
   }
+}
+
+function normalizeCallResult(
+  call: PreparedSourceCall,
+  rawResult: GatewaySearchResult,
+): GatewaySearchResult {
+  let result = rawResult;
+  if (!result.ok) {
+    result = { ...result, error: normalizeSourceError(result.error, call.source.id) };
+  }
+  const normalized = normalizeResultBilling(result, call.source.id);
+  if (normalized.result.billing !== undefined) {
+    call.metric.billing = normalized.result.billing;
+  }
+  call.metric.billingDiagnostics = normalized.diagnostics;
+  return normalized.result;
 }
 
 function cleanSuccessfulResult(
@@ -433,8 +443,12 @@ function cleanSuccessfulResult(
 function failureStatus(call: PreparedSourceCall, err: FailedSearchResult["error"]): SourceMetricStatus {
   const budget = call.deps.budget;
   if (budget.canceled && !budget.timedOut) return "cancelled";
-  if (err.kind === "timeout" || call.callChild.timedOut() || budget.timedOut) return "timeout";
-  return "failed";
+  const timedOut =
+    err.kind === "timeout" ||
+    err.category === "timeout" ||
+    call.callChild.timedOut() ||
+    budget.timedOut;
+  return timedOut ? "timeout" : "failed";
 }
 
 function finalizeCallResult(
@@ -471,6 +485,7 @@ function buildOutcome(
     ...(result.ok ? {} : { error: result.error }),
     metric,
     ...(display ? { display } : {}),
+    ...(call.note ? { note: call.note } : {}),
   };
 }
 
@@ -482,23 +497,18 @@ function logSourceOutcome(call: PreparedSourceCall): void {
 }
 
 async function completeSourceCall(call: PreparedSourceCall): Promise<ScheduledSourceOutcome> {
-  const { source, req, deps, metric } = call;
-  deps.state.beginCall(source.account, source.id, Date.now());
+  const { req, metric } = call;
   metric.called = true;
   metric.status = "failed";
   const startedPerf = performance.now();
   metric.startedAtMs = startedPerf - req.requestStartMs;
 
-  const result = await invokeSourceOnce(call, startedPerf);
+  const rawResult = await invokeSourceOnce(call, startedPerf);
   const endedPerf = performance.now();
   metric.endedAtMs = endedPerf - req.requestStartMs;
   metric.callMs = Math.round((endedPerf - startedPerf) * 100) / 100;
 
-  deps.state.endCall(source.account, source.id, result, Date.now());
-  const accountState = deps.state.accountState(source.account);
-  metric.billing = billingMetric(result);
-  if (accountState.quotaExhausted) metric.billing.quotaExhausted = true;
-
+  const result = normalizeCallResult(call, rawResult);
   const finalized = finalizeCallResult(call, result);
   const outcome = buildOutcome(call, finalized);
   logSourceOutcome(call);
@@ -508,16 +518,51 @@ async function completeSourceCall(call: PreparedSourceCall): Promise<ScheduledSo
 function createPreparedCall(run: SourceRun, callTimeout: number): PreparedSourceCall {
   const callChild = run.deps.budget.child(callTimeout);
   const recallLimit = applyRecallLimit(run);
+  const options: SourceSearchOptions = {
+    ...(recallLimit !== undefined ? { recallLimit } : {}),
+    categories: [...run.req.categories],
+    signal: callChild.signal,
+    ...(run.req.language !== undefined ? { language: run.req.language } : {}),
+    ...(run.req.safeSearch !== undefined ? { safesearch: run.req.safeSearch } : {}),
+  };
   return {
     ...run,
     callTimeout,
     callChild,
-    options: {
-      ...(recallLimit !== undefined ? { recallLimit } : {}),
-      categories: [...run.req.categories],
-      signal: callChild.signal,
-    },
-    searxng: { scope: undefined, query: run.req.query },
+    options,
+    query: run.req.query,
+  };
+}
+
+function invalidPreparedOutcome(
+  call: PreparedSourceCall,
+  message: string,
+): ScheduledSourceOutcome {
+  const error: GatewaySearchError = {
+    kind: "invalid",
+    message,
+    source: call.source.id,
+    category: "invalid_request",
+    retryable: false,
+  };
+  const { metric } = call;
+  metric.status = "failed";
+  metric.rawCount = 0;
+  metric.cleanedCount = 0;
+  metric.error = error;
+  logSourceOutcome(call);
+  return {
+    sourceId: call.source.id,
+    displayName: call.source.displayName,
+    role: metric.role,
+    batch: call.batch,
+    ok: false,
+    cleaned: { results: [], blockedCount: 0 },
+    rawCount: 0,
+    latencyMs: 0,
+    error,
+    metric,
+    ...(call.note ? { note: call.note } : {}),
   };
 }
 
@@ -527,7 +572,10 @@ async function executeWithSlot(run: SourceRun): Promise<ScheduledSourceOutcome |
   if (callTimeout === undefined) return undefined;
 
   const call = createPreparedCall(run, callTimeout);
-  if (!(await prepareSearxngCall(call))) return undefined;
+  const prepared = await prepareSourceRuntime(call);
+  if (prepared.kind === "stop") return undefined;
+  if (prepared.kind === "invalid") return invalidPreparedOutcome(call, prepared.message);
+  if (!(await resolvePublicImageQuery(call))) return undefined;
   if (callStopped(call)) {
     call.callChild.dispose();
     markTimeoutOrCancel(call, "budget_exhausted");
@@ -548,7 +596,6 @@ export async function executeSingleSource(
   metric: SourceExecutionMetric,
 ): Promise<ScheduledSourceOutcome | undefined> {
   const run: SourceRun = { source, req, deps, metric, batch: metric.batch ?? 0 };
-  applySourceRole(run);
   if (skipBeforeQueue(run)) return undefined;
 
   const semaphore = sourceSemaphore(run);

@@ -14,7 +14,189 @@ import { GATEWAY_SOURCES } from "./gateway-sources.js";
  */
 
 const routingRoleSchema = z.enum(["resident", "rotating", "fallback"]);
-const categoryRoleSchema = z.enum(["resident", "rotating", "fallback", "exclude"]);
+
+/** 原型污染防护：用户配置中的映射键与字段路径不得触碰原型链。 */
+const UNSAFE_MAPPING_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+
+const sourceIdSchema = z
+  .string()
+  .min(1, "源 ID 不能为空")
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "源 ID 只能包含字母、数字、点、下划线和连字符")
+  .refine((value) => !UNSAFE_MAPPING_KEYS.has(value), "源 ID 不能使用原型链键名");
+
+function isRecordObject(raw: unknown): raw is Record<string, unknown> {
+  return raw !== null && typeof raw === "object" && !Array.isArray(raw);
+}
+
+function recordKeyIssue(key: string, keySchema: z.ZodType<string>, label: string): string | undefined {
+  if (UNSAFE_MAPPING_KEYS.has(key)) {
+    return `${label} 的键不能使用原型链键名（__proto__/prototype/constructor）`;
+  }
+  const check = keySchema.safeParse(key);
+  return check.success ? undefined : (check.error.issues[0]?.message ?? `${label} 键名非法`);
+}
+
+/** 配置读取结果中的映射不得包含原型链键，键名错误须指向具体字段路径。 */
+function validateRecordKeys(
+  raw: unknown,
+  ctx: { addIssue: (issue: { code: "custom"; path: PropertyKey[]; message: string }) => void },
+  keySchema: z.ZodType<string>,
+  label: string,
+): void {
+  if (!isRecordObject(raw)) return;
+  for (const key of Object.keys(raw)) {
+    const message = recordKeyIssue(key, keySchema, label);
+    if (message !== undefined) ctx.addIssue({ code: "custom", path: [key], message });
+  }
+}
+
+function safeStringRecord(
+  valueSchema: z.ZodType<string>,
+  label: string,
+  keySchema: z.ZodType<string> = z.string().min(1, `${label} 键名不能为空`),
+) {
+  return z.preprocess(
+    (raw, ctx) => {
+      validateRecordKeys(raw, ctx, keySchema, label);
+      return raw;
+    },
+    z.record(z.string(), valueSchema),
+  );
+}
+
+/** 字段映射路径（支持点号分隔的嵌套字段），拒绝空段与原型链段。 */
+function isSafeMappingPath(value: string): boolean {
+  if (value.length === 0 || value.trim() !== value) return false;
+  const segments = value.split(".");
+  return segments.every(
+    (segment) =>
+      segment.length > 0 &&
+      segment.trim() === segment &&
+      !/\s/.test(segment) &&
+      !UNSAFE_MAPPING_KEYS.has(segment),
+  );
+}
+
+const mappingPathSchema = z
+  .string()
+  .min(1, "字段映射不能为空")
+  .refine(isSafeMappingPath, "字段映射不能包含空段、空白或原型链键（__proto__/prototype/constructor）");
+
+/** 仅接受显式 http/https URL；具体字段路径由外层 schema 定位。 */
+const httpUrlSchema = z
+  .string()
+  .trim()
+  .min(1, "URL 不能为空")
+  .refine(
+    (raw) => {
+      try {
+        const parsed = new URL(raw);
+        return (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname.length > 0;
+      } catch {
+        return false;
+      }
+    },
+    { message: "URL 必须是有效的 http/https 地址" },
+  );
+
+export const searxngSourceSchema = z
+  .object({
+    type: z.literal("searxng"),
+    /** 可选显式选择字段；实例的正式标识仍是 search.sources.<id> 的键。 */
+    id: sourceIdSchema.optional(),
+    url: httpUrlSchema,
+    timeout_ms: z.number().int().positive().default(5000),
+  })
+  .strict();
+
+const mcpHeadersSchema = safeStringRecord(
+  z.string(),
+  "transport.headers",
+  z
+    .string()
+    .regex(/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/, "HTTP header 名称非法")
+    .refine((value) => !UNSAFE_MAPPING_KEYS.has(value), "HTTP header 名称不能使用原型链键名"),
+);
+
+const mcpEnvSchema = safeStringRecord(
+  z.string(),
+  "transport.env",
+  z
+    .string()
+    .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "环境变量名称非法")
+    .refine((value) => !UNSAFE_MAPPING_KEYS.has(value), "环境变量名称不能使用原型链键名"),
+);
+
+const mcpHttpTransportSchema = z
+  .object({
+    type: z.literal("http"),
+    url: httpUrlSchema,
+    headers: mcpHeadersSchema.optional(),
+  })
+  .strict();
+
+const mcpStdioTransportSchema = z
+  .object({
+    type: z.literal("stdio"),
+    command: z.string().trim().min(1, "stdio.command 不能为空"),
+    args: z.array(z.string()).optional(),
+    env: mcpEnvSchema.optional(),
+  })
+  .strict();
+
+const mcpTransportSchema = z.discriminatedUnion("type", [
+  mcpHttpTransportSchema,
+  mcpStdioTransportSchema,
+]);
+
+const mcpInputMappingSchema = z
+  .object({
+    query: mappingPathSchema,
+    limit: mappingPathSchema.optional(),
+  })
+  .strict();
+
+const mcpOutputMappingSchema = z
+  .object({
+    items: mappingPathSchema,
+    ref: mappingPathSchema,
+    text: mappingPathSchema,
+    score: mappingPathSchema.optional(),
+    billing: mappingPathSchema.optional(),
+  })
+  .strict();
+
+export const mcpSourceSchema = z
+  .object({
+    type: z.literal("mcp"),
+    /** 可选显式选择字段；实例的正式标识仍是 search.sources.<id> 的键。 */
+    id: sourceIdSchema.optional(),
+    transport: mcpTransportSchema,
+    tool: z.string().trim().min(1, "tool 不能为空"),
+    categories: z
+      .array(z.string().trim().min(1, "categories 不能包含空项"))
+      .min(1, "categories 至少需要一个类别")
+      .refine((items) => new Set(items).size === items.length, "categories 不能包含重复项"),
+    input: mcpInputMappingSchema,
+    output: mcpOutputMappingSchema,
+    timeout_ms: z.number().int().positive().optional(),
+  })
+  .strict();
+
+export const configuredSourceSchema = z.discriminatedUnion("type", [
+  searxngSourceSchema,
+  mcpSourceSchema,
+]);
+
+const configuredSourcesSchema = z
+  .preprocess(
+    (raw, ctx) => {
+      validateRecordKeys(raw, ctx, sourceIdSchema, "search.sources");
+      return raw;
+    },
+    z.record(z.string(), configuredSourceSchema),
+  )
+  .default({});
 
 /** 类别路由策略（M-04）：只引用源标识，不保存组件实例/凭据/健康状态/候选结果。 */
 const categoryRoutingPolicySchema = z
@@ -33,7 +215,6 @@ const categoryRoutingPolicySchema = z
 const searchRoutingSchema = z
   .object({
     default_role: routingRoleSchema.default("rotating"),
-    searxng_role: categoryRoleSchema.default("fallback"),
     categories: z.record(z.string(), categoryRoutingPolicySchema).default({}),
   })
   .strict();
@@ -49,13 +230,6 @@ export const loggingSchema = z
   .object({
     level: z.enum(["debug", "info", "warn", "error"]).default("info"),
     file: z.string().default(""),
-  })
-  .strict();
-
-export const searxngSchema = z
-  .object({
-    url: z.string().url().default("http://127.0.0.1:8888"),
-    timeout_ms: z.number().int().positive().default(10000),
   })
   .strict();
 
@@ -199,6 +373,8 @@ export const searchSchema = z
     source_concurrency: z.record(z.string(), z.number().int().positive().max(32)).default({}),
     /** 请求级统一时间预算（全局排队/源队列/上游/轮换/兜底共享）。 */
     request_timeout_ms: z.number().int().positive().default(60000),
+    /** 搜索源实例：按实例 ID 注册，协议差异由对应适配器解释。默认不注册、不探测任何源。 */
+    sources: configuredSourcesSchema,
     /** 类别路由策略。 */
     routing: searchRoutingSchema.default(() => searchRoutingSchema.parse({})),
     fanout_default: z.number().int().min(1).max(8).default(1),
@@ -367,7 +543,6 @@ export const settingsSchema = z
   .object({
     gateway: gatewaySchema.default(() => gatewaySchema.parse({})),
     logging: loggingSchema.default(() => loggingSchema.parse({})),
-    searxng: searxngSchema.default(() => searxngSchema.parse({})),
     flaresolverr: flaresolverrSchema.default(() => flaresolverrSchema.parse({})),
     search: searchSchema.default(() => searchSchema.parse({})),
     rerank: rerankSchema.default(() => rerankSchema.parse({})),

@@ -9,7 +9,7 @@ import type { SearxngResult } from "../src/search/searxng.js";
 import type { Settings } from "../src/settings/index.js";
 import { ErrorCodes } from "../src/utils/errors.js";
 import { FakeEmbeddingProvider } from "./helpers/fakes.js";
-import { makeSecrets, makeSettings, type DeepPartial } from "./helpers/settings.js";
+import { configureWeb, makeSecrets, makeSettings, type DeepPartial } from "./helpers/settings.js";
 import {
   createSourceRerankFixture,
   parseRenderedResults,
@@ -142,14 +142,28 @@ interface SemanticOptions {
   rerank?: DeepPartial<Settings["rerank"]>;
 }
 
+interface MutableSearchSources {
+  sources?: Record<string, { type: "searxng"; url: string; timeout_ms: number }>;
+}
+
+function registerSemanticWeb(settings: Settings): void {
+  const search = settings.search as unknown as MutableSearchSources;
+  search.sources ??= {};
+  search.sources.searxng = {
+    type: "searxng",
+    url: "http://searxng.test",
+    timeout_ms: 5000,
+  };
+  configureWeb(settings, "fallback");
+}
+
 function semanticSettings(
   fixture: SourceRerankFixture,
   rerank?: DeepPartial<Settings["rerank"]>,
 ): Settings {
   const ids = Object.values(fixture.sourceIds);
   const hasSearxng = ids.includes("searxng");
-  return makeSettings({
-    searxng: { url: "http://searxng.test", timeout_ms: 200 },
+  const settings = makeSettings({
     rerank: {
       enabled: true,
       engine_boost: {},
@@ -161,7 +175,6 @@ function semanticSettings(
       request_timeout_ms: 1000,
       routing: {
         default_role: "rotating",
-        searxng_role: hasSearxng ? "fallback" : "exclude",
         categories: {
           general: {
             mode: "auto",
@@ -175,6 +188,8 @@ function semanticSettings(
     },
     ad_filter: { enabled: false, level: "off" },
   });
+  if (hasSearxng) registerSemanticWeb(settings);
+  return settings;
 }
 
 /**

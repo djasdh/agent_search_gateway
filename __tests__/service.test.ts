@@ -6,7 +6,7 @@ import { Logger } from "../src/logger.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
 import type { SearchSettingsDeps } from "../src/search/service.js";
 import type { Settings } from "../src/settings/index.js";
-import { deepMerge, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
+import { configureWeb, deepMerge, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
 import { FakeEmbeddingProvider } from "./helpers/fakes.js";
 
 const silentLogger = new Logger("error");
@@ -153,9 +153,15 @@ afterAll(() => {
 
 function makeConfig(overrides: DeepPartial<Settings> = {}): SearchSettingsDeps {
   const base: DeepPartial<Settings> = {
-    searxng: { url: `http://127.0.0.1:${searxngPort}`, timeout_ms: 3000 },
+    search: {
+      sources: {
+        searxng: { type: "searxng", url: `http://127.0.0.1:${searxngPort}`, timeout_ms: 3000 },
+      },
+    },
   };
-  return searchServiceDeps(makeSettings(deepMerge(base, overrides)));
+  const settings = makeSettings(deepMerge(base, overrides));
+  configureWeb(settings, "fallback");
+  return searchServiceDeps(settings);
 }
 
 // 广告过滤：block spam.com
@@ -242,7 +248,7 @@ describe("createSearchService", () => {
 
   it("searxng 失败返回结构化错误文本而非崩溃", async () => {
     // 指向一个不存在的端口
-    const cfg = makeConfig({ searxng: { url: "http://127.0.0.1:1" } });
+    const cfg = makeConfig({ search: { sources: { searxng: { url: "http://127.0.0.1:1" } } } });
     const svc = createSearchService(cfg, domainFilter, silentLogger);
     const r = await svc.search({ query: "x" });
     expect(r.ok).toBe(false);
@@ -251,7 +257,7 @@ describe("createSearchService", () => {
 
   it("上游失败时不返回本地语料兜底结果", async () => {
     const provider = new FakeEmbeddingProvider(4);
-    const cfg = makeConfig({ searxng: { url: "http://127.0.0.1:1" } });
+    const cfg = makeConfig({ search: { sources: { searxng: { url: "http://127.0.0.1:1" } } } });
     const svc = createSearchService(cfg, domainFilter, silentLogger, { embeddingProvider: provider });
     const r = await svc.search({ query: "x" });
     expect(r.ok).toBe(false);

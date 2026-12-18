@@ -21,8 +21,8 @@ export function searchServiceDepsFromSettings(
   return {
     search: settings.search,
     rerank: settings.rerank,
-    searxng: settings.searxng,
     secrets: { search: secrets.search },
+    fetch: { max_bytes: settings.fetch.max_bytes },
   };
 }
 

@@ -32,6 +32,44 @@ const LEGACY_SEARCH_CASES: Array<[string, string, RegExp]> = [
   ["quota 紧张阈值", "search:\n  quota_tight_threshold: 0.1\n", /search\.quota_tight_threshold/],
 ];
 
+/** 新契约拒绝的旧 SearXNG 配置：固定顶层 searxng 与 search.routing.searxng_role。 */
+const LEGACY_SEARXNG_CASES: Array<[string, string, RegExp]> = [
+  ["顶层 searxng URL", "searxng:\n  url: http://127.0.0.1:8888\n", /searxng/],
+  [
+    "顶层 searxng 完整旧配置",
+    "searxng:\n  url: http://127.0.0.1:8888\n  timeout_ms: 5000\n",
+    /searxng/,
+  ],
+  ["顶层 searxng 空对象", "searxng: {}\n", /searxng/],
+  ["顶层 searxng 空值", "searxng:\n", /searxng/],
+  ["顶层 searxng null", "searxng: null\n", /searxng/],
+  [
+    "search.routing.searxng_role=fallback",
+    "search:\n  routing:\n    searxng_role: fallback\n",
+    /searxng_role/,
+  ],
+  [
+    "search.routing.searxng_role=exclude",
+    "search:\n  routing:\n    searxng_role: exclude\n",
+    /searxng_role/,
+  ],
+  [
+    "search.routing.searxng_role=null",
+    "search:\n  routing:\n    searxng_role: null\n",
+    /searxng_role/,
+  ],
+  [
+    "新旧混用：sources 与顶层 searxng",
+    "searxng:\n  url: http://127.0.0.1:8888\nsearch:\n  sources:\n    web:\n      type: searxng\n      url: http://127.0.0.1:9999\n",
+    /searxng/,
+  ],
+  [
+    "新旧混用：sources 与 routing.searxng_role",
+    "search:\n  sources:\n    web:\n      type: searxng\n      url: http://127.0.0.1:9999\n  routing:\n    searxng_role: fallback\n",
+    /searxng_role/,
+  ],
+];
+
 const LEGACY_SECRET_CASES: Array<{
   name: string;
   yaml: (value: string) => string;
@@ -76,6 +114,15 @@ const LEGACY_SECRET_CASES: Array<{
   },
 ];
 
+async function rejectionOf(operation: Promise<unknown>): Promise<string> {
+  try {
+    await operation;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  return "";
+}
+
 describe("安装/升级配置守卫", () => {
   it("拒绝已停用的搜索缓存、台账和全局语料配置，允许通用抓取缓存", async () => {
     const root = tmp();
@@ -91,14 +138,17 @@ describe("安装/升级配置守卫", () => {
     writeFileSync(join(root, "gateway.yaml"), yaml);
 
     await expect(assertNoLegacyConfig(root)).rejects.toThrow(field);
-    let message = "";
-    try {
-      await assertNoLegacyConfig(root);
-    } catch (error) {
-      message = error instanceof Error ? error.message : String(error);
-    }
+    const message = await rejectionOf(assertNoLegacyConfig(root));
     expect(message).toMatch(/search\.routing\.categories/);
     expect(message).not.toMatch(/离线迁移|asg migrate search-sources/);
+  });
+
+  it.each(LEGACY_SEARXNG_CASES)("拒绝旧 SearXNG 配置：%s", async (_name, yaml, field) => {
+    const root = tmp();
+    writeFileSync(join(root, "gateway.yaml"), yaml);
+
+    await expect(assertNoLegacyConfig(root)).rejects.toThrow(field);
+    await expect(selfUpdate.assertConfigCompatibleForUpdate(root)).rejects.toThrow(field);
   });
 
   it("同时拒绝旧平台配置段与旧搜索配置", async () => {
@@ -109,20 +159,25 @@ describe("安装/升级配置守卫", () => {
     await expect(assertNoLegacyConfig(root)).rejects.toThrow(/search\.routing\.categories/);
   });
 
-  it("接受含类别路由、fanout 与插件反向图搜源的新配置", async () => {
+  it("接受含类别路由、显式 sources、fanout 与插件反向图搜源的新配置", async () => {
     const root = tmp();
     writeFileSync(
       join(root, "gateway.yaml"),
       [
         "search:",
         "  fanout_default: 2",
+        "  sources:",
+        "    web:",
+        "      type: searxng",
+        "      url: http://127.0.0.1:8888",
+        "      timeout_ms: 5000",
         "  routing:",
         "    categories:",
         "      general:",
         "        mode: explicit",
         "        resident: [gateway.search:exa]",
         "        rotating: [gateway.search:tavily]",
-        "        fallback: [searxng]",
+        "        fallback: [web]",
         "  reverse_image:",
         "    sources: [tracemoe, pixivrev]",
         "",
@@ -130,6 +185,7 @@ describe("安装/升级配置守卫", () => {
     );
 
     await expect(assertNoLegacyConfig(root)).resolves.toBeUndefined();
+    await expect(selfUpdate.assertConfigCompatibleForUpdate(root)).resolves.toBeUndefined();
   });
 
   it.each(LEGACY_SECRET_CASES)(
@@ -140,12 +196,7 @@ describe("安装/升级配置守卫", () => {
       writeFileSync(join(root, "gateway.yaml"), yaml(secretValue));
 
       for (const guard of [assertNoLegacyConfig, selfUpdate.assertConfigCompatibleForUpdate]) {
-        let message = "";
-        try {
-          await guard(root);
-        } catch (error) {
-          message = error instanceof Error ? error.message : String(error);
-        }
+        const message = await rejectionOf(guard(root));
         expect(message).toContain(`gateway.yaml 的 ${field}`);
         expect(message).toContain(hint);
         expect(message).not.toContain(secretValue);
@@ -168,19 +219,16 @@ describe("安装/升级配置守卫", () => {
         const original = yaml(value);
         writeFileSync(configPath, original);
 
-        let message = "";
-        try {
-          await prepareConfig({
+        const message = await rejectionOf(
+          prepareConfig({
             installRoot,
             currentDir,
             port: 3100,
             searxngUrl: "http://127.0.0.1:18888",
             flaresolverrUrl: "http://127.0.0.1:18192",
             flaresolverrEnabled: false,
-          });
-        } catch (error) {
-          message = error instanceof Error ? error.message : String(error);
-        }
+          }),
+        );
 
         expect(message).toContain(`gateway.yaml 的 ${field}`);
         expect(message).toContain(hint);
@@ -217,7 +265,35 @@ describe("安装/升级配置守卫", () => {
     await expect(selfUpdate.assertConfigCompatibleForUpdate(root)).resolves.toBeUndefined();
   });
 
-  it("prepareConfig 遇到旧配置时拒绝且不改写文件", async () => {
+  it.each(LEGACY_SEARXNG_CASES)(
+    "prepareConfig 遇到旧 SearXNG 配置时拒绝且不改写文件：%s",
+    async (_name, yaml, field) => {
+      const currentDir = tmp();
+      copyFileSync(join(ROOT, "gateway.yaml.example"), join(currentDir, "gateway.yaml.example"));
+      copyFileSync(join(ROOT, "secrets.yaml.example"), join(currentDir, "secrets.yaml.example"));
+
+      const installRoot = tmp();
+      const configPath = join(installRoot, "gateway.yaml");
+      writeFileSync(configPath, yaml);
+
+      const message = await rejectionOf(
+        prepareConfig({
+          installRoot,
+          currentDir,
+          port: 3100,
+          searxngUrl: "http://127.0.0.1:18888",
+          flaresolverrUrl: "http://127.0.0.1:18192",
+          flaresolverrEnabled: false,
+        }),
+      );
+
+      expect(message).toMatch(field);
+      expect(readFileSync(configPath, "utf8")).toBe(yaml);
+      expect(existsSync(join(installRoot, "secrets.yaml"))).toBe(false);
+    },
+  );
+
+  it("prepareConfig 遇到旧搜索配置时拒绝且不改写文件", async () => {
     const currentDir = tmp();
     copyFileSync(join(ROOT, "gateway.yaml.example"), join(currentDir, "gateway.yaml.example"));
     copyFileSync(join(ROOT, "secrets.yaml.example"), join(currentDir, "secrets.yaml.example"));
@@ -242,7 +318,63 @@ describe("安装/升级配置守卫", () => {
     expect(existsSync(join(installRoot, "secrets.yaml"))).toBe(false);
   });
 
-  it("安装 CLI 命中旧搜索配置时在切换 current 前退出", () => {
+  it("安装 CLI 命中旧 searxng 配置时在切换 current 前退出", () => {
+    const root = tmp();
+    const configPath = join(root, "gateway.yaml");
+    const original = "searxng:\n  url: http://127.0.0.1:8888\n";
+    writeFileSync(configPath, original);
+
+    const result = spawnSync(
+      process.execPath,
+      [
+        join(ROOT, "scripts/install/cli.mjs"),
+        "--install-root",
+        root,
+        "--switch-current",
+        "--no-deps",
+        "--no-browser",
+        "--no-service",
+        "--no-start",
+      ],
+      { encoding: "utf8" },
+    );
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("searxng");
+    expect(readFileSync(configPath, "utf8")).toBe(original);
+    expect(existsSync(join(root, "data", "current.json"))).toBe(false);
+    expect(existsSync(join(root, "data", "current"))).toBe(false);
+    expect(existsSync(join(root, "secrets.yaml"))).toBe(false);
+  });
+
+  it("安装 CLI 命中 search.routing.searxng_role 时在切换 current 前退出", () => {
+    const root = tmp();
+    const configPath = join(root, "gateway.yaml");
+    const original = "search:\n  routing:\n    searxng_role: fallback\n";
+    writeFileSync(configPath, original);
+
+    const result = spawnSync(
+      process.execPath,
+      [
+        join(ROOT, "scripts/install/cli.mjs"),
+        "--install-root",
+        root,
+        "--switch-current",
+        "--no-deps",
+        "--no-browser",
+        "--no-service",
+        "--no-start",
+      ],
+      { encoding: "utf8" },
+    );
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("search.routing.searxng_role");
+    expect(readFileSync(configPath, "utf8")).toBe(original);
+    expect(existsSync(join(root, "data", "current.json"))).toBe(false);
+  });
+
+  it("安装 CLI 命中旧搜索路由配置时在切换 current 前退出", () => {
     const root = tmp();
     const configPath = join(root, "gateway.yaml");
     const original = "search:\n  quota_tight_threshold: 0.1\n";
@@ -275,7 +407,10 @@ describe("安装/升级配置守卫", () => {
 
   it("安装 CLI --launch-only 不重写配置且行为不变", () => {
     const root = tmp();
-    writeFileSync(join(root, "gateway.yaml"), "gateway:\n  port: 4321\nsearch:\n  engines: []\n");
+    writeFileSync(
+      join(root, "gateway.yaml"),
+      "gateway:\n  port: 4321\nsearch:\n  sources:\n    web:\n      type: searxng\n      url: http://127.0.0.1:8888\n",
+    );
 
     const result = spawnSync(
       process.execPath,
@@ -295,13 +430,16 @@ describe("自更新配置守卫", () => {
 
     await expect(selfUpdate.assertConfigCompatibleForUpdate(root)).rejects.toThrow(field);
     await expect(selfUpdate.assertNoLegacyConfig(root)).rejects.toThrow(field);
-    let message = "";
-    try {
-      await selfUpdate.assertConfigCompatibleForUpdate(root);
-    } catch (error) {
-      message = error instanceof Error ? error.message : String(error);
-    }
+    const message = await rejectionOf(selfUpdate.assertConfigCompatibleForUpdate(root));
     expect(message).not.toMatch(/离线迁移|asg migrate search-sources/);
+  });
+
+  it.each(LEGACY_SEARXNG_CASES)("切换版本前拒绝旧 SearXNG 配置：%s", async (_name, yaml, field) => {
+    const root = tmp();
+    writeFileSync(join(root, "gateway.yaml"), yaml);
+
+    await expect(selfUpdate.assertConfigCompatibleForUpdate(root)).rejects.toThrow(field);
+    await expect(selfUpdate.assertNoLegacyConfig(root)).rejects.toThrow(field);
   });
 
   it("拒绝旧平台配置段与无法解析的 YAML", async () => {
@@ -328,6 +466,11 @@ describe("自更新配置守卫", () => {
       [
         "search:",
         "  fanout_default: 1",
+        "  sources:",
+        "    web:",
+        "      type: searxng",
+        "      url: http://127.0.0.1:8888",
+        "      timeout_ms: 5000",
         "  routing:",
         "    categories:",
         "      general:",

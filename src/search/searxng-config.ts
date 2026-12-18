@@ -1,14 +1,15 @@
 import type { Logger } from "../logger.js";
-import { startTimeout } from "../utils/timeout.js";
+import { isAbortLikeError, startTimeout } from "../utils/timeout.js";
 import { availableEngineSample, invalidSearchOutcome, splitList } from "./service-helpers.js";
-import type {
-  SearchFailure,
-  SearchParams,
-  SearxngConfigSnapshot,
-} from "./service-types.js";
+import type { SearxngScope } from "../engines/searxng-policy.js";
+import type { SearchFailure, SearchParams } from "./service-types.js";
 
-/** searxng /config 的 enabled 引擎集合缓存时长。 */
-const ENABLED_ENGINES_TTL_MS = 60_000;
+/** `/config` 快照；探测由配置的 SearXNG 适配器实例在本次请求内完成。 */
+export interface SearxngConfigSnapshot extends SearxngScope {
+  categories: Set<string>;
+  /** 生成快照的实例标识（用于未知类别提示的源名）。 */
+  sourceLabel?: string;
+}
 
 interface RawEngine {
   name?: string;
@@ -19,11 +20,6 @@ interface RawEngine {
 interface RawConfig {
   engines?: RawEngine[];
   categories?: unknown;
-}
-
-interface ConfigTimeout {
-  signal: AbortSignal;
-  timedOut(): boolean;
 }
 
 function isNamedEngine(engine: RawEngine): boolean {
@@ -55,73 +51,141 @@ function parseDeclaredCategories(raw: unknown): Set<string> {
   return categories;
 }
 
-function parseConfigSnapshot(data: RawConfig): SearxngConfigSnapshot {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseConfigSnapshot(data: unknown, sourceLabel?: string): SearxngConfigSnapshot | undefined {
+  if (!isRecord(data)) return undefined;
+  const raw: RawConfig = {
+    engines: Array.isArray(data.engines) ? (data.engines as RawEngine[]) : [],
+    categories: data.categories,
+  };
   const engines = new Set<string>();
   const engineCategories = new Map<string, string[]>();
-  const engineList = data.engines ?? [];
+  const engineList = raw.engines ?? [];
   const hasEngineList = engineList.some(isNamedEngine);
   for (const engine of engineList) addEnabledEngine(engines, engineCategories, engine);
   return {
     engines,
-    categories: parseDeclaredCategories(data.categories),
+    categories: parseDeclaredCategories(raw.categories),
     engineCategories,
     hasEngineList,
+    ...(sourceLabel ? { sourceLabel } : {}),
   };
 }
 
-async function fetchConfigSnapshot(
-  searxngUrl: string,
+export type SearxngConfigProbeOutcome =
+  | { kind: "ok"; config: SearxngConfigSnapshot }
+  | { kind: "timeout" }
+  | { kind: "unavailable" };
+
+/**
+ * 探测单个 SearXNG 实例的 `/config`。
+ *
+ * - 传输/协议/HTTP 失败返回 unavailable，按当次可用信息继续；
+ * - 本次调用期限到达或外部取消返回 timeout，由适配器按本次终态处理；
+ * - 不保留跨请求缓存，多实例各自探测，实例之间互不共享。
+ */
+function probeTimedOut(signal: AbortSignal, timeout: ReturnType<typeof startTimeout>): boolean {
+  return signal.aborted || timeout.timedOut();
+}
+
+type ConfigTextRead =
+  | { kind: "ok"; text: string }
+  | { kind: "timeout" }
+  | { kind: "unavailable" };
+
+function probeErrorOutcome(
   signal: AbortSignal,
-): Promise<SearxngConfigSnapshot> {
-  const res = await fetch(`${searxngUrl}/config`, { signal });
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
-    throw new Error(`HTTP ${res.status}`);
-  }
+  timeout: ReturnType<typeof startTimeout>,
+  err: unknown,
+): ConfigTextRead {
+  return probeTimedOut(signal, timeout) || isAbortLikeError(err)
+    ? { kind: "timeout" }
+    : { kind: "unavailable" };
+}
+
+async function discardConfigResponse(
+  res: Response,
+  signal: AbortSignal,
+  timeout: ReturnType<typeof startTimeout>,
+): Promise<ConfigTextRead> {
+  await res.body?.cancel().catch(() => {});
+  return probeTimedOut(signal, timeout)
+    ? { kind: "timeout" }
+    : { kind: "unavailable" };
+}
+
+async function readSuccessfulConfig(
+  res: Response,
+  signal: AbortSignal,
+  timeout: ReturnType<typeof startTimeout>,
+): Promise<ConfigTextRead> {
   const text = await res.text();
-  return parseConfigSnapshot(JSON.parse(text) as RawConfig);
+  if (probeTimedOut(signal, timeout)) return { kind: "timeout" };
+  return { kind: "ok", text };
 }
 
-async function probeConfig(
-  searxngUrl: string,
+async function readConfigText(
+  baseUrl: string,
   signal: AbortSignal,
-  timeout: ConfigTimeout,
-  logger: Logger,
-): Promise<{ config: SearxngConfigSnapshot; cacheable: boolean } | undefined> {
+  combined: AbortSignal,
+  timeout: ReturnType<typeof startTimeout>,
+): Promise<ConfigTextRead> {
   try {
-    const resSignal = AbortSignal.any([signal, timeout.signal]);
-    const config = await fetchConfigSnapshot(searxngUrl, resSignal);
-    // 仅缓存成功且未被取消/超时的快照；失败与迟到结果留给下一次请求重新探测。
-    const cacheable = !signal.aborted && !timeout.timedOut();
-    return { config, cacheable };
+    const res = await fetch(`${baseUrl}/config`, { signal: combined });
+    if (!res.ok) return await discardConfigResponse(res, signal, timeout);
+    return await readSuccessfulConfig(res, signal, timeout);
   } catch (err) {
-    logger.debug(`enabled engines fetch failed: ${String(err)}`);
-    return undefined;
+    return probeErrorOutcome(signal, timeout, err);
   }
 }
 
-/** 加载 searxng `/config`（已启用引擎 + 类别声明），短期缓存避免重复打网络。 */
+function parseProbeText(text: string, sourceLabel?: string): SearxngConfigProbeOutcome {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return { kind: "unavailable" };
+  }
+  const config = parseConfigSnapshot(raw, sourceLabel);
+  return config ? { kind: "ok", config } : { kind: "unavailable" };
+}
+
+export async function probeSearxngConfig(
+  baseUrl: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+  sourceLabel?: string,
+): Promise<SearxngConfigProbeOutcome> {
+  if (signal.aborted) return { kind: "timeout" };
+  const timeout = startTimeout(timeoutMs);
+  const combined = AbortSignal.any([signal, timeout.signal]);
+  try {
+    const read = await readConfigText(baseUrl, signal, combined, timeout);
+    if (read.kind !== "ok") return read;
+    return parseProbeText(read.text, sourceLabel);
+  } finally {
+    timeout.dispose();
+  }
+}
+
+/** 兼容旧调用的单次探测包装；不跨请求缓存。 */
 export function createSearxngConfigLoader(
   searxngUrl: string,
   logger: Logger,
 ): (signal: AbortSignal) => Promise<SearxngConfigSnapshot | undefined> {
-  let cached: { at: number; config: SearxngConfigSnapshot } | undefined;
+  const baseUrl = searxngUrl.replace(/\/+$/, "");
   return async (signal: AbortSignal): Promise<SearxngConfigSnapshot | undefined> => {
-    const now = Date.now();
-    if (cached && now - cached.at < ENABLED_ENGINES_TTL_MS) return cached.config;
-    const timeout = startTimeout(3000);
-    try {
-      const probed = await probeConfig(searxngUrl, signal, timeout, logger);
-      if (!probed) return undefined;
-      if (probed.cacheable) cached = { at: now, config: probed.config };
-      return probed.config;
-    } finally {
-      timeout.dispose();
-    }
+    const outcome = await probeSearxngConfig(baseUrl, signal, 3000);
+    if (outcome.kind === "ok") return outcome.config;
+    if (outcome.kind === "timeout") logger.debug("enabled engines fetch failed: timeout");
+    return undefined;
   };
 }
 
-/** 校验显式 `engines` 是否可用（复用 `/config` 快照，不额外发请求）。 */
+/** 校验显式 `engines` 是否可用（复用当次 `/config` 快照，不额外发请求）。 */
 export function validateExplicitFilters(
   params: SearchParams,
   config: SearxngConfigSnapshot | undefined,
@@ -138,19 +202,35 @@ export function validateExplicitFilters(
 }
 
 /**
- * 未在 searxng `/config` 或网关 provider 中声明的类别：照常搜索，只在结果末尾提示。
+ * 未在 SearXNG `/config` 或网关 provider 中声明的类别：照常搜索，只在结果末尾提示。
  */
+function knownCategorySet(
+  config: SearxngConfigSnapshot,
+  gatewayCategories: ReadonlySet<string> | undefined,
+): Set<string> {
+  const known = new Set([...config.categories].map((category) => category.toLowerCase()));
+  for (const category of gatewayCategories ?? []) known.add(category.toLowerCase());
+  return known;
+}
+
+function unknownCategories(
+  params: SearchParams,
+  known: ReadonlySet<string>,
+): string[] {
+  return splitList(params.categories).filter((category) => !known.has(category.toLowerCase()));
+}
+
 export function unknownCategoryNote(
   params: SearchParams,
   config: SearxngConfigSnapshot | undefined,
   gatewayCategories: ReadonlySet<string> | undefined,
+  sourceLabel?: string,
 ): string | undefined {
   if (!config || config.categories.size === 0) return undefined;
-  const known = new Set([...config.categories].map((category) => category.toLowerCase()));
-  for (const category of gatewayCategories ?? []) known.add(category.toLowerCase());
-  const unknown = splitList(params.categories).filter((category) => !known.has(category.toLowerCase()));
+  const unknown = unknownCategories(params, knownCategorySet(config, gatewayCategories));
   if (unknown.length === 0) return undefined;
-  return `> 注：类别 ${unknown.join(", ")} 未被 searxng 声明，已按普通搜索处理；若为扩展类别，请先安装对应扩展。`;
+  const label = sourceLabel ?? config.sourceLabel ?? "searxng";
+  return `> 注：类别 ${unknown.join(", ")} 未被 ${label} 声明，已按普通搜索处理；若为扩展类别，请先安装对应扩展。`;
 }
 
 /** 显式过滤（engines/categories）且 0 结果时的提示。 */

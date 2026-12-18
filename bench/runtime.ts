@@ -138,6 +138,33 @@ function catalogFor(settings: Settings, secrets: Secrets) {
   });
 }
 
+function sourceRouteFields(source: ReturnType<typeof catalogFor>["sources"][number]) {
+  const routing = source.capabilities.map((capability) => capability.category);
+  return routing.length > 0 ? { routing } : {};
+}
+
+function sourceTraitFields(
+  source: ReturnType<typeof catalogFor>["sources"][number],
+): Partial<SourceDescriptor> {
+  const fields: Partial<SourceDescriptor> = {};
+  if (source.skipReason) fields.skipReason = source.skipReason;
+  if (source.parentId) fields.parentId = source.parentId;
+  if (source.acceptsUnknownCategory !== undefined) {
+    fields.acceptsUnknownCategory = source.acceptsUnknownCategory;
+  }
+  if (source.requiresPublicImage !== undefined) {
+    fields.requiresPublicImage = source.requiresPublicImage;
+  }
+  if (source.timeoutMs !== undefined) fields.timeoutMs = source.timeoutMs;
+  return fields;
+}
+
+function sourceProviderOf(
+  source: ReturnType<typeof catalogFor>["sources"][number],
+): string {
+  return source.provider?.kind ?? source.kind;
+}
+
 function buildSources(catalog: ReturnType<typeof catalogFor>): SourceDescriptor[] {
   return catalog.sources.map((source) => ({
     id: source.id,
@@ -147,11 +174,9 @@ function buildSources(catalog: ReturnType<typeof catalogFor>): SourceDescriptor[
     ...(source.pluginId ? { pluginId: source.pluginId } : {}),
     enabled: source.enabled,
     available: source.available,
-    ...(source.capabilities.length > 0
-      ? { routing: source.capabilities.map((capability) => capability.category) }
-      : {}),
-    origin: source.isSearxng ? "configured-searxng" : "provider",
-    ...(source.isSearxng ? { notes: ["SearXNG 聚合源；清单采集不主动探测 /config"] } : {}),
+    ...sourceRouteFields(source),
+    provider: sourceProviderOf(source),
+    ...sourceTraitFields(source),
   }));
 }
 
@@ -332,12 +357,6 @@ function buildRuntimeDependencies(
   extensionCounts: ExtensionCounts,
 ): DependencyStatus {
   return {
-    searxng: {
-      url: settings.searxng.url,
-      timeoutMs: settings.searxng.timeout_ms,
-      configured: settings.searxng.url.trim().length > 0,
-      probed: false,
-    },
     search: {
       maxResults: settings.search.max_results,
       maxResultsCap: settings.search.max_results_cap,

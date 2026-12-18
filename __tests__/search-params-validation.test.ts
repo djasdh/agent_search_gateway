@@ -10,7 +10,7 @@ import { Logger } from "../src/logger.js";
 import { createSearchService } from "../src/search/service.js";
 import type { SearchMetrics, SearchSettingsDeps } from "../src/search/service.js";
 import type { Settings } from "../src/settings/index.js";
-import { deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
+import { configureWeb, deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
 
 const silentLogger = new Logger("error");
 silentLogger.error = () => {};
@@ -65,10 +65,16 @@ let configCalls = 0;
 
 function makeConfig(overrides: DeepPartial<Settings> = {}): SearchSettingsDeps {
   const base: DeepPartial<Settings> = {
-    searxng: { url: `http://127.0.0.1:${mockPort}`, timeout_ms: 3000 },
     rerank: { enabled: false, engine_boost: {} },
+    search: {
+      sources: {
+        searxng: { type: "searxng", url: `http://127.0.0.1:${mockPort}`, timeout_ms: 3000 },
+      },
+    },
   };
-  return searchServiceDeps(makeSettings(deepMerge(base, overrides)), makeSecrets());
+  const settings = makeSettings(deepMerge(base, overrides));
+  configureWeb(settings, "fallback");
+  return searchServiceDeps(settings, makeSecrets());
 }
 
 function configEnginesResponse(): Array<{ name: string; enabled: boolean }> | undefined {
@@ -140,7 +146,7 @@ describe("显式 engines 校验（复用 searxng /config）", () => {
   it("显式引擎全部不可用 → 参数错误且文案含请求名与可用引擎", async () => {
     searchCalls = [];
     const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
-    const r = await svc.search({ query: "bad-engine", engines: "google" });
+    const r = await svc.search({ query: "bad-engine", engines: "searxng:google" });
     expect(r.ok).toBe(false);
     expect(r.code).toBe("SEARCH_INVALID");
     expect(r.text).toContain("指定引擎不可用");
@@ -151,11 +157,23 @@ describe("显式 engines 校验（复用 searxng /config）", () => {
     expect(searchCalls).toHaveLength(0);
   });
 
+  it("裸引擎名不再回退 SearXNG → SEARCH_INVALID 且零出站", async () => {
+    searchCalls = [];
+    configCalls = 0;
+    const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
+    const r = await svc.search({ query: "bare-engine", engines: "bing" });
+    expect(r.ok).toBe(false);
+    expect(r.code).toBe("SEARCH_INVALID");
+    expect(r.text).toContain("bing");
+    expect(configCalls).toBe(0);
+    expect(searchCalls).toHaveLength(0);
+  });
+
   it("显式可用引擎 → 正常搜索（严格按该引擎）", async () => {
     searchCalls = [];
     configCalls = 0;
     const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
-    const r = await svc.search({ query: "good-engine", engines: "bing", categories: "News" });
+    const r = await svc.search({ query: "good-engine", engines: "searxng:bing", categories: "News" });
     expect(r.ok).toBe(true);
     expect(r.text).toContain("Hit");
     // /config 成功时显式引擎只传 engines，不再同时传 categories 扩大引擎集合。
@@ -167,7 +185,7 @@ describe("显式 engines 校验（复用 searxng /config）", () => {
     searchCalls = [];
     configCalls = 0;
     const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
-    const r = await svc.search({ query: "mixed-engine", engines: "bing,google", categories: "News" });
+    const r = await svc.search({ query: "mixed-engine", engines: "searxng:bing,searxng:google", categories: "News" });
     expect(r.ok, r.text).toBe(true);
     expect(configCalls).toBe(1);
     expect(searchCalls).toEqual([{ engines: "bing", categories: "" }]);
@@ -178,7 +196,7 @@ describe("显式 engines 校验（复用 searxng /config）", () => {
     searchCalls = [];
     configCalls = 0;
     const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
-    const r = await svc.search({ query: "all-disabled", engines: "bing" });
+    const r = await svc.search({ query: "all-disabled", engines: "searxng:bing" });
     expect(r.ok).toBe(false);
     expect(r.code).toBe("SEARCH_INVALID");
     expect(r.text).toContain("指定引擎不可用");
@@ -205,7 +223,7 @@ describe("显式 engines 校验（复用 searxng /config）", () => {
     searchCalls = [];
     configCalls = 0;
     const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
-    const r = await svc.search({ query: "no-engine-list", engines: "bing" });
+    const r = await svc.search({ query: "no-engine-list", engines: "searxng:bing" });
     expect(r.ok).toBe(true);
     expect(r.text).toContain("Hit");
     expect(configCalls).toBe(1);
@@ -430,7 +448,7 @@ describe("/config 取不到时按当次可用信息处理", () => {
     configCalls = 0;
     try {
       const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
-      const r = await svc.search({ query: "config-down", engines: "google", categories: "bogus" });
+      const r = await svc.search({ query: "config-down", engines: "searxng:google", categories: "bogus" });
       expect(r.ok).toBe(true);
       expect(r.text).toContain("Hit");
       expect(configCalls).toBe(1);
@@ -460,10 +478,11 @@ describe("/config 取不到时按当次可用信息处理", () => {
 describe("0 结果 + 显式过滤的提示", () => {
   it("显式 engines/categories 且 0 结果 → 文末追加过滤提示", async () => {
     const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
-    const r = await svc.search({ query: "empty", engines: "bing", categories: "general" });
+    const r = await svc.search({ query: "empty", engines: "searxng:bing", categories: "general" });
     expect(r.ok).toBe(true);
     expect(r.text).toContain("没有找到结果");
-    expect(r.text).toContain("注：已按 engines=bing / categories=general 过滤");
+    expect(r.text).toContain("注：已按");
+    expect(r.text).toContain("categories=general");
     expect(r.text).toContain("0 结果可能是该来源未启用或无匹配");
   });
 

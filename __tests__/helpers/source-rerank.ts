@@ -51,6 +51,7 @@ import {
   type SearxngFaultMode,
 } from "./network.js";
 import {
+  configureWeb,
   deepMerge,
   makeSecrets,
   makeSettings,
@@ -788,13 +789,29 @@ function fixturePolicy(options: SourceRerankFixtureOptions): CategoryRoutingPoli
   };
 }
 
+type FixtureWebSource = { type: "searxng"; url: string; timeout_ms: number };
+type FixtureSearchSettings = {
+  sources?: Record<string, FixtureWebSource>;
+};
+
+const FIXTURE_SEARXNG_URL = "http://searxng.test";
+
+function registerFixtureWeb(settings: Settings): void {
+  const search = settings.search as unknown as FixtureSearchSettings;
+  search.sources ??= {};
+  search.sources.searxng ??= {
+    type: "searxng",
+    url: FIXTURE_SEARXNG_URL,
+    timeout_ms: 5000,
+  };
+  configureWeb(settings, "fallback");
+}
+
 function fixtureBaseSettings(
   category: string,
   policy: CategoryRoutingPolicy,
-  hasSearxng: boolean,
 ): DeepPartial<Settings> {
   return {
-    searxng: { url: "http://searxng.test", timeout_ms: 200 },
     rerank: { enabled: true, engine_boost: {} },
     search: {
       max_concurrent: 4,
@@ -802,7 +819,6 @@ function fixtureBaseSettings(
       request_timeout_ms: 1_000,
       routing: {
         default_role: "rotating",
-        searxng_role: hasSearxng ? "fallback" : "exclude",
         categories: { [category]: policy },
       },
     } as DeepPartial<Settings["search"]>,
@@ -823,8 +839,10 @@ function mergeFixtureSettings(
 
 function fixtureSettings(options: SourceRerankFixtureOptions, category: string): Settings {
   const hasSearxng = options.sources.some((source) => searchViaOf(source) === "searxng");
-  const base = fixtureBaseSettings(category, fixturePolicy(options), hasSearxng);
-  return makeSettings(mergeFixtureSettings(base, options));
+  const base = fixtureBaseSettings(category, fixturePolicy(options));
+  const settings = makeSettings(mergeFixtureSettings(base, options));
+  if (hasSearxng) registerFixtureWeb(settings);
+  return settings;
 }
 
 function fixtureDomainFilter(options: SourceRerankFixtureOptions): DomainFilter {

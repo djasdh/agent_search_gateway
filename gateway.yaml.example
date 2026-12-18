@@ -1,6 +1,6 @@
 # agent_search_gateway 网关配置（非敏感设置）
 # 复制为 gateway.yaml 使用；密钥请单独写入 secrets.yaml（模板见 secrets.yaml.example）。
-# 这里出现任何密钥字段都会在启动时被拒绝。
+# 这里出现任何原始密钥字段都会在启动时被拒绝；MCP 凭据请用 env:NAME 引用环境变量。
 
 gateway:
   host: 127.0.0.1
@@ -9,10 +9,6 @@ gateway:
 logging:
   level: info          # debug | info | warn | error
   file: ""             # 空=输出到 stdout，否则写文件
-
-searxng:
-  url: http://127.0.0.1:8888
-  timeout_ms: 25000   # 整次搜索的闸；须 ≥ 类别超时（见 search.category_timeout_ms），否则引擎会被掐死
 
 flaresolverr:
   url: http://127.0.0.1:8192
@@ -23,6 +19,33 @@ flaresolverr:
   fallback_on_empty: true  # auto 模式下“正文为空/疑似 JS 空壳”是否自动升级渲染（render=always 不受影响）
 
 search:
+  # 搜索源实例：按实例 ID 注册；默认不配置任何源，不会隐式探测本机 SearXNG。
+  sources:
+    # 本机 SearXNG 显式实例（旧顶层 searxng 与 search.routing.searxng_role 已移除）。
+    searxng:
+      type: searxng
+      url: http://127.0.0.1:8888
+      timeout_ms: 5000   # 单源超时；类别超时见 search.category_timeout_ms
+    # 供应商 MCP 示例（按需取消注释；仅调用指定工具，凭据可用 env:NAME 引用环境变量）：
+    # vendor:
+    #   type: mcp
+    #   transport:
+    #     type: http
+    #     url: https://mcp.example.com/rpc
+    #     headers:
+    #       Authorization: env:VENDOR_MCP_TOKEN
+    #   tool: lookup
+    #   categories: [general]
+    #   input:
+    #     query: q
+    #     limit: count
+    #   output:
+    #     items: hits
+    #     ref: url
+    #     text: summary
+    #     score: weight
+    #     billing: billing
+    #   timeout_ms: 15000
   max_results: 10
   # num_results 的单一上限：agent 请求超过即按此截断（不报错），并在结果末尾附加说明。
   max_results_cap: 50
@@ -34,13 +57,12 @@ search:
   request_timeout_ms: 60000 # 请求级统一时间预算（全局排队+源队列+上游+轮换+兜底共享）
   fanout_default: 1       # 默认轮换批次宽度；仅作用于 rotating 源（也可在类别策略里覆盖）
   # 类别路由策略：只引用稳定源标识，按类别控制各源角色（resident/rotating/fallback/exclude）。
-  # - 普通源自动发现默认进入 rotating；SearXNG 默认 fallback（见 routing.searxng_role）。
+  # - 普通源自动发现默认进入 rotating；显式 search.sources 中的实例按 default_role 处理。
   # - mode: explicit 表示只选择显式列出的源；order 只调整优先级，不是允许名单。
   # - 同一类别下一个源只能有一个角色；同时纳入和排除、或要求已知源不支持的类别会在校验时报错。
-  # - 网关源与 SearXNG 引擎同名时用 searxng:<引擎名> 指定（如 searxng:baidu）。
+  # - 网关源与 SearXNG 引擎同名时用 <实例id>:<引擎名> 指定（如 searxng:baidu）。
   routing:
     default_role: rotating
-    searxng_role: fallback
     categories:
       general:
         mode: auto
@@ -72,7 +94,7 @@ search:
     web:
       enabled: false
       limit: 20
-  # 类别感知超时：命中请求类别时覆盖上面的 searxng.timeout_ms（学术引擎更慢）
+  # 类别感知超时：命中请求类别时覆盖对应 SearXNG 源实例的 timeout_ms（学术引擎更慢）
   # 须 ≥ 引擎自报的 timeout：cnki 按 page_size × num_pages 自算（默认 50 条 → 30s）
   category_timeout_ms:
     science: 40000

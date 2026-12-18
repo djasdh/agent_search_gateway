@@ -1,6 +1,11 @@
 import { Logger } from "./logger.js";
 import { closeGatewayRuntime, createServer, startHttpServer } from "./server.js";
-import { loadSettings } from "./settings/index.js";
+import { loadSettings, type Settings } from "./settings/index.js";
+
+function sourceIds(settings: Settings): string {
+  const ids = Object.keys(settings.search.sources);
+  return ids.length === 0 ? "none" : ids.join(",");
+}
 
 function loadSettingsOrExit() {
   try {
@@ -18,7 +23,7 @@ async function main(): Promise<void> {
   for (const warning of warnings) logger.warn(warning);
   logger.info(
     `config loaded: host=${settings.gateway.host} port=${settings.gateway.port} ` +
-      `searxng=${settings.searxng.url} flaresolverr=${settings.flaresolverr.url} ` +
+      `sources=${sourceIds(settings)} flaresolverr=${settings.flaresolverr.enabled ? "enabled" : "disabled"} ` +
       `token=${secrets.gateway.token ? "set" : "none"}`,
   );
 

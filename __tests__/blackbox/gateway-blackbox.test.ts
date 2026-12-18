@@ -122,13 +122,14 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
       num_results: 2,
     });
     expect(res.isError).toBe(true);
-    expect(env.searxngRequests.slice(before).filter((c) => c.path === "/search")).toHaveLength(0);
+    expect(res.text).toMatch(/^\[SEARCH_INVALID\]/);
+    expect(env.searxngRequests.slice(before)).toEqual([]);
   });
 
-  it("显式免费引擎仍能搜索图片并返回图片元数据", async () => {
+  it("显式具名 searxng:mock-images 仍能搜索图片并返回图片元数据", async () => {
     const before = env.searxngRequests.length;
     const res = await mcpCall(env.baseUrl, "search", {
-      query: "baseline images", categories: "images", engines: "mock-images", num_results: 2,
+      query: "baseline images", categories: "images", engines: "searxng:mock-images", num_results: 2,
     });
     expect(res.isError).toBe(false);
     const calls = env.searxngRequests.slice(before);
@@ -144,6 +145,16 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
     expect(res.text).not.toContain("Baseline General Hit");
     expect(res.text).toContain("![Baseline Image](https://img.example/one.jpg)");
     expect(res.text).toContain("800 x 600 · jpg · example");
+  });
+
+  it("未知裸引擎名返回 SEARCH_INVALID 且不隐式转投 SearXNG", async () => {
+    const before = env.searxngRequests.length;
+    const res = await mcpCall(env.baseUrl, "search", {
+      query: "baseline images", categories: "images", engines: "mock-images", num_results: 2,
+    });
+    expect(res.isError).toBe(true);
+    expect(res.text).toMatch(/^\[SEARCH_INVALID\]/);
+    expect(env.searxngRequests.slice(before)).toEqual([]);
   });
 
   it("未知类别保持提示语义而非参数错误", async () => {

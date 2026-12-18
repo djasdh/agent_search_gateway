@@ -2,23 +2,27 @@ import type { z } from "zod";
 import type {
   adFilterSchema,
   browserSchema,
+  configuredSourceSchema,
   embeddingSchema,
   fetchSchema,
   flaresolverrSchema,
   gatewaySchema,
   loggingSchema,
+  mcpSourceSchema,
   pluginCacheSchema,
   pluginIndexSchema,
   rerankSchema,
   searchSchema,
-  searxngSchema,
+  searxngSourceSchema,
   settingsSchema,
 } from "./schema.js";
 
 export type Settings = z.infer<typeof settingsSchema>;
 export type GatewaySettings = z.infer<typeof gatewaySchema>;
 export type LoggingSettings = z.infer<typeof loggingSchema>;
-export type SearxngSettings = z.infer<typeof searxngSchema>;
+export type SearxngSourceSettings = z.infer<typeof searxngSourceSchema>;
+export type McpSourceSettings = z.infer<typeof mcpSourceSchema>;
+export type ConfiguredSource = z.infer<typeof configuredSourceSchema>;
 export type FlaresolverrSettings = z.infer<typeof flaresolverrSchema>;
 export type SearchSettings = z.infer<typeof searchSchema>;
 export type RerankSettings = z.infer<typeof rerankSchema>;

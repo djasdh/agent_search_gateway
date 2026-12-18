@@ -63,6 +63,7 @@ function missingInputFailure(
   if (typeof options.apiKey !== "string" || options.apiKey.trim().length === 0) {
     return failure(source, started, {
       kind: "auth",
+      category: "authentication",
       message: `${label} 缺少 API Key`,
       retryable: false,
     });

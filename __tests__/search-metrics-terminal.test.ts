@@ -8,7 +8,7 @@ import { computeCriticalPath, type SourceExecutionMetric } from "../src/search/m
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
 import { ErrorCodes } from "../src/utils/errors.js";
 import { makeFetchStub } from "./helpers/network.js";
-import { makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
+import { configureWeb, makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
 
 const silentLogger = new Logger("error");
 silentLogger.debug = () => {};
@@ -125,11 +125,13 @@ describe("请求终态观测指标（T-02）", () => {
     vi.stubGlobal("fetch", stub.fetch);
     const metrics: SearchMetrics[] = [];
     const settings = makeSettings({
-      searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
       search: {
         max_results: 5,
         max_results_cap: 2,
+        sources: {
+          searxng: { type: "searxng", url: "http://searxng.test", timeout_ms: 200 },
+        },
         routing: {
           categories: {
             general: { mode: "explicit", rotating: ["searxng"], fanout: 1 },
@@ -137,6 +139,7 @@ describe("请求终态观测指标（T-02）", () => {
         },
       },
     });
+    configureWeb(settings, "rotating");
     const svc = createSearchService(
       searchServiceDeps(settings, makeSecrets()),
       domainFilter,
@@ -191,7 +194,6 @@ describe("请求终态观测指标（T-02）", () => {
     vi.stubGlobal("fetch", stub.fetch);
     const metrics: SearchMetrics[] = [];
     const settings = makeSettings({
-      searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
       search: {
         max_results: 5,
@@ -291,7 +293,6 @@ describe("关键路径零时长与区间边界", () => {
     setExternalEngineProviders([syncProvider()]);
     const metrics: SearchMetrics[] = [];
     const settings = makeSettings({
-      searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
       search: {
         max_concurrent: 1,
@@ -301,7 +302,6 @@ describe("关键路径零时长与区间边界", () => {
             general: {
               mode: "explicit",
               rotating: ["gateway.search:sync"],
-              exclude: ["searxng"],
               fanout: 1,
             },
           },

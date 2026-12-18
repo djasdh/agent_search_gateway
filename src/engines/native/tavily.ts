@@ -23,7 +23,7 @@ const LABEL = "Tavily";
 const ENDPOINT = "https://api.tavily.com/search";
 export const TAVILY_MAX_RESULTS = 20;
 
-type TavilyFailureFields = Pick<NativeSearchError, "kind" | "message" | "retryable"> & {
+type TavilyFailureFields = Pick<NativeSearchError, "kind" | "message" | "retryable" | "category"> & {
   quotaExhausted?: boolean;
 };
 
@@ -62,20 +62,35 @@ function isTavilyTimeoutStatus(status: number): boolean {
 }
 
 function isTavilyQuotaStatus(status: number): boolean {
-  return status === 402 || status === 432 || status === 433;
+  return status === 432 || status === 433;
+}
+
+function tavilyAuthFields(status: number, suffix: string): TavilyFailureFields {
+  const permissionDenied = status === 403;
+  return {
+    kind: "auth",
+    category: permissionDenied ? "permission_denied" : "authentication",
+    message: `${LABEL} ${permissionDenied ? "权限不足" : "鉴权失败"}（HTTP ${status}）${suffix}`,
+    retryable: false,
+  };
+}
+
+function tavilyDefaultFields(status: number, suffix: string): TavilyFailureFields {
+  const unavailable = status === 500 || status === 502 || status === 503;
+  return {
+    kind: "api",
+    category: unavailable ? "unavailable" : "unknown",
+    message: `${LABEL} HTTP ${status}${suffix}`,
+    retryable: status >= 500,
+  };
 }
 
 function tavilyStatusFields(status: number, suffix: string): TavilyFailureFields {
-  if (status === 401 || status === 403) {
-    return {
-      kind: "auth",
-      message: `${LABEL} 鉴权失败（HTTP ${status}）${suffix}`,
-      retryable: false,
-    };
-  }
+  if (status === 401 || status === 403) return tavilyAuthFields(status, suffix);
   if (isTavilyQuotaStatus(status)) {
     return {
       kind: "api",
+      category: "quota_exhausted",
       message: `${LABEL} 额度受限（HTTP ${status}）${suffix}`,
       retryable: false,
       quotaExhausted: true,
@@ -84,6 +99,7 @@ function tavilyStatusFields(status: number, suffix: string): TavilyFailureFields
   if (status === 429) {
     return {
       kind: "api",
+      category: "rate_limited",
       message: `${LABEL} 请求限流（HTTP 429）${suffix}`,
       retryable: true,
     };
@@ -91,6 +107,7 @@ function tavilyStatusFields(status: number, suffix: string): TavilyFailureFields
   if (status === 434) {
     return {
       kind: "api",
+      category: "unavailable",
       message: `${LABEL} 服务容量受限（HTTP 434）${suffix}`,
       retryable: true,
     };
@@ -98,15 +115,12 @@ function tavilyStatusFields(status: number, suffix: string): TavilyFailureFields
   if (isTavilyTimeoutStatus(status)) {
     return {
       kind: "timeout",
+      category: "timeout",
       message: `${LABEL} 请求超时（HTTP ${status}）${suffix}`,
       retryable: true,
     };
   }
-  return {
-    kind: "api",
-    message: `${LABEL} HTTP ${status}${suffix}`,
-    retryable: status >= 500,
-  };
+  return tavilyDefaultFields(status, suffix);
 }
 
 function tavilyFailure(
@@ -183,6 +197,7 @@ function tavilyResults(data: unknown, status: number, started: number): TavilyRe
       ok: false,
       failure: failure("tavily", started, {
         kind: "invalid",
+        category: "invalid_response",
         message: `${LABEL} 返回格式异常`,
         status,
         retryable: false,
@@ -194,6 +209,7 @@ function tavilyResults(data: unknown, status: number, started: number): TavilyRe
       ok: false,
       failure: failure("tavily", started, {
         kind: "invalid",
+        category: "invalid_response",
         message: `${LABEL} 返回格式异常：results 不是数组`,
         status,
         retryable: false,

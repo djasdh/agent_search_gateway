@@ -56,11 +56,9 @@ function isRelevantSkip(catalog: SourceCatalog, metric: SourceExecutionMetric): 
 }
 
 function isTimedOutUncalled(metric: SourceExecutionMetric): boolean {
-  return !metric.called && metric.status === "timeout" && metric.skipReason !== "not_triggered";
-}
-
-function isSearxngOutcome(catalog: SourceCatalog, outcome: ScheduledSourceOutcome): boolean {
-  return Boolean(catalog.byId.get(outcome.sourceId)?.isSearxng) || outcome.sourceId === "searxng";
+  if (metric.called || metric.skipReason === "not_triggered") return false;
+  if (metric.status === "timeout") return true;
+  return metric.status === "not_triggered" && metric.skipReason === "budget_exhausted";
 }
 
 function distinctBatchCount(calledMetrics: readonly SourceExecutionMetric[]): number {
@@ -84,7 +82,6 @@ export interface ScheduledView {
   skippedRelevant: SourceExecutionMetric[];
   timedOutUncalled: SourceExecutionMetric[];
   usable: boolean;
-  searxngOutcome?: ScheduledSourceOutcome;
   reverseOutcomes: ScheduledSourceOutcome[];
   upstreamBatches: number;
   upstreamRaw: number;
@@ -105,7 +102,6 @@ export function analyzeScheduled(
     skippedRelevant: sourceMetrics.filter((metric) => isRelevantSkip(catalog, metric)),
     timedOutUncalled: sourceMetrics.filter(isTimedOutUncalled),
     usable: scheduled.usable,
-    searxngOutcome: outcomes.find((outcome) => isSearxngOutcome(catalog, outcome)),
     reverseOutcomes: outcomes.filter((outcome) => isReverseOutcome(catalog, outcome)),
     upstreamBatches: distinctBatchCount(calledMetrics),
     upstreamRaw: outcomes.reduce((sum, outcome) => sum + outcome.rawCount, 0),

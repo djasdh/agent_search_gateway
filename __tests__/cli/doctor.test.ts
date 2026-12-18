@@ -37,11 +37,45 @@ function makeRoot(options: { current?: boolean } = {}): string {
 }
 
 function writeFiles(root: string): void {
-  fs.writeFileSync(path.join(root, "gateway.yaml"), "gateway:\n  port: 3000\n", "utf8");
+  fs.writeFileSync(
+    path.join(root, "gateway.yaml"),
+    [
+      "gateway:",
+      "  port: 3000",
+      "search:",
+      "  sources:",
+      "    searxng:",
+      "      type: searxng",
+      "      url: http://127.0.0.1:8888",
+      "      timeout_ms: 5000",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
   fs.writeFileSync(path.join(root, "secrets.yaml"), "gateway:\n  token: \"test-token\"\n", "utf8");
   fs.writeFileSync(
     path.join(root, "data", "runtime", "launch.json"),
     `${JSON.stringify({ services: [] })}\n`,
+    "utf8",
+  );
+}
+
+function disableFlareSolverr(root: string): void {
+  fs.writeFileSync(
+    path.join(root, "gateway.yaml"),
+    [
+      "gateway:",
+      "  port: 3000",
+      "search:",
+      "  sources:",
+      "    searxng:",
+      "      type: searxng",
+      "      url: http://127.0.0.1:8888",
+      "      timeout_ms: 5000",
+      "flaresolverr:",
+      "  enabled: false",
+      "",
+    ].join("\n"),
     "utf8",
   );
 }
@@ -113,11 +147,7 @@ describe("doctor 检查项", () => {
   it("flaresolverr 已关闭时不因它不可达而告警", async () => {
     const root = makeRoot();
     writeFiles(root);
-    fs.writeFileSync(
-      path.join(root, "gateway.yaml"),
-      "gateway:\n  port: 3000\nflaresolverr:\n  enabled: false\n",
-      "utf8",
-    );
+    disableFlareSolverr(root);
 
     const checks = await runDoctor(root, {
       ...goodDeps(),
@@ -151,11 +181,7 @@ describe("doctor 检查项", () => {
   it("FlareSolverr 关闭时不要求 Xvfb", async () => {
     const root = makeRoot();
     writeFiles(root);
-    fs.writeFileSync(
-      path.join(root, "gateway.yaml"),
-      "gateway:\n  port: 3000\nflaresolverr:\n  enabled: false\n",
-      "utf8",
-    );
+    disableFlareSolverr(root);
 
     const checks = await runDoctor(root, { ...goodDeps(), findXvfb: () => null });
     expect(byName(checks, "xvfb")).toMatchObject({

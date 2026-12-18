@@ -433,6 +433,8 @@ interface SourceSearchOptions {
   categories: readonly string[];
   recallLimit?: number;
   signal: AbortSignal;
+  language?: string;
+  safesearch?: string;
 }
 
 type LineRange = readonly [number, number];
@@ -472,12 +474,45 @@ interface SearchDisplay {
 type GatewaySearchResult =
   | { ok: true; results: SearchCandidate[]; latencyMs: number; billing?: GatewayBillingInfo; display?: SearchDisplay }
   | { ok: false; error: GatewaySearchError; latencyMs: number; billing?: GatewayBillingInfo };
+
+interface GatewayBillingInfo {
+  upstreamCalls?: number;
+  usage?: Array<{ unit: string; amount: number }>;
+  cost?: { currency: string; amount: number; estimated: boolean };
+}
+
+type SourceErrorCategory =
+  | "invalid_request" | "authentication" | "permission_denied"
+  | "rate_limited" | "quota_exhausted" | "timeout" | "cancelled"
+  | "network" | "unsupported" | "unavailable"
+  | "protocol_error" | "invalid_response" | "unknown";
+
+interface GatewaySearchError {
+  kind: "timeout" | "network" | "api" | "auth" | "invalid";
+  message: string;
+  category?: SourceErrorCategory;
+  source?: string;
+  status?: number;
+  upstreamCode?: string;
+  retryable?: boolean;
+  retryAfterMs?: number;
+  quotaExhausted?: boolean;
+  networkStage?: string;
+}
 ```
 
 外部 engine 必填 `capabilities` 与 `runtime.search`，`id` 必须为 `${group}:${name}`；
-`runtime.kind` 只允许 `"search"` / `"reverse_image"`。`options` 只包含上列三个字段，没有
+`runtime.kind` 只允许 `"search"` / `"reverse_image"`。`options` 只包含上列字段，没有
 `limit` / `hot` / `timeoutMs`；内部字段统一 camelCase，`SourceCapability` 没有 `options` 字段。
 入口既有搜索接口（`id` / `group` / `name` / `runtime.search` / `capabilities` 等）保持不变。
+
+**无状态契约**：一次搜索只取决于本次请求、显式配置、能力、外部输入与本次执行条件。网关不跨请求保存冷却、额度封禁、健康评分、轮换游标或累计账本；某次 429、额度耗尽或失败不阻止后续请求调用同源。插件可显式使用隔离的 `ctx.cache` / 文件 / `ctx.index`，但核心不自动读写历史结果。
+
+**可选 `billing`**：成功与失败结果都可带 `billing`；源可不报告，缺失不等于零，显式零保留。`upstreamCalls` 为非负整数；`usage[]` 的 `unit` 非空、`amount` 有限且非负；`cost` 的 `currency` 非空、`amount` 有限且非负、`estimated` 必填布尔。非法字段/项由网关丢弃并记录诊断，不丢弃合法候选；旧字段（`calls` / `billedCalls` / `estimatedCostUsd` / `billingKnown` 等）不解释为已知用量。汇总只按相同单位、相同币种与相同实报/估算口径进行，部分已知时标明覆盖范围；仅输出到本次观测，不跨请求累计（见 [网关协议](gateway-protocol.md) 6.1）。
+
+**错误分类**：适配器只提取事实（类别证据、合法状态码、脱敏有界上游码、明确重试提示、`networkStage`、取消/期限事实）；网关用 `normalizeSourceError` 归一化一次。插件自报 `invalid_request` 视为 `invalid_response`，不得冒充调用者参数错误。标准类别与公开码：`invalid_request`→`SEARCH_INVALID`；`authentication` / `permission_denied`→`SEARCH_AUTH_REQUIRED`；`timeout`→`SEARCH_TIMEOUT`；`cancelled` 保持内部取消终态（不映射公开码）；`rate_limited` / `quota_exhausted` / `network` / `unsupported` / `unavailable` / `protocol_error` / `invalid_response` / `unknown`→`SEARCH_UPSTREAM`。本地终态优先（取消优先于期限，期限后迟到成功不覆盖），其次明确类别证据，再按 HTTP 状态兜底；HTTP 200 不覆盖业务失败，400/422 不自动归宿主调用者非法，402 单独不推断额度耗尽。完整表见 [网关协议](gateway-protocol.md) 6.2。
+
+MCP 对外交付失败为工具结果 `isError: true`，文本首段 `[公开码]` 并含标准类别与可行动提示，非 MCP 协议级错误；不透出原始响应体、凭据、路径或堆栈（官方参考：[MCP 工具结果](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)）。
 
 成功返回的 `results` 必须是 `SearchCandidate[]`，可另带可选的 `display`：
 

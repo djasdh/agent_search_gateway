@@ -4,7 +4,7 @@ import { Logger } from "../src/logger.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
 import { FakeEmbeddingProvider } from "./helpers/fakes.js";
 import { makeFetchStub } from "./helpers/network.js";
-import { makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
+import { configureWeb, makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
 
 const silentLogger = new Logger("error");
 silentLogger.debug = () => {};
@@ -54,9 +54,11 @@ describe("空结果观测与无历史本地召回", () => {
     const provider = new FakeEmbeddingProvider(4);
     const query = "empty then fresh query";
     const settings = makeSettings({
-      searxng: { url: "http://searxng.test", timeout_ms: 200 },
       rerank: { enabled: false, engine_boost: {} },
       search: {
+        sources: {
+          searxng: { type: "searxng", url: "http://searxng.test", timeout_ms: 200 },
+        },
         routing: {
           categories: {
             general: { mode: "explicit", rotating: ["searxng"], fanout: 1 },
@@ -64,6 +66,7 @@ describe("空结果观测与无历史本地召回", () => {
         },
       },
     });
+    configureWeb(settings, "rotating");
     const metrics: SearchMetrics[] = [];
     const svc = createSearchService(
       searchServiceDeps(settings, makeSecrets()),
@@ -111,5 +114,26 @@ describe("空结果观测与无历史本地召回", () => {
       rawCount: 1,
       cleanedCount: 1,
     });
+  });
+});
+
+describe("未配置搜索源", () => {
+  it("默认 search.sources 为空时不探测 SearXNG 且零出站", async () => {
+    const stub = makeFetchStub((url) => {
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    vi.stubGlobal("fetch", stub.fetch);
+    const settings = makeSettings({
+      rerank: { enabled: false, engine_boost: {} },
+      search: {},
+    });
+    const svc = createSearchService(
+      searchServiceDeps(settings, makeSecrets()),
+      domainFilter,
+      silentLogger,
+    );
+    const outcome = await svc.search({ query: "no configured source" });
+    expect(outcome.ok).toBe(false);
+    expect(stub.calls).toEqual([]);
   });
 });

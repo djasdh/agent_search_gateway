@@ -174,7 +174,12 @@ function checkInvalid(input: CaseOf<"invalid">): void {
   const result = validateResult(rawPage([...prefix, candidate]), SOURCE, OBJECT_PLUGINS);
   expect(result.ok).toBe(false);
   if (result.ok) return;
-  expect(result.error).toMatchObject({ kind: "invalid", source: SOURCE.id, retryable: false });
+  expect(result.error).toMatchObject({
+    kind: "invalid",
+    category: "invalid_response",
+    source: SOURCE.id,
+    retryable: false,
+  });
   expect(result.error.message).toContain(`results.${input.prefix}`);
   expect(result.error.message).toContain(fragment);
 }
@@ -255,7 +260,11 @@ function checkNul(input: CaseOf<"nul">): void {
   const result = validateResult(rawPage([...okPrefix(input.id, input.prefix), { ...candidate, ref: badRef }]), SOURCE, OBJECT_PLUGINS);
   expect(result.ok).toBe(false);
   if (result.ok) return;
-  expect(result.error).toMatchObject({ kind: "invalid", source: SOURCE.id });
+  expect(result.error).toMatchObject({
+    kind: "invalid",
+    category: "invalid_response",
+    source: SOURCE.id,
+  });
   expect(result.error.message).toContain(`results.${input.prefix}`);
 }
 

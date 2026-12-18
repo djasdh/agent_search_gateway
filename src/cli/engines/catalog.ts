@@ -129,7 +129,8 @@ function resolveMissingRecord(
   resolved: EngineRecord[],
   unknown: string[],
 ): void {
-  if ((!ref.group || ref.group === "searxng") && knownSearxng.has(ref.name)) {
+  // 只接受显式 searxng:<name> 的远端默认引擎；裸名不回退。
+  if (ref.group === "searxng" && knownSearxng.has(ref.name)) {
     resolved.push(syntheticSearxng(ref.name));
     return;
   }

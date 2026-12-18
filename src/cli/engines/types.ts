@@ -34,13 +34,24 @@ export interface EnginePlan {
   writes: EngineWrite[];
 }
 
+export interface SearxngInstance {
+  /** `search.sources.<id>` 实例 ID；本地托管实例固定为 `searxng`。 */
+  id: string;
+  url: string;
+  /** 仅本地托管的 `searxng` 实例对应 data/deps/searxng/settings.yml。 */
+  local: boolean;
+}
+
 export interface EngineContext {
   paths: RootPaths;
   config: LoadedDocument;
   configPlain: Record<string, unknown>;
   secrets: Record<string, unknown>;
   searxng: SearxngEngineState[];
-  searxngUrl: string;
+  /** 兼容旧调用方/测试注入的单一实例地址；未配置实例时为空。 */
+  searxngUrl?: string;
+  /** 显式配置的 SearXNG 实例（区分本地 id `searxng` 与远端实例）。 */
+  searxngInstances?: SearxngInstance[];
 }
 
 export interface EngineStore {

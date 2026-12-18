@@ -24,10 +24,11 @@ import {
   createSearchService,
   isImageQuery,
   isReverseImageQuery,
+  type SearchMetrics,
   type SearchSettingsDeps,
 } from "../src/search/service.js";
 import type { Secrets, Settings } from "../src/settings/index.js";
-import { deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
+import { configureWeb, deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
 
 const silentLogger = new Logger("error");
 silentLogger.error = () => {};
@@ -326,16 +327,49 @@ let baiduPort = 0;
 let baiduMode: "ok" | "reject" = "ok";
 let baiduUploads = 0;
 
+interface ReverseMutableSearch {
+  reverse_image: { category: string; sources: string[] };
+  routing: { categories: Record<string, { resident?: string[]; [key: string]: unknown }> };
+}
+
+function overrideCategory(overrides: DeepPartial<Settings>): { category: string; present: boolean } {
+  const search = overrides.search as
+    | {
+        reverse_image?: { category?: string };
+        routing?: { categories?: Record<string, unknown> };
+      }
+    | undefined;
+  const category = search?.reverse_image?.category ?? "search_by_image";
+  const categories = search?.routing?.categories;
+  return { category, present: Boolean(categories && Object.hasOwn(categories, category)) };
+}
+
+function configureReverseRouting(settings: Settings, hasCategoryOverride: boolean): void {
+  const search = settings.search as unknown as ReverseMutableSearch;
+  if (hasCategoryOverride) return;
+  const category = search.reverse_image.category;
+  const policy = search.routing.categories[category] ?? {};
+  const resident = [...(policy.resident ?? [])];
+  for (const name of search.reverse_image.sources) {
+    const id = `gateway.reverse_image:${name}`;
+    if (!resident.includes(id)) resident.push(id);
+  }
+  policy.resident = resident;
+  search.routing.categories[category] = policy;
+}
+
 function makeConfig(
   overrides: DeepPartial<Settings> = {},
   secretOverrides: DeepPartial<Secrets> = {},
 ): SearchSettingsDeps {
   const base: DeepPartial<Settings> = {
-    searxng: { url: `http://127.0.0.1:${searxPort}`, timeout_ms: 5000 },
     search: {
       max_concurrent: 2,
       fanout_default: 1,
       category_timeout_ms: {},
+      sources: {
+        searxng: { type: "searxng", url: `http://127.0.0.1:${searxPort}`, timeout_ms: 5000 },
+      },
       reverse_image: {
         enabled: true,
         category: "search_by_image",
@@ -373,7 +407,10 @@ function makeConfig(
   const secrets = makeSecrets(
     deepMerge({ search: { reverse_image: { saucenao: { api_key: "test-key" } } } }, secretOverrides),
   );
-  return searchServiceDeps(makeSettings(deepMerge(base, overrides)), secrets);
+  const settings = makeSettings(deepMerge(base, overrides));
+  configureWeb(settings, "resident");
+  configureReverseRouting(settings, overrideCategory(overrides).present);
+  return searchServiceDeps(settings, secrets);
 }
 
 beforeAll(async () => {
@@ -562,28 +599,58 @@ describe("createSearchService 反向图搜扇出（ADR-0010）", () => {
     expect(r.text).toContain("query 里没有图片 URL");
   });
 
-  it("searxng 失败但网关侧图源有结果 → 部分成功（ok）且附提示", async () => {
+  it("SearXNG 源失败但网关侧图源有结果 → 部分成功并标记不完整与 unavailable", async () => {
     traceMode = "ok";
     searxFail = true;
     searxCategories = [];
     searxResults = [];
-    const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
+    const metrics: SearchMetrics[] = [];
+    const svc = createSearchService(makeConfig(), domainFilter, silentLogger, {
+      metricsSink: (metric) => metrics.push(metric),
+    });
     const r = await svc.search({ query: IMG, categories: "search_by_image" });
     expect(r.ok).toBe(true);
     expect(r.text).toContain("某番 · 第 2 集");
-    expect(r.text).toContain("searxng 未返回结果");
+    expect(r.text).toContain("本次结果不完整");
+    expect(r.text).toContain("unavailable");
+    expect(r.text).not.toContain("未返回结果");
+    const metric = metrics.at(-1)!;
+    expect(metric.incomplete).toBe(true);
+    expect(metric.sourceMetrics?.find((item) => item.sourceId === "searxng")).toMatchObject({
+      called: true,
+      status: "failed",
+      error: { category: "unavailable", status: 502 },
+    });
   });
 
-  it("网关侧图源失败（无 searxng 结果）→ 报错并附失败原因", async () => {
+  it("网关侧图源失败（无 searxng 结果）→ 报错并逐源列出 trace.moe 与 SearXNG 的 unavailable", async () => {
     traceMode = "http500";
     searxFail = true;
     searxCategories = [];
     searxResults = [];
-    const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
+    const metrics: SearchMetrics[] = [];
+    const svc = createSearchService(makeConfig(), domainFilter, silentLogger, {
+      metricsSink: (metric) => metrics.push(metric),
+    });
     const r = await svc.search({ query: IMG, categories: "search_by_image" });
     expect(r.ok).toBe(false);
+    expect(r.text).toContain("[SEARCH_UPSTREAM]");
     expect(r.text).toContain("搜索失败");
-    expect(r.text).toContain("tracemoe 不可用");
+    expect(r.text).toContain("unavailable");
+    expect(r.text).toContain("trace.moe");
+    expect(r.text).toContain("SearXNG");
+    const metric = metrics.at(-1)!;
+    expect(metric.incomplete).toBe(true);
+    expect(metric.sourceMetrics?.find((item) => item.sourceId === "gateway.reverse_image:tracemoe")).toMatchObject({
+      called: true,
+      status: "failed",
+      error: { category: "unavailable", status: 500 },
+    });
+    expect(metric.sourceMetrics?.find((item) => item.sourceId === "searxng")).toMatchObject({
+      called: true,
+      status: "failed",
+      error: { category: "unavailable", status: 502 },
+    });
   });
 
   it("总开关关闭 → 类别只走 searxng（不调 trace.moe）", async () => {
@@ -692,15 +759,26 @@ describe("createSearchService 本地图片（image_path）", () => {
     expect(r.text).toContain("publish 未启用");
   });
 
-  it("trace.moe 也失败（图床失败）→ 报错并附原因", async () => {
+  it("trace.moe 也失败（图床失败）→ 报错并列出真实源 ID、unavailable 与图床原因", async () => {
     reset("http500");
     traceMode = "http500";
-    const svc = createSearchService(makeConfig(), domainFilter, silentLogger);
+    const metrics: SearchMetrics[] = [];
+    const svc = createSearchService(makeConfig(), domainFilter, silentLogger, {
+      metricsSink: (metric) => metrics.push(metric),
+    });
     const r = await svc.search({ query: "", imagePath: imgPath, categories: "search_by_image" });
     expect(r.ok).toBe(false);
     expect(r.text).toContain("[SEARCH_UPSTREAM]");
-    expect(r.text).toContain("tracemoe 不可用");
+    expect(r.text).toContain("trace.moe");
+    expect(r.text).toContain("unavailable");
     expect(r.text).toContain("图床发布失败");
+    const metric = metrics.at(-1)!;
+    expect(metric.incomplete).toBe(true);
+    expect(metric.sourceMetrics?.find((item) => item.sourceId === "gateway.reverse_image:tracemoe")).toMatchObject({
+      called: true,
+      status: "failed",
+      error: { category: "unavailable", status: 500 },
+    });
   });
 
   it("非图片文件 → 明确拒绝（不读不传）", async () => {
@@ -790,7 +868,7 @@ describe("createSearchService 本地图片（image_path）", () => {
       query: "",
       imagePath: imgPath,
       categories: "search_by_image",
-      engines: "tracemoe,bing",
+      engines: "tracemoe,searxng:bing",
     });
     expect(result.ok).toBe(true);
     expect(result.text).toContain("某番 · 第 2 集");
@@ -933,26 +1011,56 @@ describe("createSearchService 多源扇出（ADR-0012）", () => {
     expect(baiduUploads).toBe(1);
   });
 
-  it("百度识图被拒 → 其它源结果照常 + 提示 baidu 不可用", async () => {
+  it("百度识图被拒 → 其它源结果照常，标记不完整并列出百度识图源与标准类别", async () => {
     resetAll();
     baiduMode = "reject";
-    const svc = createSearchService(makeConfig({ search: { reverse_image: { sources: all } } }), domainFilter, silentLogger);
+    const metrics: SearchMetrics[] = [];
+    const svc = createSearchService(
+      makeConfig({ search: { reverse_image: { sources: all } } }),
+      domainFilter,
+      silentLogger,
+      { metricsSink: (metric) => metrics.push(metric) },
+    );
     const r = await svc.search({ query: imgUrl(), categories: "search_by_image" });
     expect(r.ok).toBe(true);
     expect(r.text).toContain("某番");
     expect(r.text).toContain("插画出处");
-    expect(r.text).toContain("图源 baidu 不可用");
+    expect(r.text).toContain("本次结果不完整");
+    expect(r.text).toContain("unknown");
+    expect(r.text).toContain("百度识图");
+    const metric = metrics.at(-1)!;
+    expect(metric.incomplete).toBe(true);
+    expect(metric.sourceMetrics?.find((item) => item.sourceId === "gateway.reverse_image:baidu")).toMatchObject({
+      called: true,
+      status: "failed",
+      error: { category: "unknown" },
+    });
   });
 
-  it("SauceNAO 匿名拒绝（status<0）→ 提示 + 其它源照常", async () => {
+  it("SauceNAO 匿名拒绝（status<0）→ 标记不完整并列出 SauceNAO 源与标准类别，其它源照常", async () => {
     resetAll();
     saucenaoMode = "apierror";
-    const svc = createSearchService(makeConfig({ search: { reverse_image: { sources: all } } }), domainFilter, silentLogger);
+    const metrics: SearchMetrics[] = [];
+    const svc = createSearchService(
+      makeConfig({ search: { reverse_image: { sources: all } } }),
+      domainFilter,
+      silentLogger,
+      { metricsSink: (metric) => metrics.push(metric) },
+    );
     const r = await svc.search({ query: imgUrl(), categories: "search_by_image" });
     expect(r.ok).toBe(true);
-    expect(r.text).toContain("图源 saucenao 不可用");
+    expect(r.text).toContain("本次结果不完整");
+    expect(r.text).toContain("unknown");
+    expect(r.text).toContain("SauceNAO");
     expect(r.text).toContain("某番");
     expect(r.text).toContain("duitang.example");
+    const metric = metrics.at(-1)!;
+    expect(metric.incomplete).toBe(true);
+    expect(metric.sourceMetrics?.find((item) => item.sourceId === "gateway.reverse_image:saucenao")).toMatchObject({
+      called: true,
+      status: "failed",
+      error: { category: "unknown" },
+    });
   });
 
   it("本地图：三源直传（不经图床）+ searxng 用发布后的公网 URL", async () => {

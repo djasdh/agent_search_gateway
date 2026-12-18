@@ -502,7 +502,6 @@ describe("插件网络文件授权与链路集成", () => {
 
   it("反图临时只读 ctx.files 与已声明文件服务协同，且只暴露当次引用", async () => {
     const env = createEnv({
-      searxng: { url: "http://127.0.0.1:1", timeout_ms: 100 },
       rerank: { enabled: false, engine_boost: {} },
       search: {
         reverse_image: {

@@ -6,7 +6,7 @@ import { Logger } from "../src/logger.js";
 import { createSearchService } from "../src/search/service.js";
 import type { SearchSettingsDeps } from "../src/search/service.js";
 import type { Settings } from "../src/settings/index.js";
-import { deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
+import { configureWeb, deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
 
 const silentLogger = new Logger("error");
 silentLogger.error = () => {};
@@ -20,9 +20,11 @@ let configMode: "ok" | "http500" = "ok";
 
 function makeConfig(port: number, overrides: DeepPartial<Settings> = {}): SearchSettingsDeps {
   const base: DeepPartial<Settings> = {
-    searxng: { url: `http://127.0.0.1:${port}`, timeout_ms: 3000 },
     search: {
       fanout_default: 1,
+      sources: {
+        searxng: { type: "searxng", url: `http://127.0.0.1:${port}`, timeout_ms: 3000 },
+      },
       routing: {
         categories: {
           general: {
@@ -36,7 +38,9 @@ function makeConfig(port: number, overrides: DeepPartial<Settings> = {}): Search
     },
     rerank: { enabled: false, engine_boost: {} },
   };
-  return searchServiceDeps(makeSettings(deepMerge(base, overrides)), makeSecrets());
+  const settings = makeSettings(deepMerge(base, overrides));
+  configureWeb(settings, "fallback");
+  return searchServiceDeps(settings, makeSecrets());
 }
 
 // mock searxng：bing 返回空；bilibili 返回一条结果 + unresponsive 噪声；
@@ -117,13 +121,24 @@ describe("createSearchService 新类别路由引擎选择 + 静默降级", () =>
     expect(r.text).not.toContain("不可用");
   });
 
-  it("显式 engines → 严格按该集合，不降级到集合外", async () => {
+  it("显式 engines 采用具名源 → 严格按该集合，不降级到集合外", async () => {
     engineParams = [];
     const svc = createSearchService(makeConfig(mockPort), domainFilter, silentLogger);
-    const r = await svc.search({ query: "strict", engines: "bing" });
+    const r = await svc.search({ query: "strict", engines: "searxng:bing" });
     expect(r.ok).toBe(true);
     expect(engineParams).toEqual(["bing"]);
     expect(r.text).toContain("没有找到结果");
+  });
+
+  it("裸引擎名不再回退到 SearXNG → SEARCH_INVALID 且零出站", async () => {
+    engineParams = [];
+    configCalls = 0;
+    const svc = createSearchService(makeConfig(mockPort), domainFilter, silentLogger);
+    const r = await svc.search({ query: "bare engine", engines: "bing" });
+    expect(r.ok).toBe(false);
+    expect(r.code).toBe("SEARCH_INVALID");
+    expect(engineParams).toEqual([]);
+    expect(configCalls).toBe(0);
   });
 
   it("fanout=2 → 按源并发调用两家（各一次），不合并成重复批次", async () => {
@@ -204,14 +219,14 @@ describe("createSearchService 新类别路由引擎选择 + 静默降级", () =>
     configCalls = 0;
     configMode = "http500";
     const svc = createSearchService(makeConfig(mockPort), domainFilter, silentLogger);
-    const first = await svc.search({ query: "probe-fail", engines: "ghost" });
+    const first = await svc.search({ query: "probe-fail", engines: "searxng:ghost" });
     // 当次探测失败按既有语义跳过校验，且显式校验与调度源共用这一次失败探测。
     expect(first.ok).toBe(true);
     expect(configCalls).toBe(1);
     expect(engineParams).toEqual(["ghost"]);
 
     configMode = "ok";
-    const second = await svc.search({ query: "probe-recover", engines: "ghost" });
+    const second = await svc.search({ query: "probe-recover", engines: "searxng:ghost" });
     expect(second.ok).toBe(false);
     expect(second.code).toBe("SEARCH_INVALID");
     expect(configCalls).toBe(2);

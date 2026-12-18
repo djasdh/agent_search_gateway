@@ -1,16 +1,15 @@
 import type { DomainFilter } from "../filter/domain-filter.js";
 import type { EngineProviderContext } from "../engines/provider.js";
-import type { SearxngScope } from "../engines/searxng-policy.js";
 import type { Logger } from "../logger.js";
-import type { RerankSettings, SearchSettings, SearxngSettings, Secrets } from "../settings/index.js";
+import type { FetchSettings, RerankSettings, SearchSettings, Secrets } from "../settings/index.js";
 import { ErrorCodes } from "../utils/errors.js";
 import type { Semaphore } from "../utils/semaphore.js";
+import type { BillingSummary } from "./billing.js";
 import type { RequestBudget } from "./budget.js";
 import type { CleanedResult } from "./clean.js";
 import type { EmbeddingProvider } from "./embedding/provider.js";
 import type { SemanticTimings } from "./embedding/semantic.js";
 import type { CriticalPathMetric, RoutePlanMetric, SourceExecutionMetric } from "./metrics.js";
-import type { SourceRuntimeState } from "./source-state.js";
 
 export interface SearchParams {
   query: string;
@@ -127,19 +126,16 @@ export interface SearchMetrics {
   sourceMetrics?: SourceExecutionMetric[];
   routePlan?: RoutePlanMetric;
   criticalPath?: CriticalPathMetric;
+  billing?: BillingSummary;
 }
 
 /** createSearchService 所需设置切片 + 密钥。 */
 export interface SearchSettingsDeps {
   search: SearchSettings;
   rerank: RerankSettings;
-  searxng: SearxngSettings;
   secrets: Pick<Secrets, "search">;
-}
-
-/** searxng `/config` 里与参数校验相关的部分。 */
-export interface SearxngConfigSnapshot extends SearxngScope {
-  categories: Set<string>;
+  /** 仅供内置适配器读取的必要元数据，不透传整份 fetch 配置给外部插件。 */
+  fetch?: Pick<FetchSettings, "max_bytes">;
 }
 
 /** 单次请求的观测上下文；由 service 创建，随阶段填充。 */
@@ -160,11 +156,9 @@ export interface SearchRuntime {
   logger: Logger;
   sem: Semaphore;
   resolveDomainFilter: () => DomainFilter;
-  getSearxngConfig: (signal: AbortSignal) => Promise<SearxngConfigSnapshot | undefined>;
   provider: EmbeddingProvider | null;
   diversity: { enabled: boolean; mmrLambda: number; maxPerDomain: number };
   authority: { enabled: boolean; weight: number };
-  sourceState: SourceRuntimeState;
   sourceSemaphores: Map<string, Semaphore>;
   loggedCatalogWarnings: Set<string>;
   metricsSink?: SearchDeps["metricsSink"];

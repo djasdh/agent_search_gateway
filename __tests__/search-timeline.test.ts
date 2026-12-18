@@ -78,9 +78,11 @@ function fakeProvider(
 
 function createSvc(metrics?: SearchMetrics[]) {
   const settings = makeSettings({
-    searxng: { url: "http://searxng.test", timeout_ms: REQUEST_BUDGET_MS },
     rerank: { enabled: false, engine_boost: {} },
     search: {
+      sources: {
+        web: { type: "searxng", url: "http://searxng.test", timeout_ms: REQUEST_BUDGET_MS },
+      },
       max_concurrent: 1,
       request_timeout_ms: REQUEST_BUDGET_MS,
       routing: {
@@ -88,7 +90,7 @@ function createSvc(metrics?: SearchMetrics[]) {
           general: {
             mode: "explicit",
             rotating: [SOURCE_ID],
-            exclude: ["searxng"],
+            exclude: ["web"],
             fanout: 1,
           },
         },
@@ -264,8 +266,7 @@ describe("同步长任务跨过期限：微任务先于 timer 也不得视为成
     });
     expect(source?.error).toMatchObject({ kind: "timeout", retryable: true });
     expect(source?.error?.message).toContain(">100ms");
-    expect(source?.billing).toMatchObject({ calls: 1, billingKnown: false });
-    expect(source?.billing?.billedCalls).toBeUndefined();
+    expect(source?.billing).toBeUndefined();
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -295,7 +296,7 @@ describe("同步长任务跨过期限：微任务先于 timer 也不得视为成
     });
     expect(source?.error).toMatchObject({ kind: "timeout", retryable: true });
     expect(source?.error?.message).toContain(`>${REQUEST_BUDGET_MS}ms`);
-    expect(source?.billing).toMatchObject({ calls: 1, billingKnown: false });
+    expect(source?.billing).toBeUndefined();
     expect(vi.getTimerCount()).toBe(0);
   });
 

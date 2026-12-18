@@ -153,6 +153,15 @@ export function sanitizeError(err: unknown, secret?: string): string {
   return sanitizeDetail(message, secret, 200) ?? "未知网络错误";
 }
 
+const UPSTREAM_CODE_RE = /^[A-Za-z0-9._:\-\[\]]{1,64}$/;
+
+/** 上游业务码只保留安全有界标识，脱敏回显密钥并丢弃路径/空白/超长值。 */
+export function sanitizeUpstreamCode(value: unknown, secret?: string): string | undefined {
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  const redacted = redactSecrets(String(value), secret).trim();
+  return UPSTREAM_CODE_RE.test(redacted) ? redacted : undefined;
+}
+
 export function failure(
   source: NativeSearchSource,
   started: number,
@@ -164,7 +173,7 @@ export function failure(
     ...fields,
     source,
   };
-  for (const key of ["status", "retryAfterMs", "upstreamCode", "quotaExhausted"] as const) {
+  for (const key of ["category", "status", "retryAfterMs", "upstreamCode", "quotaExhausted"] as const) {
     if (error[key] === undefined) delete error[key];
   }
   return { ok: false, error, latencyMs: Math.max(0, Date.now() - started) };
@@ -296,6 +305,7 @@ function abortedFailure(
   if (deadline.timedOut()) {
     return failure(spec.source, spec.started, {
       kind: "timeout",
+      category: "timeout",
       message: `${spec.label} 请求超时（>${spec.timeoutMs}ms）`,
       retryable: true,
     });
@@ -303,6 +313,7 @@ function abortedFailure(
   if (deadline.canceled() || spec.externalSignal?.aborted) {
     return failure(spec.source, spec.started, {
       kind: "timeout",
+      category: "cancelled",
       message: `${spec.label} 请求已取消`,
       retryable: false,
     });
@@ -310,12 +321,14 @@ function abortedFailure(
   if (isAbortLikeError(err)) {
     return failure(spec.source, spec.started, {
       kind: "timeout",
+      category: "timeout",
       message: `${spec.label} 请求超时（>${spec.timeoutMs}ms）`,
       retryable: true,
     });
   }
   return failure(spec.source, spec.started, {
     kind: "network",
+    category: "network",
     message: `${spec.label} 网络错误：${sanitizeError(err, spec.apiKey)}`,
     retryable: true,
   });
@@ -384,6 +397,7 @@ function parseSuccessJson(
       type: "error",
       result: failure(spec.source, spec.started, {
         kind: "invalid",
+        category: "protocol_error",
         message: `${spec.label} 返回非 JSON`,
         status: res.status,
         retryable: false,

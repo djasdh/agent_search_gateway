@@ -1,405 +1,237 @@
 import fc, { type AsyncCommand } from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DomainFilter } from "../src/filter/domain-filter.js";
-import { Logger } from "../src/logger.js";
-import {
-  createSearchService,
-  type SearchMetrics,
-  type SearchOutcome,
-  type SearchService,
-} from "../src/search/service.js";
+import type { SearchMetrics, SearchOutcome } from "../src/search/service.js";
 import { ErrorCodes } from "../src/utils/errors.js";
 import { isFuzzPropertyEnabled, loadFuzzConfig } from "./helpers/fuzz.js";
 import {
-  buildDeepseekFaultResponse,
-  buildSearxngFaultResponse,
-  makeFetchStub,
-} from "./helpers/network.js";
-import { makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
+  TARGET_NAMED_SOURCE_ID,
+  TARGET_REQUEST_TIMEOUT_MS,
+  TARGET_SOURCE_ID,
+  calledSourceMetrics,
+  createTargetWorld,
+  type FaultKind,
+  type FaultScript,
+  type TargetWorld,
+} from "./helpers/stateless-search.js";
 
 const PROPERTY_ID = "search.stateful";
 const ACTIVE = isFuzzPropertyEnabled(PROPERTY_ID);
-
 const FUZZ = loadFuzzConfig(PROPERTY_ID, ACTIVE);
 const fuzzOptions = FUZZ.options;
 
-const SEARXNG_URL = "http://searx.test";
-const DEEPSEEK_URL = "http://deepseek.test/v1/tools";
-const SEARXNG_TIMEOUT_MS = 20;
-const DEEPSEEK_TIMEOUT_MS = 15;
-const CONFIG_TTL_MS = 60_000;
 const BASE_TIME_MS = 1_000_000;
-const MAX_SETTLE_MS = 120;
-const JSON_HEADERS = { "Content-Type": "application/json" };
+const FAST_SETTLE_MS = 10;
+const LATE_DELAY_MS = 1100;
+const LATE_DRAIN_MS = 100;
+const MAX_LATE_SETTLE_MS = TARGET_REQUEST_TIMEOUT_MS + LATE_DELAY_MS;
 
-const silentLogger = new Logger("error");
-silentLogger.error = () => {};
-
-const domainFilter: DomainFilter = {
-  enabled: false,
-  blocked: new Set(),
-  allowlist: new Set(),
-  count: 0,
-};
-
-type SearxngMode = "ok" | "empty" | "http500" | "timeout" | "body_hang" | "network" | "invalid_json";
-type DeepseekMode = "ok" | "empty" | "api" | "auth" | "timeout" | "body_hang" | "network" | "invalid";
+type Selection = typeof TARGET_SOURCE_ID | typeof TARGET_NAMED_SOURCE_ID;
 type Query = "alpha" | "beta";
 
-const SEARXNG_MODES: readonly SearxngMode[] = [
-  "ok",
-  "empty",
-  "http500",
-  "timeout",
-  "body_hang",
-  "network",
-  "invalid_json",
-];
-const DEEPSEEK_MODES: readonly DeepseekMode[] = [
-  "ok",
-  "empty",
-  "api",
-  "auth",
-  "timeout",
-  "body_hang",
-  "network",
-  "invalid",
-];
+const SELECTIONS: readonly Selection[] = [TARGET_SOURCE_ID, TARGET_NAMED_SOURCE_ID];
 const QUERIES: readonly Query[] = ["alpha", "beta"];
+const MODES: readonly FaultKind[] = [
+  "ok",
+  "empty",
+  "http_429",
+  "http_401",
+  "http_500",
+  "connect_refused",
+  "headers_hang",
+  "body_hang",
+  "body_chunks",
+  "body_truncated",
+  "body_corrupt",
+  "stream_break",
+  "late_return",
+];
 
-interface SearxngEval {
-  ok: boolean;
-  hasResults?: boolean;
-  kind?: "http" | "timeout" | "network" | "invalid_json";
-}
-
-const SEARXNG_EVAL_BY_MODE: Record<SearxngMode, () => SearxngEval> = {
-  ok: () => ({ ok: true, hasResults: true }),
-  empty: () => ({ ok: true, hasResults: false }),
-  http500: () => ({ ok: false, kind: "http" }),
-  timeout: () => ({ ok: false, kind: "timeout" }),
-  body_hang: () => ({ ok: false, kind: "timeout" }),
-  network: () => ({ ok: false, kind: "network" }),
-  invalid_json: () => ({ ok: false, kind: "invalid_json" }),
-};
-
-function evalSearxng(mode: SearxngMode): SearxngEval {
-  return SEARXNG_EVAL_BY_MODE[mode]();
-}
-
-interface DeepseekEval {
-  ok: boolean;
-  hasResults?: boolean;
-  kind?: "api" | "auth" | "timeout" | "network" | "invalid";
-}
-
-const DEEPSEEK_EVAL_BY_MODE: Record<DeepseekMode, () => DeepseekEval> = {
-  ok: () => ({ ok: true, hasResults: true }),
-  empty: () => ({ ok: true, hasResults: false }),
-  api: () => ({ ok: false, kind: "api" }),
-  auth: () => ({ ok: false, kind: "auth" }),
-  timeout: () => ({ ok: false, kind: "timeout" }),
-  body_hang: () => ({ ok: false, kind: "timeout" }),
-  network: () => ({ ok: false, kind: "network" }),
-  invalid: () => ({ ok: false, kind: "invalid" }),
-};
-
-function evalDeepseek(mode: DeepseekMode): DeepseekEval {
-  return DEEPSEEK_EVAL_BY_MODE[mode]();
-}
-
-function searxngMetricStatus(mode: SearxngMode): "success" | "empty" | "timeout" | "failed" {
-  switch (mode) {
-    case "ok":
-      return "success";
-    case "empty":
-      return "empty";
-    case "timeout":
-    case "body_hang":
-      return "timeout";
-    default:
-      return "failed";
-  }
-}
-
-function deepseekMetricStatus(mode: DeepseekMode): "success" | "empty" | "timeout" | "failed" {
-  switch (mode) {
-    case "ok":
-      return "success";
-    case "empty":
-      return "empty";
-    case "timeout":
-    case "body_hang":
-      return "timeout";
-    default:
-      return "failed";
-  }
-}
-
-interface ExpectedOutcome {
+interface ExpectedSpec {
   ok: boolean;
   code?: string;
-  searxngResult: boolean;
-  deepseekResult: boolean;
-  deepseekFailureKind?: string;
-  searxngFallbackNote: boolean;
-  incomplete: boolean;
+  hit: boolean;
+  status: "success" | "empty" | "failed" | "timeout";
+  retry30?: boolean;
+  notQuota?: boolean;
 }
 
-function expectedErrorCode(searxngKind: SearxngEval["kind"], deepseekKind: DeepseekEval["kind"]): string {
-  if (deepseekKind === "auth") return ErrorCodes.SEARCH_AUTH_REQUIRED;
-  switch (searxngKind) {
-    case "timeout":
-      return ErrorCodes.SEARCH_TIMEOUT;
-    case "invalid_json":
-      return ErrorCodes.SEARCH_INVALID;
-    default:
-      return ErrorCodes.SEARCH_UPSTREAM;
-  }
-}
-
-function evaluationHasResults(evaluation: SearxngEval | DeepseekEval): boolean {
-  return Boolean(evaluation.ok && evaluation.hasResults);
-}
-
-function freshFailureOutcome(searxng: SearxngEval, deepseek: DeepseekEval): ExpectedOutcome {
-  return {
+const EXPECTED_BY_MODE: Record<FaultKind, ExpectedSpec> = {
+  ok: { ok: true, hit: true, status: "success" },
+  empty: { ok: true, hit: false, status: "empty" },
+  http_429: {
     ok: false,
-    code: expectedErrorCode(searxng.kind, deepseek.ok ? undefined : deepseek.kind),
-    searxngResult: false,
-    deepseekResult: false,
-    searxngFallbackNote: false,
-    incomplete: true,
-  };
+    code: ErrorCodes.SEARCH_UPSTREAM,
+    hit: false,
+    status: "failed",
+    retry30: true,
+    notQuota: true,
+  },
+  http_401: {
+    ok: false,
+    code: ErrorCodes.SEARCH_AUTH_REQUIRED,
+    hit: false,
+    status: "failed",
+  },
+  http_500: { ok: false, code: ErrorCodes.SEARCH_UPSTREAM, hit: false, status: "failed" },
+  connect_refused: { ok: false, code: ErrorCodes.SEARCH_UPSTREAM, hit: false, status: "failed" },
+  headers_hang: { ok: false, code: ErrorCodes.SEARCH_TIMEOUT, hit: false, status: "timeout" },
+  body_hang: { ok: false, code: ErrorCodes.SEARCH_TIMEOUT, hit: false, status: "timeout" },
+  body_chunks: { ok: true, hit: true, status: "success" },
+  body_truncated: { ok: false, code: ErrorCodes.SEARCH_UPSTREAM, hit: false, status: "failed" },
+  body_corrupt: { ok: false, code: ErrorCodes.SEARCH_UPSTREAM, hit: false, status: "failed" },
+  body_oversize: { ok: false, code: ErrorCodes.SEARCH_UPSTREAM, hit: false, status: "failed" },
+  stream_break: { ok: false, code: ErrorCodes.SEARCH_UPSTREAM, hit: false, status: "failed" },
+  late_return: { ok: false, code: ErrorCodes.SEARCH_TIMEOUT, hit: false, status: "timeout" },
+  gated_ok: { ok: true, hit: true, status: "success" },
+};
+
+function scriptForMode(mode: FaultKind): FaultScript {
+  if (mode === "late_return") return { kind: mode, lateDelayMs: LATE_DELAY_MS };
+  if (mode === "http_429") return { kind: mode, retryAfterSeconds: 30 };
+  return { kind: mode };
 }
 
-function freshSuccessOutcome(
-  searxng: SearxngEval,
-  deepseek: DeepseekEval,
-  upstreamProvided: boolean,
-): ExpectedOutcome {
-  const degraded = !searxng.ok || !deepseek.ok;
-  return {
-    ok: true,
-    searxngResult: evaluationHasResults(searxng),
-    deepseekResult: evaluationHasResults(deepseek),
-    deepseekFailureKind: deepseek.ok ? undefined : deepseek.kind,
-    searxngFallbackNote: !searxng.ok && upstreamProvided,
-    incomplete: degraded,
-  };
-}
-
-function evaluateFresh(searxngMode: SearxngMode, deepseekMode: DeepseekMode): ExpectedOutcome {
-  const searxng = evalSearxng(searxngMode);
-  const deepseek = evalDeepseek(deepseekMode);
-  const upstreamProvided = evaluationHasResults(deepseek);
-
-  if (!searxng.ok && !upstreamProvided) {
-    return freshFailureOutcome(searxng, deepseek);
-  }
-
-  return freshSuccessOutcome(searxng, deepseek, upstreamProvided);
+function resetVirtualClock(): void {
+  vi.useFakeTimers();
+  vi.setSystemTime(BASE_TIME_MS);
 }
 
 interface SearchModel {
   now: number;
-  searxngMode: SearxngMode;
-  deepseekMode: DeepseekMode;
+  mode: FaultKind;
   searches: number;
-  configAt?: number;
-  expectedCalls: { config: number; searxng: number; deepseek: number };
-}
-
-interface SearchWorldState {
-  searxngMode: SearxngMode;
-  deepseekMode: DeepseekMode;
 }
 
 interface SearchWorld {
-  svc: SearchService;
-  state: SearchWorldState;
-  calls: { config: number; searxng: number; deepseek: number };
-  metrics: SearchMetrics[];
-  inflight: number;
+  target: TargetWorld;
+  searches: number;
 }
 
-function noteConfigFetch(model: SearchModel): void {
-  if (model.configAt !== undefined && model.now - model.configAt < CONFIG_TTL_MS) return;
-  model.expectedCalls.config += 1;
-  model.configAt = model.now;
+function advanceForMode(mode: FaultKind): number {
+  if (mode === "late_return") return LATE_DELAY_MS;
+  if (mode === "headers_hang" || mode === "body_hang") return TARGET_REQUEST_TIMEOUT_MS;
+  return FAST_SETTLE_MS;
 }
 
-function configSearchResponse(world: SearchWorld): Response {
-  world.calls.config += 1;
-  return new Response(
-    JSON.stringify({ engines: [{ name: "mock", enabled: true }], categories: ["general"] }),
-    { status: 200, headers: JSON_HEADERS },
-  );
-}
-
-function searxngSearchResponse(
-  world: SearchWorld,
-  url: string,
-  signal: AbortSignal | null,
-): Response | Promise<Response> {
-  world.calls.searxng += 1;
-  const query = new URL(url).searchParams.get("q") ?? "";
-  return buildSearxngFaultResponse(world.state.searxngMode, query, signal);
-}
-
-function deepseekSearchResponse(
-  world: SearchWorld,
-  init: RequestInit,
-  signal: AbortSignal | null,
-): Response | Promise<Response> {
-  world.calls.deepseek += 1;
-  const body = JSON.parse(String(init.body ?? "{}")) as { query?: string };
-  return buildDeepseekFaultResponse(world.state.deepseekMode, String(body.query ?? ""), signal);
-}
-
-function routeSearchFetch(
-  world: SearchWorld,
-  url: string,
-  init: RequestInit,
-  signal: AbortSignal | null,
-): Response | Promise<Response> {
-  if (url.startsWith(`${SEARXNG_URL}/config`)) return configSearchResponse(world);
-  if (url.startsWith(`${SEARXNG_URL}/search`)) return searxngSearchResponse(world, url, signal);
-  if (url.startsWith(`${DEEPSEEK_URL}/search`)) return deepseekSearchResponse(world, init, signal);
-  throw new Error(`意外网络请求：${url}`);
-}
-
-function finishSearchFetch<T>(world: SearchWorld, promise: Promise<T>): Promise<T> {
-  return promise.finally(() => {
-    world.inflight -= 1;
-  });
-}
-
-function createWorld(): SearchWorld {
-  vi.useFakeTimers();
-  vi.setSystemTime(BASE_TIME_MS);
-
-  const world: SearchWorld = {
-    svc: undefined as unknown as SearchService,
-    state: { searxngMode: "ok", deepseekMode: "ok" },
-    calls: { config: 0, searxng: 0, deepseek: 0 },
-    metrics: [],
-    inflight: 0,
-  };
-
-  const stub = makeFetchStub((url, init) => {
-    const signal = init.signal ?? null;
-    world.inflight += 1;
-    try {
-      return finishSearchFetch(world, Promise.resolve(routeSearchFetch(world, url, init, signal)));
-    } catch (err) {
-      world.inflight -= 1;
-      return Promise.reject(err);
-    }
-  });
-  vi.stubGlobal("fetch", stub.fetch);
-
-  const settings = makeSettings({
-    searxng: { url: SEARXNG_URL, timeout_ms: SEARXNG_TIMEOUT_MS },
-    search: {
-      max_concurrent: 2,
-      max_results: 10,
-      max_results_cap: 50,
-      routing: { categories: { general: { resident: ["searxng", "gateway.upstream:deepseek"], order: ["searxng", "gateway.upstream:deepseek"] } } },
-      deepseek: {
-        enabled: true,
-        mode: "raw",
-        limit: 10,
-        api: { base_url: DEEPSEEK_URL, timeout_ms: DEEPSEEK_TIMEOUT_MS },
-      },
-    },
-    rerank: { enabled: false, engine_boost: {} },
-  });
-  const deps = searchServiceDeps(
-    settings,
-    makeSecrets({ search: { deepseek: { api_key: "test-key" } } }),
-  );
-  world.svc = createSearchService(deps, domainFilter, silentLogger, {
-    metricsSink: (metrics) => {
-      world.metrics.push(metrics);
-    },
-  });
-  return world;
-}
-
-async function settleVirtual<T>(promise: Promise<T>, label: string): Promise<T> {
+async function settleSearch(
+  world: TargetWorld,
+  query: string,
+  selection: Selection,
+  mode: FaultKind,
+): Promise<SearchOutcome> {
   let settled = false;
-  let value: T | undefined;
-  let failure: unknown;
-  void promise.then(
-    (v) => {
+  let outcome: SearchOutcome | undefined;
+  const pending = world.svc
+    .search({ query, engines: selection })
+    .then((result) => {
       settled = true;
-      value = v;
-    },
-    (err) => {
-      settled = true;
-      failure = err;
-    },
-  );
-
-  await vi.advanceTimersByTimeAsync(0);
-  let elapsed = 0;
-  while (!settled) {
-    if (elapsed >= MAX_SETTLE_MS) {
-      throw new Error(`${label} 在虚拟时钟 ${MAX_SETTLE_MS}ms 内未结束`);
-    }
-    await vi.advanceTimersByTimeAsync(1);
-    elapsed += 1;
-  }
-  if (failure !== undefined) throw failure;
-  return value as T;
+      outcome = result;
+    });
+  await vi.advanceTimersByTimeAsync(advanceForMode(mode));
+  if (!settled) await vi.advanceTimersByTimeAsync(MAX_LATE_SETTLE_MS);
+  await pending;
+  if (mode === "late_return") await vi.advanceTimersByTimeAsync(LATE_DRAIN_MS);
+  expect(settled, `搜索应结束 query=${query} mode=${mode}`).toBe(true);
+  return outcome!;
 }
 
-function assertOutcome(result: SearchOutcome, expected: ExpectedOutcome, query: Query): void {
-  expect(result.ok, `ok query=${query}`).toBe(expected.ok);
-  expect(result.code, `code query=${query}`).toBe(expected.code);
+function assertOutcome(outcome: SearchOutcome, expected: ExpectedSpec, query: string, mode: FaultKind): void {
+  const tag = `query=${query} mode=${mode}`;
+  expect(outcome.ok, tag).toBe(expected.ok);
+  expect(outcome.code, tag).toBe(expected.code);
   if (!expected.ok) {
-    expect(result.text).toContain("搜索失败");
+    expect(outcome.text, tag).toContain(`[${expected.code}]`);
+  }
+  if (expected.ok) {
+    expect(outcome.text.includes(`WebHit:${query}`), tag).toBe(expected.hit);
     return;
   }
-  expect(result.text).toContain(`# Search: ${query}`);
-  expect(result.text.includes(`SearxngHit:${query}`)).toBe(expected.searxngResult);
-  expect(result.text.includes(`DeepHit:${query}`)).toBe(expected.deepseekResult);
-  if (expected.deepseekFailureKind) {
-    expect(result.text).toContain(`DeepSeek 上游不可用（${expected.deepseekFailureKind}）`);
-  } else {
-    expect(result.text).not.toContain("DeepSeek 上游不可用（");
-  }
-  expect(result.text.includes("searxng 未返回结果，以下结果来自通用上游。")).toBe(
-    expected.searxngFallbackNote,
-  );
+  if (expected.retry30) expect(outcome.text, tag).toMatch(/30\s*(?:秒|s)/);
+  if (expected.notQuota) expect(outcome.text, tag).not.toContain("额度");
 }
 
-class SetSearxngCommand implements AsyncCommand<SearchModel, SearchWorld> {
-  constructor(private readonly mode: SearxngMode) {}
+function assertMetrics(
+  before: number,
+  world: TargetWorld,
+  expected: ExpectedSpec,
+  label: string,
+): void {
+  expect(world.metrics.length, `${label}: 每次请求只产生一条终态观测`).toBe(before + 1);
+  const metrics = world.metrics.at(-1)!;
+  const called = calledSourceMetrics(metrics);
+  expect(called, `${label}: 源终态唯一`).toHaveLength(1);
+  expect(called[0]!.status, label).toBe(expected.status);
+  expect(metrics.sourceMetrics?.filter((item) => item.called), label).toHaveLength(1);
+  assertMetricsOutcome(metrics, expected, label);
+}
+
+function assertMetricsOutcome(metrics: SearchMetrics, expected: ExpectedSpec, label: string): void {
+  if (expected.ok) {
+    expect(metrics.errorCode, label).toBeUndefined();
+    expect(metrics.incomplete, label).toBe(false);
+    return;
+  }
+  expect(metrics.errorCode, label).toBe(expected.code);
+  expect(metrics.incomplete, label).toBe(true);
+}
+
+function assertNoLeftovers(world: TargetWorld, label: string): void {
+  expect(vi.getTimerCount(), `${label}: 无遗留计时器`).toBe(0);
+  expect(world.upstream.inflight, `${label}: 无遗留 fetch`).toBe(0);
+  expect(world.upstream.pendingGateCount(), `${label}: 无遗留门控`).toBe(0);
+}
+
+async function recoverAfterSequence(world: SearchWorld): Promise<void> {
+  const target = world.target;
+  target.upstream.setDefaultScript(scriptForMode("ok"));
+  const callsBefore = target.upstream.calls.length;
+  const metricsBefore = target.metrics.length;
+  const outcome = await settleSearch(target, "recover", TARGET_SOURCE_ID, "ok");
+  expect(target.upstream.calls.length, "恢复探测实际出站").toBe(callsBefore + 1);
+  assertOutcome(outcome, EXPECTED_BY_MODE.ok, "recover", "ok");
+  assertMetrics(metricsBefore, target, EXPECTED_BY_MODE.ok, "recovery");
+  assertNoLeftovers(target, "recovery");
+}
+
+class SetModeCommand implements AsyncCommand<SearchModel, SearchWorld> {
+  constructor(private readonly mode: FaultKind) {}
   check(): boolean {
     return true;
   }
   async run(model: SearchModel, world: SearchWorld): Promise<void> {
-    model.searxngMode = this.mode;
-    world.state.searxngMode = this.mode;
+    model.mode = this.mode;
+    world.target.upstream.setDefaultScript(scriptForMode(this.mode));
+    expect(world.target.upstream.calls.length, "切换模式不触发出站").toBe(model.searches);
   }
   toString(): string {
-    return `setSearxng(${this.mode})`;
+    return `setMode(${this.mode})`;
   }
 }
 
-class SetDeepseekCommand implements AsyncCommand<SearchModel, SearchWorld> {
-  constructor(private readonly mode: DeepseekMode) {}
+class SearchCommand implements AsyncCommand<SearchModel, SearchWorld> {
+  constructor(private readonly query: Query, private readonly selection: Selection) {}
   check(): boolean {
     return true;
   }
   async run(model: SearchModel, world: SearchWorld): Promise<void> {
-    model.deepseekMode = this.mode;
-    world.state.deepseekMode = this.mode;
+    expect(Date.now(), "搜索前虚拟时钟同步").toBe(model.now);
+    const expected = EXPECTED_BY_MODE[model.mode];
+    const metricsBefore = world.target.metrics.length;
+    const callsBefore = world.target.upstream.calls.length;
+    const outcome = await settleSearch(world.target, this.query, this.selection, model.mode);
+    model.now = Date.now();
+    world.searches += 1;
+    model.searches += 1;
+    expect(world.target.upstream.calls.length, "每次搜索实际出站一次").toBe(callsBefore + 1);
+    const call = world.target.upstream.calls.at(-1)!;
+    expect(call.query).toBe(this.query);
+    if (this.selection === TARGET_NAMED_SOURCE_ID) expect(call.engines).toBe("google");
+    assertOutcome(outcome, expected, this.query, model.mode);
+    assertMetrics(metricsBefore, world.target, expected, `search#${model.searches}`);
+    assertNoLeftovers(world.target, `search#${model.searches}`);
   }
   toString(): string {
-    return `setDeepseek(${this.mode})`;
+    return `search(${this.query},${this.selection})`;
   }
 }
 
@@ -409,98 +241,59 @@ class AdvanceCommand implements AsyncCommand<SearchModel, SearchWorld> {
     return true;
   }
   async run(model: SearchModel, world: SearchWorld): Promise<void> {
-    expect(vi.getTimerCount(), "advance 前应无遗留计时器").toBe(0);
+    const callsBefore = world.target.upstream.calls.length;
     await vi.advanceTimersByTimeAsync(this.ms);
     model.now += this.ms;
-    expect(Date.now(), "虚拟时钟同步").toBe(model.now);
-    expect(vi.getTimerCount(), "advance 后应无遗留计时器").toBe(0);
-    expect(world.calls).toEqual(model.expectedCalls);
+    expect(Date.now(), "advance 后虚拟时钟同步").toBe(model.now);
+    expect(world.target.upstream.calls.length, "advance 不应触发出站").toBe(callsBefore);
+    assertNoLeftovers(world.target, "advance");
   }
   toString(): string {
     return `advance(${this.ms}ms)`;
   }
 }
 
-class SearchCommand implements AsyncCommand<SearchModel, SearchWorld> {
-  constructor(private readonly query: Query) {}
+class RestartCommand implements AsyncCommand<SearchModel, SearchWorld> {
   check(): boolean {
     return true;
   }
   async run(model: SearchModel, world: SearchWorld): Promise<void> {
-    expect(Date.now(), "搜索开始前虚拟时钟同步").toBe(model.now);
-    noteConfigFetch(model);
-
-    const expected = evaluateFresh(model.searxngMode, model.deepseekMode);
-    model.expectedCalls.searxng += 1;
-    model.expectedCalls.deepseek += 1;
-
-    const metricsBefore = world.metrics.length;
-    const result = await settleVirtual(world.svc.search({ query: this.query }), `search(${this.query})`);
-    const endNow = Date.now();
-    model.now = endNow;
-
-    expect(vi.getTimerCount(), `搜索结束后计时器未清理 query=${this.query}`).toBe(0);
-    expect(world.inflight, `搜索结束后仍有挂起请求 query=${this.query}`).toBe(0);
-    expect(world.calls).toEqual(model.expectedCalls);
-
-    // 每次请求都产生一条可关联的终态观测与当次 sourceMetrics（无缓存命中）。
-    expect(world.metrics.length).toBe(metricsBefore + 1);
-    const metrics = world.metrics.at(-1)!;
-    expect(metrics.upstreamBatches).toBe(1);
-    const sourceMetrics = metrics.sourceMetrics ?? [];
-    expect(sourceMetrics.find((s) => s.sourceId === "searxng")).toMatchObject({
-      called: true,
-      status: searxngMetricStatus(model.searxngMode),
-    });
-    const deepseek = sourceMetrics.find((s) => s.sourceId === "gateway.upstream:deepseek");
-    expect(deepseek).toMatchObject({
-      called: true,
-      status: deepseekMetricStatus(model.deepseekMode),
-    });
-    expect(deepseek?.billing?.calls).toBe(1);
-
-    if (expected.ok) {
-      expect(metrics.errorCode).toBeUndefined();
-      expect(metrics.incomplete).toBe(expected.incomplete);
-      expect(metrics.finalCount).toBeDefined();
-      expect(metrics.resultSources).toBeDefined();
-    } else {
-      // T-01：失败/错误请求同样产生一条可关联的终态观测记录。
-      expect(metrics.errorCode).toBe(expected.code);
-      expect(metrics.outcome).toBeDefined();
-      expect(metrics.incomplete).toBe(true);
-    }
-
-    assertOutcome(result, expected, this.query);
-    model.searches += 1;
+    assertNoLeftovers(world.target, "restart 前");
+    world.target.recreateService();
+    expect(world.target.metrics.length, "重启不产生观测").toBe(model.searches);
+    expect(world.target.upstream.calls.length, "重启不触发出站").toBe(model.searches);
   }
   toString(): string {
-    return `search(${this.query})`;
+    return "restart()";
   }
 }
 
-const setSearxngArb = fc.constantFrom<SearxngMode>(...SEARXNG_MODES).map((mode) => new SetSearxngCommand(mode));
-const setDeepseekArb = fc.constantFrom<DeepseekMode>(...DEEPSEEK_MODES).map((mode) => new SetDeepseekCommand(mode));
-const searchArb = fc.constantFrom<Query>(...QUERIES).map((query) => new SearchCommand(query));
+const setModeArb = fc.constantFrom<FaultKind>(...MODES).map((mode) => new SetModeCommand(mode));
+const searchArb = fc
+  .tuple(fc.constantFrom<Query>(...QUERIES), fc.constantFrom<Selection>(...SELECTIONS))
+  .map(([query, selection]) => new SearchCommand(query, selection));
 const advanceArb = fc
   .oneof(
-    fc.constantFrom(0, 1, 2, 3, 5, 10, 15, 20, 29, 30, 31, 40, 60),
-    fc.integer({ min: 0, max: 80 }),
+    fc.constantFrom(0, 1, 5, 10, 30, 60, 100),
+    fc.integer({ min: 0, max: 120 }),
   )
   .map((ms) => new AdvanceCommand(ms));
+const restartArb = fc.constant(null).map(() => new RestartCommand());
 
 const commandsArb = fc.commands(
   [
     searchArb,
     searchArb,
     searchArb,
+    searchArb,
     advanceArb,
     advanceArb,
-    setSearxngArb,
-    setDeepseekArb,
+    setModeArb,
+    setModeArb,
+    restartArb,
   ],
   {
-    maxCommands: 16,
+    maxCommands: 20,
     size: "max",
     ...(FUZZ.replayPath ? { replayPath: FUZZ.replayPath } : {}),
   },
@@ -512,37 +305,34 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("SearchService 有状态 fuzz：多上游故障/恢复、重复查询不缓存与降级不污染", () => {
+describe("无状态搜索有状态 fuzz：历史无关、终态唯一、无重复计量与恢复", () => {
   it.skipIf(!ACTIVE)(
     "search.stateful",
     { timeout: 30_000 },
     async () => {
       await fc.assert(
         fc.asyncProperty(commandsArb, async (commands) => {
-          const world = createWorld();
+          resetVirtualClock();
+          const target = createTargetWorld();
+          const world: SearchWorld = { target, searches: 0 };
           let modelRef: SearchModel | undefined;
           try {
             await fc.asyncModelRun(
               () => {
-                const model: SearchModel = {
-                  now: Date.now(),
-                  searxngMode: "ok",
-                  deepseekMode: "ok",
-                  searches: 0,
-                  expectedCalls: { config: 0, searxng: 0, deepseek: 0 },
-                };
+                const model: SearchModel = { now: Date.now(), mode: "ok", searches: 0 };
                 modelRef = model;
+                target.upstream.setDefaultScript(scriptForMode(model.mode));
                 return { model, real: world };
               },
               commands,
             );
-
-            expect(modelRef).toBeDefined();
-            const model = modelRef!;
-            expect(Date.now()).toBe(model.now);
-            expect(vi.getTimerCount(), "序列结束时不得遗留计时器").toBe(0);
-            expect(world.inflight, "序列结束时不得遗留挂起请求").toBe(0);
-            expect(world.calls, "序列结束时请求计数应与模型一致").toEqual(model.expectedCalls);
+            expect(Date.now(), "序列结束时虚拟时钟同步").toBe(modelRef!.now);
+            assertNoLeftovers(target, "序列结束");
+            expect(target.upstream.calls.length, "上游调用数等于搜索数").toBe(world.searches);
+            expect(target.metrics.length, "每次搜索一条终态观测").toBe(world.searches);
+            const metricCalls = target.metrics.map((item) => calledSourceMetrics(item).length);
+            expect(metricCalls.every((count) => count === 1), "无重复终态").toBe(true);
+            await recoverAfterSequence(world);
           } finally {
             vi.clearAllTimers();
             vi.unstubAllGlobals();

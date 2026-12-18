@@ -11,7 +11,7 @@ import { Logger } from "../src/logger.js";
 import { createSearchService, type SearchMetrics, type SearchOutcome } from "../src/search/service.js";
 import { closeGatewayRuntime, createServer, startHttpServer } from "../src/server.js";
 import type { Settings } from "../src/settings/index.js";
-import { makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
+import { configureWeb, makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
 
 const silentLogger = new Logger("error");
 silentLogger.debug = () => {};
@@ -177,9 +177,11 @@ async function settleSearch(
 }
 
 function searchSettings(searxngUrl: string, overrides: Parameters<typeof makeSettings>[0] = {}): Settings {
-  return makeSettings({
-    searxng: { url: searxngUrl, timeout_ms: 120 },
+  const settings = makeSettings({
     search: {
+      sources: {
+        searxng: { type: "searxng", url: searxngUrl, timeout_ms: 120 },
+      },
       max_concurrent: 1,
       max_results: 10,
       max_results_cap: 50,
@@ -189,6 +191,8 @@ function searchSettings(searxngUrl: string, overrides: Parameters<typeof makeSet
     rerank: { enabled: false, engine_boost: {} },
     ...overrides,
   });
+  configureWeb(settings, "fallback");
+  return settings;
 }
 
 describe("真实 loopback：SearchService 连接复用、断流恢复、超时释放与下游重启", () => {

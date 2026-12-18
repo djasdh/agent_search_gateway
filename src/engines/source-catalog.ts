@@ -1,10 +1,10 @@
 /**
  * 搜索源目录与类别索引（M-01 / M-02 / M-03 / C-03 / C-04）。
  *
- * 从 EngineProvider 注册表 + 配置上下文生成唯一的生效视图：
+ * 从显式配置的搜索源、EngineProvider 注册表与配置上下文生成唯一的生效视图：
  * - 原生类别定义来自 categories.ts；
  * - 搜索源声明的原生能力与自有类别在这里合并、检测冲突；
- * - SearXNG 作为可选聚合源以虚拟源 `searxng` 出现，不抢占已注册自有类别；
+ * - 只在 search.sources 中显式配置实例；未配置时不生成默认源也不探测网络；
  * - 运行期搜索、CLI 查询与展示都消费同一份结构。
  */
 
@@ -15,8 +15,7 @@ import type {
   SourceCapability,
 } from "./provider.js";
 import { allProviders } from "./registry.js";
-import { asObject, nonEmptyString } from "./values.js";
-import { searxngRoutingEngineNames } from "./searxng-policy.js";
+import { asObject, nonEmptyString, stringArray } from "./values.js";
 import { normalizeRecallCount } from "../search/recall.js";
 import {
   NATIVE_CATEGORIES,
@@ -25,6 +24,11 @@ import {
   normalizeCategory,
 } from "../search/categories.js";
 import { isGatewaySource } from "../settings/gateway-sources.js";
+import {
+  buildConfiguredSourceProviders,
+  createNamedConfiguredProvider,
+  providerDescriptorTraits,
+} from "./configured-sources.js";
 
 export interface ResolvedSourceCapability {
   category: string;
@@ -72,10 +76,14 @@ export interface SourceDescriptor {
   skipReason?: string;
   requires?: readonly string[];
   authHint?: string;
-  /** 虚拟 SearXNG 聚合源。 */
-  isSearxng?: boolean;
-  /** 类别策略指定的 SearXNG 引擎（id 形如 searxng:<engine>）。 */
-  searxngEngine?: string;
+  /** 源默认超时（ms）；由适配器设置/配置决定。 */
+  timeoutMs?: number;
+  /** 是否接受配置/请求中未声明的类别并透传（例如 SearXNG 长尾类别）。 */
+  acceptsUnknownCategory?: boolean;
+  /** 反向图搜需要公网可达图片 URL；执行器按此通用处理本地图发布。 */
+  requiresPublicImage?: boolean;
+  /** 具名源/子源指向的父源 id（例如 `web:google` → `web`）。 */
+  parentId?: string;
 }
 
 export interface SourceCatalog {
@@ -90,8 +98,6 @@ export interface SourceCatalog {
 export interface BuildCatalogOptions {
   /** 配置的以图搜图类别（默认 search_by_image）。 */
   reverseCategory?: string;
-  /** SearXNG `/config` 声明的类别；缺省不探测（只用原生类别）。 */
-  searxngCategories?: Iterable<string>;
 }
 
 function messageOf(err: unknown): string {
@@ -265,6 +271,23 @@ function providerState(provider: EngineProvider, ctx: EngineProviderContext): Pr
   return { enabled, available, warning, skipReason: resolveSkipReason(provider, enabled, available) };
 }
 
+function resolveProviderTimeout(
+  provider: EngineProvider,
+  ctx: EngineProviderContext,
+  warnings: string[],
+): number | undefined {
+  if (typeof provider.timeoutMs !== "function") return undefined;
+  try {
+    const value = provider.timeoutMs(ctx);
+    if (value === undefined) return undefined;
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+    warnings.push(`provider ${provider.id} timeoutMs 返回值无效，已忽略`);
+  } catch (err) {
+    warnings.push(`provider ${provider.id} timeoutMs 抛错：${messageOf(err)}`);
+  }
+  return undefined;
+}
+
 interface ReverseRouteConfig {
   reverseCategory: string;
   reverseEnabled: boolean;
@@ -275,6 +298,7 @@ interface CatalogProviderEntry {
   provider: EngineProvider;
   state: ProviderState;
   capabilities: ResolvedSourceCapability[];
+  timeoutMs?: number;
 }
 
 function readReverseRouteConfig(
@@ -345,6 +369,27 @@ function registerOwnedCategories(
   }
 }
 
+function registryProviders(): readonly EngineProvider[] {
+  return allProviders().filter(
+    (provider) =>
+      provider.group === "gateway.search" ||
+      provider.group === "gateway.upstream" ||
+      provider.group === "gateway.reverse_image",
+  );
+}
+
+function activeProviders(ctx: EngineProviderContext): EngineProvider[] {
+  const configured = buildConfiguredSourceProviders(ctx);
+  const seen = new Set(configured.map((provider) => provider.id));
+  const providers: EngineProvider[] = [...configured];
+  for (const provider of registryProviders()) {
+    if (seen.has(provider.id)) continue;
+    seen.add(provider.id);
+    providers.push(provider);
+  }
+  return providers;
+}
+
 function collectProviderEntries(
   ctx: EngineProviderContext,
   reverse: ReverseRouteConfig,
@@ -353,47 +398,79 @@ function collectProviderEntries(
   ownedBy: Map<string, string>,
 ): CatalogProviderEntry[] {
   const entries: CatalogProviderEntry[] = [];
-  const providers = allProviders().filter(
-    (provider) =>
-      provider.group === "gateway.search" ||
-      provider.group === "gateway.upstream" ||
-      provider.group === "gateway.reverse_image",
-  );
-  for (const provider of providers) {
+  for (const provider of activeProviders(ctx)) {
     const capsResult = resolveProviderCapabilities(provider, ctx, reverse.reverseCategory);
     warnings.push(...capsResult.warnings);
     const state = providerState(provider, ctx);
     if (state.warning) warnings.push(state.warning);
     applyReversePolicy(provider, state, reverse);
-    const entry: CatalogProviderEntry = { provider, state, capabilities: capsResult.capabilities };
+    const timeoutMs = resolveProviderTimeout(provider, ctx, warnings);
+    const entry: CatalogProviderEntry = {
+      provider,
+      state,
+      capabilities: capsResult.capabilities,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    };
     registerOwnedCategories(entry, reverse.reverseCategory, conflicts, ownedBy);
     entries.push(entry);
   }
   return entries;
 }
 
-function createProviderDescriptor(
-  entry: CatalogProviderEntry,
-  accepted: ResolvedSourceCapability[],
-): SourceDescriptor {
-  const { provider, state } = entry;
-  return {
+function providerIdentityFields(provider: EngineProvider): Partial<SourceDescriptor> {
+  const fields: Partial<SourceDescriptor> = {
     id: provider.id,
     group: provider.group,
     name: provider.name,
     displayName: provider.displayName,
     kind: provider.kind,
-    ...(provider.pluginId ? { pluginId: provider.pluginId } : {}),
     provider,
     account: provider.account ?? provider.id,
     aliases: Array.isArray(provider.aliases) ? [...provider.aliases] : [],
-    capabilities: accepted,
+  };
+  if (provider.pluginId) fields.pluginId = provider.pluginId;
+  if (provider.authHint) fields.authHint = provider.authHint;
+  return fields;
+}
+
+function providerStateFields(state: ProviderState): Partial<SourceDescriptor> {
+  const fields: Partial<SourceDescriptor> = {
     enabled: state.enabled,
     available: state.available,
-    ...(state.skipReason ? { skipReason: state.skipReason } : {}),
-    requires: provider.requires,
-    ...(provider.authHint ? { authHint: provider.authHint } : {}),
   };
+  if (state.skipReason) fields.skipReason = state.skipReason;
+  return fields;
+}
+
+function providerTraitFields(
+  provider: EngineProvider,
+  timeoutMs: number | undefined,
+): Partial<SourceDescriptor> {
+  const traits = providerDescriptorTraits(provider) ?? {};
+  const fields: Partial<SourceDescriptor> = {};
+  if (timeoutMs !== undefined) fields.timeoutMs = timeoutMs;
+  if (traits.acceptsUnknownCategory !== undefined) {
+    fields.acceptsUnknownCategory = traits.acceptsUnknownCategory;
+  }
+  if (traits.requiresPublicImage !== undefined) {
+    fields.requiresPublicImage = traits.requiresPublicImage;
+  }
+  if (traits.parentId !== undefined) fields.parentId = traits.parentId;
+  return fields;
+}
+
+function createProviderDescriptor(
+  entry: CatalogProviderEntry,
+  accepted: ResolvedSourceCapability[],
+): SourceDescriptor {
+  const { provider, state, timeoutMs } = entry;
+  return {
+    ...providerIdentityFields(provider),
+    ...providerStateFields(state),
+    capabilities: accepted,
+    requires: provider.requires,
+    ...providerTraitFields(provider, timeoutMs),
+  } as SourceDescriptor;
 }
 
 function appendProviderDescriptors(
@@ -415,59 +492,6 @@ function appendProviderDescriptors(
     }
     sources.push(createProviderDescriptor(entry, accepted));
   }
-}
-
-function addSearxngCapability(
-  capabilities: Map<string, ResolvedSourceCapability>,
-  reverseCategory: string,
-  name: string,
-  own = false,
-): void {
-  const category = normalizeCategory(name);
-  if (!category || capabilities.has(category)) return;
-  const def = nativeCategoryDefinition(category);
-  capabilities.set(category, {
-    category,
-    own,
-    requiresQuery: def?.requiresQuery ?? (category !== reverseCategory),
-    multiCategory: true,
-    recall: { mode: "page" },
-  });
-}
-
-// SearXNG 虚拟聚合源：默认兜底；可发现内部类别，但不抢占已注册自有类别。
-function createSearxngDescriptor(
-  reverseCategory: string,
-  options: BuildCatalogOptions,
-  ownedBy: ReadonlyMap<string, string>,
-): SourceDescriptor {
-  const capabilities = new Map<string, ResolvedSourceCapability>();
-  for (const def of NATIVE_CATEGORIES) {
-    addSearxngCapability(capabilities, reverseCategory, def.name);
-  }
-  addSearxngCapability(capabilities, reverseCategory, reverseCategory);
-  if (options.searxngCategories) {
-    const ownedCategories = new Set(ownedBy.keys());
-    for (const raw of options.searxngCategories) {
-      if (typeof raw !== "string") continue;
-      const category = normalizeCategory(raw);
-      if (!category || ownedCategories.has(category)) continue;
-      addSearxngCapability(capabilities, reverseCategory, category, !isNativeCategory(category));
-    }
-  }
-  return {
-    id: "searxng",
-    group: "searxng",
-    name: "searxng",
-    displayName: "SearXNG",
-    kind: "searxng",
-    account: "searxng",
-    aliases: ["searxng"],
-    capabilities: [...capabilities.values()],
-    enabled: true,
-    available: true,
-    isSearxng: true,
-  };
 }
 
 // 类别定义：原生类别已预置；其余（含自有类别）按源能力归并，非 owner 能力已在源描述阶段过滤。
@@ -521,6 +545,121 @@ function mergeSourceCapabilities(
   }
 }
 
+function collectRoutingSourceRefs(config: Record<string, unknown>): string[] {
+  const policies = asObject(asObject(asObject(config.search).routing).categories);
+  const refs: string[] = [];
+  const seen = new Set<string>();
+  for (const rawPolicy of Object.values(policies)) {
+    const policy = asObject(rawPolicy);
+    for (const key of ["resident", "rotating", "fallback", "exclude", "order"]) {
+      for (const ref of stringArray(policy[key])) {
+        const trimmed = ref.trim();
+        if (!trimmed.includes(":") || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        refs.push(trimmed);
+      }
+    }
+  }
+  return refs;
+}
+
+function findNamedParent(catalog: SourceCatalog, id: string): SourceDescriptor | undefined {
+  let parent: SourceDescriptor | undefined;
+  for (const source of catalog.sources) {
+    if (!source.provider) continue;
+    if (!id.startsWith(`${source.id}:`)) continue;
+    if (!parent || source.id.length > parent.id.length) parent = source;
+  }
+  return parent;
+}
+
+interface NamedTarget {
+  parent: SourceDescriptor;
+  raw: string;
+  engine: string;
+}
+
+function validNamedEngine(engine: string): boolean {
+  return engine.length > 0 && engine === engine.trim() && !/[:,]/.test(engine);
+}
+
+function namedTarget(catalog: SourceCatalog, id: string): NamedTarget | undefined {
+  const raw = typeof id === "string" ? id.trim() : "";
+  if (!raw || catalog.byId.has(raw)) return undefined;
+  const parent = findNamedParent(catalog, raw);
+  if (!parent?.provider) return undefined;
+  const engine = raw.slice(parent.id.length + 1);
+  if (!validNamedEngine(engine)) return undefined;
+  return { parent, raw, engine };
+}
+
+function parentOptionalFields(parent: SourceDescriptor): Partial<SourceDescriptor> {
+  const fields: Partial<SourceDescriptor> = {};
+  if (parent.skipReason) fields.skipReason = parent.skipReason;
+  if (parent.requires) fields.requires = parent.requires;
+  if (parent.authHint) fields.authHint = parent.authHint;
+  if (parent.timeoutMs !== undefined) fields.timeoutMs = parent.timeoutMs;
+  return fields;
+}
+
+function namedTraitFields(
+  parent: SourceDescriptor,
+  provider: EngineProvider,
+): Partial<SourceDescriptor> {
+  const traits = providerDescriptorTraits(provider) ?? {};
+  const accepts = traits.acceptsUnknownCategory ?? parent.acceptsUnknownCategory;
+  const publicImage = traits.requiresPublicImage ?? parent.requiresPublicImage;
+  const fields: Partial<SourceDescriptor> = {};
+  if (accepts !== undefined) fields.acceptsUnknownCategory = accepts;
+  if (publicImage !== undefined) fields.requiresPublicImage = publicImage;
+  return fields;
+}
+
+function createNamedDescriptor(
+  target: NamedTarget,
+  provider: EngineProvider,
+): SourceDescriptor {
+  const { parent, raw } = target;
+  return {
+    id: raw,
+    group: parent.group,
+    name: raw,
+    displayName: provider.displayName,
+    kind: parent.kind,
+    provider,
+    account: parent.account,
+    aliases: [],
+    capabilities: parent.capabilities.map((cap) => ({ ...cap })),
+    enabled: parent.enabled,
+    available: parent.available,
+    ...parentOptionalFields(parent),
+    ...namedTraitFields(parent, provider),
+    parentId: parent.id,
+  };
+}
+
+function mergeNamedCategories(catalog: SourceCatalog, descriptor: SourceDescriptor): void {
+  for (const cap of descriptor.capabilities) {
+    const entry = catalog.categoryByName.get(cap.category);
+    if (entry && !entry.sources.includes(descriptor.id)) entry.sources.push(descriptor.id);
+  }
+}
+
+/**
+ * 只登记指定具名源（参数是完整 `<父源id>:<引擎名>`）。
+ * 由适配器判断支持范围；父源不存在、引擎名非法或非支持源时不做任何操作。
+ */
+export function addNamedSource(catalog: SourceCatalog, id: string): void {
+  const target = namedTarget(catalog, id);
+  if (!target) return;
+  const provider = createNamedConfiguredProvider(target.parent.provider!, target.raw, target.engine);
+  if (!provider) return;
+  const descriptor = createNamedDescriptor(target, provider);
+  catalog.sources.push(descriptor);
+  catalog.byId.set(descriptor.id, descriptor);
+  mergeNamedCategories(catalog, descriptor);
+}
+
 /** 生成生效类别/源目录；纯函数、不缓存，调用方决定刷新边界。 */
 export function buildSourceCatalog(
   ctx: EngineProviderContext,
@@ -533,7 +672,6 @@ export function buildSourceCatalog(
   const reverse = readReverseRouteConfig(ctx, options);
   const entries = collectProviderEntries(ctx, reverse, warnings, conflicts, ownedBy);
   appendProviderDescriptors(entries, reverse.reverseCategory, ownedBy, sources);
-  sources.push(createSearxngDescriptor(reverse.reverseCategory, options, ownedBy));
   const categoryMap = buildCategoryDefinitions(sources, reverse.reverseCategory);
   const byId = new Map(sources.map((source) => [source.id, source]));
   const catalog: SourceCatalog = {
@@ -544,7 +682,7 @@ export function buildSourceCatalog(
     conflicts,
     warnings,
   };
-  for (const name of searxngRoutingEngineNames(ctx.config)) addNamedSearxngSource(catalog, name);
+  for (const ref of collectRoutingSourceRefs(ctx.config)) addNamedSource(catalog, ref);
   return catalog;
 }
 
@@ -590,33 +728,4 @@ export function lookupSource(catalog: SourceCatalog, ref: string): SourceLookupR
     return { ok: false, reason: "ambiguous", matches: matches.map((source) => source.id) };
   }
   return { ok: false, reason: "unknown", matches: [] };
-}
-
-/** 仅登记指定引擎，是否参与某次搜索由该类别的策略或显式选源决定。 */
-export function addNamedSearxngSource(catalog: SourceCatalog, engineName: string): void {
-  const id = `searxng:${engineName}`;
-  if (!engineName || catalog.byId.has(id)) return;
-  const descriptor: SourceDescriptor = {
-    id,
-    group: "searxng",
-    name: id,
-    displayName: `SearXNG ${engineName}`,
-    kind: "searxng",
-    account: "searxng",
-    aliases: [],
-    capabilities: [{
-      category: "general",
-      own: false,
-      requiresQuery: true,
-      multiCategory: true,
-      recall: { mode: "page" },
-    }],
-    enabled: true,
-    available: true,
-    isSearxng: true,
-    searxngEngine: engineName,
-  };
-  catalog.sources.push(descriptor);
-  catalog.byId.set(id, descriptor);
-  catalog.categoryByName.get("general")?.sources.push(id);
 }

@@ -155,6 +155,11 @@ describe("CLI categories：共用能力索引与类别路由管理", () => {
         "    enabled: true",
         "  tavily:",
         "    enabled: true",
+        "  sources:",
+        "    searxng:",
+        "      type: searxng",
+        "      url: http://127.0.0.1:8888",
+        "      timeout_ms: 5000",
         "  routing:",
         "    categories: {}",
       ].join("\n")),
@@ -171,7 +176,8 @@ describe("CLI categories：共用能力索引与类别路由管理", () => {
     expect(explainData.plan.candidates.some((c: any) => c.sourceId === "gateway.search:exa" && c.role === "rotating")).toBe(
       true,
     );
-    expect(explainData.plan.candidates.some((c: any) => c.sourceId === "searxng" && c.role === "fallback")).toBe(true);
+    // 显式配置的 SearXNG 作为普通源参与默认路由，不再有协议专属 fallback 角色。
+    expect(explainData.plan.candidates.some((c: any) => c.sourceId === "searxng" && c.role === "rotating")).toBe(true);
     // 未提供密钥环境时 enabled 源 available=false 且原因可解释（不泄露凭据）
     expect(JSON.stringify(explainData)).not.toContain("EXA_API_KEY");
 
@@ -243,6 +249,11 @@ describe("CLI categories：共用能力索引与类别路由管理", () => {
       gatewayConfig([
         "  reverse_image:",
         "    enabled: false",
+        "  sources:",
+        "    searxng:",
+        "      type: searxng",
+        "      url: http://127.0.0.1:8888",
+        "      timeout_ms: 5000",
         "  routing:",
         "    categories:",
         "      bbdemo:",

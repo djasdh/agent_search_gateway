@@ -129,7 +129,11 @@ describe("插件失败诊断脱敏", () => {
             return {
               ok: false,
               latencyMs: 7,
-              billing: { calls: 1, billingKnown: true },
+              billing: {
+                upstreamCalls: 1,
+                usage: [{ unit: "requests", amount: 1 }],
+                cost: { currency: "USD", amount: 0.002, estimated: true },
+              },
               error: {
                 kind: "auth",
                 message: `search failed ${secretOf(ctx)} keep search Bearer raw.token`,
@@ -204,7 +208,11 @@ describe("插件失败诊断脱敏", () => {
     if (search.ok) throw new Error("expected search failure");
     expect(search).toMatchObject({
       latencyMs: 7,
-      billing: { calls: 1, billingKnown: true },
+      billing: {
+        upstreamCalls: 1,
+        usage: [{ unit: "requests", amount: 1 }],
+        cost: { currency: "USD", amount: 0.002, estimated: true },
+      },
       error: { kind: "auth", status: 401, retryable: false },
     });
     expect(search.error.message).toContain("keep search");

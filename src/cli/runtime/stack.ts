@@ -52,6 +52,33 @@ function toSupervisorInfo(detection: ManagerDetection): SupervisorInfo {
   };
 }
 
+async function probeSearxngEndpoints(
+  endpoints: ReturnType<typeof readEndpoints>["searxng"],
+  timeout: number,
+): Promise<ServiceProbe> {
+  if (endpoints.length === 0) {
+    // 未配置任何 SearXNG 实例：不探测默认地址，也不隐式拉起。
+    return { up: false, error: "未配置 SearXNG 实例" };
+  }
+  if (endpoints.length === 1) return probeUrl(`${endpoints[0]!.url}/healthz`, timeout);
+  const results = await Promise.all(
+    endpoints.map(async (endpoint) => ({
+      id: endpoint.id,
+      probe: await probeUrl(`${endpoint.url}/healthz`, timeout),
+    })),
+  );
+  const latency = Math.max(...results.map((item) => item.probe.latency_ms ?? 0));
+  const failed = results.filter((item) => !item.probe.up);
+  if (failed.length === 0) return { up: true, latency_ms: latency };
+  return {
+    up: false,
+    latency_ms: latency,
+    error: failed
+      .map((item) => `${item.id}: ${item.probe.error ?? "down"}`)
+      .join("; "),
+  };
+}
+
 /** 现场探测三个服务；gateway 在线时直接采用 /health 里的后端结果。 */
 export async function probeStack(root: string): Promise<StackStatus> {
   const endpoints = readEndpoints(root);
@@ -62,12 +89,17 @@ export async function probeStack(root: string): Promise<StackStatus> {
   let searxng: ServiceProbe;
   let flaresolverr: ServiceProbe;
   if (gateway.probe.up && gateway.body) {
-    // gateway 的 /health 已经汇总了两个后端，不再重复直探。
-    searxng = probeFromHealth(gateway.body.searxng) ?? { up: true };
+    // gateway 的 /health 已经汇总了后端，不再重复直探。
+    const fromBody = probeFromHealth(gateway.body.searxng);
+    searxng =
+      fromBody ??
+      (endpoints.searxng.length === 0
+        ? { up: false, error: "未配置 SearXNG 实例" }
+        : { up: false, error: "网关未上报 SearXNG 状态" });
     flaresolverr = probeFromHealth(gateway.body.flaresolverr) ?? { up: true };
   } else {
     [searxng, flaresolverr] = await Promise.all([
-      probeUrl(`${endpoints.searxngUrl}/healthz`, timeout),
+      probeSearxngEndpoints(endpoints.searxng, timeout),
       probeUrl(`${endpoints.flaresolverrUrl}/`, timeout),
     ]);
   }

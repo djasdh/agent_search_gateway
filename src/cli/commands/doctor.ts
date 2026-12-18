@@ -246,7 +246,12 @@ function checkPython(root: string, deps: DoctorDeps): DoctorCheck {
 function checkConfig(
   root: string,
   deps: DoctorDeps,
-): { check: DoctorCheck; tokenConfigured: boolean | null; flaresolverrEnabled: boolean } {
+): {
+  check: DoctorCheck;
+  tokenConfigured: boolean | null;
+  flaresolverrEnabled: boolean;
+  searxngConfigured: boolean;
+} {
   try {
     const paths = rootPaths(root);
     const loaded = loadSettings({
@@ -264,6 +269,9 @@ function checkConfig(
       },
       tokenConfigured: token !== "",
       flaresolverrEnabled: loaded.settings.flaresolverr.enabled,
+      searxngConfigured: Object.values(loaded.settings.search.sources).some(
+        (source) => source.type === "searxng",
+      ),
     };
   } catch (error) {
     return {
@@ -276,6 +284,7 @@ function checkConfig(
       },
       tokenConfigured: null,
       flaresolverrEnabled: true,
+      searxngConfigured: true,
     };
   }
 }
@@ -468,26 +477,41 @@ function checkBrowser(deps: DoctorDeps): DoctorCheck {
   }
 }
 
+function servicesReachableMessage(
+  names: readonly string[],
+  flaresolverrEnabled: boolean,
+  searxngConfigured: boolean,
+): string {
+  if (names.length === SERVICE_NAMES.length) return "三个服务均可达";
+  if (searxngConfigured && !flaresolverrEnabled) {
+    return "gateway / searxng 可达（FlareSolverr 已关闭）";
+  }
+  if (!searxngConfigured && flaresolverrEnabled) {
+    return "gateway / flaresolverr 可达（未配置 SearXNG 实例）";
+  }
+  return "gateway 可达（未配置 SearXNG 实例，FlareSolverr 已关闭）";
+}
+
 async function checkServices(
   root: string,
   deps: DoctorDeps,
   flaresolverrEnabled = true,
+  searxngConfigured = true,
 ): Promise<DoctorCheck> {
   try {
     const status = await (deps.probe ?? probeStack)(root);
-    const names = SERVICE_NAMES.filter(
-      (name) => name !== "flaresolverr" || flaresolverrEnabled,
-    );
+    const names = SERVICE_NAMES.filter((name) => {
+      if (name === "flaresolverr") return flaresolverrEnabled;
+      if (name === "searxng") return searxngConfigured;
+      return true;
+    });
     const down = names.filter((name) => !status.services[name].up);
     if (down.length === 0) {
       return {
         name: "services",
         ok: true,
         level: "warn",
-        message:
-          names.length === SERVICE_NAMES.length
-            ? "三个服务均可达"
-            : "gateway / searxng 可达（FlareSolverr 已关闭）",
+        message: servicesReachableMessage(names, flaresolverrEnabled, searxngConfigured),
       };
     }
     return {
@@ -524,7 +548,9 @@ export async function runDoctor(root: string, deps: DoctorDeps = {}): Promise<Do
   checks.push(checkManager(root, deps));
   checks.push(checkBrowser(deps));
   checks.push(checkXvfb(config.flaresolverrEnabled, deps));
-  checks.push(await checkServices(root, deps, config.flaresolverrEnabled));
+  checks.push(
+    await checkServices(root, deps, config.flaresolverrEnabled, config.searxngConfigured),
+  );
   return checks;
 }
 

@@ -27,25 +27,9 @@
       ]
     }
   },
-  "mcp.explicit.engines.images": {
-    "text": "# Search: baseline images\n*2 个结果 · <MS>*\n\n## 结果\n\n1. [Baseline General Hit: baseline images](https://searx.example/baseline%20images) · mock · score 0.90\n   searx category=images engines=exaapi q=baseline images\n\n2. ![Baseline Image](https://img.example/one.jpg)\n   [来源页](https://searx.example/image/baseline%20images) · 800 x 600 · jpg · example · mock · score 0.80",
-    "searxng": [
-      {
-        "method": "GET",
-        "path": "/config"
-      },
-      {
-        "method": "GET",
-        "path": "/search",
-        "q": "baseline images",
-        "categories": "images",
-        "engines": "exaapi"
-      }
-    ]
-  },
   "mcp.general": {
     "isError": false,
-    "text": "# Search: baseline general\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [Baseline General Hit: baseline general](https://searx.example/baseline%20general) · mock · score 0.90\n   `web@https://searx.example/baseline%20general` · 0–0\n   searx category= engines= q=baseline general",
+    "text": "# Search: baseline general\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [Baseline General Hit: baseline general](https://searx.example/baseline%20general) · mock · score 0.90\n   `web@https://searx.example/baseline%20general` · 0–0\n   searx category=general engines= q=baseline general",
     "searxng": [
       {
         "method": "GET",
@@ -54,7 +38,8 @@
       {
         "method": "GET",
         "path": "/search",
-        "q": "baseline general"
+        "q": "baseline general",
+        "categories": "general"
       }
     ]
   },

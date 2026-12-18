@@ -12,6 +12,7 @@ import {
   parseRetryAfter,
   requestJson,
   sanitizeDetail,
+  sanitizeUpstreamCode,
   type NativeSearchError,
   type NativeSearchFailure,
   type NativeSearchOptions,
@@ -27,7 +28,7 @@ interface FirecrawlErrorInfo {
   detail?: string;
 }
 
-type FirecrawlFailureFields = Pick<NativeSearchError, "kind" | "message" | "retryable"> & {
+type FirecrawlFailureFields = Pick<NativeSearchError, "kind" | "message" | "retryable" | "category"> & {
   quotaExhausted?: boolean;
 };
 
@@ -60,45 +61,62 @@ function firecrawlDefaultRetryable(status: number, code: string | undefined): bo
   return status >= 500 || code === "UNKNOWN_ERROR";
 }
 
+function firecrawlAuthFields(status: number, suffix: string): FirecrawlFailureFields {
+  const permissionDenied = status === 403;
+  return {
+    kind: "auth",
+    category: permissionDenied ? "permission_denied" : "authentication",
+    message: `${LABEL} ${permissionDenied ? "权限不足" : "鉴权失败"}（HTTP ${status}）${suffix}`,
+    retryable: false,
+  };
+}
+
+function firecrawlDefaultFields(
+  status: number,
+  code: string | undefined,
+  suffix: string,
+): FirecrawlFailureFields {
+  const unavailable = status === 500 || status === 502 || status === 503;
+  return {
+    kind: "api",
+    category: unavailable ? "unavailable" : "unknown",
+    message: `${LABEL} HTTP ${status}${suffix}`,
+    retryable: firecrawlDefaultRetryable(status, code),
+  };
+}
+
 function firecrawlStatusFields(
   status: number,
   code: string | undefined,
   suffix: string,
 ): FirecrawlFailureFields {
-  if (status === 401 || status === 403) {
-    return {
-      kind: "auth",
-      message: `${LABEL} 鉴权失败（HTTP ${status}）${suffix}`,
-      retryable: false,
-    };
-  }
-  if (status === 429) {
+  if (isQuotaErrorCode(code)) {
     return {
       kind: "api",
-      message: `${LABEL} 请求限流（HTTP 429）${suffix}`,
-      retryable: true,
-    };
-  }
-  if (status === 402 || isQuotaErrorCode(code)) {
-    return {
-      kind: "api",
+      category: "quota_exhausted",
       message: `${LABEL} 额度受限（HTTP ${status}）${suffix}`,
       retryable: false,
       quotaExhausted: true,
     };
   }
+  if (status === 401 || status === 403) return firecrawlAuthFields(status, suffix);
+  if (status === 429) {
+    return {
+      kind: "api",
+      category: "rate_limited",
+      message: `${LABEL} 请求限流（HTTP 429）${suffix}`,
+      retryable: true,
+    };
+  }
   if (isFirecrawlTimeoutStatus(status)) {
     return {
       kind: "timeout",
+      category: "timeout",
       message: `${LABEL} 请求超时（HTTP ${status}）${suffix}`,
       retryable: true,
     };
   }
-  return {
-    kind: "api",
-    message: `${LABEL} HTTP ${status}${suffix}`,
-    retryable: firecrawlDefaultRetryable(status, code),
-  };
+  return firecrawlDefaultFields(status, code, suffix);
 }
 
 function firecrawlFailure(
@@ -108,13 +126,14 @@ function firecrawlFailure(
   apiKey: string,
   started: number,
 ): NativeSearchFailure {
+  const code = sanitizeUpstreamCode(info.code, apiKey);
   const suffix = info.detail ? `：${sanitizeDetail(info.detail, apiKey)}` : "";
   const retryAfterMs = parseRetryAfter(headers);
   return failure("firecrawl", started, {
     status,
-    upstreamCode: info.code,
+    upstreamCode: code,
     retryAfterMs,
-    ...firecrawlStatusFields(status, info.code, suffix),
+    ...firecrawlStatusFields(status, code, suffix),
   });
 }
 
@@ -146,6 +165,7 @@ function firecrawlPayloadResult(
       ok: false,
       failure: failure("firecrawl", started, {
         kind: "invalid",
+        category: "invalid_response",
         message: `${LABEL} 返回格式异常`,
         status,
         retryable: false,
@@ -177,6 +197,7 @@ function firecrawlItems(
       ok: false,
       failure: failure("firecrawl", started, {
         kind: "invalid",
+        category: "invalid_response",
         message: `${LABEL} 返回格式异常：data 不是对象`,
         status,
         retryable: false,
@@ -190,6 +211,7 @@ function firecrawlItems(
       ok: false,
       failure: failure("firecrawl", started, {
         kind: "invalid",
+        category: "invalid_response",
         message: `${LABEL} 返回格式异常：data.${resultKey} 不是数组`,
         status,
         retryable: false,

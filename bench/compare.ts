@@ -7,6 +7,7 @@ import { computeSummary, type RateStat, type RunSummary } from "./stats.js";
 import { readJsonFile, writeJsonAtomic, writeTextAtomic } from "./util.js";
 import { readManifest, readRecords, runFilePath, writeSummary, writeReport } from "./artifacts.js";
 import { renderReport } from "./report.js";
+import { isSensitiveKey, redactValue } from "./redact.js";
 
 export interface DiffEntry {
   path: string;
@@ -101,13 +102,24 @@ function normalizedStringForRun(value: unknown, runDir: string): unknown {
   return value;
 }
 
-function sourceMap(manifest: RunManifest): Map<string, { enabled: boolean | null; available: boolean | null; routing?: string[]; group: string }> {
-  const map = new Map<string, { enabled: boolean | null; available: boolean | null; routing?: string[]; group: string }>();
+interface SourceSnapshot {
+  enabled: boolean | null;
+  available: boolean | null;
+  routing?: string[];
+  provider?: string;
+  skipReason?: string;
+  group: string;
+}
+
+function sourceMap(manifest: RunManifest): Map<string, SourceSnapshot> {
+  const map = new Map<string, SourceSnapshot>();
   for (const source of manifest.runtime.sources) {
     map.set(source.id, {
       enabled: source.enabled,
       available: source.available,
       ...(source.routing ? { routing: [...source.routing] } : {}),
+      ...(source.provider ? { provider: source.provider } : {}),
+      ...(source.skipReason ? { skipReason: source.skipReason } : {}),
       group: source.group,
     });
   }
@@ -115,7 +127,6 @@ function sourceMap(manifest: RunManifest): Map<string, { enabled: boolean | null
 }
 
 const DEPENDENCY_DIFF_PATHS = [
-  "searxng.configured",
   "embedding.enabledActual",
   "embedding.probed",
   "embedding.probeOk",
@@ -294,6 +305,18 @@ function collectLoadDifferences(bm: RunManifest, cm: RunManifest): DiffEntry[] {
   return load;
 }
 
+function pathIsSensitive(path: string): boolean {
+  return path.split(".").some((segment) => isSensitiveKey(segment));
+}
+
+function sanitizeDiffEntry(entry: DiffEntry): DiffEntry {
+  if (entry.path === "config.configDigest") return entry;
+  if (pathIsSensitive(entry.path)) {
+    return { ...entry, baseline: "[REDACTED]", candidate: "[REDACTED]" };
+  }
+  return { ...entry, baseline: redactValue(entry.baseline), candidate: redactValue(entry.candidate) };
+}
+
 function collectConfigurationDifferences(
   bm: RunManifest,
   cm: RunManifest,
@@ -301,6 +324,7 @@ function collectConfigurationDifferences(
   candidateDir: string,
 ): DiffEntry[] {
   const configuration: DiffEntry[] = [];
+  pushJsonDiff(configuration, "config.configDigest", bm.config.configDigest, cm.config.configDigest);
   deepLeafDiff(parameterSnapshot(bm), parameterSnapshot(cm), "parameters", configuration);
   deepLeafDiff(
     flattenEffectiveSettings(bm, baselineDir),
@@ -313,7 +337,7 @@ function collectConfigurationDifferences(
   if (!jsonEqual(bOverrides, cOverrides)) {
     configuration.push({ path: "config.overrides", baseline: bOverrides, candidate: cOverrides });
   }
-  return configuration;
+  return configuration.map(sanitizeDiffEntry);
 }
 
 function collectDifferenceReasons(differences: ComparisonResult["differences"]): string[] {
@@ -459,7 +483,7 @@ export function compareRuns(baselineDir: string, candidateDir: string): Comparis
   const warnings = collectWarnings(bm, cm, differences, baseline, candidate);
   const comparable = reasons.length === 0;
   const conclusion = comparisonConclusion(comparable);
-  return {
+  return redactValue({
     schemaVersion: 1,
     createdAt: new Date().toISOString(),
     baseline: { runDir: baselineDir, runId: bm.runId, status: bm.status, boundary: bm.measurementBoundary },
@@ -470,7 +494,7 @@ export function compareRuns(baselineDir: string, candidateDir: string): Comparis
     metricDeltas: collectMetricDeltas(baseline.summary, candidate.summary),
     warnings,
     conclusion,
-  };
+  });
 }
 
 function fmtMetric(value: number | null, metric: string): string {
@@ -484,7 +508,8 @@ function comparisonTable(headers: string[], rows: Array<Array<unknown>>): string
   return [line(headers), line(headers.map(() => "---")), ...rows.map(line)];
 }
 
-export function renderComparisonMarkdown(result: ComparisonResult): string {
+export function renderComparisonMarkdown(rawResult: ComparisonResult): string {
+  const result = redactValue(rawResult);
   const lines: string[] = [];
   lines.push(`# 基线对比：${result.baseline.runId} → ${result.candidate.runId}`);
   lines.push("");
@@ -568,13 +593,14 @@ function tableDiff(entries: DiffEntry[]): string[] {
 export function regenerateRunReport(runDir: string): { summary: RunSummary; report: string } {
   const { manifest, records } = loadRun(runDir);
   const summary = computeSummary(manifest, records);
-  const report = renderReport(manifest, summary);
+  const report = renderReport(redactValue(manifest), summary);
   writeSummary(runDir, summary);
   writeReport(runDir, report);
   return { summary, report };
 }
 
-export function writeComparisonOutputs(outDir: string, result: ComparisonResult): { jsonPath: string; markdownPath: string } {
+export function writeComparisonOutputs(outDir: string, rawResult: ComparisonResult): { jsonPath: string; markdownPath: string } {
+  const result = redactValue(rawResult);
   const jsonPath = join(outDir, "comparison.json");
   const markdownPath = join(outDir, "comparison.md");
   writeJsonAtomic(jsonPath, result);
