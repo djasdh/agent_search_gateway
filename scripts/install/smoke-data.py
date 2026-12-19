@@ -180,6 +180,64 @@ def test_parse_json_invalid_raises():
         _expect_raises(ValueError, parse_text, text, "json")
 
 
+def test_parse_json_fenced_priority_and_noise():
+    cases = [
+        (
+            '说明 [可选]：\n```json\n{"source": "fence", "items": [1, 2]}\n```',
+            {"source": "fence", "items": [1, 2]},
+        ),
+        (
+            '说明 { 未闭合\n```JSON\n{"ok": true}\n```',
+            {"ok": True},
+        ),
+        (
+            '```python\nconst fake = "[1, 2]";\n```\n```json\n{"ok": true}\n```',
+            {"ok": True},
+        ),
+        (
+            '~~~json\n{"tilde": true}\n~~~',
+            {"tilde": True},
+        ),
+        (
+            '```json\n{"bad": }\n```\n正文\n```json\n{"ok": [1, 2]}\n```',
+            {"ok": [1, 2]},
+        ),
+        (
+            '```json\r\n{"crlf": true}\r\n```',
+            {"crlf": True},
+        ),
+        (
+            '```json\n{"text": "包含 } ] { 和 \\"引号\\"", "ok": true}\n```',
+            {"text": '包含 } ] { 和 "引号"', "ok": True},
+        ),
+    ]
+    for text, expected in cases:
+        actual = parse_text(text, "json")
+        assert actual == expected, (text, actual)
+
+
+def test_parse_json_fence_invalid_boundaries():
+    bad_texts = [
+        "",
+        "   \n\t",
+        "纯文本",
+        "42",
+        "true",
+        "null",
+        '"text"',
+        "```json\n42\n```",
+        '```json\n{"ok": }\n```',
+        '```json\n{"ok": true\n```',
+    ]
+    for text in bad_texts:
+        _expect_raises(ValueError, parse_text, text, "json")
+    for value in (None, 123, b"{}", [], {}):
+        _expect_raises(ValueError, parse_text, value, "json")
+    bad_kinds = ("", "yaml", "JSON", "Table", " json", "json\n", None, 1)
+    for kind in bad_kinds:
+        _expect_raises(ValueError, parse_text, "{}", kind)
+
+
 def test_parse_date_chinese_and_iso():
     chinese = parse_text("发布：2024年3月5日 生效", "date")
     assert chinese == dt.date(2024, 3, 5)
@@ -258,6 +316,35 @@ def test_parse_table_invalid_raises():
     bad = ["", "没有表格", "| 名称 | 数量 |\n| 苹果 | 3 |", "| a | b |\n| --- | abc |\n| 1 | 2 |"]
     for text in bad:
         _expect_raises(ValueError, parse_text, text, "table")
+
+
+def test_parse_table_inline_and_boundaries():
+    text = (
+        "结果如下：\n"
+        "| 名称 | 数量 | 备注 |\n"
+        "| :--- | ---: | :---: |\n"
+        "| **苹果** | 3 | [红色](https://example.test/red) |\n"
+        "| 香蕉 | 5 |   |\n"
+        "| 空 | 0 | x \\| y |\n"
+    )
+    rows = parse_text(text, "table")
+    assert rows == [
+        {"名称": "苹果", "数量": "3", "备注": "红色"},
+        {"名称": "香蕉", "数量": "5", "备注": ""},
+        {"名称": "空", "数量": "0", "备注": "x | y"},
+    ], rows
+    no_edges = "名称 | 数量\n--- | ---\n苹果 | 3\n"
+    assert parse_text(no_edges, "table") == [{"名称": "苹果", "数量": "3"}]
+    bad_tables = [
+        "| a | b |\n| --- | --- |\n| 1 | 2 | 3 |\n",
+        "| a | b |\n| --- | --- |\n| 1 |\n",
+        "| a | a |\n| --- | --- |\n| 1 | 2 |\n",
+        "| a | b |\n| --- |\n| 1 | 2 |\n",
+        "```\n| a | b |\n| --- | --- |\n| 1 | 2 |\n```",
+        "",
+    ]
+    for bad in bad_tables:
+        _expect_raises(ValueError, parse_text, bad, "table")
 
 
 def test_parse_text_invalid_kind():
@@ -370,6 +457,8 @@ TESTS = (
     ("parse_text JSON 字符串括号与转义", test_parse_json_strings_with_brackets_and_escapes),
     ("parse_text JSON 多重无效括号不挂起", test_parse_json_invalid_brackets_terminate),
     ("parse_text JSON 无效输入", test_parse_json_invalid_raises),
+    ("parse_text JSON 围栏优先与噪声", test_parse_json_fenced_priority_and_noise),
+    ("parse_text JSON 围栏非法边界", test_parse_json_fence_invalid_boundaries),
     ("parse_text 中文与 ISO 日期", test_parse_date_chinese_and_iso),
     ("parse_text 日期混有其他数字", test_parse_date_with_other_numbers),
     ("parse_text 无效日期", test_parse_date_invalid_raises),
@@ -378,6 +467,7 @@ TESTS = (
     ("parse_text Markdown 表格", test_parse_table_markdown),
     ("parse_text 重复表头拒绝", test_parse_table_duplicate_headers_raise),
     ("parse_text 无效表格", test_parse_table_invalid_raises),
+    ("parse_text 表格内联与列数边界", test_parse_table_inline_and_boundaries),
     ("parse_text 无效 kind", test_parse_text_invalid_kind),
     ("Polars 真实分组", test_polars_group_by),
     ("RapidFuzz 真实后端", test_rapidfuzz_backend),

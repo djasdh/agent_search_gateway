@@ -28,20 +28,22 @@ def _normalize_text(value):
     return unicodedata.normalize("NFKC", value).casefold()
 
 
-def _default_value(item):
-    if isinstance(item, str):
-        return item
-    if isinstance(item, Mapping):
-        if "text" in item:
-            return item["text"]
-        if "ref" in item:
-            return item["ref"]
+def _value_fields(value):
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Mapping):
+        return [value[name] for name in ("text", "ref") if name in value]
+    return []
+
+
+def _default_fields(item):
+    fields = _value_fields(item)
+    if fields:
+        return fields
     raise TypeError("默认 key 仅支持字符串或含 text/ref 的 Mapping")
 
 
 def _key_value(item, key):
-    if key is None:
-        return _default_value(item)
     if isinstance(key, str):
         if isinstance(item, Mapping):
             return item[key]
@@ -51,25 +53,73 @@ def _key_value(item, key):
     raise TypeError("key 必须是字段名或函数")
 
 
+def _record_entries(items, key):
+    entries = []
+    for item in items:
+        fields = [_key_value(item, key)] if key is not None else _default_fields(item)
+        entries.append((item, fields))
+    return entries
+
+
+def _mapping_entries(items, key):
+    entries = []
+    for name, value in items.items():
+        if key is not None:
+            fields = [_key_value(value, key)]
+        else:
+            fields = [name, *_value_fields(value)]
+        entries.append((value, fields))
+    return entries
+
+
+def _entries(items, key):
+    if isinstance(items, Mapping):
+        return _mapping_entries(items, key)
+    return _record_entries(list(items), key)
+
+
 def _rapidfuzz():
     from rapidfuzz import fuzz, process
 
     return fuzz, process
 
 
+def _flatten_fields(entries):
+    choices = []
+    owners = []
+    for index, (_, fields) in enumerate(entries):
+        choices.extend(fields)
+        owners.extend([index] * len(fields))
+    return choices, owners
+
+
 def _rank(query, items, key, threshold, limit):
+    if limit is not None and limit < 0:
+        raise ValueError("limit 必须是非负整数")
     fuzz, process = _rapidfuzz()
-    items = list(items)
-    choices = [_key_value(item, key) for item in items]
+    entries = _entries(items, key)
+    choices, owners = _flatten_fields(entries)
+    max_fields = max((len(fields) for _, fields in entries), default=1)
+    field_limit = None if limit is None else limit * max_fields
     matches = process.extract(
         query,
         choices,
         scorer=fuzz.WRatio,
         processor=_normalize_text,
-        limit=limit,
+        limit=field_limit,
         score_cutoff=threshold,
     )
-    return items, matches
+    ranked = []
+    seen = set()
+    for _, score, field_index in matches:
+        candidate = owners[field_index]
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        ranked.append((score, entries[candidate][0]))
+        if limit is not None and len(ranked) >= limit:
+            break
+    return ranked
 
 
 def fuzzy_search(query, items, *, key=None, threshold=70, limit=10):
@@ -77,16 +127,16 @@ def fuzzy_search(query, items, *, key=None, threshold=70, limit=10):
 
     参数:
         query: 要匹配的查询字符串。
-        items: 可迭代对象，元素可为字符串或 Mapping；返回其中原始对象。
-        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 取 text 或 ref。
+        items: 可迭代对象或映射；元素可为字符串或 Mapping，Mapping 输入按键名及
+            记录的 text/ref 字段匹配，返回其中原始值。
+        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 取 text 和 ref。
         threshold: 最低相似度分数（0-100），默认 70。
         limit: 最多返回条数，默认 10。
 
     返回:
         按相似度从高到低排列的原对象列表，同分保持输入顺序。
     """
-    items, matches = _rank(query, items, key, threshold, limit)
-    return [items[index] for _, _, index in matches]
+    return [item for _, item in _rank(query, items, key, threshold, limit)]
 
 
 def fuzzy_match(query, items, *, key=None, threshold=70):
@@ -94,20 +144,21 @@ def fuzzy_match(query, items, *, key=None, threshold=70):
 
     参数:
         query: 要匹配的查询字符串。
-        items: 可迭代对象，元素可为字符串或 Mapping；返回其中原始对象。
-        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 取 text 或 ref。
+        items: 可迭代对象或映射；元素可为字符串或 Mapping，Mapping 输入按键名及
+            记录的 text/ref 字段匹配，返回其中原始值。
+        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 取 text 和 ref。
         threshold: 最低相似度分数（0-100），默认 70。
 
     返回:
         唯一最高分的原对象；无分数达到 threshold 时返回 None；
         最高分并列时抛出 ValueError，请改用 fuzzy_search 查看候选。
     """
-    items, matches = _rank(query, items, key, threshold, 2)
-    if not matches:
+    scored = _rank(query, items, key, threshold, 2)
+    if not scored:
         return None
-    if len(matches) > 1 and matches[0][1] == matches[1][1]:
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
         raise ValueError("模糊匹配最高分并列，请使用 fuzzy_search 查看候选")
-    return items[matches[0][2]]
+    return scored[0][1]
 
 
 def _line_offsets(source):
@@ -161,16 +212,90 @@ def _json_candidates(text):
         return
 
 
-def _parse_json(text):
+def _markdown_blocks(text):
+    import mistune
+
+    source = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not source.endswith("\n"):
+        source += "\n"
+    state = mistune.BlockState()
+    state.process(source)
+    mistune.BlockParser().parse(state)
+    return state.tokens
+
+
+def _walk_tokens(tokens):
+    for token in tokens:
+        if not isinstance(token, Mapping):
+            continue
+        yield token
+        children = token.get("children")
+        if isinstance(children, list):
+            yield from _walk_tokens(children)
+
+
+def _fence_language(token):
+    attrs = token.get("attrs")
+    info = attrs.get("info") if isinstance(attrs, Mapping) else None
+    parts = info.split(None, 1) if isinstance(info, str) else []
+    return parts[0].casefold() if parts else ""
+
+
+def _is_json_fence(token):
+    language = _fence_language(token)
+    return not language or language == "json"
+
+
+def _is_fenced_code(token):
+    return token.get("type") == "block_code" and token.get("style") == "fenced"
+
+
+def _fenced_candidates(tokens):
+    for token in _walk_tokens(tokens):
+        if _is_fenced_code(token) and _is_json_fence(token):
+            raw = token.get("raw")
+            if isinstance(raw, str):
+                yield from _json_candidates(raw)
+
+
+def _block_text(tokens):
+    parts = []
+    for token in tokens:
+        if not isinstance(token, Mapping) or token.get("type") == "block_code":
+            continue
+        children = token.get("children")
+        if isinstance(children, list):
+            parts.append(_block_text(children))
+            continue
+        value = token.get("text")
+        if not isinstance(value, str):
+            value = token.get("raw")
+        if isinstance(value, str):
+            parts.append(value)
+    return "\n".join(parts)
+
+
+def _parse_candidates(candidates):
     from json_repair import loads
 
-    for candidate in _json_candidates(text):
+    for candidate in candidates:
         try:
             value = loads(candidate, strict=True)
         except (TypeError, ValueError):
             continue
         if isinstance(value, (dict, list)):
             return value
+    return None
+
+
+def _parse_json(text):
+    blocks = _markdown_blocks(text)
+    value = _parse_candidates(_fenced_candidates(blocks))
+    if value is not None:
+        return value
+    value = _parse_candidates(_json_candidates(_block_text(blocks)))
+    if value is not None:
+        return value
     raise ValueError("文本中没有有效的 JSON 对象或数组")
 
 
