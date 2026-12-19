@@ -140,7 +140,7 @@ describe("MCP HTTP server", () => {
     expect(text).toContain("tools");
   });
 
-  it("initialize 后带 session 可调 tools/list", async () => {
+  it("initialize 后带 session 可调 tools/list 并包含 health 与 python", async () => {
     // initialize 拿 session id
     const init = await fetch(`${base}/mcp`, {
       method: "POST",
@@ -157,27 +157,11 @@ describe("MCP HTTP server", () => {
 
     const { status, text } = await mcpRequest(base, { jsonrpc: "2.0", id: 3, method: "tools/list" }, { sessionId: sessionId! });
     expect(status).toBe(200);
-    expect(text).toContain("health");
 
     const list = parseMcpMessage(text);
     expect(Array.isArray(list.result.tools)).toBe(true);
-    expect(list.result.tools.map((tool: { name: string }) => tool.name)).not.toContain("python");
-
-    const pythonCall = await mcpRequest(
-      base,
-      {
-        jsonrpc: "2.0",
-        id: 31,
-        method: "tools/call",
-        params: { name: "python", arguments: { code: "1 + 1" } },
-      },
-      { sessionId: sessionId! },
-    );
-    expect(pythonCall.status).toBe(200);
-    const pythonResult = parseMcpMessage(pythonCall.text).result;
-    expect(pythonResult.isError).toBe(true);
-    expect(pythonResult.content[0].text).toMatch(/python/i);
-    expect(pythonResult.content[0].text).toMatch(/not found/i);
+    const names = list.result.tools.map((tool: { name: string }) => tool.name);
+    expect(names).toEqual(expect.arrayContaining(["health", "python"]));
   });
 
   it("tools/call health 返回后端状态", async () => {

@@ -1,10 +1,10 @@
-# Python 本地脚本入口（开发中）
+# Python MCP 与脚本入口
 
 > **自 v0.6.1 起**，Linux x64、Linux ARM64 和 Windows x64 发行构建各自内嵌 CPython 3.12.16，直接运行 `asg python -c 'import sys; print(sys.version)'` 即可。源码检出不含解释器二进制，请像下方开发示例一样设置 `ASG_PYTHON`。使用 `--with` 时，指定的解释器需自带 pip。
 
 ## Agent 直接调用
 
-在[本地 stdio MCP](#本地-mcp-接入asg-python---mcp) 中只需调用 `python`，唯一必填参数是 `code`：
+网关的 HTTP `/mcp` 默认提供 `python`，与 `asg python --mcp` 的 stdio 工具共用调用契约。唯一必填参数是 `code`：
 
 ```json
 {"code":"print(search('量子计算', limit=3))"}
@@ -19,7 +19,7 @@ CLI 和 MCP 的脚本入口都会把 `asg.__all__` 中的函数放进脚本全�
 - `asg python` 在本地以当前用户权限运行可信 Python 脚本，并让脚本直接调用网关的五个原子函数：`discover`、`search`、`fetch`、`resolve`、`publish`。
 - **不是沙箱**：不要用它运行不可信代码；除 `publish` 的本地产物路径检查外，不要依赖它提供系统级隔离。
 - **本地不依赖 HTTP 监听**：执行脚本和调用原子函数不需要先启动网关的 HTTP/MCP 服务，也不需要通过 HTTP 回环访问网关；配置中的搜索源或插件仍可能按自身配置访问外部网络。
-- **本地执行**：只有显式启动 `asg python --mcp` 才提供本地 stdio MCP 接入（仅一个 `python` 工具）。HTTP MCP 不提供 Python 执行入口。
+- **HTTP 执行**：脚本在网关机器运行，使用网关已有的搜索、抓取、扩展和文件存储服务。能够调用 `/mcp` 的客户端也能以网关用户权限执行 Python。配置了 `gateway.token` 时沿用原有 Bearer 认证。
 - 入口形式沿用 Python 官方命令行文档的三种脚本来源：`-c`、脚本文件、`-`（标准输入）。实际由 `asg` 本地引导脚本执行源码，当前范围以下文列出的参数和返回为准。
 
 设置 `ASG_PYTHON` 时使用该值作为解释器命令（例如 `ASG_PYTHON=python3` 或解释器绝对路径）；未设置或值为空白时查找随包解释器，找不到会以 `PYTHON_MISSING` 报错。随包解释器随网关发行包更新，独立于 SearXNG 的虚拟环境；不要直接向该目录安装持久依赖。不带 `--with` 时不会自动安装或解析第三方包；预装库和 `--with` 的依赖隔离见下文。
@@ -34,7 +34,7 @@ CLI 和 MCP 的脚本入口都会把 `asg.__all__` 中的函数放进脚本全�
 
 ## 配置根与工作目录
 
-- **配置根（config root）**：由全局选项 `--root <dir>` 指定（未指定时沿用 `asg` 现有的根解析）。首次调用任一原子函数时，才按需从该根读取 `gateway.yaml`、`secrets.yaml` 和本地扩展配置并装配本地宿主。
+- **本地 CLI 与 stdio 的配置根（config root）**：由全局选项 `--root <dir>` 指定（未指定时沿用 `asg` 现有的根解析）。首次调用任一原子函数时，才按需从该根读取 `gateway.yaml`、`secrets.yaml` 和本地扩展配置并装配本地宿主。
 - **工作目录（cwd）**：Python 子进程的工作目录是调用 `asg` 时所在的目录，不是 `--root`。脚本相对路径、脚本内的相对文件读写以及 `publish` 的路径边界都以这个 cwd 为准。
 - 两者相互独立：可以从任意工作目录通过 `--root` 指向另一套配置根。只做纯计算时，配置根可以是空目录，不需要存在 `gateway.yaml`，也不会启动网关。
 
@@ -42,7 +42,7 @@ CLI 和 MCP 的脚本入口都会把 `asg.__all__` 中的函数放进脚本全�
 
 ## 离线数据处理
 
-发行包在构建时安装 [Polars](https://docs.pola.rs/api/python/stable/reference/index.html)、[RapidFuzz](https://rapidfuzz.github.io/RapidFuzz/) 和 [XlsxWriter](https://xlsxwriter.readthedocs.io/)。CLI 和 stdio MCP 都可以直接导入，不需要 `--with` 或 `packages`。源码开发或改用 `ASG_PYTHON` 时请在自己的解释器环境中准备这些库。版本和平台 wheel 摘要见 `runtime/data-requirements.txt`。
+发行包在构建时安装 [Polars](https://docs.pola.rs/api/python/stable/reference/index.html)、[RapidFuzz](https://rapidfuzz.github.io/RapidFuzz/) 和 [XlsxWriter](https://xlsxwriter.readthedocs.io/)。CLI、HTTP MCP 和 stdio MCP 都可以直接导入，不需要 `--with` 或 `packages`。源码开发或改用 `ASG_PYTHON` 时请在自己的解释器环境中准备这些库。版本和平台 wheel 摘要见 `runtime/data-requirements.txt`。
 
 以下示例在调用目录生成 `sales.xlsx`，用 `asg python sales.py` 执行：
 
@@ -302,13 +302,14 @@ PY
 
 `--root` 可以是空目录；生成的 `report.xlsx` 位于调用工作目录。多个依赖可重复传入 `--with`。
 
-## 本地 MCP 接入：`asg python --mcp`
+## MCP 接入：HTTP 与 stdio
 
-以 `asg python --mcp` 启动本地服务。**只连接可信客户端**：它能以启动用户的权限执行代码和安装依赖。现有 HTTP 网关不提供这个工具。
+- **HTTP**：沿用原有 Streamable HTTP 地址（默认 `http://127.0.0.1:3000/mcp`）。`tools/list` 在原有工具之外列出 `python`，直接用 `tools/call` 调用。已连接的客户端若缓存了旧工具列表，刷新列表即可。
+- **stdio**：`asg python --mcp` 只列出 `python`，通过 stdin/stdout 交换按行分隔的 JSON-RPC，日志走 stderr。关闭 stdin 会结束整个服务。
 
-服务通过 stdin/stdout 交换按行分隔的 JSON-RPC，日志走 stderr。客户端取消请求会终止对应脚本，关闭 stdin 会结束整个服务。脚本的 `stdout`、`stderr`、`exitCode` 作为 `structuredContent` 返回，非零退出时标记 `isError`。文本预览最多 4096 字符，结构化输出沿用上文每路 1 MiB 的上限。
+客户端取消请求会终止对应脚本。脚本的 `stdout`、`stderr`、`exitCode` 作为 `structuredContent` 返回，非零退出时标记 `isError`。文本预览最多 4096 字符，结构化输出沿用上文每路 1 MiB 的上限。
 
-stdio 只暴露一个工具 `python`：
+`python` 参数：
 
 | 参数 | 类型 | 必填 | 约束 |
 | --- | --- | --- | --- |
@@ -316,9 +317,9 @@ stdio 只暴露一个工具 `python`：
 | `packages` | `string[]` | 否 | 元素规则与 `--with` 相同；省略时不安装依赖 |
 | `timeout_ms` | 正整数 | 否 | 1–300000；默认 300000（5 分钟） |
 
-每次调用启动新的 Python 解释器，变量和模块状态互不共享。所有调用共享启动时的工作目录，并发写文件时请使用不同文件名。配置根由启动时的 `--root` 决定，依赖与缓存规则同 `--with`。用 `print(publish(path)["ref"])` 将文件引用交给客户端。
+每次调用启动新的 Python 解释器，变量和模块状态互不共享。HTTP 每次调用使用网关机器上的独立临时工作目录，调用结束后清理。需要保留文件时，在同一次执行中用 `print(publish(path)["ref"])` 将文件引用交给客户端。stdio 使用启动时的工作目录，配置根由 `--root` 决定。两者的依赖与缓存规则同 `--with`。
 
-配置示例（仅示意启动程序与参数，字段名和结构以所用客户端文档为准）：
+stdio 配置示例（仅示意启动程序与参数，字段名和结构以所用客户端文档为准）：
 
 ```json
 {

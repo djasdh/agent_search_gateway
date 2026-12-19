@@ -9,7 +9,9 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import process from "node:process";
+import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const USAGE = "用法: node scripts/install/e2e-installed.mjs <installRoot> <workDir>";
@@ -233,7 +235,7 @@ function assertInstalled(root) {
   if (sha) assert.equal(versionJson.commit, sha, "version.json.commit 与 GITHUB_SHA 不一致");
   const pins = readJson(join(currentDir, "runtime", "pins.json"));
   assert.equal(typeof pins?.python?.version, "string", "runtime/pins.json 缺少 python.version");
-  return { pythonVersion: pins.python.version };
+  return { pythonVersion: pins.python.version, currentDir };
 }
 
 function createFixture(root) {
@@ -501,17 +503,70 @@ async function callPython(root, work, code) {
   }
 }
 
+/** 在已安装的网关上使用原有 /mcp 连接，验证内嵌解释器和插件宿主。 */
+async function checkHttpPython(url, token) {
+  const client = new Client({ name: "asg-http-e2e", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(url), {
+    requestInit: { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+  });
+  try {
+    await client.connect(transport);
+    const { tools } = await client.listTools();
+    const names = tools.map((tool) => tool.name);
+    for (const name of ["python", "search", "fetch"]) assert.ok(names.includes(name), `HTTP 缺少 ${name}`);
+    const code = [
+      "import polars, pathlib",
+      `hit = search('42', engines=['${FIXTURE_SOURCE_ID}'])[0]`,
+      "pathlib.Path('hit.txt').write_text(fetch(hit)['ref'], encoding='utf-8')",
+      "print(resolve(publish('hit.txt'))['ref'])",
+    ].join("\n");
+    const result = await client.callTool({ name: "python", arguments: { code } });
+    assert.ok(!result.isError, resultText(result));
+    const expected = `file@${createHash("sha256").update(FIXTURE_REF).digest("hex")}`;
+    assert.equal(result.structuredContent?.stdout.trim(), expected);
+    console.log(`[e2e] HTTP /mcp → python → search → fetch → publish → resolve: ${expected}`);
+  } finally {
+    await transport.terminateSession().catch(() => {});
+    await client.close();
+  }
+}
+
+async function verifyInstalledHttp(root, currentDir) {
+  const entry = (file) => pathToFileURL(join(currentDir, "dist", file)).href;
+  const { createServer, startHttpServer, closeGatewayRuntime } = await import(entry("server.js"));
+  const { loadSettings } = await import(entry("settings/index.js"));
+  const { Logger } = await import(entry("logger.js"));
+  const previous = process.cwd();
+  const logger = new Logger("error");
+  let http;
+  try {
+    process.chdir(root);
+    const { settings, secrets } = loadSettings();
+    settings.gateway.host = "127.0.0.1";
+    settings.gateway.port = 0;
+    settings.ad_filter.enabled = false;
+    http = await startHttpServer({ settings, secrets, logger }, createServer);
+    await checkHttpPython(http.url, secrets.gateway.token);
+  } finally {
+    await http?.close();
+    await closeGatewayRuntime();
+    logger.close();
+    process.chdir(previous);
+  }
+}
+
 async function main(argv) {
   assert.equal(argv.length, 2, USAGE);
   assert.ok(argv.every(Boolean), USAGE);
   const root = resolve(argv[0]);
   const work = resolve(argv[1]);
-  const { pythonVersion } = assertInstalled(root);
+  const { pythonVersion, currentDir } = assertInstalled(root);
   mkdirSync(work, { recursive: true });
   const cleanup = createFixture(root);
   try {
     const code = pythonCode(root, work, pythonVersion);
     const payload = await callPython(root, work, code);
+    await verifyInstalledHttp(root, currentDir);
     const csv = readFileSync(join(work, "out.csv"));
     const digest = createHash("sha256").update(csv).digest("hex");
     assert.equal(payload.ref, `file@${digest}`, "发布引用与 CSV 摘要不一致");

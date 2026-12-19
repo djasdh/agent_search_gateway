@@ -1,5 +1,7 @@
 # 网关协议
 
+HTTP `/mcp` 默认注册 `python`，与原有 `search`、`fetch`、`search_capabilities` 等工具共用连接和认证。传入 `{"code":"print(search('量子计算', limit=3))"}` 即可调用；参数、返回结构和 stdio 接入见 [Python MCP 与脚本入口](python.md)。
+
 本文描述统一对象与搜索协议、正式支持范围与边界。以下字段表采用协议层示意命名（snake_case）；现行运行期 TypeScript 契约使用 camelCase（如 `sourceId`、`requestId`），V2 manifest 以 `asg-extension.json` 为准，详见 [Extension V2 接口契约](extension-v2-contract.md)。
 
 搜索语义是**无状态**的：一次搜索只取决于本次请求、显式配置、源能力、外部输入和本次执行条件。429、余额耗尽和失败记录只影响本次请求；网关不保留跨请求冷却、额度封禁、健康评分、轮换游标或累计账本。允许请求内排队、取消、截止、去重和连接池/重连；插件可显式使用隔离的缓存、文件和索引，核心不自动读写历史结果。状态与验收契约见[无状态搜索网关需求](stateless-search-requirements.md)。

@@ -772,6 +772,7 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     expect(listed.tools.map((tool) => tool.name).sort()).toEqual([
       "fetch",
       "health",
+      "python",
       "search",
       "search_capabilities",
     ]);

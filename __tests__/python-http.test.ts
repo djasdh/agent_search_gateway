@@ -1,0 +1,141 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { closeGatewayRuntime, createServer, startHttpServer } from "../src/server.js";
+import type { Settings } from "../src/settings/index.js";
+import { createSilentLogger } from "./helpers/logger.js";
+import { deepMerge, makeSecrets, makeSettings, type DeepPartial } from "./helpers/settings.js";
+
+const PYTHON = process.env.PYTHON?.trim() || "python3";
+const DOWNLOAD_DIR = mkdtempSync(join(tmpdir(), "gw-python-http-"));
+const silentLogger = createSilentLogger();
+afterAll(async () => {
+  await closeGatewayRuntime();
+  rmSync(DOWNLOAD_DIR, { recursive: true, force: true });
+});
+
+async function startPythonHttp(overrides: DeepPartial<Settings> = {}, token?: string) {
+  const base: DeepPartial<Settings> = {
+    gateway: { port: 0 },
+    search: { sources: { searxng: { type: "searxng", url: "http://127.0.0.1:1", timeout_ms: 5000 } } },
+    fetch: { download_dir: DOWNLOAD_DIR },
+    ad_filter: { enabled: false, level: "off" },
+  };
+  const http = await startHttpServer(
+    {
+      settings: makeSettings(deepMerge(base, overrides)),
+      secrets: makeSecrets(token ? { gateway: { token } } : {}),
+      logger: silentLogger,
+    },
+    createServer,
+  );
+  return { url: http.url, close: http.close };
+}
+
+async function connectClient(url: string, token?: string): Promise<Client> {
+  const requestInit = token ? { headers: { Authorization: `Bearer ${token}` } } : undefined;
+  const transport = new StreamableHTTPClientTransport(new URL(url), requestInit ? { requestInit } : undefined);
+  const client = new Client({ name: "python-http-test", version: "1.0.0" });
+  await client.connect(transport);
+  return client;
+}
+
+async function callPython(client: Client, code: string, timeoutMs?: number) {
+  const args = { code, ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }) };
+  const result = (await client.callTool({ name: "python", arguments: args })) as CallToolResult;
+  const text = result.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+  const structured = result.structuredContent;
+  const raw = structured?.stdout;
+  const stdout = typeof raw === "string" ? raw.trim() : "";
+  return { isError: result.isError === true, text, structured, stdout };
+}
+
+type PythonResult = Awaited<ReturnType<typeof callPython>>;
+function expectDone(result: PythonResult, stdout: string): void {
+  expect(result.isError, result.text).toBe(false);
+  expect(result.structured).toEqual({ stdout, stderr: "", exitCode: 0 });
+}
+
+describe("HTTP /mcp python 工具", () => {
+  let client!: Client;
+  let close!: () => Promise<void>;
+  beforeAll(async () => {
+    vi.stubEnv("ASG_PYTHON", PYTHON);
+    const server = await startPythonHttp({
+      search: { sources: { http_host_probe: { type: "searxng", url: "http://127.0.0.1:1", timeout_ms: 5000 } } },
+    });
+    close = server.close;
+    client = await connectClient(server.url);
+  });
+  afterAll(async () => {
+    await client?.close().catch(() => undefined);
+    await close?.();
+    vi.unstubAllEnvs();
+  });
+
+  it("tools/call 执行真实 Python 并返回结构化输出", { timeout: 20_000 }, async () => {
+    const result = await callPython(client, "print('你好', 6 * 7)");
+    expectDone(result, "你好 42\n");
+    expect(result.text).toContain("你好 42");
+  });
+
+  it("预注入宿主配置的源可被直接注入的 discover 读取", { timeout: 20_000 }, async () => {
+    const code = "ids = [item['sourceId'] for item in discover(tool='search', limit=50)]\n" +
+      "assert 'http_host_probe' in ids, ids\nprint('discover-host-ok')";
+    expectDone(await callPython(client, code), "discover-host-ok\n");
+  });
+
+  it("脚本异常与超时后同一会话仍可恢复执行", { timeout: 20_000 }, async () => {
+    expect((await callPython(client, "raise ValueError('boom')")).isError).toBe(true);
+    expectDone(await callPython(client, "print('after-error')"), "after-error\n");
+    const timed = await callPython(client, "import time\ntime.sleep(5)\nprint('late')", 200);
+    expect(timed.isError).toBe(true);
+    expect(timed.text.length).toBeGreaterThan(0);
+    expectDone(await callPython(client, "print('after-timeout')"), "after-timeout\n");
+  });
+
+  it("并发同名文件使用不同 cwd 且结束后清理", { timeout: 20_000 }, async () => {
+    const code = "import os, pathlib\n" +
+      "pathlib.Path('shared.txt').write_text('ok', encoding='utf-8')\nprint(os.getcwd())";
+    const results = await Promise.all([callPython(client, code), callPython(client, code)]);
+    const cwds = results.map((result) => {
+      expect(result.isError, result.text).toBe(false);
+      expect(result.structured).toMatchObject({ stderr: "", exitCode: 0 });
+      return result.stdout;
+    });
+    expect(cwds[0]).not.toBe(cwds[1]);
+    for (const cwd of cwds) {
+      expect(cwd.length).toBeGreaterThan(0);
+      expect(existsSync(cwd)).toBe(false);
+    }
+  });
+
+  it("publish 后另一次调用能 resolve 文件引用", { timeout: 20_000 }, async () => {
+    const published = await callPython(client, "import pathlib\n" +
+      "pathlib.Path('artifact.txt').write_text('artifact-body', encoding='utf-8')\nprint(publish('artifact.txt')['ref'])");
+    expect(published.isError, published.text).toBe(false);
+    const ref = published.stdout;
+    expect(ref).toMatch(/^file@[0-9a-f]{64}$/);
+    const resolved = await callPython(client, `resolved = resolve(${JSON.stringify(ref)})\n` +
+      `assert resolved['ref'] == ${JSON.stringify(ref)}, resolved\nprint(resolved['ref'])`);
+    expect(resolved.isError, resolved.text).toBe(false);
+    expect(resolved.stdout).toBe(ref);
+  });
+
+  it("已配置 Bearer token 时 python 仍受现有鉴权保护", { timeout: 20_000 }, async () => {
+    const secured = await startPythonHttp({}, "secret-token");
+    let authed: Client | undefined;
+    try {
+      await expect(connectClient(secured.url)).rejects.toMatchObject({ code: 401 });
+      authed = await connectClient(secured.url, "secret-token");
+      expectDone(await callPython(authed, "print('authed')"), "authed\n");
+    } finally {
+      await authed?.close().catch(() => undefined);
+      await secured.close();
+    }
+  });
+});

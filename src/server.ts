@@ -34,6 +34,9 @@ import {
 } from "./capabilities/tool.js";
 import { getHealth, type SemanticHealth } from "./health.js";
 import type { Logger } from "./logger.js";
+import { createGatewayPythonBridge } from "./python/bridge.js";
+import { registerPythonTool } from "./python/mcp.js";
+import { createPythonSession } from "./python/session.js";
 import { createRuntimeSearchService } from "./search/runtime-service.js";
 import { searchScopeSchema } from "./search/object-scope.js";
 import type { EmbeddingProvider } from "./search/embedding/provider.js";
@@ -468,8 +471,15 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     },
   );
 
-  const { semantic, browserPool, extensions, searchService, fetchService } =
-    await createGatewayServices(settings, secrets, logger);
+  const services = await createGatewayServices(settings, secrets, logger);
+  const { semantic, browserPool, extensions, searchService, fetchService } = services;
+  const root = process.cwd();
+  const pythonSession = createPythonSession(root, root, (cwd) =>
+    createGatewayPythonBridge({ settings, secrets, logger, services, cwd }),
+  );
+  server.server.onclose = () => {
+    void pythonSession.close().catch(() => undefined);
+  };
 
   const browserTools = new BrowserTools(browserPool, {
     browser: settings.browser,
@@ -756,6 +766,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     );
   }
 
+  registerPythonTool(server, pythonSession, toolSignal);
   return server;
 }
 
@@ -1330,7 +1341,7 @@ export async function startHttpServer(
     url: `http://${host}:${port}/mcp`,
     close: async () => {
       clearInterval(sweep);
-      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      const closed = new Promise<void>((resolve) => httpServer.close(() => resolve()));
       for (const [, s] of sessions) {
         try {
           await s.transport.close();
@@ -1339,6 +1350,8 @@ export async function startHttpServer(
         }
       }
       sessions.clear();
+      httpServer.closeIdleConnections();
+      await closed;
     },
   };
 }

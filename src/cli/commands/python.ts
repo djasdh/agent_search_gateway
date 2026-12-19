@@ -15,7 +15,7 @@ import type { Reporter } from "../output.js";
 
 const USAGE =
   "用法: asg python [--with <name[==version]>]... (-c <code> | - | <script.py>)\n" +
-  "      asg python --mcp  启动本地 stdio 服务，仅供可信客户端使用\n\n" +
+  "      asg python --mcp  启动仅含 python 的 stdio 服务；HTTP /mcp 已默认提供 python\n\n" +
   "在调用目录执行本地 Python；首次调用 discover/search/fetch/resolve/publish 时才按 --root 装配网关。";
 
 function usage(message: string): never {

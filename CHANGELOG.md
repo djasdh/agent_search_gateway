@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- HTTP `/mcp` 默认提供 `python`，保留原有工具，沿用网关的 Bearer 配置。与 stdio 共用执行和返回契约。升级后能调用网关的客户端可在网关机器上以服务用户权限运行脚本和安装依赖。
 - 用 `discover(tool="object")` 查看对象类型与范围搜索声明。`search(..., scope=对象)` 只查询所属插件，拒绝不支持的范围、冲突来源或不匹配的版本。`fetch` 可直接接收候选和对象引用，`resolve` 与 `fetch` 均可在 `links` 关系映射中模糊选择。
 - V2 对象可通过 `links` 返回带版本的关联引用，集合通过 `data.items` 和 `links.next` / `links.prev` 支持逐页读取。**已有扩展如果使用 `type: "collection"`，需要提供 `data.items` 引用记录数组，空集合传 `[]`；自定义非集合数据请改用独立类型。**
 - 适配器可通过 `ctx.mcp.call` 调用管理员配置的 MCP 实例，接收文本和结构化响应，详见 [V2 接口契约](docs/extension-v2-contract.md)。

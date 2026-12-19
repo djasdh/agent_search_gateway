@@ -590,6 +590,7 @@ function logCompletion({ gatewayPort, deps, config }) {
   log('');
   log('安装完成');
   log(`  网关: http://127.0.0.1:${gatewayPort}/mcp`);
+  log(`  MCP 工具 python 已默认启用，调用示例: {"code":"print(1 + 1)"}`);
   log(`  searxng: ${deps.searxngUrl}`);
   log(`  FlareSolverr: ${deps.flaresolverrUrl}${deps.flaresolverrResult.enabled ? '' : '（已关闭）'}`);
   log(`  配置: ${config.configPath}`);

@@ -4,13 +4,20 @@
  */
 
 import { z } from "zod";
+import { searchCapabilityCatalog } from "../capabilities/tool.js";
 import type { CapabilitySearchResult } from "../capabilities/catalog.js";
+import type { ObjectPlugin } from "../extensions/objects.js";
+import type { FetchProviderRegistry } from "../fetch/plugins/registry.js";
 import type { FetchResolveOutcome, FetchService } from "../fetch/service.js";
+import type { FetchStore } from "../fetch/store.js";
+import type { Logger } from "../logger.js";
 import type { SearchUnit } from "../search/candidate.js";
 import type { CleanedResult } from "../search/clean.js";
 import type { SearchService } from "../search/service-types.js";
+import type { Secrets, Settings } from "../settings/index.js";
 import { ErrorCodes } from "../utils/errors.js";
 import { raceWithAbort } from "../utils/timeout.js";
+import { publishFile } from "./publish.js";
 
 export const PythonBridgeErrorCodes = {
   UNKNOWN_METHOD: "PYTHON_BRIDGE_UNKNOWN_METHOD",
@@ -102,6 +109,47 @@ function toPublicCandidate(item: CleanedResult): SearchUnit {
     ...(score !== undefined ? { score } : {}),
     range: [range[0], range[1]] as SearchUnit["range"],
   };
+}
+
+export interface GatewayPythonServices {
+  searchService: Pick<SearchService, "search">;
+  fetchService: Pick<FetchService, "fetch" | "resolve">;
+  fetchStore: FetchStore;
+  extensions: {
+    registry: Pick<FetchProviderRegistry, "list">;
+    objects: ReadonlyMap<string, ObjectPlugin>;
+  };
+}
+
+export interface GatewayPythonBridgeOptions {
+  settings: Settings;
+  secrets: Secrets;
+  logger: Logger;
+  services: GatewayPythonServices;
+  cwd: string;
+}
+
+/** 基于已装配的网关服务创建 Python 桥接，HTTP 与本地宿主共用。 */
+export function createGatewayPythonBridge(options: GatewayPythonBridgeOptions) {
+  const { settings, secrets, logger, services, cwd } = options;
+  return createPythonBridge({
+    search: (params) => services.searchService.search(params),
+    fetch: (params) => services.fetchService.fetch(params),
+    resolve: (ref, params) => services.fetchService.resolve(ref, params),
+    discover: async (params) =>
+      (
+        await searchCapabilityCatalog({
+          settings,
+          secrets,
+          logger,
+          fetchProviders: services.extensions.registry.list(),
+          objectPlugins: services.extensions.objects,
+          ...params,
+        })
+      ).structuredContent,
+    publish: (path, signal) =>
+      publishFile(services.fetchStore, cwd, path, settings.fetch.max_bytes, signal),
+  });
 }
 
 /** 创建固定方法表的桥接函数；任意其它方法名在触碰后端前拒绝。 */

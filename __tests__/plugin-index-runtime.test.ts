@@ -175,7 +175,7 @@ describe("插件向量索引配置与入口契约", () => {
     const client = await openSession(settings);
     const listed = await client.listTools();
     expect(listed.tools.map((tool) => tool.name).sort()).toEqual([
-      "fetch", "health", "search", "search_capabilities",
+      "fetch", "health", "python", "search", "search_capabilities",
     ]);
     const searchTool = listed.tools.find((tool) => tool.name === "search")!;
     const searchProps = (searchTool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};

@@ -2,12 +2,10 @@
 
 import { join } from "node:path";
 import process from "node:process";
-import { searchCapabilityCatalog } from "../capabilities/tool.js";
 import { Logger } from "../logger.js";
 import { closeGatewayRuntime, createGatewayServices } from "../server.js";
 import { loadSettings } from "../settings/index.js";
-import { createPythonBridge } from "./bridge.js";
-import { publishFile } from "./publish.js";
+import { createGatewayPythonBridge } from "./bridge.js";
 
 export interface PythonHostOptions {
   root: string;
@@ -25,7 +23,7 @@ export interface PythonHost {
 }
 
 interface HostRuntime {
-  bridge: ReturnType<typeof createPythonBridge>;
+  bridge: ReturnType<typeof createGatewayPythonBridge>;
   logger: Logger;
 }
 
@@ -49,23 +47,12 @@ export function createPythonHost(options: PythonHostOptions): PythonHost {
         secretsPath: join(options.root, "secrets.yaml"),
       });
       const services = await createGatewayServices(loaded.settings, loaded.secrets, logger);
-      const bridge = createPythonBridge({
-        search: (params) => services.searchService.search(params),
-        fetch: (params) => services.fetchService.fetch(params),
-        resolve: (ref, params) => services.fetchService.resolve(ref, params),
-        discover: async (params) =>
-          (
-            await searchCapabilityCatalog({
-              settings: loaded.settings,
-              secrets: loaded.secrets,
-              logger,
-              fetchProviders: services.extensions.registry.list(),
-              objectPlugins: services.extensions.objects,
-              ...params,
-            })
-          ).structuredContent,
-        publish: (path, signal) =>
-          publishFile(services.fetchStore, options.cwd, path, loaded.settings.fetch.max_bytes, signal),
+      const bridge = createGatewayPythonBridge({
+        settings: loaded.settings,
+        secrets: loaded.secrets,
+        logger,
+        services,
+        cwd: options.cwd,
       });
       return { logger, bridge };
     } catch (error) {

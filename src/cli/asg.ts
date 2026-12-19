@@ -23,7 +23,7 @@ const USAGE = `用法: asg <命令> [选项]
   extensions search|install|setup|list|remove|config|secret  第三方插件
   browser status|install       Playwright 浏览器
   python [--with <name[==version]>]... (-c <code> | - | <file>)  在调用目录运行本地 Python 脚本
-  python --mcp                本地 stdio MCP 服务（仅一个 python 工具）
+  python --mcp                仅提供 python 的 stdio 服务；HTTP /mcp 已默认提供 python
   adlist update               广告过滤列表
   update check|apply          自更新
   doctor                      环境与配置检查

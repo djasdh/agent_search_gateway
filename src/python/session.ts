@@ -1,12 +1,19 @@
 /** 可复用 Python 执行会话：共享延迟宿主，每次执行启动独立隔离子进程。 */
 
 import { existsSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { CliError, EXIT } from "../cli/errors.js";
 import type { PythonHost } from "./host.js";
-import { runPython, type PythonPackages, type PythonRunResult } from "./runner.js";
+import {
+  runPython,
+  type PythonCall,
+  type PythonPackages,
+  type PythonRunResult,
+} from "./runner.js";
 
 export const TIMEOUT_MS = 5 * 60 * 1000;
 
@@ -57,7 +64,11 @@ function packagesOption(root: string, requirements?: string[]): PythonPackages |
     : { requirements, root };
 }
 
-export function createPythonSession(root: string, cwd: string): PythonSession {
+export function createPythonSession(
+  root: string,
+  cwd: string,
+  createBridge?: (cwd: string) => PythonCall,
+): PythonSession {
   const sessionCwd = resolve(cwd);
   const sessionRoot = resolve(sessionCwd, root);
   let closed = false;
@@ -82,30 +93,41 @@ export function createPythonSession(root: string, cwd: string): PythonSession {
     return hostPromise;
   };
 
-  const call = async (
-    method: string,
-    params: Record<string, unknown>,
-    signal: AbortSignal,
-  ): Promise<unknown> => {
+  const call: PythonCall = async (method, params, signal) => {
     if (signal.aborted || closed) throw new Error("调用已取消");
     const host = await getHost();
     if (!host || signal.aborted || closed) throw new Error("调用已取消");
     return host.call(method, params, signal);
   };
 
-  const execute = (
+  const runIn = (
+    runCwd: string,
+    bridge: PythonCall,
     options: PythonSessionRunOptions,
     signal: AbortSignal,
   ): Promise<PythonRunResult> => {
     return runPython({
       executable: resolveExecutable(sessionCwd),
-      cwd: sessionCwd,
+      cwd: runCwd,
       code: options.code,
       timeoutMs: options.timeout_ms ?? TIMEOUT_MS,
       signal: AbortSignal.any([signal, closing.signal]),
       packages: packagesOption(sessionRoot, options.packages),
-      call,
+      call: bridge,
     });
+  };
+
+  const execute = async (
+    options: PythonSessionRunOptions,
+    signal: AbortSignal,
+  ): Promise<PythonRunResult> => {
+    if (!createBridge) return runIn(sessionCwd, call, options, signal);
+    const workspace = await mkdtemp(join(tmpdir(), "asg-python-"));
+    try {
+      return await runIn(workspace, createBridge(workspace), options, signal);
+    } finally {
+      await rm(workspace, { recursive: true, force: true, maxRetries: 3 });
+    }
   };
 
   const run = async (

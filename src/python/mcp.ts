@@ -1,4 +1,4 @@
-/** `asg python --mcp`：本地可信 Python 的 stdio MCP 服务（仅一个 python 工具）。 */
+/** 网关共享的 Python MCP 工具：HTTP /mcp 与 `asg python --mcp` 复用同一注册与执行契约。 */
 import process from "node:process";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -10,7 +10,7 @@ import { createPythonSession, REQUIREMENT_PATTERN, TIMEOUT_MS, type PythonSessio
 const PYTHON_DESCRIPTION =
   "直接运行 Python，用 print 返回结果，如 print(search('量子计算'))。" +
   "可直接用 search、fetch、resolve、publish、fuzzy_search、fuzzy_match、parse_text。" +
-  "按需用 discover 查来源、help(search) 查参数。每次使用新解释器，以当前用户权限运行，非沙箱，仅限可信本地客户端。";
+  "按需用 discover 查来源、help(search) 查参数。每次使用新解释器，以运行网关或 CLI 的用户权限运行，非沙箱，仅限可信客户端。";
 
 const pythonInputSchema = z.strictObject({
   code: z.string().describe("要执行的 Python 源码；每次调用启动新的解释器"),
@@ -50,13 +50,17 @@ function renderText(result: PythonRunResult): string {
   return `${full.slice(0, TEXT_LIMIT - TRUNCATED_HINT.length)}${TRUNCATED_HINT}`;
 }
 
-function registerPythonTool(server: McpServer, session: PythonSession): void {
+export function registerPythonTool(
+  server: McpServer,
+  session: PythonSession,
+  resolveSignal: (signal: AbortSignal) => AbortSignal = (signal) => signal,
+): void {
   server.registerTool(
     "python",
     { description: PYTHON_DESCRIPTION, inputSchema: pythonInputSchema, outputSchema: pythonOutputSchema },
     async (args, extra) => {
       try {
-        const result = await session.run(args, extra.signal);
+        const result = await session.run(args, resolveSignal(extra.signal));
         return {
           content: [{ type: "text" as const, text: renderText(result) }],
           structuredContent: { ...result },
