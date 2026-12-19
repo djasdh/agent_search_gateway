@@ -1,5 +1,11 @@
 # 更新日志
 
+## 未发布
+
+- 修复 [#6](https://github.com/djasdh/agent_search_gateway/issues/6)：`asg serve` 的就绪数包含未配置健康检查的服务。可选服务超时后主动停止不再误报崩溃，启动失败只记录一次降级；整栈停止时各服务共享宽限期。
+- 修复 [#9](https://github.com/djasdh/agent_search_gateway/issues/9)：自更新和回滚通过当前安装根的 CLI 重启服务，核对运行版本，避免把旧进程的健康响应当成更新成功。
+- 多安装根首次升级时，执行更新的仍是旧版脚本。若同机另一个安装根已注册系统服务，可在待更新的安装根执行 `node data/current/scripts/self-update/cli.mjs --no-restart`，再执行 `node bin/asg.mjs restart`，核对该根端口 `/health` 的 `gateway.version`。手动重启不会触发更新器的自动健康检查与回滚。
+
 ## 0.6.0 — 2026-12-19
 
 **升级前请迁移 `gateway.yaml` 和第三方扩展。** 本版移除旧配置和隐式回退，建议先备份现有配置，再对照 [0.6.0 配置示例](https://github.com/djasdh/agent_search_gateway/blob/v0.6.0/gateway.yaml.example) 迁移。

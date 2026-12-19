@@ -33,6 +33,8 @@ const MIN_NODE_VERSION = '20.18.1';
 const RELEASES_KEEP = 3;
 const HEALTH_TIMEOUT_MS = 30000;
 const HEALTH_INTERVAL_MS = 1000;
+const RESTART_BUDGET_MS = 180000;
+const UPTIME_START_TOLERANCE_MS = 2000;
 
 // 代理环境变量（curl 会自动读取；这里用于决定下载顺序与错误提示）
 const PROXY_ENV_KEYS = [
@@ -1141,7 +1143,6 @@ async function writeCurrentSymlink(dataDir, releaseDir) {
  *   - Linux/macOS 额外尝试原子替换 data/current 符号链接，失败则退化为仅 JSON。
  */
 export async function writeCurrentState({
-  root,
   dataDir,
   releaseDir,
   version,
@@ -1377,87 +1378,8 @@ function runInherit(command, args, { cwd, timeoutMs = 180000 } = {}) {
   });
 }
 
-async function restartSystemdService(root) {
-  try {
-    const active = await run(
-      'systemctl',
-      ['--user', 'is-active', 'agent-search-gateway.service'],
-      { cwd: root },
-    );
-    if (active.code === 0) {
-      log('重启 systemd 用户服务: agent-search-gateway.service');
-      const result = await runInherit(
-        'systemctl',
-        ['--user', 'restart', 'agent-search-gateway.service'],
-        { cwd: root },
-      );
-      return {
-        ran: true,
-        ok: result.code === 0,
-        manual: 'systemctl --user restart agent-search-gateway.service',
-      };
-    }
-  } catch {
-    /* 没有 systemd 时回退 asg restart */
-  }
-  return null;
-}
-
-async function restartLaunchdService(root) {
-  const uid = typeof process.getuid === 'function' ? process.getuid() : '';
-  const label = 'com.djasdh.agent-search-gateway';
-  try {
-    const result = await runInherit(
-      'launchctl',
-      ['kickstart', '-k', `gui/${uid}/${label}`],
-      { cwd: root },
-    );
-    if (result.code === 0) {
-      return {
-        ran: true,
-        ok: true,
-        manual: `launchctl kickstart -k gui/${uid}/${label}`,
-      };
-    }
-  } catch {
-    /* 回退 asg restart */
-  }
-  return null;
-}
-
-async function restartWindowsTask(root) {
-  try {
-    const query = await run('schtasks', ['/query', '/tn', 'AgentSearchGateway'], { cwd: root });
-    if (query.code === 0) {
-      await run('schtasks', ['/end', '/tn', 'AgentSearchGateway'], { cwd: root });
-      const result = await runInherit('schtasks', ['/run', '/tn', 'AgentSearchGateway'], {
-        cwd: root,
-      });
-      return { ran: true, ok: result.code === 0, manual: 'schtasks /run /tn AgentSearchGateway' };
-    }
-  } catch {
-    /* 回退 asg restart */
-  }
-  return null;
-}
-
-async function restartViaPlatformService(root) {
-  if (process.platform !== 'win32') {
-    const systemd = await restartSystemdService(root);
-    if (systemd) return systemd;
-    if (process.platform === 'darwin') return restartLaunchdService(root);
-    return null;
-  }
-  return restartWindowsTask(root);
-}
-
-export async function restartGateway(root) {
-  // 安装器注册的用户级服务优先：asg serve 是前台 supervisor，
-  // 直接重启服务比杀 gateway 子进程更稳。
-  const platformResult = await restartViaPlatformService(root);
-  if (platformResult) return platformResult;
-
-  // 兜底走 CLI 统一入口：bin/asg.mjs restart（参数数组，cwd 为安装根）。
+export async function restartGateway(root, { timeoutMs = RESTART_BUDGET_MS } = {}) {
+  // 始终委托当前安装根的稳定入口，由它按本根配置选择 systemd / launchd / pid。
   const asgBin = path.join(root, 'bin', 'asg.mjs');
   const manual = `node ${asgBin} restart`;
 
@@ -1466,12 +1388,15 @@ export async function restartGateway(root) {
   }
 
   log(`重启服务: node ${asgBin} restart`);
-  const result = await runInherit(process.execPath, [asgBin, 'restart'], { cwd: root });
+  const result = await runInherit(process.execPath, [asgBin, 'restart'], {
+    cwd: root,
+    timeoutMs,
+  });
 
   if (result.error) {
     warn(`重启命令执行失败: ${result.error.message}`);
   }
-  return { ran: true, ok: result.code === 0, ...result, manual };
+  return { ran: true, ok: result.code === 0 && !result.timedOut, ...result, manual };
 }
 
 function healthTimeoutMs() {
@@ -1492,26 +1417,44 @@ function healthIntervalMs() {
   return HEALTH_INTERVAL_MS;
 }
 
-function probeHealth(url, deadline) {
-  return fetchWithTimeout(
-    url,
-    {},
-    Math.min(3000, Math.max(500, deadline - Date.now())),
-    async (res) => {
-      // 尽快释放连接；响应体读取也在超时作用域内。
-      try {
-        await res.arrayBuffer();
-      } catch {
-        /* 忽略 */
-      }
-      return res.ok;
-    },
-  );
+function uptimeWithinRestartWindow(uptimeSec, restartStartedAt) {
+  if (typeof uptimeSec !== 'number' || !Number.isFinite(uptimeSec) || uptimeSec < 0) {
+    return false;
+  }
+  if (!Number.isFinite(restartStartedAt)) return true;
+  const impliedStart = Date.now() - uptimeSec * 1000;
+  return impliedStart >= restartStartedAt - UPTIME_START_TOLERANCE_MS;
 }
 
-async function checkHealthOnce(url, deadline) {
+function healthBodyMatches(body, expectedVersion, restartStartedAt) {
+  const gateway = body && typeof body === 'object' ? body.gateway : null;
+  if (!gateway || typeof gateway !== 'object') return false;
+  if (typeof gateway.version !== 'string') return false;
+  if (normalizeVersion(gateway.version) !== normalizeVersion(expectedVersion)) return false;
+  return uptimeWithinRestartWindow(gateway.uptimeSec, restartStartedAt);
+}
+
+function probeHealth(url, deadline, expectedVersion, restartStartedAt) {
+  const options = { redirect: 'manual' };
+  if (expectedVersion != null) options.headers = { accept: 'application/json' };
+  const timeoutMs = Math.min(3000, Math.max(1, deadline - Date.now()));
+  return fetchWithTimeout(url, options, timeoutMs, async (res) => {
+    if (!res.ok) {
+      await res.arrayBuffer().catch(() => {});
+      return false;
+    }
+    if (expectedVersion == null) {
+      await res.arrayBuffer().catch(() => {});
+      return true;
+    }
+    const body = await res.json();
+    return healthBodyMatches(body, expectedVersion, restartStartedAt);
+  });
+}
+
+async function checkHealthOnce(url, deadline, expectedVersion, restartStartedAt) {
   try {
-    return await probeHealth(url, deadline);
+    return await probeHealth(url, deadline, expectedVersion, restartStartedAt);
   } catch {
     /* 服务尚未就绪，继续重试 */
     return false;
@@ -1523,14 +1466,20 @@ function shouldLogHealthWait(attempt) {
 }
 
 /** 轮询 http://127.0.0.1:<port>/health，最多等待 timeoutMs */
-export async function waitForHealth({ port, timeoutMs = HEALTH_TIMEOUT_MS, intervalMs = HEALTH_INTERVAL_MS }) {
+export async function waitForHealth({
+  port,
+  expectedVersion,
+  restartStartedAt,
+  timeoutMs = HEALTH_TIMEOUT_MS,
+  intervalMs = HEALTH_INTERVAL_MS,
+}) {
   const url = `http://127.0.0.1:${port}/health`;
-  const deadline = Date.now() + timeoutMs;
+  const deadline = Date.now() + Math.max(0, timeoutMs);
   let attempt = 0;
 
   while (Date.now() < deadline) {
     attempt += 1;
-    if (await checkHealthOnce(url, deadline)) return true;
+    if (await checkHealthOnce(url, deadline, expectedVersion, restartStartedAt)) return true;
     const left = deadline - Date.now();
     if (left <= 0) break;
     if (shouldLogHealthWait(attempt)) {
@@ -1539,6 +1488,26 @@ export async function waitForHealth({ port, timeoutMs = HEALTH_TIMEOUT_MS, inter
     await sleep(Math.min(intervalMs, left));
   }
   return false;
+}
+
+/** apply 与 rollback 共用：重启与健康探针共享固定总预算，探针窗口不叠加。 */
+async function restartAndWaitForHealth({ root, port, expectedVersion }) {
+  const restartStartedAt = Date.now();
+  const restart = await restartGateway(root, { timeoutMs: RESTART_BUDGET_MS });
+  if (!restart.ran || !restart.ok) return { restart, healthy: false };
+
+  const remaining = Math.max(0, RESTART_BUDGET_MS - (Date.now() - restartStartedAt));
+  const probeTimeout = Math.min(healthTimeoutMs(), remaining);
+  if (probeTimeout <= 0) return { restart, healthy: false };
+
+  const healthy = await waitForHealth({
+    port,
+    expectedVersion,
+    restartStartedAt,
+    timeoutMs: probeTimeout,
+    intervalMs: healthIntervalMs(),
+  });
+  return { restart, healthy };
 }
 
 // ---------------------------------------------------------------------------
@@ -2015,6 +1984,22 @@ async function completeUpdate({
   return 0;
 }
 
+function reportRollbackRestart({ restart, healthy }, version) {
+  if (!restart.ran) {
+    warn(`请手动重启服务: ${restart.manual}`);
+    return;
+  }
+  if (!restart.ok) {
+    warn(`回滚重启失败（${restart.timedOut ? '超时' : restart.code}），请手动排查服务。`);
+    return;
+  }
+  if (healthy) {
+    log(`回滚后健康检查通过（版本 ${version}）。`);
+    return;
+  }
+  warn('回滚后健康检查仍未通过，请手动排查服务。');
+}
+
 async function rollbackAfterFailedHealth({
   root,
   dataDir,
@@ -2054,21 +2039,12 @@ async function rollbackAfterFailedHealth({
     rollback: { version, reason: '健康检查失败' },
   });
 
-  const rollbackRestart = await restartGateway(root);
-  if (rollbackRestart.ran) {
-    const rollbackHealthy = await waitForHealth({
-      port,
-      timeoutMs: healthTimeoutMs(),
-      intervalMs: healthIntervalMs(),
-    });
-    if (rollbackHealthy) {
-      log(`回滚后健康检查通过（版本 ${previous.version}）。`);
-    } else {
-      warn('回滚后健康检查仍未通过，请手动排查服务。');
-    }
-  } else {
-    warn(`请手动重启服务: ${rollbackRestart.manual}`);
-  }
+  const rollbackResult = await restartAndWaitForHealth({
+    root,
+    port,
+    expectedVersion: previous.version,
+  });
+  reportRollbackRestart(rollbackResult, previous.version);
 
   warn(`更新失败，已回滚到 ${previous.version}。`);
   return 1;
@@ -2095,27 +2071,21 @@ async function finalizeAfterSwitch({
     return completeUpdate({ ...successParams, includeVersionDir: true });
   }
 
-  const restart = await restartGateway(root);
-  if (!restart.ran) {
+  const port = await readGatewayPort(root);
+  const result = await restartAndWaitForHealth({ root, port, expectedVersion: version });
+  if (!result.restart.ran) {
     log('未找到自动重启入口（bin/asg.mjs）。');
-    log(`请手动重启服务: ${restart.manual}`);
+    log(`请手动重启服务: ${result.restart.manual}`);
     return completeUpdate({ ...successParams, includeVersionDir: false });
   }
 
-  if (!restart.ok) {
-    warn(`重启命令返回非 0（${restart.timedOut ? '超时' : restart.code}），继续做健康检查。`);
-  }
-
-  const port = await readGatewayPort(root);
-  const healthy = await waitForHealth({
-    port,
-    timeoutMs: healthTimeoutMs(),
-    intervalMs: healthIntervalMs(),
-  });
-
-  if (healthy) {
+  if (result.healthy) {
     log(`健康检查通过（端口 ${port}）。`);
     return completeUpdate({ ...successParams, includeVersionDir: true });
+  }
+
+  if (!result.restart.ok) {
+    warn(`重启命令失败（${result.restart.timedOut ? '超时' : result.restart.code}）。`);
   }
 
   return rollbackAfterFailedHealth({
