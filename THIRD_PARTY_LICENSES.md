@@ -14,7 +14,7 @@
 | [RapidFuzz](https://github.com/rapidfuzz/RapidFuzz) | MIT | 本地字符串与对象近似匹配 |
 | [XlsxWriter](https://github.com/jmcnamara/XlsxWriter) | BSD-2-Clause | Excel 工作簿输出 |
 | [json-repair](https://github.com/mangiucugna/json_repair) | MIT | 宽松 JSON 解析 |
-| [Mistune](https://mistune.lepture.com/) | BSD-3-Clause | Markdown 表格解析 |
+| [Mistune](https://mistune.lepture.com/) | BSD-3-Clause | Markdown 围栏与表格解析 |
 | [python-dateutil](https://dateutil.readthedocs.io/) | BSD-3-Clause，随附 Apache-2.0 声明 | 日期解析 |
 | [tzdata](https://pypi.org/project/tzdata/) | Apache-2.0 | 时区数据 |
 | [Babel](https://babel.pocoo.org/) | BSD-3-Clause，区域数据另见 `babel/locale-data/LICENSE.unicode` | 数字解析 |
