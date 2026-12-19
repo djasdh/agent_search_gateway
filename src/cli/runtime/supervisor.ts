@@ -42,6 +42,8 @@ interface ServiceRecord {
   healthy: boolean;
   exitPromise: Promise<void>;
   resolveExit: () => void;
+  stopRequested: boolean;
+  stopTask: Promise<void> | null;
 }
 
 const DEFAULT_HEALTH_TIMEOUT_MS = 120_000;
@@ -233,6 +235,8 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
       healthy: true,
       exitPromise: Promise.resolve(),
       resolveExit: () => {},
+      stopRequested: false,
+      stopTask: null,
     };
     record.exitPromise = new Promise<void>((resolve) => {
       record.resolveExit = resolve;
@@ -266,6 +270,11 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
         return;
       }
 
+      if (record.stopRequested) {
+        sup(svc.name, `已按要求停止（${detail}）`);
+        return;
+      }
+
       const exitCode = typeof code === "number" && code !== 0 ? code : 1;
       handleServiceFailure(
         record,
@@ -292,17 +301,16 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
     }
   }
 
-  async function stopAll(signal: NodeJS.Signals): Promise<void> {
-    const live = records
-      .filter((record) => !record.external && record.child && !record.exited)
-      .reverse();
-    if (live.length === 0) return;
+  function isLiveManaged(record: ServiceRecord): boolean {
+    return !record.external && Boolean(record.child) && !record.exited;
+  }
 
-    for (const record of live) sendSignal(record, signal);
+  async function runStopBatch(fresh: ServiceRecord[], signal: NodeJS.Signals): Promise<void> {
+    for (const record of fresh) record.stopRequested = true;
+    for (const record of fresh) sendSignal(record, signal);
+    await waitOrTimeout(Promise.all(fresh.map((record) => record.exitPromise)), stopGraceMs);
 
-    await waitOrTimeout(Promise.all(live.map((record) => record.exitPromise)), stopGraceMs);
-
-    const remaining = live.filter((record) => !record.exited);
+    const remaining = fresh.filter((record) => !record.exited);
     if (remaining.length === 0) return;
 
     log("supervisor", `${remaining.length} 个进程未在 ${stopGraceMs}ms 内退出，强制结束进程树`);
@@ -310,14 +318,26 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
     await waitOrTimeout(Promise.all(remaining.map((record) => record.exitPromise)), 3000);
   }
 
-  async function stopService(record: ServiceRecord): Promise<void> {
-    if (record.external || !record.child || record.exited) return;
-    sendSignal(record, "SIGTERM");
-    await waitOrTimeout(record.exitPromise, stopGraceMs);
-    if (!record.exited) {
-      sendSignal(record, "SIGKILL", true);
-      await waitOrTimeout(record.exitPromise, 3000);
+  async function stopRecords(targets: ServiceRecord[], signal: NodeJS.Signals): Promise<void> {
+    const ordered = [...targets].reverse();
+    const fresh = ordered.filter((record) => isLiveManaged(record) && !record.stopTask);
+    const tasks = ordered
+      .map((record) => record.stopTask)
+      .filter((task): task is Promise<void> => task !== null);
+    if (fresh.length > 0) {
+      const batch = runStopBatch(fresh, signal);
+      for (const record of fresh) record.stopTask = batch;
+      tasks.push(batch);
     }
+    await Promise.all(tasks);
+  }
+
+  function stopAll(signal: NodeJS.Signals): Promise<void> {
+    return stopRecords(records, signal);
+  }
+
+  function stopService(record: ServiceRecord): Promise<void> {
+    return stopRecords([record], "SIGTERM");
   }
 
   function stopReasonSuffix(reason?: string): string {
@@ -370,7 +390,11 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
           state.signalCount += 1;
           if (state.signalCount >= 2) {
             log("supervisor", `再次收到 ${signal}，强制结束剩余进程`);
-            for (const record of records) sendSignal(record, "SIGKILL", true);
+            for (const record of records) {
+              if (!isLiveManaged(record)) continue;
+              record.stopRequested = true;
+              sendSignal(record, "SIGKILL", true);
+            }
           }
           return;
         }
@@ -486,6 +510,8 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
       healthy: true,
       exitPromise: Promise.resolve(),
       resolveExit: () => {},
+      stopRequested: false,
+      stopTask: null,
     };
   }
 
@@ -509,7 +535,7 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
 
     if (!svc.health) {
       sup(svc.name, "未配置健康检查，视为已就绪");
-      return "next";
+      return "ready";
     }
 
     sup(
@@ -519,6 +545,7 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
     const healthy = await waitForHealth(record, healthTimeoutMs, healthIntervalMs);
     if (!healthy) {
       if (state.shuttingDown) return "stop";
+      if (record.exited) return "next";
       const timedOut = handleServiceFailure(
         record,
         `健康检查超时（${Math.round(healthTimeoutMs / 1000)} 秒）：${svc.health}`,
@@ -534,7 +561,7 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
 
   async function startOneService(svc: LaunchService): Promise<"ready" | "next" | "stop"> {
     const adopted = await tryAdoptRunningService(svc);
-    if (adopted === "stop") return "stop";
+    if (state.shuttingDown || adopted === "stop") return "stop";
     if (adopted === "adopted") return "ready";
     return startNewService(svc);
   }
@@ -544,7 +571,7 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
     for (const svc of config.services) {
       if (state.shuttingDown) break;
       const outcome = await startOneService(svc);
-      if (outcome === "stop") break;
+      if (outcome === "stop" || state.shuttingDown) break;
       if (outcome === "ready") readyServices += 1;
     }
     return readyServices;
@@ -571,7 +598,7 @@ export async function runSupervisor(root: string, options: SupervisorOptions = {
       log("supervisor", "没有需要启动的服务，仅保持前台监督；按 Ctrl+C 退出");
       return;
     }
-    log("supervisor", `${readyServices}/${serviceCount} 个服务健康，进入监督模式`);
+    log("supervisor", `${readyServices}/${serviceCount} 个服务就绪，进入监督模式`);
   }
 
   async function handleRunError(error: unknown): Promise<number> {
