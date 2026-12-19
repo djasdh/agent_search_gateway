@@ -35,6 +35,7 @@ import {
 import { getHealth, type SemanticHealth } from "./health.js";
 import type { Logger } from "./logger.js";
 import { createRuntimeSearchService } from "./search/runtime-service.js";
+import { searchScopeSchema } from "./search/object-scope.js";
 import type { EmbeddingProvider } from "./search/embedding/provider.js";
 import { collectSecretStrings, redactString } from "./utils/redact.js";
 import { mcpSessionContext } from "./utils/session-context.js";
@@ -105,6 +106,16 @@ const fetchCapabilitySchema = z
   })
   .strict();
 
+const objectCapabilitySchema = z
+  .object({
+    type: z.string(),
+    searchable: z.boolean(),
+    description: z.string().optional(),
+    refSyntax: z.string().optional(),
+    examples: z.array(z.string()).optional(),
+  })
+  .strict();
+
 const capabilityResultSchema = z.union([
   z
     .object({
@@ -124,6 +135,16 @@ const capabilityResultSchema = z.union([
       description: z.string().optional(),
       available: z.boolean(),
       capability: fetchCapabilitySchema,
+    })
+    .strict(),
+  z
+    .object({
+      tool: z.literal("object"),
+      sourceId: z.string(),
+      displayName: z.string(),
+      description: z.string().optional(),
+      available: z.boolean(),
+      capability: objectCapabilitySchema,
     })
     .strict(),
 ]);
@@ -482,7 +503,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "search_capabilities",
     {
       description:
-        "只读查询本地搜索与抓取能力目录（不访问上游、不执行搜索或抓取、不预检）。query 可选且最多 256 字符；match 支持 fuzzy 模糊（默认，多关键词需全部命中）、exact 精确与 regex 正则；省略或空白时按 limit 列出能力。tool 可选 search 或 fetch 限定目录，省略时同时检索搜索与抓取能力。limit 为 1-50 的整数，默认 10。返回结构化结果与精简文本；search 结果的 sourceId 用于 search 的 engines、capability.category 用于 categories；fetch 结果展示已注册扩展与通用抓取能力。",
+        "只读查询本地搜索、抓取与对象能力目录（不访问上游、不执行搜索或抓取、不预检）。query 可选且最多 256 字符；match 支持 fuzzy 模糊（默认，多关键词需全部命中）、exact 精确与 regex 正则；省略或空白时按 limit 列出能力。tool 可选 search、fetch 或 object 限定目录，省略时同时检索搜索、抓取与对象能力。limit 为 1-50 的整数，默认 10。返回结构化结果与精简文本；search 结果的 sourceId 用于 search 的 engines、capability.category 用于 categories；fetch 结果展示已注册扩展与通用抓取能力；object 结果展示 V2 对象类型、searchable 与引用元数据。",
       inputSchema: {
         query: z
           .string()
@@ -497,9 +518,9 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           .default(10)
           .describe("最多返回条数，1-50，默认 10"),
         tool: z
-          .enum(["search", "fetch"])
+          .enum(["search", "fetch", "object"])
           .optional()
-          .describe("限定能力目录：search 搜索源，fetch 抓取源与通用抓取能力；省略时两者都查"),
+          .describe("限定能力目录：search 搜索源，fetch 抓取源与通用抓取能力，object V2 对象声明；省略时全部检索"),
         match: z
           .enum(["regex", "exact", "fuzzy"])
           .optional()
@@ -521,6 +542,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           secrets,
           logger,
           fetchProviders: extensions.registry.list(),
+          objectPlugins: extensions.objects,
           query: args.query,
           limit: args.limit,
           tool: args.tool,
@@ -557,6 +579,9 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         safesearch: z.enum(["0", "1", "2"]).optional().describe("安全搜索：0 无/1 中/2 严"),
         categories: z.string().optional().describe("搜索类别，逗号分隔；使用 search_capabilities 返回的 capability.category，或“源标识:类别”限定显式源；扩展注册的类别也可直接使用"),
         engines: z.string().optional().describe("显式源集合，逗号分隔，使用 search_capabilities 返回的 sourceId（支持具名子源）；未知或歧义源在出站前报错，不回退到同名引擎"),
+        scope: searchScopeSchema
+          .optional()
+          .describe("限定在该对象内搜索；仅对象所属 V2 插件且该对象类型声明 searchable:true 时可用，不支持、版本不符或选源冲突时拒绝且不回退全局搜索"),
         match: z.enum(["fuzzy"]).optional().describe("可选匹配模式：fuzzy 按能力目录近似匹配 engines/categories 并自动生成安全的查询变体；省略时保持精确"),
         variants: z.array(z.string().refine((v) => v.trim().length > 0, "不能为空")).max(3).optional().describe("可选额外查询变体（最多 3 个非空字符串），与原 query 去重后真实多次检索并统一融合/计费/limit"),
         min_score: z.number().min(0).max(1).optional().describe("最低相关度分数 0-1"),
@@ -586,6 +611,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         safeSearch: args.safesearch,
         categories: args.categories,
         engines: args.engines,
+        scope: args.scope,
         match: args.match,
         variants: args.variants,
         fanout: args.fanout,

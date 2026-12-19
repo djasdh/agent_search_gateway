@@ -1,5 +1,5 @@
 import type { DomainFilter } from "../filter/domain-filter.js";
-import type { EngineProviderContext } from "../engines/provider.js";
+import type { EngineProviderContext, SearchScope } from "../engines/provider.js";
 import type { Logger } from "../logger.js";
 import type { FetchSettings, RerankSettings, SearchSettings, Secrets } from "../settings/index.js";
 import { ErrorCodes } from "../utils/errors.js";
@@ -11,12 +11,15 @@ import type { EmbeddingProvider } from "./embedding/provider.js";
 import type { SemanticTimings } from "./embedding/semantic.js";
 import type { CriticalPathMetric, RoutePlanMetric, SourceExecutionMetric } from "./metrics.js";
 
+export type { SearchScope } from "../engines/provider.js";
+
 export interface SearchParams {
   query: string;
   language?: string;
   safeSearch?: string;
   categories?: string;
   engines?: string;
+  scope?: SearchScope;
   fanout?: number;
   minScore?: number;
   numResults?: number;

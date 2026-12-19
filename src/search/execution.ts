@@ -179,6 +179,7 @@ export async function executeSearchPlan(
     language: shape.effParams.language,
     safeSearch: shape.effParams.safeSearch,
     recallLimit: shape.effParams.recallLimit,
+    ...(prepared.scope !== undefined ? { scope: prepared.scope } : {}),
     imageNeedsPublish: Boolean(localImage || shape.fileRef),
     ...(publish.publicImageUrl ? { publicImageUrl: publish.publicImageUrl } : {}),
     requestStartMs: metrics.tStart,

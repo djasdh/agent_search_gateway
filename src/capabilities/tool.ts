@@ -12,6 +12,8 @@ import { searchServiceDepsFromSettings } from "../search/runtime-service.js";
 import type { Secrets, Settings } from "../settings/index.js";
 import { collectSecretStrings, redactString } from "../utils/redact.js";
 import type { EngineProviderContext } from "../engines/provider.js";
+import type { ObjectPlugin } from "../extensions/objects.js";
+import type { ExtensionObjectDefinition } from "../extensions/manifest.js";
 import {
   buildSourceCatalog,
   type ResolvedSourceCapability,
@@ -25,6 +27,7 @@ import type {
 } from "../fetch/plugins/types.js";
 import {
   discoverCapabilities,
+  includesTool,
   type CapabilitySearchResult,
 } from "./catalog.js";
 
@@ -44,6 +47,8 @@ type SearchCapabilityOptions = SearchOptions & {
   logger: Logger;
   /** 已加载扩展的 fetch provider；仅在检索抓取目录时读取。 */
   fetchProviders?: readonly FetchProvider[];
+  /** 已加载的对象插件；仅在检索对象目录时读取。 */
+  objectPlugins?: ReadonlyMap<string, ObjectPlugin>;
 };
 type CapabilityResultItem = CapabilitySearchResult["results"][number];
 type CapabilityToolResult = {
@@ -227,18 +232,36 @@ function sourceLabel(item: CapabilityResultItem): string {
   return displayName && displayName !== sourceId ? `${sourceId}（${displayName}）` : sourceId;
 }
 
-function capabilityLabel(item: CapabilityResultItem): string {
-  if (item.tool === "fetch") {
-    const name = compactText(item.capability.name, MAX_NAME_CHARS) || "未命名";
-    return `能力 ${name}`;
-  }
-  const category = compactText(item.capability.category, MAX_NAME_CHARS) || "未分类";
-  const requiresQuery = item.capability.requiresQuery ? "是" : "否";
+function fetchCapabilityLabel(capability: Extract<CapabilityResultItem, { tool: "fetch" }>["capability"]): string {
+  return `能力 ${compactText(capability.name, MAX_NAME_CHARS) || "未命名"}`;
+}
+
+function objectCapabilityLabel(capability: Extract<CapabilityResultItem, { tool: "object" }>["capability"]): string {
+  const type = compactText(capability.type, MAX_NAME_CHARS) || "未命名类型";
+  const searchable = capability.searchable ? "是" : "否";
+  return `类型 ${type}｜可搜索 ${searchable}`;
+}
+
+function searchCapabilityLabel(capability: Extract<CapabilityResultItem, { tool: "search" }>["capability"]): string {
+  const category = compactText(capability.category, MAX_NAME_CHARS) || "未分类";
+  const requiresQuery = capability.requiresQuery ? "是" : "否";
   return `类别 ${category}｜需关键词 ${requiresQuery}`;
 }
 
+function capabilityLabel(item: CapabilityResultItem): string {
+  if (item.tool === "fetch") return fetchCapabilityLabel(item.capability);
+  if (item.tool === "object") return objectCapabilityLabel(item.capability);
+  return searchCapabilityLabel(item.capability);
+}
+
+function capabilityToolLabel(tool: CapabilityResultItem["tool"]): string {
+  if (tool === "fetch") return "抓取";
+  if (tool === "object") return "对象";
+  return "搜索";
+}
+
 function capabilityLine(item: CapabilityResultItem): string {
-  const tool = item.tool === "fetch" ? "抓取" : "搜索";
+  const tool = capabilityToolLabel(item.tool);
   const available = item.available ? "是" : "否";
   return `- [${tool}] ${sourceLabel(item)}｜${capabilityLabel(item)}｜可用 ${available}｜用途：${capabilityPurpose(item)}`;
 }
@@ -290,21 +313,71 @@ function buildCapabilityCatalog(settings: Settings, secrets: Secrets, logger: Lo
   });
 }
 
+function sanitizeObjectDefinition(
+  item: ExtensionObjectDefinition,
+  secretValues: readonly string[],
+): ExtensionObjectDefinition {
+  return {
+    ...item,
+    ...(item.description !== undefined
+      ? { description: sanitizePublicText(item.description, secretValues) }
+      : {}),
+    ...(item.ref_syntax !== undefined
+      ? { ref_syntax: sanitizePublicText(item.ref_syntax, secretValues) }
+      : {}),
+    ...(item.examples !== undefined
+      ? { examples: sanitizeTextList(item.examples, secretValues) }
+      : {}),
+  };
+}
+
+/** 对象类型与 pluginId 是引用标识，保持原样；公开文本字段检索前清洗。 */
+function sanitizeObjectPlugin(
+  plugin: ObjectPlugin,
+  secretValues: readonly string[],
+): ObjectPlugin {
+  return {
+    ...plugin,
+    ...(plugin.displayName !== undefined
+      ? { displayName: sanitizePublicText(plugin.displayName, secretValues) }
+      : {}),
+    ...(plugin.description !== undefined
+      ? { description: sanitizePublicText(plugin.description, secretValues) }
+      : {}),
+    objects: plugin.objects.map((item) => sanitizeObjectDefinition(item, secretValues)),
+  };
+}
+
+function sanitizeObjectPlugins(
+  plugins: ReadonlyMap<string, ObjectPlugin>,
+  secretValues: readonly string[],
+): Map<string, ObjectPlugin> {
+  const entries = [...plugins].map(([id, plugin]) => [
+    id,
+    sanitizeObjectPlugin(plugin, secretValues),
+  ] as const);
+  return new Map(entries);
+}
+
 function selectedCatalogInput(
   options: SearchCapabilityOptions,
   secretValues: readonly string[],
 ): CatalogInput {
   const input: CatalogInput = {};
-  if (options.tool !== "fetch") {
+  if (includesTool(options.tool, "search")) {
     const catalog = buildCapabilityCatalog(options.settings, options.secrets, options.logger);
     input.search = sanitizeCatalogMetadata(catalog, secretValues);
   }
-  if (options.tool !== "search") {
+  if (includesTool(options.tool, "fetch")) {
     const providers = options.fetchProviders ?? [];
     input.fetch = providers.map((provider) => sanitizeFetchProvider(provider, secretValues));
     input.builtinFetch = builtinFetchCapabilities.map((capability) =>
       sanitizeFetchCapability(capability, secretValues),
     );
+  }
+  if (includesTool(options.tool, "object")) {
+    const plugins = options.objectPlugins ?? new Map<string, ObjectPlugin>();
+    input.objectPlugins = sanitizeObjectPlugins(plugins, secretValues);
   }
   return input;
 }

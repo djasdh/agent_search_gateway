@@ -88,7 +88,8 @@ function catalogOf(specs: readonly SourceSpec[]): SourceCatalog {
 
 function labelsOf(results: Awaited<ReturnType<typeof discoverCapabilities>>["results"]): string[] {
   return results.map((item) => {
-    const capability = "category" in item.capability ? item.capability.category : item.capability.name;
+    if (item.tool === "object") throw new Error("此夹具未注册对象");
+    const capability = item.tool === "search" ? item.capability.category : item.capability.name;
     return `${item.tool}|${item.sourceId}|${capability}`;
   });
 }

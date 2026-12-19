@@ -181,7 +181,7 @@ describe("插件向量索引配置与入口契约", () => {
     const searchProps = (searchTool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
     expect(Object.keys(searchProps).sort()).toEqual([
       "categories", "engines", "fanout", "image_path", "language", "match",
-      "min_score", "num_results", "query", "recall_limit", "safesearch", "variants",
+      "min_score", "num_results", "query", "recall_limit", "safesearch", "scope", "variants",
     ]);
     const fetchTool = listed.tools.find((tool) => tool.name === "fetch")!;
     const fetchProps = (fetchTool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};

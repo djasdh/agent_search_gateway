@@ -515,6 +515,12 @@ async function completeSourceCall(call: PreparedSourceCall): Promise<ScheduledSo
   return outcome;
 }
 
+function scopeOption(
+  scope: SourceSearchOptions["scope"],
+): Pick<SourceSearchOptions, "scope"> {
+  return scope === undefined ? {} : { scope };
+}
+
 function createPreparedCall(run: SourceRun, callTimeout: number): PreparedSourceCall {
   const callChild = run.deps.budget.child(callTimeout);
   const recallLimit = applyRecallLimit(run);
@@ -522,6 +528,7 @@ function createPreparedCall(run: SourceRun, callTimeout: number): PreparedSource
     ...(recallLimit !== undefined ? { recallLimit } : {}),
     categories: [...run.req.categories],
     signal: callChild.signal,
+    ...scopeOption(run.req.scope),
     ...(run.req.language !== undefined ? { language: run.req.language } : {}),
     ...(run.req.safeSearch !== undefined ? { safesearch: run.req.safeSearch } : {}),
   };

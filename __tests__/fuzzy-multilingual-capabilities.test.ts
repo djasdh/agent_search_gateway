@@ -86,7 +86,8 @@ function catalogOf(specs: readonly SourceSpec[]): SourceCatalog {
 
 function labelsOf(results: Awaited<ReturnType<typeof discoverCapabilities>>["results"]): string[] {
   return results.map((item) => {
-    const capability = "category" in item.capability ? item.capability.category : item.capability.name;
+    if (item.tool === "object") throw new Error("此夹具未注册对象");
+    const capability = item.tool === "search" ? item.capability.category : item.capability.name;
     return `${item.tool}|${item.sourceId}|${capability}`;
   });
 }
@@ -198,7 +199,7 @@ describe("能力说明与多语检索契约", () => {
       { query: "渋谷カフェ", match: "exact", limit: 10 },
     );
     expect(labelsOf(alias.results)).toEqual(["search|gateway.search:tokyo|local"]);
-    expect(alias.results[0]?.capability.aliases).toEqual(["渋谷カフェ"]);
+    expect(alias.results[0]?.capability).toMatchObject({ aliases: ["渋谷カフェ"] });
   });
 
   it("fetch 能力按说明与别名检索并保留说明文本", async () => {

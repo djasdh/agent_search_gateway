@@ -269,6 +269,7 @@ interface FetchResolveOutcome {
   text: string;
   type?: string;
   data?: unknown;
+  links?: Record<string, { ref: string; text?: string; version?: string }>;
   version?: string;
 }
 ```
@@ -278,7 +279,7 @@ interface FetchResolveOutcome {
 - `fetch.timeout_ms` 是整次抓取或读取的总期限（默认 15000 ms），DNS、重定向、浏览器回退、正文处理与落盘共享预算。对象读取超时返回 `OBJECT_TIMEOUT`，其中 `web@` 沿用 `FETCH_TIMEOUT`。只有调用方取消才映射为 `OBJECT_ABORTED`。
 - `web@` 走通用 URL 抓取（不经过 URL 抓取插件接管，不提供版本）；`file@` 只读取文件存储，返回脱敏元数据与 `version`（文件 id）。
 - 第三方插件声明非空 `objects` 时须导出 `resolve(address, { version?, signal }, ctx)`，`provides` 可为空数组。上下文只包含自身的 `pluginConfig` / `pluginSecrets` / `pluginBackends` 和第 7 节中已授权且可用的服务，不提供宿主配置、密钥或 `logger`。
-- 插件返回 `{ type, data, version? }`。`type` 必须在 `manifest.objects` 中声明，`data` 必须存在。提供的 `version` 须非空，调用方指定了版本时必须精确匹配。
+- 插件返回 `{ type, data, version?, links? }`。`type` 必须在 `manifest.objects` 中声明，`data` 必须存在。提供的 `version` 须非空，调用方指定了版本时必须精确匹配。`links` 的值为引用记录，`collection` 的 `data.items` 为引用记录数组。翻页使用 `links.next` / `links.prev`，无需调用方构造游标。
 - 插件抛出的异常（包括内部超时或中止）若带非空字符串 `code`，去除首尾空白后透传，如 `OBJECT_DENIED` / `OBJECT_DISABLED`；否则返回 `OBJECT_RESOLVE_FAILED`。
 
 ## 4. 搜索调用
@@ -293,6 +294,7 @@ search(query: string, options: SourceSearchOptions, ctx)
 |---|---|---|---|
 | `query` | string | 是 | 原始查询内容，允许空字符串 |
 | `options.categories` | string[] | 是 | 本次搜索类别 |
+| `options.scope` | `{ ref: string, version?: string }` | 否 | 仅在该对象内搜索。对象所属插件必须为对应类型声明 `searchable: true`，不支持、版本不符或选源冲突时拒绝，不回退到全局搜索 |
 | `options.recallLimit` | integer | 否 | 单源召回目标 |
 | `options.signal` | AbortSignal | 是 | 请求取消信号 |
 | `ctx` | EngineProviderContext | 是 | 现有运行期上下文 |
@@ -506,7 +508,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 | --- | --- | --- | --- |
 | `query` | string | 否 | 可选过滤关键词，所有匹配模式下统一最多 256 字符；省略或空白时列出当前全部能力条目（受 `limit` 限制） |
 | `match` | string | 否 | 匹配模式：`fuzzy`（默认）、`exact` 或 `regex` |
-| `tool` | string | 否 | 能力类型过滤：`search` 或 `fetch`；省略时返回两类 |
+| `tool` | string | 否 | 能力类型过滤：`search`、`fetch` 或 `object` |
 | `limit` | integer | 否 | 返回条数上限，1–50，省略默认 10；只截断 `results`，不改变 `total` |
 
 **匹配模式：**
@@ -520,6 +522,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 
 - `search`：搜索源名、源 ID、源别名、类别及类别别名、类别说明、源说明、能力说明、能力别名与示例。
 - `fetch`：抓取 provider 的 ID、展示名、别名、说明，以及其能力对象的 `name` / `description` / `aliases` / `examples`。
+- `object`：按插件和所声明的对象类型发现可读对象。`searchable` 表示插件声明该类型可作为搜索范围，不保证任意引用均存在。
 - 结果按能力项去重（`search` 按 `(sourceId, category)`，`fetch` 按 `(sourceId, capability.name)`）；`total` 为匹配总数（`limit` 截断前），`results` 为截断后的条目。可用（`available`）项与精确命中优先，其后按匹配分及稳定的 `sourceId` / 类别或能力名排序，不依赖注册顺序。
 
 **本地元数据来源：**
@@ -535,8 +538,8 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 
 | 字段 | 类型 | 必填 | 含义 |
 | --- | --- | --- | --- |
-| `tool` | string | 是 | 能力类型：`search` 或 `fetch` |
-| `sourceId` | string | 是 | 搜索源标识（可直接填入 `search` 的 `engines`）或抓取 provider ID |
+| `tool` | string | 是 | 能力类型：`search`、`fetch` 或 `object` |
+| `sourceId` | string | 是 | 搜索源标识、抓取 provider ID 或对象命名空间。仅搜索源标识可直接填入 `search` 的 `engines` |
 | `displayName` | string | 是 | 源或 provider 展示名（最多 500 字） |
 | `description` | string | 否 | 源或 provider 说明（最多 500 字） |
 | `available` | boolean | 是 | 当前本地目录判定可用（已启用、可用且无跳过原因；非上游实时探测） |
@@ -546,6 +549,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 
 | `tool` | 字段 |
 | --- | --- |
+| `object` | `type`、`searchable` 与可选的 `description`、`refSyntax`、`examples`，来源为 V2 对象声明 |
 | `search` | `{ category, requiresQuery, description?, aliases?, examples? }` |
 | `fetch` | `{ name, description?, aliases?, examples? }` |
 

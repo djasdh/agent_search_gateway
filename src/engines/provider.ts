@@ -56,11 +56,18 @@ export interface SourceCapability {
   recall?: RecallCapability;
 }
 
+/** 搜索范围：把本次查询限定在引用的可搜索对象内。 */
+export interface SearchScope {
+  ref: string;
+  version?: string;
+}
+
 /** 各类搜索源共用的请求选项，不含最终返回条数。 */
 export interface SourceSearchOptions {
   /** 按当前源能力解析的召回目标；自主召回时省略。 */
   recallLimit?: number;
   categories: readonly string[];
+  scope?: SearchScope;
   signal: AbortSignal;
   /** 请求语言；源适配器按自身协议解释。 */
   language?: string;

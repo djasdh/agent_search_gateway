@@ -60,7 +60,7 @@ interface ProviderCalls {
 interface ResultLike {
   tool: string;
   sourceId: string;
-  capability: { category?: string; name?: string };
+  capability: { category?: string; name?: string; type?: string };
 }
 
 function parseId(id: string): { group: string; name: string } {
@@ -243,7 +243,7 @@ function catalogSnapshot(catalog: SourceCatalog): unknown {
 
 function labelsOf(items: readonly ResultLike[]): string[] {
   return items.map((item) => {
-    const key = item.capability.category ?? item.capability.name ?? "";
+    const key = item.capability.category ?? item.capability.name ?? item.capability.type ?? "";
     return `${item.tool}|${item.sourceId}|${key}`;
   });
 }
@@ -341,7 +341,9 @@ describe("discoverCapabilities 能力发现契约", () => {
       { search: catalog },
       { query: "breaking_wire" },
     );
-    expect(categoryAlias.results[0]?.capability.aliases).toContain("breaking_wire");
+    expect(categoryAlias.results[0]).toMatchObject({
+      tool: "search", capability: { aliases: expect.arrayContaining(["breaking_wire"]) },
+    });
   });
 
   it("精确标识优先，sourceId:category 限定到指定源与类别", async () => {

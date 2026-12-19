@@ -9,23 +9,39 @@ import type {
   SourceDescriptor,
 } from "../engines/source-catalog.js";
 import type { FetchCapability, FetchProvider } from "../fetch/plugins/types.js";
+import type { ObjectPlugin } from "../extensions/objects.js";
+import type { ExtensionObjectDefinition } from "../extensions/manifest.js";
 import { nativeCategoryDefinition } from "../search/categories.js";
 
 type BaseItem = { sourceId: string; displayName: string; description?: string; available: boolean };
 type SearchCapabilityResult = Pick<ResolvedSourceCapability, "category" | "requiresQuery" | "description" | "aliases" | "examples">;
 type FetchCapabilityResult = Pick<FetchCapability, "name" | "description" | "aliases" | "examples">;
+type ObjectCapabilityResult = {
+  type: string;
+  searchable: boolean;
+  description?: string;
+  refSyntax?: string;
+  examples?: string[];
+};
 
 export interface CapabilitySearchResult {
   total: number;
   results: Array<
     | (BaseItem & { tool: "search"; capability: SearchCapabilityResult })
     | (BaseItem & { tool: "fetch"; capability: FetchCapabilityResult })
+    | (BaseItem & { tool: "object"; capability: ObjectCapabilityResult })
   >;
 }
 
 type ResultItem = CapabilitySearchResult["results"][number];
 type CategoryInfo = Pick<CategoryDefinitionEntry, "name" | "description" | "requiresQuery" | "aliases">;
-interface DiscoverInput { search?: SourceCatalog; fetch?: readonly FetchProvider[]; builtinFetch?: readonly FetchCapability[] }
+type CapabilityTool = "fetch" | "search" | "object";
+interface DiscoverInput {
+  search?: SourceCatalog;
+  fetch?: readonly FetchProvider[];
+  builtinFetch?: readonly FetchCapability[];
+  objectPlugins?: ReadonlyMap<string, ObjectPlugin>;
+}
 interface Candidate {
   item: ResultItem; capKey: string; normalizedSourceId: string; normalizedCombinedId: string;
   fields: string[]; normalizedFields: string[]; exactId: boolean; score: number;
@@ -190,12 +206,57 @@ function addFetchSources(input: DiscoverInput, seen: Map<string, Candidate>): vo
   );
 }
 
-function collectCandidates(input: DiscoverInput, tool: "fetch" | "search" | undefined): Candidate[] {
+/** 未限定 tool 时包含全部目录；指定后只包含对应工具。 */
+export function includesTool(selected: CapabilityTool | undefined, expected: CapabilityTool): boolean {
+  return selected === undefined || selected === expected;
+}
+
+function objectCapabilityResult(definition: ExtensionObjectDefinition): ObjectCapabilityResult {
+  return {
+    type: definition.type,
+    searchable: definition.searchable === true,
+    ...optionalField("description", boundedText(definition.description)),
+    ...optionalField("refSyntax", boundedText(definition.ref_syntax)),
+    ...optionalField("examples", boundedList(definition.examples)),
+  };
+}
+
+function objectFields(plugin: ObjectPlugin, definition: ExtensionObjectDefinition): string[] {
+  const fields: string[] = [];
+  for (const value of [
+    plugin.pluginId, plugin.displayName, plugin.description,
+    definition.type, definition.description, definition.ref_syntax,
+  ]) addField(fields, value);
+  addListFields(fields, definition.examples);
+  return fields;
+}
+
+function addObjectPlugin(plugin: ObjectPlugin, seen: Map<string, Candidate>): void {
+  const displayName = clipText(plugin.displayName || plugin.pluginId);
+  const description = boundedText(plugin.description);
+  for (const definition of plugin.objects) {
+    const type = definition.type;
+    if (type.trim().length === 0) continue;
+    const item: ResultItem = {
+      tool: "object", sourceId: plugin.pluginId, displayName,
+      ...optionalField("description", description), available: true,
+      capability: objectCapabilityResult(definition),
+    };
+    addCandidate(seen, makeCandidate(item, type, objectFields(plugin, definition)));
+  }
+}
+
+function addObjectPlugins(input: DiscoverInput, seen: Map<string, Candidate>): void {
+  for (const plugin of input.objectPlugins?.values() ?? []) addObjectPlugin(plugin, seen);
+}
+
+function collectCandidates(input: DiscoverInput, tool: CapabilityTool | undefined): Candidate[] {
   const seen = new Map<string, Candidate>();
-  if (tool !== "fetch") {
+  if (includesTool(tool, "search")) {
     for (const source of input.search?.sources ?? []) addSearchSource(source, input.search!, seen);
   }
-  if (tool !== "search") addFetchSources(input, seen);
+  if (includesTool(tool, "fetch")) addFetchSources(input, seen);
+  if (includesTool(tool, "object")) addObjectPlugins(input, seen);
   return [...seen.values()];
 }
 
@@ -287,7 +348,7 @@ function compareCandidates(a: Candidate, b: Candidate): number {
 /** 在本地搜索源与抓取能力目录中检索；结果只含白名单字段。 */
 export async function discoverCapabilities(
   input: DiscoverInput = {},
-  options: { query?: string; limit?: number; tool?: "fetch" | "search"; match?: "regex" | "exact" | "fuzzy" } = {},
+  options: { query?: string; limit?: number; tool?: CapabilityTool; match?: "regex" | "exact" | "fuzzy" } = {},
 ): Promise<CapabilitySearchResult> {
   const candidates = collectCandidates(input, options.tool);
   const query = typeof options.query === "string" ? options.query.trim() : "";

@@ -24,6 +24,7 @@ import type { CleanResult } from "./clean.js";
 import type { RequestBudget } from "./budget.js";
 import type { PlanCandidate, RoutePlan, RoutePlanBatch } from "./routing.js";
 import type { SourceExecutionMetric } from "./metrics.js";
+import type { SearchScope } from "./service-types.js";
 import type { Semaphore } from "../utils/semaphore.js";
 import { executeSingleSource } from "./executor.js";
 
@@ -34,6 +35,8 @@ export interface SchedulerRequest {
   safeSearch?: string;
   /** 请求的显式单源召回数量；未提供时由源能力与网关默认值解析。 */
   recallLimit?: number;
+  /** 已校验的对象搜索范围；仅透传给本次命中的上游搜索源。 */
+  scope?: SearchScope;
   /** 本地图片输入需要转换为公网 URL 才能被要求公网图片的源使用。 */
   imageNeedsPublish?: boolean;
   /** 仅在调度到需要公网图片的源时按需发布本地图片。 */

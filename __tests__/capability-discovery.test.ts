@@ -738,7 +738,7 @@ function expectCapabilityToolSchema(tool: { description?: string; inputSchema: u
   expect(props.query).toMatchObject({ type: "string" });
   expect(props.limit).toMatchObject({ type: "integer", minimum: 1, maximum: 50 });
   expectEnumProperty(props.match, ["exact", "regex", "fuzzy"]);
-  expectEnumProperty(props.tool, ["search", "fetch"]);
+  expectEnumProperty(props.tool, ["search", "fetch", "object"]);
 }
 
 function expectSearchToolContract(tool: { description?: string; inputSchema: unknown }): void {
@@ -755,6 +755,7 @@ function expectSearchToolContract(tool: { description?: string; inputSchema: unk
     "query",
     "recall_limit",
     "safesearch",
+    "scope",
     "variants",
   ]);
   const description = tool.description ?? "";

@@ -17,6 +17,12 @@ import {
 import { loadLocalImage, type LocalImage } from "./image-publish.js";
 import { extractImageUrl } from "./reverse-image.js";
 import { resolveFuzzySelection } from "./fuzzy-selection.js";
+import {
+  bindObjectSearchScope,
+  confirmObjectSearchScope,
+  scopeSelectionError,
+  type ObjectSearchBinding,
+} from "./object-scope.js";
 import { resolveQueryVariants, validateVariants } from "./query-variants.js";
 import {
   buildRoutePlan,
@@ -39,6 +45,7 @@ import type {
   RequestScope,
   SearchFailure,
   SearchParams,
+  SearchScope,
 } from "./service-types.js";
 
 // ---- 请求形态：类别、反图与图片输入 ----
@@ -73,6 +80,8 @@ export interface PreparedSearch extends RequestBase {
   limit: number;
   /** 实际执行的上游查询序列：原文优先，已去重且最多 3 个额外变体。 */
   queries: string[];
+  /** 已校验的对象范围；执行时透传为上游 options.scope。 */
+  scope?: SearchScope;
 }
 
 const INVALID_ADVICE = "请检查请求参数或搜索源配置。";
@@ -504,30 +513,71 @@ function queriesFor(base: RequestBase, explicit: readonly string[]): string[] {
   });
 }
 
-function prepareRoute(
+function scopeSelectionFailure(
+  scope: RequestScope,
+  base: RequestBase,
+  selection: ExplicitAccumulator,
+  binding: ObjectSearchBinding | undefined,
+): SearchFailure | undefined {
+  if (!binding) return undefined;
+  const message = scopeSelectionError(
+    selection.sourceIds,
+    base.shape.parsed.sourceFilters,
+    binding,
+  );
+  if (!message) return undefined;
+  setInvalidMetrics(scope);
+  return invalidSearchOutcome(invalidRequestMessage(`搜索参数或路由无效：${message}`));
+}
+
+function routeSelectionFor(
+  selection: ExplicitAccumulator,
+  binding: ObjectSearchBinding | undefined,
+): ExplicitAccumulator {
+  if (!binding) return selection;
+  return { sourceIds: [binding.sourceId], invalidRefs: [], hasExplicit: true };
+}
+
+function resolveRouteSelection(
+  scope: RequestScope,
+  base: RequestBase,
+  binding: ObjectSearchBinding | undefined,
+): { selection: ExplicitAccumulator; failure?: SearchFailure } {
+  const selection = resolveExplicitSelection(base.shape, base.catalog);
+  const failure =
+    selectionFailure(scope, selection) ??
+    scopeSelectionFailure(scope, base, selection, binding);
+  return { selection, ...(failure ? { failure } : {}) };
+}
+
+async function prepareRoute(
   scope: RequestScope,
   base: RequestBase,
   requested: number,
   limit: number,
   explicitVariants: readonly string[],
-): PreparedSearch | SearchFailure {
-  const selection = resolveExplicitSelection(base.shape, base.catalog);
-  const selectionError = selectionFailure(scope, selection);
-  if (selectionError) return selectionError;
+  binding?: ObjectSearchBinding,
+): Promise<PreparedSearch | SearchFailure> {
+  const route = resolveRouteSelection(scope, base, binding);
+  if (route.failure) return route.failure;
+  const routeSelection = routeSelectionFor(route.selection, binding);
   const reverseImageSources = reverseSourcesFor(scope, base);
-  const { plan, routeMs } = planRoute(scope, base, selection, reverseImageSources);
+  const { plan, routeMs } = planRoute(scope, base, routeSelection, reverseImageSources);
   scope.metrics.extra.routeMs = routeMs;
   scope.metrics.extra.routePlan = toRoutePlanMetric(plan);
   const issueError = planIssuesFailure(scope, plan);
   if (issueError) return issueError;
   const queryError = emptyQueryFailure(scope, base.catalog, base.shape, base.query);
   if (queryError) return queryError;
+  const scopeFailure = binding ? await confirmObjectSearchScope(scope, binding) : undefined;
+  if (scopeFailure) return scopeFailure;
   return {
     ...base,
     plan,
     requested,
     limit,
     queries: queriesFor(base, explicitVariants),
+    ...(binding ? { scope: binding.scope } : {}),
   };
 }
 
@@ -558,6 +608,26 @@ function fuzzySelectionFailure(scope: RequestScope, message: string): SearchFail
   );
 }
 
+interface PreparedBasePlan {
+  base: RequestBase;
+  binding?: ObjectSearchBinding;
+}
+
+async function prepareBasePlan(
+  scope: RequestScope,
+  catalog: SourceCatalog,
+  providerCtx: EngineProviderContext,
+  params: SearchParams,
+): Promise<PreparedBasePlan | SearchFailure> {
+  const bound = params.scope === undefined
+    ? undefined
+    : bindObjectSearchScope(scope, catalog, params.scope);
+  if (bound && isSearchFailure(bound)) return bound;
+  const base = await prepareInput(scope, catalog, providerCtx, params);
+  if (isSearchFailure(base)) return base;
+  return { base, ...(bound ? { binding: bound } : {}) };
+}
+
 export async function prepareSearchPlan(
   scope: RequestScope,
 ): Promise<PreparedSearch | SearchFailure> {
@@ -582,7 +652,14 @@ export async function prepareSearchPlan(
   }
   const singleParams = resolveSinglePlan(scope, catalog, effectiveParams);
   if (isSearchFailure(singleParams)) return singleParams;
-  const base = await prepareInput(scope, catalog, providerCtx, singleParams);
-  if (isSearchFailure(base)) return base;
-  return prepareRoute(scope, base, requested, limit, precheck.variants);
+  const prepared = await prepareBasePlan(scope, catalog, providerCtx, singleParams);
+  if (isSearchFailure(prepared)) return prepared;
+  return prepareRoute(
+    scope,
+    prepared.base,
+    requested,
+    limit,
+    precheck.variants,
+    prepared.binding,
+  );
 }
