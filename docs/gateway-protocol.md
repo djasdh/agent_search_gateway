@@ -36,7 +36,7 @@
 | `api_version` | `integer` | 是 | 支持的协议版本 |
 | `sources` | `Source[]` | 否 | 提供的搜索源 |
 | `objects` | `ObjectDefinition[]` | 否 | 提供的对象类型 |
-| `services` | `string[]` | 否 | 按需声明 `http`、`fetch`、`browser`、`files`、`cache`、`index` |
+| `services` | `string[]` | 否 | 按需声明 `http`、`fetch`、`browser`、`files`、`cache`、`index`、`mcp` |
 
 > 现行 V2 实际 manifest 为 `asg-extension.json`（`api_version: 2`）：`plugin_id` 对应 `manifest.id`，搜索源声明用 `search_engines`（仅展示，运行时以入口 `engine` 为准），对象声明用 `objects`，`provides` 仅允许 `search` / `fetch` 且可为空数组。`services` 可省略或为空数组，拒绝重复与未知项。`sources` 是协议层示意，不是当前 V2 manifest 字段。详见 [Extension V2 接口契约](extension-v2-contract.md)。
 >

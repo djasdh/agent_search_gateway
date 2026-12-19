@@ -10,7 +10,7 @@
 > 声明了 `backends` 时，插件运行时可以通过 `ctx.pluginBackends` 拿到自己安装的后端
 > 目录与状态。第三方 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消与顶层 `fetch.timeout_ms` 整次总期限合并）；
 > 元数据钩子（`enabled` / `available`）与 `setup` 不注入 `signal` / 任何服务，`match(url)` 只读 URL。
-> `services` 可选，元素只能是 `cache` / `index` / `http` / `fetch` / `browser` / `files`
+> `services` 可选，元素只能是 `cache` / `index` / `http` / `fetch` / `browser` / `files` / `mcp`
 > （省略或 `[]` 表示不使用，拒绝重复与未知项；只授权运行期基础设施，不改变 `provides`）。
 > 仅 `runtime.search` / `fetch` / `resolve` 的实际调用按声明与可用性注入对应 `ctx.*` 句柄；元数据钩子、
 > `match` 与 `setup` 不注入。API、可用性与生命周期见契约 3.6–3.8；反图临时只读 `ctx.files`（仅 `file@...` / `image_path` 输入）见 3.8。
@@ -181,7 +181,7 @@ platform 从 `fetch_channels[].id` 前缀派生。
 
 `api_version` 固定为 `2`：platform 从 `fetch_channels[0].id` 前缀派生；`search_engines` 可选、
 仅补展示名；`backends` 注入 `ctx.pluginBackends`；`objects` 声明可读取的业务对象，需要入口导出 `resolve`；
-`services` 可选，声明六种基础设施服务之一或多个后，仅在 `runtime.search` / `fetch` / `resolve` 实际调用中按声明与可用性按需注入对应 `ctx.*` 句柄，元数据钩子与 `setup` 不注入。
+`services` 可选，声明基础设施服务后，仅在 `runtime.search` / `fetch` / `resolve` 实际调用中按声明与可用性按需注入对应 `ctx.*` 句柄，元数据钩子与 `setup` 不注入。
 
 声明了 `backends` 的插件应在入口导出 `setup`（见第 5 节）；manifest 解析与网关加载不检查该导出，安装/更新/卸载时由 setup 阶段执行并检查（`--no-setup` 可跳过执行）。
 
@@ -221,7 +221,7 @@ platform 从 `fetch_channels[].id` 前缀派生。
 
 ### 3.1 `services`（基础设施服务授权）
 
-manifest 可选 `services`，元素只能是 `cache` / `index` / `http` / `fetch` / `browser` / `files`（允许缺省或 `[]`，拒绝重复与未知服务名）；不改变 `provides` 与安装/`setup` 流程。
+manifest 可选 `services` 的完整清单见 [V2 契约](extension-v2-contract.md)（允许缺省或 `[]`，拒绝重复与未知服务名）；不改变 `provides` 与安装/`setup` 流程。`ctx.mcp.call` 仅允许调用 `extensions.<id>.mcp_sources` 明确列出的 MCP 来源。
 
 | 服务 | 运行期字段 | 实际调用注入条件 | 主要能力 |
 | --- | --- | --- | --- |
@@ -362,7 +362,7 @@ interface PluginBackendState {
 - 持久缓存、向量索引（默认关闭，需 `plugin_index.enabled`、embedding 探针成功与 `sqlite-vec`）与文件授权/元数据共用宿主作用域，可用 `gateway.yaml → extensions.<manifest id>.storage_account` 作为稳定非敏感账户别名（独立于 `.config` / secret 与 `engine.account`；多账户插件仍须把业务用户维度纳入 key/索引身份）。
 - `ctx.files` 的持久读写授权按自身插件 + 账户隔离；开启 `fetch.files_route` 时返回的 `url` 属于公开的 `/files/<sha256>` 下载链接，不按账号鉴权，持有 URL 即可访问到 TTL/GC。
 - 第三方 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消与顶层 `fetch.timeout_ms` 整次总期限合并）；插件自有 HTTP / CLI 请求等应协作响应它。`fetch.timeout_ms`（默认 15000 ms）是 `fetch`、`web@` 与第三方对象读取共用的整次总期限，DNS、重定向、浏览器回退、插件请求与正文处理都不重置期限；宿主超时或调用方取消返回 `FETCH_TIMEOUT`。插件自身抛错、自设超时或主动中止仍走原契约（错误码透传或不回退的失败结果），不会伪装成宿主超时或调用方取消。
-- 第三方扩展的配置、密钥与后端只通过 `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends` 获取；基础设施只通过显式声明且可用的 `ctx.cache` / `ctx.index` / `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files`；
+- 第三方扩展的配置、密钥与后端只通过 `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends` 获取；基础设施只通过显式声明且可用的 `ctx.cache` / `ctx.index` / `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files` / `ctx.mcp`；
   `ctx.config` / `ctx.secrets` 仅供内置源使用，第三方搜索插件收到的是空对象。
   `ctx.logger` 可选，仅搜索端提供；fetch 与对象 `resolve` 不提供 `logger`。
 - 对象 `resolve` 返回的 `type` 必须属于 `manifest.objects`，`data` 必须存在，请求了 `version` 时返回版本必须一致；
@@ -528,7 +528,7 @@ interface SetupContext {
 
 `host` 刻意只有 `os` / `arch`，没有 `isWindows` 之类的派生字段；平台判断请用
 `ctx.host.os`。`plugin` 与 `host` 是只读快照。`setup` 上下文不包含 `signal` 或任何基础设施服务
-（不注入 `cache` / `index` / `http` / `fetch` / `browser` / `files`）；需要网络或命令时使用上面提供的 RPC API，并为 `run` 设置合适的 `timeoutMs`。
+（不注入运行期服务）；需要网络或命令时使用上面提供的 RPC API，并为 `run` 设置合适的 `timeoutMs`。
 
 ### 5.2 路径
 
@@ -846,7 +846,7 @@ export GITHUB_TOKEN=ghp_xxx
 - 官方 id（`bilibili` / `weibo` / `cnki`）与普通第三方 id 一样安装/卸载。
 - 插件代码在网关进程内 import，**没有沙箱**；第三方插件只通过宿主注入的
   `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends` 与 manifest 显式声明且可用的服务句柄
-  （`ctx.cache` / `ctx.index` / `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files`）获取自身信息，不暴露宿主完整
+  （`ctx.cache` / `ctx.index` / `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files` / `ctx.mcp`）获取自身信息，不暴露宿主完整
   `settings` / `secrets` / `getSecret`。第三方 `fetch` 实际调用总能获得只读请求级 `ctx.signal`（调用方取消与
   `fetch.timeout_ms` 总期限合并），插件应协作取消自有请求；元数据钩子与 `setup` 不注入 `signal` 或任何服务。第三方搜索插件的
   `ctx.config` / `ctx.secrets` 为空对象，`ctx.logger` 可选；fetch 与对象 `resolve` 不提供 `logger`。反图仅在 `file@...` / `image_path`
@@ -907,7 +907,7 @@ export GITHUB_TOKEN=ghp_xxx
    `pluginSecrets` 与 `pluginBackends` 放进私有上下文，再传给 `FetchProviderContext` /
    `EngineProviderContext` 和对象 `resolve` 上下文。manifest 声明了哪些 `services` 就在
    `fetch` / `runtime.search` / `resolve` 实际调用按 3.1 的可用性注入对应
-   `ctx.cache` / `ctx.index` / `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files`；
+   `ctx.cache` / `ctx.index` / `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files` / `ctx.mcp`；
    `enabled` / `available` 等元数据钩子与 `setup` 不注入 `signal` 或任何服务，未满足时字段缺省，未实际使用不建库。
    第三方搜索上下文的 `ctx.config` / `ctx.secrets` 为空对象，`ctx.logger` 可选；fetch 与对象
    `resolve` 不提供 `logger`，`match(url)` 保持原函数不读上下文，反图临时只读 `ctx.files` 仅在 `file@...` / `image_path` 输入时提供且仅对本次请求有效。

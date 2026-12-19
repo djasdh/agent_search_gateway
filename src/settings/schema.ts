@@ -527,11 +527,16 @@ const extensionRoutingSchema = z
   })
   .strict();
 
+export const mcpSourcesSchema = z
+  .array(sourceIdSchema, "mcp_sources 必须是源 ID 字符串数组")
+  .refine((items) => new Set(items).size === items.length, "mcp_sources 不能包含重复项");
+
 const extensionSchema = z
   .object({
     routing: extensionRoutingSchema.default(() => extensionRoutingSchema.parse({})),
     config: z.record(z.string(), z.unknown()).default(() => ({})),
     storage_account: storageAccountSchema.optional(),
+    mcp_sources: mcpSourcesSchema.optional(),
   })
   .strict();
 

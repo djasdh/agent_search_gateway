@@ -10,6 +10,7 @@ import { cacheStoreAvailable, createCacheStore } from "./cache-store.js";
 import { storageAccountSchema } from "./config.js";
 import { bindFileReader, bindFiles, type PluginFileReader, type PluginFiles } from "./files.js";
 import { bindHttp, type PluginHttp } from "./http.js";
+import { createMcpService, type McpServiceHost, type PluginMcp } from "./mcp.js";
 import type { ExtensionManifest, ExtensionService } from "./manifest.js";
 import { bindBrowser, bindFetch, type PageDependencies, type PluginBrowser, type PluginFetch } from "./pages.js";
 import type { PluginBackends } from "./paths.js";
@@ -32,6 +33,7 @@ export interface PluginServices {
   readonly fetch?: PluginFetch;
   readonly browser?: PluginBrowser;
   readonly files?: PluginFiles;
+  readonly mcp?: PluginMcp;
 }
 
 export type PluginContext = PluginPrivateContext & PluginServices;
@@ -42,6 +44,7 @@ export interface ExtensionServices {
   readonly index?: Pick<IndexRuntime, "bind">;
   readonly network?: PageDependencies;
   readonly files?: { store: FetchStore; fetch: PageDependencies["fetch"]; filesBaseUrl: string };
+  readonly mcp?: McpServiceHost;
   readonly shutdown?: AbortSignal;
   close(): void;
 }
@@ -117,6 +120,7 @@ export function createExtensionServices(
     fetch: resources.settings.fetch, browser: resources.settings.browser,
     pool: resources.pool, logger: logger ?? new Logger("error"),
   };
+  const mcp = resources && createMcpService(resources.settings);
   return {
     // 插件声明服务时才检查 SQLite；真正读写时才开库、启动清扫。
     get cache() { return cache && cacheStoreAvailable() ? cache : undefined; },
@@ -133,6 +137,7 @@ export function createExtensionServices(
     files: resources?.store && {
       store: resources.store, fetch: resources.settings.fetch, filesBaseUrl: resources.filesBaseUrl,
     },
+    mcp,
     shutdown: shutdown.signal,
     close() {
       if (shutdown.signal.aborted) return;
@@ -153,6 +158,7 @@ interface PluginBinding {
   storageAccount: unknown;
   context: PluginPrivateContext;
   objectPlugins: ReadonlyMap<string, unknown>;
+  mcpSources?: readonly string[];
 }
 
 /** 账户由宿主绑定。没有显式别名时，按生效配置和已解析凭据隔离，落库只用摘要。 */
@@ -206,11 +212,21 @@ function grantedStorage(host: ExtensionServices | undefined, declared: ReadonlyS
   };
 }
 
+function grantedMcp(
+  host: ExtensionServices | undefined,
+  declared: ReadonlySet<ExtensionService>,
+  sources?: readonly string[],
+): { service: McpServiceHost; allowed: ReadonlySet<string> } | undefined {
+  if (!declared.has("mcp") || !host?.mcp) return undefined;
+  return { service: host.mcp, allowed: new Set(sources ?? []) };
+}
+
 /** 在加载时确定授权，在每次实际调用时绑定取消信号；正常返回也会收回句柄。 */
 export function createPluginInvoker(binding: PluginBinding): PluginInvoker {
   const { services, manifest, objectPlugins } = binding;
   const declared = new Set(manifest.services);
   const { cache, index, files } = grantedStorage(services, declared);
+  const mcp = grantedMcp(services, declared, binding.mcpSources);
   const scope = cache || index || files ? storageScope(binding) : "";
   return async (parent, run, input) => {
     const lifetime = new AbortController();
@@ -224,6 +240,7 @@ export function createPluginInvoker(binding: PluginBinding): PluginInvoker {
       ...(handle && { cache: handle }),
       ...(index && { index: index.bind(scope, current, objectPlugins) }),
       ...(files && { files: bindFiles(files, scope, current, reader) }),
+      ...(mcp && { mcp: mcp.service.bind(mcp.allowed, current) }),
     }, reader);
     try {
       return await (cache ? cache.run(scope, signal, invoke) : invoke());

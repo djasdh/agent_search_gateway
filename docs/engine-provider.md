@@ -117,7 +117,7 @@ loader 对 `provides: ["search"]` 的入口只接受 `gateway.search` / `gateway
   非空）与 `pluginBackends`（manifest 声明 `backends`），并按 manifest `services` 与可用性在 `runtime.search`
   实际调用注入服务句柄，并注入脱敏转发后的 `ctx.logger`（可选；仅暴露日志转发方法并擦除本插件私有密钥，不能关闭或篡改宿主 logger）。元数据钩子与 `setup` 不注入任何服务。
 - 服务句柄仅在 `runtime.search` 实际调用且 manifest 声明对应 `services`、可用性满足时注入，未满足时字段缺省；
-  `cache` / `index` / `http` / `fetch` / `browser` / `files` 互相独立（`plugin_cache` 关闭不影响网络/文件服务；
+  `cache` / `index` / `http` / `fetch` / `browser` / `files` / `mcp` 互相独立（`plugin_cache` 关闭不影响网络/文件服务；
   `ctx.index` 需 `plugin_index.enabled=true`、embedding 启动探针成功与 `sqlite-vec`；`ctx.browser` 需 `browser.enabled`
   开启且已装配浏览器池，启用后的启动/渲染失败属调用错误，不会使字段缺省）。
   句柄仅当次调用有效，不得跨调用保存；在 `cache.remember` 共享 loader 内各服务默认跟随共享任务生命周期，
@@ -327,7 +327,7 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
 - 显式 `engines` 选择已注册源；SearXNG 具名引擎写作 `<实例ID>:<引擎名>`，由该实例 `/config` 校验。未知、重复、歧义或不支持的显式选择在出站前失败，不转投同名引擎。插件自有类别只能由所属源执行。
 - 搜图插件通过 `gateway.search` 声明原生 `images` 能力；反图插件通过 `gateway.reverse_image` 接收图片 URL 或 `file@...` 字符串（仅 `file@...` / `image_path` 输入通过当次只读 `ctx.files.get(ref)` / `ctx.files.openReadStream(ref)` 读取，且仅授权本次查询引用；URL 输入不获额外文件授权；声明 `"files"` 时叠加完整文件服务），在 `search.reverse_image.sources` 中使用注册短名。未配置 SearXNG 实例时不调用 SearXNG；显式策略决定实际参与的源。
 - 所有类别共用上述融合规则，空结果源不改变排序。图片与反图跳过文本向量重排；文本聚合支持基于当次候选的语义重排与 MMR。可替换源的对照测试见 `__tests__/source-rerank-{text,image,semantic}.test.ts`。
-- 运行期与 bench 正式运行期都装配同一套扩展基础设施服务（`cache` / `index` / `http` / `fetch` / `browser` / `files` 按 manifest `services` 与配置可用性注入，规则见 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8）；插件须显式调用，网关不自动缓存/回放搜索结果或写索引，MCP 对外契约不变。
+- 运行期与 bench 正式运行期都装配同一套扩展基础设施服务（按 manifest `services` 与配置可用性注入，规则见 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8）；插件须显式调用，网关不自动缓存/回放搜索结果或写索引，MCP 对外契约不变。
 
 ### 单源诊断与 bench
 

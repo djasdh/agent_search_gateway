@@ -9,7 +9,7 @@
 > `settings` / `secrets` / `getSecret` / `logger`。第三方 `fetch` 实际调用总能获得只读请求级
 > `ctx.signal`（调用方取消与顶层 `fetch.timeout_ms` 整次总期限合并）；`enabled` / `available` 等元数据钩子只拿私有上下文，
 > 与 `setup` 一样不注入 `signal` 或任何服务，`match(url)` 不接收上下文。
-> 六种基础设施服务（`cache` / `index` / `http` / `fetch` / `browser` / `files`）仅在 manifest `services`
+> 基础设施服务（`cache` / `index` / `http` / `fetch` / `browser` / `files` / `mcp`）仅在 manifest `services`
 > 声明且可用时于 `runtime.search` / `fetch` / `resolve` 实际调用注入；API、可用性、超时/取消、安全边界及共享 loader
 > 生命周期见 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8。
 
@@ -159,7 +159,7 @@ interface FetchProviderContext {
 - 第三方 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消与 `fetch.timeout_ms` 整次总期限合并），
   插件应让自有 HTTP / CLI 请求与它协作取消；`enabled` / `available` 等元数据钩子只收到私有上下文，
   不注入 `signal` 或任何服务，`setup` 也没有这些字段；`match(url)` 直接使用 URL 参数，不读上下文。
-- `ctx.cache` / `ctx.index` / `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files` 仅在 manifest 声明对应
+- `ctx.cache` / `ctx.index` / `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files` / `ctx.mcp` 仅在 manifest 声明对应
   `services` 且可用时于 `fetch` 实际调用注入；未声明或可用性不满足时字段缺省，其它服务与功能照常。
   各服务互相独立，例如 `plugin_cache` 关闭不影响 `ctx.http` / `ctx.fetch` / `ctx.files`；`ctx.index` 还需
   `plugin_index.enabled=true`（默认关闭）、embedding 探针成功与 `sqlite-vec`；`ctx.browser` 还需 `browser.enabled` 开启（已装配浏览器池；启用后的启动/渲染失败是调用错误，不会使字段缺省）。
@@ -260,7 +260,7 @@ const apiKey = ctx.pluginSecrets?.api_key; // 已解析 env:，未配置时 unde
    `available(ctx)` 与 `requires`；在 `channels` 里声明该平台实际使用的通道。
    `fetch` 内使用只读 `ctx.signal` 协作取消自有请求，不要把插件私有超时当作宿主总期限。
    需要基础设施时在 manifest `services` 声明并在实际 `fetch` 调用使用 `ctx.cache` / `ctx.index` / `ctx.http` /
-   `ctx.fetch` / `ctx.browser` / `ctx.files`（未声明或不可用时判空，句柄不跨调用保存）。
+   `ctx.fetch` / `ctx.browser` / `ctx.files` / `ctx.mcp`（未声明或不可用时判空，句柄不跨调用保存）。
 4. 在 `asg-extension.json` 的 `config_schema` 里声明私有配置；用户用
    `asg extensions config <id> --set key=value` 修改，密钥用
    `asg extensions secret <id> --name <name> --stdin` 写入。不需要改核心

@@ -15,7 +15,7 @@
 - 业务对象读取入口 `resolve`
 - catalog 只读模型
 - setup 钩子接口
-- 存储与配置接口与基础设施服务（`ctx.cache` / `ctx.index` / `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files`）
+- 存储与配置接口与基础设施服务（`ctx.cache` / `ctx.index` / `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files` / `ctx.mcp`）
 - CLI 对外语义
 
 本文不定义：
@@ -139,7 +139,7 @@ interface ExtensionManifestV2 extends Described {
 }
 
 /** 服务声明只授权运行期基础设施，不改变 provides 或入口导出要求。 */
-type ExtensionService = "cache" | "index" | "http" | "fetch" | "browser" | "files";
+type ExtensionService = "cache" | "index" | "http" | "fetch" | "browser" | "files" | "mcp";
 ```
 
 ### 2.3 Backend
@@ -225,7 +225,7 @@ interface ExtensionObjectDefinition extends Described {
 - `objects` 可省略；非空时 `id` 不能为 `web` / `file`，`objects[].type` 非空且插件内唯一。
 - `objects[].schema` 必填对象；`schema.type` 为 `"array"` 或包含 `"array"` 时必须声明 `schema.items`；`examples` 必须是字符串数组。
 - `objects[].schema` 不做 `config_schema` 深度校验，也不会在运行时按它校验 `data`。
-- `services` 可省略或为 `[]`；元素只能是 `cache` / `index` / `http` / `fetch` / `browser` / `files`，重复元素与未知服务名直接拒绝。`provides` 语义不变，`services` 不代表搜索/抓取/对象能力，也不改变安装或 `setup`。
+- `services` 可省略或为 `[]`；元素只能是上面的 `ExtensionService`，重复元素与未知服务名直接拒绝。`provides` 语义不变，`services` 不代表搜索/抓取/对象能力，也不改变安装或 `setup`。
 - `config_schema` 按配置 schema 子集校验。
 
 以下为规范约束；当前 manifest 解析与运行时加载不强制（兼容优先，后续若收紧会另行说明）：
@@ -573,7 +573,7 @@ MCP 对外交付失败为工具结果 `isError: true`，文本首段 `[公开码
 `extensions.<manifest id>.config.<path>`）；loader 加载时归一化为内部 `requires` / `enabledPath`。
 第三方搜索插件的配置、密钥与后端只使用 `pluginConfig` / `pluginSecrets` / `pluginBackends`；
 `runtime.search` 实际调用按 manifest `services` 与可用性另获得 3.6–3.8 的服务句柄
-（`cache` / `index` / `http` / `fetch` / `browser` / `files`），元数据钩子不注入任何服务；
+（`cache` / `index` / `http` / `fetch` / `browser` / `files` / `mcp`），元数据钩子不注入任何服务；
 `ctx.config` / `ctx.secrets` 为空对象，`ctx.logger` 可选；三入口错误与搜索日志均按本插件私有密钥脱敏，业务成功数据按原样交付。
 
 第三方 `fetch` 实际调用获得插件私有字段、只读 `ctx.signal` 与按声明可用的服务句柄，不提供 `logger`。
@@ -615,7 +615,7 @@ type ObjectResolveFunction = (
 
 ### 3.5 一致性规则
 
-- manifest `services` 可选，元素限 `cache` / `index` / `http` / `fetch` / `browser` / `files`；不改变 `provides` 与导出要求；服务句柄仅在 `runtime.search` / `fetch.fetch` / 对象 `resolve` 实际调用按 3.6–3.8 注入。
+- manifest `services` 可选，元素限 `ExtensionService`；不改变 `provides` 与导出要求；服务句柄仅在 `runtime.search` / `fetch.fetch` / 对象 `resolve` 实际调用按 3.6–3.8 注入。
 - manifest `fetch_channels` 是静态身份与归属。
 - 运行时 `FetchChannel` 是实现形态、能力、探测、释放。
 - manifest 不复制通道 `kind` / `capabilities`；入口 `FetchProvider` 的可选 `capabilities` 是本地能力目录说明对象数组，内部 `FetchChannel.capabilities` 仍为字符串数组。
@@ -637,15 +637,27 @@ type ObjectResolveFunction = (
 
 ### 3.6 服务授权、作用域与持久缓存（`ctx.cache`）
 
-#### 授权、注入与作用域（六种服务共用）
+#### 授权、注入与作用域
 
-- **授权**：manifest `services` 可选，元素只能是 `cache` / `index` / `http` / `fetch` / `browser` / `files`；省略或 `[]` 表示不使用，重复项与未知项在解析阶段拒绝。`services` 只控制运行期基础设施授权，不改变 `provides`、入口导出要求或安装/`setup` 流程。
+- **授权**：manifest `services` 可选，元素只能是 `ExtensionService`；省略或 `[]` 表示不使用，重复项与未知项在解析阶段拒绝。`services` 只控制运行期基础设施授权，不改变 `provides`、入口导出要求或安装/`setup` 流程。
+
+**调用已配置的 MCP 工具**
+
+插件声明 `services: ["mcp"]`，管理员在 `gateway.yaml` 的 `extensions.<插件 id>.mcp_sources` 列出允许调用的 `search.sources` 实例键，例如 `[vendor]`。省略列表时不允许调用任何来源。插件不能替换该实例绑定的工具、传输地址或启动命令。
+
+```ts
+const result = await ctx.mcp.call("vendor", { query, limit: 5 });
+```
+
+参数按上游工具的原生契约传入。适配器先检查 `result.isError`，再从 `result.structuredContent` 或 `result.content` 提取业务数据并转换为正式候选或对象。工具级错误保留在结果中；来源被拒绝、超时、取消和传输失败会抛错。句柄仅在本次插件调用内有效。直接通过通用 MCP 搜索源调用时仍采用配置中的 `input` / `output` 字段映射。
+
 - **仅三入口实际调用注入**：服务句柄只传给 `runtime.search`、`fetch` 的 `fetch` 调用与对象 `resolve` 的 `ctx`。`capabilities` / `enabled` / `available` / `timeoutMs`、fetch 的 `enabled` / `available`、`match`、`setup` 都不注入任何服务；未声明或未满足可用性时字段缺省，不阻止插件加载或其它服务、对象与抓取/搜索功能。
 - **互相独立**：各服务按各自条件注入，包含 `gateway.yaml` 与运行环境条件；例如 `plugin_cache` 关闭不会影响 `ctx.http` / `ctx.fetch` / `ctx.files`，`plugin_index` 关闭也不影响缓存或网络服务。
 - **句柄生命周期**：服务句柄仅在当次实际调用有效，不得跨调用保存。句柄受当前调用生命周期与运行期关闭约束，共享 `remember` 加载内的继承规则见 3.8 末节。
 
 | 服务 | 字段 | 实际调用注入条件 | 细节 |
 | --- | --- | --- | --- |
+| MCP 调用 | `ctx.mcp` | manifest 声明 `"mcp"`；可调用来源限本插件 `mcp_sources` | 本文 3.6 |
 | 持久缓存 | `ctx.cache` | manifest 声明 `"cache"`；`plugin_cache.enabled`（默认 `true`）；运行环境支持内置 `node:sqlite` | 本文 3.6 |
 | 向量索引 | `ctx.index` | manifest 声明 `"index"`；`plugin_index.enabled`（默认 `false`）；embedding 已启用且启动探针成功；`node:sqlite` 与 `sqlite-vec` 均可用 | 本文 3.7 |
 | 基础 HTTP | `ctx.http` | manifest 声明 `"http"`；沿用现有 `fetch` 配置 | 本文 3.8 |

@@ -41,6 +41,8 @@ interface FailureClass {
   upstreamCode?: string;
 }
 
+export type McpErrorClassification = FailureClass;
+
 type BaseFailureClass = Pick<FailureClass, "category" | "kind" | "retryable">;
 
 type McpGatewayError = GatewaySearchError & {
@@ -167,7 +169,7 @@ function classifySdkError(error: unknown): FailureClass | undefined {
   return undefined;
 }
 
-function classifyMcpError(error: unknown): FailureClass {
+export function classifyMcpError(error: unknown): McpErrorClassification {
   return classifyCustomError(error) ?? classifySdkError(error) ?? UNKNOWN_BASE;
 }
 
@@ -205,7 +207,7 @@ function attachBilling<T extends object>(result: T, billing: unknown): T {
   return { ...result, billing } as T;
 }
 
-function resolveTimeoutMs(settings: McpSourceSettings): number {
+export function resolveMcpTimeoutMs(settings: McpSourceSettings): number {
   const value = settings.timeout_ms;
   if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
   return DEFAULT_TIMEOUT_MS;
@@ -298,7 +300,7 @@ async function runMcpSearch(
       "输入字段映射路径无效",
     );
   }
-  const timeoutMs = resolveTimeoutMs(settings);
+  const timeoutMs = resolveMcpTimeoutMs(settings);
   const invocation = await invokeMcpTool({
     settings,
     args,
@@ -333,7 +335,7 @@ export function createMcpProvider(
       })),
     available: () => true,
     enabled: () => true,
-    timeoutMs: () => resolveTimeoutMs(settings),
+    timeoutMs: () => resolveMcpTimeoutMs(settings),
     runtime: {
       kind: "search",
       search: (query, options) => runMcpSearch(id, settings, query, options),

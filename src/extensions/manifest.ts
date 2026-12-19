@@ -20,8 +20,8 @@ export const EXTENSION_PROVIDES = ["search", "fetch"] as const;
 
 export type ExtensionProvide = (typeof EXTENSION_PROVIDES)[number];
 
-/** 扩展可声明的宿主服务：缓存、向量索引、基础 HTTP、抓取、浏览器与文件。 */
-export const EXTENSION_SERVICES = ["cache", "index", "http", "fetch", "browser", "files"] as const;
+/** 扩展可声明的宿主服务：缓存、向量索引、基础 HTTP、抓取、浏览器、文件与内部 MCP。 */
+export const EXTENSION_SERVICES = ["cache", "index", "http", "fetch", "browser", "files", "mcp"] as const;
 
 export type ExtensionService = (typeof EXTENSION_SERVICES)[number];
 

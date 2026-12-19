@@ -24,6 +24,7 @@ import type {
 } from "../engines/provider.js";
 import type { FetchCapability, FetchProvider } from "../fetch/plugins/types.js";
 import type { Logger } from "../logger.js";
+import { mcpSourcesSchema } from "../settings/schema.js";
 import { resolveSecretValue } from "../settings/secret-ref.js";
 import { redactString } from "../utils/redact.js";
 import { abortError } from "../utils/timeout.js";
@@ -842,6 +843,17 @@ function buildPrivateContext(
   };
 }
 
+/** 原始 CLI 配置可能未经过 schema；复用统一 schema，非法白名单按空集拒绝。 */
+function mcpSourcesOf(
+  extensionConfig: Record<string, unknown> | undefined,
+  manifestId: string,
+): readonly string[] {
+  const parsed = mcpSourcesSchema.safeParse(
+    extensionEntry(extensionConfig, manifestId)?.mcp_sources,
+  );
+  return parsed.success ? parsed.data : [];
+}
+
 function createExtensionInvoker(
   load: ExtensionLoadContext,
   manifest: ExtensionManifest,
@@ -855,6 +867,7 @@ function createExtensionInvoker(
       objectPlugins: load.objects,
       storageAccount,
       context: privateContext,
+      mcpSources: mcpSourcesOf(load.opts.extensionConfig, manifest.id),
     });
   } catch {
     // CLI 或嵌入方可能传入原始配置；无法确定作用域时不能复用其他账户的数据。
