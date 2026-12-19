@@ -1,6 +1,20 @@
 # 更新日志
 
-## 未发布
+## 0.6.1 — 2026-12-19
+
+### 本地 Python 与 Agent 接入
+
+- Linux x64、Linux ARM64、Windows x64 发行包内嵌 CPython 3.12.16，无需安装系统 Python。可用 `asg python -c "print(search('量子计算', limit=3))"`，也可运行脚本文件或从标准输入读取。
+- 本地 MCP 客户端以 stdio 启动 `node /安装目录/bin/asg.mjs python --mcp`，仅暴露 `python` 工具。脚本以当前用户权限运行，仅用于可信代码；HTTP MCP 不提供此入口。详见 [Python 接入指南](https://github.com/djasdh/agent_search_gateway/blob/v0.6.1/docs/python.md)。
+- 免导入调用 `discover`、`search`、`fetch`、`resolve`、`publish`；可将发现记录传给搜索、将候选直接传给 `resolve`。支持 `fuzzy_search`、`fuzzy_match` 和 `parse_text`，用 `help()` 按需查看参数。
+- 预装 Polars、RapidFuzz、XlsxWriter、json-repair、Mistune、python-dateutil、tzdata、Babel。可用 `--with` 或 MCP 的 `packages` 安装额外 wheel，支持离线目录与依赖缓存。
+
+### 搜索与安装
+
+- 搜索可显式启用 `match: "fuzzy"` 容错选源及查询规范化；`variants` 最多提供三个查询变体。变体会实际调用上游，可能产生额外费用。默认仍精确选源。
+- 修复 Windows 发行构建的解压路径和输出编码问题；三平台各自构建并在独立环境验证全新安装。
+
+### 服务与升级
 
 - 修复 [#6](https://github.com/djasdh/agent_search_gateway/issues/6)：`asg serve` 的就绪数包含未配置健康检查的服务。可选服务超时后主动停止不再误报崩溃，启动失败只记录一次降级；整栈停止时各服务共享宽限期。
 - 修复 [#9](https://github.com/djasdh/agent_search_gateway/issues/9)：自更新和回滚通过当前安装根的 CLI 重启服务，核对运行版本，避免把旧进程的健康响应当成更新成功。

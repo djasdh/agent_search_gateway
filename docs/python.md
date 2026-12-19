@@ -1,6 +1,6 @@
 # Python 本地脚本入口（开发中）
 
-> **开发中**：本文描述 `dev` 的本地可信脚本入口，v0.6.0 尚未包含此命令。Linux x64、Linux ARM64 和 Windows x64 发行构建各自内嵌 CPython 3.12.16，直接运行 `asg python -c 'import sys; print(sys.version)'` 即可。源码检出不含解释器二进制，请像下方开发示例一样设置 `ASG_PYTHON`。使用 `--with` 时，指定的解释器需自带 pip。
+> **自 v0.6.1 起**，Linux x64、Linux ARM64 和 Windows x64 发行构建各自内嵌 CPython 3.12.16，直接运行 `asg python -c 'import sys; print(sys.version)'` 即可。源码检出不含解释器二进制，请像下方开发示例一样设置 `ASG_PYTHON`。使用 `--with` 时，指定的解释器需自带 pip。
 
 ## Agent 直接调用
 
