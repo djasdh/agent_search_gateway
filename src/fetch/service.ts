@@ -2,7 +2,7 @@ import type { Logger } from "../logger.js";
 import type { BrowserPool } from "../browser/pool.js";
 import { renderWithPlaywright } from "../browser/render.js";
 import { invalidRefMessage, parseRef } from "../engines/ref.js";
-import { ObjectResolveError, type ObjectPlugin } from "../extensions/objects.js";
+import { ObjectResolveError, type ObjectLinks, type ObjectPlugin } from "../extensions/objects.js";
 import { ErrorCodes, withCode } from "../utils/errors.js";
 import {
   abortError,
@@ -84,6 +84,7 @@ export interface FetchResolveOutcome extends FetchOutcome {
   type?: string;
   data?: unknown;
   version?: string;
+  links?: ObjectLinks;
 }
 
 /** createFetchService 所需设置切片。 */
@@ -217,7 +218,7 @@ function checkDeadline(deadline: DeadlineHandle): void {
 
 function resolvedPluginOutcome(
   ref: string,
-  resolved: { type: string; data: unknown; version?: string },
+  resolved: { type: string; data: unknown; version?: string; links?: ObjectLinks },
 ): FetchResolveOutcome {
   return {
     ok: true,
@@ -225,6 +226,7 @@ function resolvedPluginOutcome(
     type: resolved.type,
     data: resolved.data,
     ...(resolved.version !== undefined ? { version: resolved.version } : {}),
+    ...(resolved.links !== undefined ? { links: resolved.links } : {}),
     text: textOfData(resolved.data),
   };
 }

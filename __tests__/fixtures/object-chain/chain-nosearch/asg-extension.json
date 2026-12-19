@@ -1,0 +1,19 @@
+{
+  "id": "chain-nosearch",
+  "name": "Chain NoSearch",
+  "description": "Object-only plugin",
+  "version": "1.0.0",
+  "api_version": 2,
+  "provides": [],
+  "entry": "index.mjs",
+  "objects": [
+    {
+      "type": "item",
+      "description": "Object-only item",
+      "schema": {
+        "type": "object"
+      },
+      "searchable": true
+    }
+  ]
+}

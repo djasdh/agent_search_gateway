@@ -1,5 +1,12 @@
 # 更新日志
 
+## 未发布
+
+- V2 对象可通过 `links` 返回带版本的关联引用，集合通过 `data.items` 和 `links.next` / `links.prev` 支持逐页读取。**已有扩展如果使用 `type: "collection"`，需要提供 `data.items` 引用记录数组，空集合传 `[]`；自定义非集合数据请改用独立类型。**
+- 适配器可通过 `ctx.mcp.call` 调用管理员配置的 MCP 实例，接收文本和结构化响应，详见 [V2 接口契约](docs/extension-v2-contract.md)。
+- 模糊搜索保护全角查询语法及协议相对 URL，支持 Unicode 连字符分词。能力别名只参与发现，类别路由使用正式类别名和类别别名。
+- Python 模糊匹配可用关系名、`text`、`ref` 查找映射中的原对象；`parse_text` 优先解析 Markdown 中的 JSON 围栏。
+
 ## 0.6.1 — 2026-12-19
 
 ### 本地 Python 与 Agent 接入

@@ -76,6 +76,8 @@ const objectDefinitionSchema = z
     description: z.string().optional(),
     ref_syntax: z.string().optional(),
     examples: z.array(z.string(), "objects[].examples 必须是字符串数组").optional(),
+    /** 是否允许作为范围搜索对象；可选，默认 false。 */
+    searchable: z.boolean("objects[].searchable 必须是布尔值").optional(),
     /** 业务数据 schema 作为发现元数据原样保留，不复用 config_schema 解析器。 */
     schema: z.record(z.string(), z.unknown(), { error: "objects[].schema 必须是对象" }),
   })

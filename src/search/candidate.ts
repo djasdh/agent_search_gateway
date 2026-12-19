@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { GatewaySearchResult, LineRange, SearchCandidate } from "../engines/provider.js";
-import { invalidRefReason, parseRef } from "../engines/ref.js";
+import { objectRefIssue, type ObjectRefIssueKind } from "../engines/ref.js";
 import type { SourceDescriptor } from "../engines/source-catalog.js";
 
 const line = z.int("行号必须是整数").nonnegative("行号不能为负");
@@ -72,34 +72,23 @@ const resultSchema = z.discriminatedUnion("ok", [
   }) }),
 ]);
 
-function webRefError(address: string, index: number): string | undefined {
-  if (!URL.canParse(address)) return `results.${index}.ref 网页地址无效`;
-  const url = new URL(address);
-  if (!/^https?:$/.test(url.protocol) || url.username || url.password) {
-    return `results.${index}.ref 必须是公开的 http/https 地址`;
-  }
-  return undefined;
-}
-
-function fileRefError(address: string, index: number): string | undefined {
-  return /^[0-9a-f]{64}$/.test(address) ? undefined : `results.${index}.ref 文件地址无效`;
-}
+const REF_ISSUE_MESSAGES: Readonly<Record<ObjectRefIssueKind, string>> = {
+  format: "缺少插件标识或地址",
+  nul: "无效的对象地址：address 不能包含 NUL",
+  "web-url": "网页地址无效",
+  "web-public": "必须是公开的 http/https 地址",
+  "file-digest": "文件地址无效",
+  unregistered: "对象插件未注册",
+};
 
 export function candidateRefError(
   ref: string,
   index: number,
   objectPlugins?: ReadonlyMap<string, unknown>,
 ): string | undefined {
-  const parsed = parseRef(ref);
-  if (!parsed) {
-    return invalidRefReason(ref) === "nul"
-      ? `results.${index}.ref 无效的对象地址：address 不能包含 NUL`
-      : `results.${index}.ref 缺少插件标识或地址`;
-  }
-  if (parsed.pluginId === "web") return webRefError(parsed.address, index);
-  if (parsed.pluginId === "file") return fileRefError(parsed.address, index);
-  if (!objectPlugins?.has(parsed.pluginId)) return `results.${index}.ref 对象插件未注册`;
-  return undefined;
+  const issue = objectRefIssue(ref, objectPlugins);
+  if (!issue) return undefined;
+  return `results.${index}.ref ${REF_ISSUE_MESSAGES[issue.kind]}`;
 }
 
 function firstRefError(

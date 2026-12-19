@@ -934,6 +934,8 @@ function withSafeObjectErrors(
 ): ObjectPlugin {
   return {
     pluginId: plugin.pluginId,
+    ...(plugin.displayName !== undefined ? { displayName: plugin.displayName } : {}),
+    ...(plugin.description !== undefined ? { description: plugin.description } : {}),
     objects: plugin.objects,
     resolve: (address, options) =>
       plugin.resolve(address, options).catch((error: unknown) => {
@@ -959,12 +961,15 @@ function registerObjectExport(load: ExtensionLoadContext, prepared: PreparedExte
     const rawResolve = (mod.resolve as ObjectResolveFunction).bind(mod);
     const plugin = createObjectPlugin({
       pluginId: manifest.id,
+      displayName: manifest.name,
+      ...(manifest.description !== undefined ? { description: manifest.description } : {}),
       definitions,
       resolve: (address, options, ctx) =>
         invoke(options.signal, (services) =>
           rawResolve(address, options, { ...ctx, ...services }),
         ),
       context: privateContext,
+      objectPlugins: load.objects,
     });
     load.objects.set(
       manifest.id,

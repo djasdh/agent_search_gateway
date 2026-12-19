@@ -1,14 +1,16 @@
 /** 第三方扩展的业务对象读取运行时。
  *
  * 入口模块命名导出 `resolve(address, { version?, signal }, ctx)`，返回
- * `{ type, data, version? }`。这里负责：
+ * `{ type, data, version?, links? }`。这里负责：
  * - 向插件透传其私有配置、密钥与后端（不暴露宿主凭据）；
  * - 透传取消信号，并在取消时及时终止等待；
  * - 校验返回的 type 是否在 manifest.objects 中声明、data 是否存在、version 类型；
+ * - 校验 links / collection 引用记录的地址、文本、版本与已注册命名空间；
  * - 请求版本与插件返回版本不一致时抛出明确错误；
  * - 由网关补上原始 ref。
  */
 
+import { objectRefIssue } from "../engines/ref.js";
 import { abortError, raceWithAbort } from "../utils/timeout.js";
 import { deepFreeze } from "./config.js";
 import type { ExtensionObjectDefinition } from "./manifest.js";
@@ -30,11 +32,21 @@ export interface ObjectPluginResolveOptions {
   signal: AbortSignal;
 }
 
+/** 引用记录：对象或关联链接都使用同一形状，text / version 可选。 */
+export interface ObjectLinkRecord {
+  ref: string;
+  text?: string;
+  version?: string;
+}
+
+export type ObjectLinks = Record<string, ObjectLinkRecord>;
+
 /** 插件 resolve 返回值：网关补充 ref 后再交给调用方。 */
 export interface ObjectPluginResult {
   type: string;
   data: unknown;
   version?: string;
+  links?: ObjectLinks;
 }
 
 export type ObjectResolveFunction = (
@@ -49,11 +61,15 @@ export interface ResolvedObject {
   type: string;
   data: unknown;
   version?: string;
+  links?: ObjectLinks;
 }
 
 /** 已加载的对象插件：按 manifest.id（pluginId）唯一登记。 */
 export interface ObjectPlugin {
   readonly pluginId: string;
+  /** manifest 展示名与说明；仅用于本地对象能力发现。 */
+  readonly displayName?: string;
+  readonly description?: string;
   readonly objects: readonly ExtensionObjectDefinition[];
   resolve(address: string, options?: ObjectResolveOptions): Promise<ResolvedObject>;
 }
@@ -140,6 +156,96 @@ function assertMatchingVersion(
   );
 }
 
+function invalidResult(pluginId: string, detail: string): never {
+  throw new ObjectResolveError(
+    "OBJECT_INVALID_RESULT",
+    `对象插件 ${pluginId} 的 resolve 返回非法：${detail}`,
+  );
+}
+
+function validateReferenceRef(
+  pluginId: string,
+  value: unknown,
+  label: string,
+  objectPlugins: ReadonlyMap<string, unknown>,
+): string {
+  if (!isNonBlankString(value)) invalidResult(pluginId, `${label}.ref 必须是非空字符串`);
+  const issue = objectRefIssue(value, objectPlugins);
+  if (!issue) return value;
+  if (issue.kind === "unregistered") {
+    invalidResult(pluginId, `${label}.ref 指向未注册命名空间：${issue.pluginId}`);
+  }
+  invalidResult(pluginId, `${label}.ref 不是合法引用：${value}`);
+}
+
+function optionalReferenceText(
+  pluginId: string,
+  value: unknown,
+  label: string,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") invalidResult(pluginId, `${label} 必须是字符串`);
+  return value;
+}
+
+function optionalReferenceVersion(
+  pluginId: string,
+  value: unknown,
+  label: string,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (!isNonBlankString(value)) invalidResult(pluginId, `${label} 必须是非空字符串`);
+  return value;
+}
+
+function validateReferenceRecord(
+  pluginId: string,
+  value: unknown,
+  label: string,
+  objectPlugins: ReadonlyMap<string, unknown>,
+): ObjectLinkRecord {
+  if (!isRecord(value)) invalidResult(pluginId, `${label} 必须是引用记录对象`);
+  const ref = validateReferenceRef(pluginId, value.ref, label, objectPlugins);
+  const text = optionalReferenceText(pluginId, value.text, `${label}.text`);
+  const version = optionalReferenceVersion(pluginId, value.version, `${label}.version`);
+  return {
+    ref,
+    ...(text !== undefined ? { text } : {}),
+    ...(version !== undefined ? { version } : {}),
+  };
+}
+
+function normalizeLinks(
+  pluginId: string,
+  rawLinks: unknown,
+  objectPlugins: ReadonlyMap<string, unknown>,
+): ObjectLinks | undefined {
+  if (rawLinks === undefined) return undefined;
+  if (!isRecord(rawLinks)) invalidResult(pluginId, "links 必须是引用记录映射对象");
+  const entries: Array<[string, ObjectLinkRecord]> = [];
+  for (const [key, value] of Object.entries(rawLinks)) {
+    if (!isNonBlankString(key)) invalidResult(pluginId, "links 的关系名必须是非空字符串");
+    entries.push([key, validateReferenceRecord(pluginId, value, `links.${key}`, objectPlugins)]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function validateCollectionData(
+  pluginId: string,
+  type: string,
+  data: unknown,
+  objectPlugins: ReadonlyMap<string, unknown>,
+): void {
+  if (type !== "collection") return;
+  if (!isRecord(data)) invalidResult(pluginId, "collection 对象的 data 必须是含 items 数组的对象");
+  if (!Array.isArray(data.items)) {
+    invalidResult(pluginId, "collection 对象的 data.items 必须是引用记录数组");
+  }
+  data.items.forEach((item, index) => {
+    validateReferenceRecord(pluginId, item, `data.items[${index}]`, objectPlugins);
+  });
+}
+
 /** 校验并归一化插件返回值，补上原始 ref。 */
 export function normalizeObjectResult(params: {
   pluginId: string;
@@ -147,16 +253,20 @@ export function normalizeObjectResult(params: {
   definitions: readonly ExtensionObjectDefinition[];
   raw: unknown;
   requestedVersion?: string;
+  objectPlugins?: ReadonlyMap<string, unknown>;
 }): ResolvedObject {
   const { pluginId, ref, definitions, raw, requestedVersion } = params;
+  const objectPlugins = params.objectPlugins ?? new Map<string, unknown>([[pluginId, true]]);
   if (!isRecord(raw)) {
     throw new ObjectResolveError(
       "OBJECT_INVALID_RESULT",
-      `对象插件 ${pluginId} 的 resolve 必须返回 { type, data, version? } 对象`,
+      `对象插件 ${pluginId} 的 resolve 必须返回 { type, data, version?, links? } 对象`,
     );
   }
   const type = resolveResultType(pluginId, raw, definitions);
   assertResultData(pluginId, raw, type);
+  validateCollectionData(pluginId, type, raw.data, objectPlugins);
+  const links = normalizeLinks(pluginId, raw.links, objectPlugins);
   const version = readResultVersion(pluginId, raw);
   assertMatchingVersion(ref, requestedVersion, version);
   return {
@@ -164,6 +274,7 @@ export function normalizeObjectResult(params: {
     type,
     data: raw.data,
     ...(version !== undefined ? { version } : {}),
+    ...(links !== undefined ? { links } : {}),
   };
 }
 
@@ -204,11 +315,15 @@ async function invokeRawResolve(
 /** 创建 loader 使用的对象插件包装器：隔离上下文、校验结果、补 ref。 */
 export function createObjectPlugin(params: {
   pluginId: string;
+  displayName?: string;
+  description?: string;
   definitions: readonly ExtensionObjectDefinition[];
   resolve: ObjectResolveFunction;
   context: PluginPrivateContext;
+  objectPlugins?: ReadonlyMap<string, unknown>;
 }): ObjectPlugin {
-  const { pluginId, definitions, resolve: rawResolve, context } = params;
+  const { pluginId, displayName, description, definitions, resolve: rawResolve, context } = params;
+  const objectPlugins = params.objectPlugins ?? new Map<string, unknown>([[pluginId, true]]);
   if (typeof rawResolve !== "function") {
     throw new Error("对象插件缺少 resolve 函数");
   }
@@ -222,6 +337,8 @@ export function createObjectPlugin(params: {
 
   return {
     pluginId,
+    ...(displayName !== undefined ? { displayName } : {}),
+    ...(description !== undefined ? { description } : {}),
     objects: declared,
     async resolve(address: string, options: ObjectResolveOptions = {}): Promise<ResolvedObject> {
       assertObjectAddress(pluginId, address);
@@ -241,6 +358,7 @@ export function createObjectPlugin(params: {
         definitions: declared,
         raw,
         requestedVersion: options.version,
+        objectPlugins,
       });
     },
   };

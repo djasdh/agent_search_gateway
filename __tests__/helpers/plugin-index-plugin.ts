@@ -165,6 +165,7 @@ function pluginSource(id: string): string {
     "      type: 'collection',",
     "      data: {",
     "        address, version: 'v7', requested: options.version ?? null,",
+    "        items: [],",
     "        lines: ['第一条', '第二条上半段', '第二条下半段', '第三条'],",
     "      },",
     "      version: 'v7',",

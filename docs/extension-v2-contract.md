@@ -201,6 +201,9 @@ interface ExtensionObjectDefinition extends Described {
   /** 引用写法说明；可选。 */
   ref_syntax?: string;
 
+  /** 声明该类型可作为本插件搜索的范围，默认关闭。 */
+  searchable?: boolean;
+
   /** 引用示例；可选，元素必须是字符串。 */
   examples?: string[];
 
@@ -598,19 +601,26 @@ interface ObjectPluginContext {
   files?: PluginFiles;
 }
 
+interface ObjectResult {
+  type: string;
+  data: unknown;
+  version?: string;
+  links?: Record<string, { ref: string; version?: string; text?: string }>;
+}
+
 type ObjectResolveFunction = (
   address: string,
   options: { version?: string; signal: AbortSignal },
   ctx: ObjectPluginContext,
-) =>
-  | Promise<{ type: string; data: unknown; version?: string }>
-  | { type: string; data: unknown; version?: string };
+) => Promise<ObjectResult> | ObjectResult;
 ```
 
 - manifest `objects` 非空时，loader 读取入口命名导出 `resolve`（`provides: []` 也可只声明对象）；缺少 `resolve` 时只记录该插件的加载错误，不影响其它插件。
 - `address` 是 `ref` 中第一个 `@` 之后的原样内容，不做解码、大小写转换或 URL 规范化；`ctx` 只含插件自身的 `pluginConfig` / `pluginSecrets` / `pluginBackends`，以及 manifest 声明且可用的服务句柄（3.6–3.8），不提供宿主 `config` / `secrets` / `logger`。
 - 返回的 `type` 必须非空且已在该插件 `manifest.objects` 中声明；`data` 必须存在（自有属性且不为 `undefined`）；`version` 可选，若提供必须是非空字符串，且请求指定了 `version` 时必须与其一致，否则 `OBJECT_VERSION_MISMATCH`。
-- `resolve` 抛错即失败；失败不转交给 URL 抓取或其它插件，网关不猜测 `address` 类型。插件异常对象带非空字符串 `code` 时，网关去除首尾空白后作为失败 `code` 透传（建议使用 `OBJECT_*` 形式的大写稳定标识，如 `OBJECT_DENIED` / `OBJECT_DISABLED`）；否则使用 `OBJECT_RESOLVE_FAILED`。网关补齐原始 `ref`，返回 `{ ref, type, data, version? }`。
+- `resolve` 抛错即失败；失败不转交给 URL 抓取或其它插件，网关不猜测 `address` 类型。插件异常对象带非空字符串 `code` 时，网关去除首尾空白后作为失败 `code` 透传（建议使用 `OBJECT_*` 形式的大写稳定标识，如 `OBJECT_DENIED` / `OBJECT_DISABLED`）；否则使用 `OBJECT_RESOLVE_FAILED`。网关补齐原始 `ref`。
+- 通过顶层 `links` 返回可继续读取的关联对象。类型 `collection` 的 `data.items` 必须是引用记录数组，记录与 `links` 的值使用相同格式。用 `links.next` / `links.prev` 指向相邻页，边界处省略对应关系。网关校验引用，不自动遍历。
+- 只有实现范围约束的搜索插件才应声明 `searchable: true`。收到 `options.scope` 时，插件必须将查询限制在指定对象内；无法满足时返回失败。插件自行决定如何将引用的地址转换为上游参数。
 - `options.signal` 同时响应调用方取消与 `fetch.timeout_ms` 总期限。调用方取消返回 `OBJECT_ABORTED`，网关等待第三方对象超时返回 `OBJECT_TIMEOUT`。插件自行抛出的超时或中止错误按插件异常处理。第三方插件 `address` 不能包含 NUL（`\u0000`），否则返回 `OBJECT_INVALID_REF`。
 
 ### 3.5 一致性规则

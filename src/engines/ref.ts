@@ -38,3 +38,46 @@ export function parseRef(ref: string): ParsedRef | undefined {
   if (!parsed || hasForbiddenNul(parsed)) return undefined;
   return parsed;
 }
+
+/** 完整对象引用校验结果；供搜索候选、索引与对象 links/collection 共用。 */
+export type ObjectRefIssueKind =
+  | "format"
+  | "nul"
+  | "web-url"
+  | "web-public"
+  | "file-digest"
+  | "unregistered";
+
+export interface ObjectRefIssue {
+  kind: ObjectRefIssueKind;
+  pluginId?: string;
+}
+
+function webRefIssue(address: string): ObjectRefIssue | undefined {
+  if (!URL.canParse(address)) return { kind: "web-url" };
+  const url = new URL(address);
+  if (!/^https?:$/.test(url.protocol) || url.username || url.password) {
+    return { kind: "web-public" };
+  }
+  return undefined;
+}
+
+function fileRefIssue(address: string): ObjectRefIssue | undefined {
+  return /^[0-9a-f]{64}$/.test(address) ? undefined : { kind: "file-digest" };
+}
+
+export function objectRefIssue(
+  ref: string,
+  objectPlugins?: ReadonlyMap<string, unknown>,
+): ObjectRefIssue | undefined {
+  const parsed = parseRef(ref);
+  if (!parsed) {
+    return { kind: invalidRefReason(ref) === "nul" ? "nul" : "format" };
+  }
+  if (parsed.pluginId === "web") return webRefIssue(parsed.address);
+  if (parsed.pluginId === "file") return fileRefIssue(parsed.address);
+  if (!objectPlugins?.has(parsed.pluginId)) {
+    return { kind: "unregistered", pluginId: parsed.pluginId };
+  }
+  return undefined;
+}

@@ -1,0 +1,60 @@
+{
+  "id": "chain-a",
+  "name": "Chain A",
+  "description": "Chain A plugin",
+  "version": "1.0.0",
+  "api_version": 2,
+  "provides": ["search"],
+  "entry": "index.mjs",
+  "search_engines": [
+    {
+      "id": "gateway.search:chain-a",
+      "name": "Chain A Search"
+    }
+  ],
+  "objects": [
+    {
+      "type": "item",
+      "description": "Searchable item",
+      "ref_syntax": "chain-a@item={id}",
+      "examples": ["chain-a@item=1"],
+      "schema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" }
+        }
+      },
+      "searchable": true
+    },
+    {
+      "type": "collection",
+      "description": "Item collection",
+      "ref_syntax": "chain-a@collection=page1",
+      "examples": ["chain-a@collection"],
+      "schema": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "ref": { "type": "string" }
+              },
+              "required": ["ref"]
+            }
+          }
+        }
+      },
+      "searchable": true
+    },
+    {
+      "type": "plain",
+      "description": "Plain object",
+      "schema": {
+        "type": "object"
+      }
+    }
+  ]
+}
