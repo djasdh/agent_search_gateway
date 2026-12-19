@@ -60,6 +60,7 @@ export function createPythonHost(options: PythonHostOptions): PythonHost {
               secrets: loaded.secrets,
               logger,
               fetchProviders: services.extensions.registry.list(),
+              objectPlugins: services.extensions.objects,
               ...params,
             })
           ).structuredContent,

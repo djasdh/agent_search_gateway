@@ -71,7 +71,7 @@ print(summary)
 
 | `kind` | 预装模块 | 解析结果 |
 |---|---|---|
-| `json` | `json_repair` | JSON 对象或数组，允许部分格式错误 |
+| `json` | `json_repair` | JSON 对象或数组，优先解析标记为 JSON 的 Markdown 围栏，允许部分格式错误 |
 | `date` | `dateutil` | 中文或 ISO 日历日期，返回 `datetime.date` |
 | `number` | `babel.numbers` | 可带千分位的数字，返回 `Decimal` |
 | `table` | `mistune` | Markdown 表格，返回字典列表 |
@@ -127,12 +127,12 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 
 ### `discover(query="", **kwargs)`
 
-发现可用的搜索或抓取能力。`discover` 只读本地能力目录，不调用上游。
+发现搜索、抓取和对象能力。`discover` 只读本地能力目录，不调用上游。
 
 | 参数 | 类型 | 必填 | 约束 |
 | --- | --- | --- | --- |
 | `query` | `str` | 否 | 最长 256 字符；省略或空字符串可用于枚举 |
-| `tool` | `str` | 否 | `"search"` 或 `"fetch"` |
+| `tool` | `str` | 否 | `"search"`、`"fetch"` 或 `"object"`。对象行的 `capability.type` 是对象类型，`searchable` 表示是否声明范围搜索 |
 | `match` | `str` | 否 | `"regex"`、`"exact"` 或 `"fuzzy"` |
 | `limit` | `int` | 否 | 1–50 |
 
@@ -140,6 +140,7 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 
 - `tool == "search"` 时，`capability` 包含 `category`、`requiresQuery`，可选 `description`、`aliases`、`examples`。
 - `tool == "fetch"` 时，`capability` 包含 `name`，可选 `description`、`aliases`、`examples`。
+- `tool == "object"` 时，`sourceId` 是对象命名空间，不是搜索引擎 ID。使用 `scope` 传入实际对象引用，而非发现记录。
 
 ### `search(query, **kwargs)`
 
@@ -148,6 +149,7 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 | 参数 | 类型 | 必填 | 约束 |
 | --- | --- | --- | --- |
 | `query` | `str` | 是（位置参数） | 非空白字符串 |
+| `scope` | `str` 或 `Mapping` | 否 | 限定在一个支持范围搜索的对象内；只发送 `ref` 和可选 `version`。不支持或版本不符时失败，不改为全局搜索 |
 | `engines` | `list[str \| Mapping]` | 否 | 来源 ID 或搜索能力记录，记录中取 `sourceId` |
 | `categories` | `list[str \| Mapping]` | 否 | 类别名或搜索能力记录，记录中取 `capability.category` |
 | `match` | `str` | 否 | `"fuzzy"` 在正式目录近似选源、匹配类别，并为普通文本生成规范化变体；省略时按原规则精确选择 |
@@ -171,13 +173,9 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 
 ### `fetch(url, **kwargs)`
 
-按 URL 抓取内容。
+直接传入 HTTP(S) URL 时仍走 URL 抓取，路径或查询中的 `@` 不改变分发。返回后端 `FetchOutcome`（含 `ok: true` 与 `text`），失败时抛出 `RuntimeError`。
 
-| 参数 | 类型 | 必填 | 约束 |
-| --- | --- | --- | --- |
-| `url` | `str` | 是（位置参数） | 非空白字符串 |
-
-成功时返回后端 `FetchOutcome` 对象（含 `ok: true` 与 `text`）；失败时抛出 `RuntimeError`。读取已存在的对象引用应使用 `resolve`，不要用 `fetch`。
+传入 `namespace@address`、候选映射或指定模糊候选时复用 `resolve` 的参数与返回契约，包括版本检查。对象读取失败不回退到 URL 抓取。
 
 ### `resolve(ref, **kwargs)`
 
@@ -204,6 +202,22 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 失败时抛出 `RuntimeError`；带稳定错误码时为 `AsgError`，可直接读取 `exc.code`（例如 `OBJECT_NOT_FOUND`、`OBJECT_VERSION_MISMATCH`）。指定 `version` 但对象版本不匹配会失败，不会静默改读其他版本。
 
 显式传入 `resolve('近似标题', match='fuzzy', candidates=hits)` 时，先在本次提供的候选中匹配，选定后只向网关发送原对象引用和版本。没有候选或存在歧义时，请先用 `fuzzy_search('近似标题', hits)` 查看匹配列表。网关不保存历史搜索结果供下一次脚本查找。
+
+### 从关联对象继续读取
+
+对象可返回 `links` 映射；集合的 `data.items` 是引用记录列表。`next`、`prev` 仅在存在相邻页时提供。下面的 `root` 是调用方已有的、支持范围搜索的对象，`articles` 是示例插件声明的关系名：
+
+```python
+hits = search('数据库', scope=root, limit=5)
+page = fetch(root['links']['articles'])
+for item in page['data']['items']:
+    print(item['ref'], item.get('text', ''))
+if 'next' in page.get('links', {}):
+    following = resolve('next', match='fuzzy', candidates=page['links'])
+    print(following['ref'])
+```
+
+模糊匹配映射时，关系名和记录的 `text`、`ref` 均可命中，返回原始值。不同记录最高分并列时单选失败；读取时精确引用优先。已知关系名也可直接用 `fetch(page['links']['next'])`。
 
 ### `publish(path, **kwargs)`
 

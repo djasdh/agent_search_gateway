@@ -6,6 +6,7 @@
 
 from collections.abc import Mapping
 import os
+import re
 from _asg_bootstrap import AsgError, call as _call
 from asg_data import fuzzy_match, fuzzy_search, parse_text
 
@@ -22,11 +23,11 @@ __all__ = [
 
 
 def discover(query="", **kwargs):
-    """发现本地能力目录中的搜索或抓取能力，不调用上游。
+    """发现本地能力目录中的搜索、抓取或对象能力，不调用上游。
 
     参数:
         query: 可选字符串，最多 256 字符；省略或空字符串用于枚举。
-        tool: 可选，"search" 或 "fetch"。
+        tool: 可选，"search"、"fetch" 或 "object"。
         match: 可选，"regex"、"exact" 或 "fuzzy"。
         limit: 可选整数，范围 1-50。
 
@@ -35,7 +36,8 @@ def discover(query="", **kwargs):
     返回:
         list[dict]：能力结果列表，每项含 tool、sourceId、displayName、available、
         capability 及可选 description。tool="search" 时 capability 含 category、
-        requiresQuery；tool="fetch" 时 capability 含 name。
+        requiresQuery；tool="fetch" 时 capability 含 name；tool="object" 时
+        capability 含 type、searchable 及可选 description、refSyntax、examples。
     """
     return _call("discover", {"query": query, **kwargs})
 
@@ -72,13 +74,51 @@ def _search_list(values, label, get):
     return [_search_item(item, label, get) for item in values]
 
 
+_URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+def _validated_version(value, label):
+    """校验对象版本为非空白字符串。"""
+    if not isinstance(value, str):
+        raise TypeError(f"{label} 的 version 必须是字符串")
+    if not value.strip():
+        raise ValueError(f"{label} 的 version 不能为空")
+    return value
+
+
+def _project_reference(value, label):
+    """从引用字符串或含 ref/version 的 Mapping 校验并投影 ref 与可选 version。"""
+    if isinstance(value, str):
+        if not value.strip():
+            raise ValueError(f"{label} 的引用不能为空")
+        return {"ref": value}
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{label} 必须是引用字符串或含 ref/version 的 Mapping")
+    ref = value.get("ref")
+    if not isinstance(ref, str):
+        raise TypeError(f"{label} 的 ref 必须是字符串")
+    if not ref.strip():
+        raise ValueError(f"{label} 的 ref 不能为空")
+    projected = {"ref": ref}
+    if "version" in value:
+        projected["version"] = _validated_version(value["version"], label)
+    return projected
+
+
+def _search_scope(value):
+    """校验并投影 search 的 scope：仅保留 ref 与可选非空 version 字符串。"""
+    return _project_reference(value, "search 的 scope")
+
+
 def _search_params(query, kwargs):
-    """构造 search 桥接参数：仅对 engines、categories 提取发现记录目标字段，不推断其他参数。"""
+    """构造 search 桥接参数：仅提取发现记录目标字段与 scope 的 ref/version，不推断其他参数。"""
     params = {"query": query, **kwargs}
     if "engines" in params:
         params["engines"] = _search_list(params["engines"], "sourceId", _search_source_id)
     if "categories" in params:
         params["categories"] = _search_list(params["categories"], "capability.category", _search_category)
+    if "scope" in params:
+        params["scope"] = _search_scope(params["scope"])
     return params
 
 
@@ -96,6 +136,9 @@ def search(query, **kwargs):
             生成规范化变体；省略时按原规则精确选择。
         variants: 可选，最多三个非空字符串，作为额外上游查询；显式变体优先于
             自动规范化变体，可能产生额外上游费用。
+        scope: 可选，对象引用字符串或含 ref 与可选 version 的 Mapping（如 resolve
+            返回的对象）；仅提取 ref/version 并作为页内检索作用域转发，额外字段留在
+            本地。ref 须为非空白字符串；version 若提供须为非空白字符串。
 
     其他关键字参数会被严格拒绝。
 
@@ -107,35 +150,57 @@ def search(query, **kwargs):
     return _call("search", _search_params(query, kwargs))
 
 
+def _is_object_ref(ref):
+    """判断字符串是否为对象引用：去首尾空白后非 URL scheme 且含非空命名空间与地址的 @。"""
+    if isinstance(ref, Mapping):
+        return True
+    if not isinstance(ref, str):
+        return False
+    text = ref.strip()
+    if _URL_SCHEME.match(text):
+        return False
+    at = text.find("@")
+    return 0 < at < len(text) - 1
+
+
+def _fetch_uses_resolve(ref, kwargs):
+    """fetch 遇到对象引用、Mapping 或候选模糊匹配参数时复用 resolve 语义。"""
+    if _is_object_ref(ref):
+        return True
+    return "match" in kwargs or "candidates" in kwargs
+
+
 def fetch(url, **kwargs):
-    """按 URL 抓取内容。
+    """按 URL 抓取内容，或按 resolve 语义读取对象引用。
 
     参数:
-        url: 必填非空白字符串。
+        url: 必填非空白字符串。http/https 等带 scheme 的 URL（即使包含 @）走抓取
+            路径；对象引用（如 ns@addr）、含 ref/version 的 Mapping，或传入
+            match/candidates 时走 resolve 语义，参数与返回值同 resolve。
+        version、match、candidates: 仅在对象读取路径有效，规则同 resolve。
 
-    不接受其他关键字参数。
+    普通 URL 抓取不接受其他关键字参数。
 
     返回:
-        dict：后端抓取结果对象（含 ok=True 与 text 等字段）；失败时抛出
-        RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取）。
-        读取已有对象引用请使用 resolve，不要用 fetch。
+        dict：URL 抓取返回后端抓取结果对象（含 ok=True 与 text 等字段）；对象
+        读取返回 resolve 结果。失败时抛出 RuntimeError，带稳定错误码时为
+        AsgError（可用 .code 读取）。
     """
+    if _fetch_uses_resolve(url, kwargs):
+        return resolve(url, **kwargs)
     return _call("fetch", {"url": url, **kwargs})
 
 
 def _resolve_ref(ref, kwargs):
     """从 ref 或含 ref/version 的 Mapping 提取引用并保留版本校验。"""
-    if isinstance(ref, Mapping):
-        if "version" in ref:
-            version = ref["version"]
-            if version in (None, ""):
-                raise ValueError("resolve 的 version 不能为空")
-            if "version" in kwargs:
-                if kwargs["version"] != version:
-                    raise ValueError("resolve 的显式 version 与对象 version 冲突")
-            kwargs.setdefault("version", version)
-        ref = ref.get("ref")
-    return ref
+    if "version" in kwargs:
+        kwargs["version"] = _validated_version(kwargs["version"], "resolve")
+    projected = _project_reference(ref, "resolve")
+    if "version" in projected:
+        if "version" in kwargs and kwargs["version"] != projected["version"]:
+            raise ValueError("resolve 的显式 version 与对象 version 冲突")
+        kwargs.setdefault("version", projected["version"])
+    return projected["ref"]
 
 
 def _candidate_ref(item):
@@ -151,11 +216,14 @@ def _candidate_version(item):
 
 
 def _candidate_items(candidates):
-    if candidates is None or isinstance(candidates, (str, bytes, Mapping)):
-        raise ValueError("resolve 的 match='fuzzy' 需要候选列表 candidates")
-    items = list(candidates)
+    if candidates is None or isinstance(candidates, (str, bytes)):
+        raise ValueError("resolve 的 match='fuzzy' 需要候选列表或映射 candidates")
+    try:
+        items = list(candidates.values()) if isinstance(candidates, Mapping) else list(candidates)
+    except TypeError as exc:
+        raise ValueError("resolve 的 match='fuzzy' 需要候选列表或映射 candidates") from exc
     if not items:
-        raise ValueError("resolve 的 match='fuzzy' 需要非空候选列表 candidates")
+        raise ValueError("resolve 的 match='fuzzy' 需要非空候选列表或映射 candidates")
     return items
 
 
@@ -171,13 +239,14 @@ def _select_exact(ref, items):
 
 
 def _select_candidate(ref, candidates):
-    """按精确 ref 优先、模糊唯一最高分选择候选对象。"""
+    """按精确 ref 优先、模糊唯一最高分选择候选对象；映射候选保留关系键供模糊匹配。"""
     items = _candidate_items(candidates)
     exact = _select_exact(ref, items)
     if exact is not None:
         return exact
+    source = candidates if isinstance(candidates, Mapping) else items
     try:
-        selected = fuzzy_match(ref, items)
+        selected = fuzzy_match(ref, source)
     except ValueError as exc:
         raise ValueError("resolve 的候选存在歧义，请先用 fuzzy_search 查看匹配列表") from exc
     if selected is None:
@@ -195,9 +264,10 @@ def resolve(ref, **kwargs):
         version: 可选非空字符串；指定后必须与对象版本精确匹配。Mapping 中的
             version 会被沿用，若同时传入不同的显式 version 则抛出 ValueError。
         match: 可选，"exact"（默认规则）或 "fuzzy"；仅 "fuzzy" 启用候选匹配。
-        candidates: match="fuzzy" 时必填的非空候选列表，例如 search 返回的记录。
-            每项是含 ref、可选 text 和 version 的 Mapping。匹配时精确 ref
-            优先，否则取唯一最高分；无匹配或最高分并列抛出 ValueError，请先用
+        candidates: match="fuzzy" 时必填的非空候选列表或映射，例如 search 返回的
+            记录，或对象 links 关系映射。列表每项是含 ref、可选 text 和 version 的
+            Mapping；映射每项的值是此类记录，关系键也可参与模糊匹配。匹配时精确
+            ref 优先，否则取唯一最高分；无匹配或最高分并列抛出 ValueError，请先用
             fuzzy_search 查看候选。选定后只向网关发送其 ref 与 version；未启用
             match="fuzzy" 时传入 candidates 会被拒绝。
 

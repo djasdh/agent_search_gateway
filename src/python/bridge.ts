@@ -37,6 +37,7 @@ const csvList = z
   .transform((items) => items.join(","));
 
 const searchVariant = nonBlank;
+const resolveSchema = z.strictObject({ ref: nonBlank, version: nonBlank.optional() });
 const searchSchema = z.strictObject({
   query: nonBlank,
   engines: csvList.optional(),
@@ -44,12 +45,12 @@ const searchSchema = z.strictObject({
   limit: positiveInt.optional(),
   match: z.enum(["fuzzy"]).optional(),
   variants: z.array(searchVariant, "必须是字符串数组").max(3, "最多包含 3 项").optional(),
+  scope: resolveSchema.optional(),
 });
 const fetchSchema = z.strictObject({ url: nonBlank });
-const resolveSchema = z.strictObject({ ref: nonBlank, version: nonBlank.optional() });
 const discoverSchema = z.strictObject({
   query: z.string("必须是字符串").max(256, "不能超过 256 个字符").optional(),
-  tool: z.enum(["search", "fetch"]).optional(),
+  tool: z.enum(["search", "fetch", "object"]).optional(),
   match: z.enum(["regex", "exact", "fuzzy"]).optional(),
   limit: positiveInt.max(50, "不能超过 50").optional(),
 });
@@ -77,6 +78,19 @@ function checkOutcome<T extends { ok: boolean; code?: string; text: string }>(
   throw new PythonBridgeError(outcome.code ?? fallback, outcome.text);
 }
 
+/** 组装正式 search 参数：严格 schema 已白名单，仅将 limit 映射为 numResults。 */
+function toSearchParams(
+  input: z.infer<typeof searchSchema>,
+  signal: AbortSignal,
+) {
+  const { limit, ...params } = input;
+  return {
+    ...params,
+    ...(limit !== undefined ? { numResults: limit } : {}),
+    signal,
+  };
+}
+
 /** 仅投影公开候选字段，range 复制为独立二元组。 */
 function toPublicCandidate(item: CleanedResult): SearchUnit {
   const { ref, text, key, version, score, range } = item;
@@ -95,22 +109,13 @@ export function createPythonBridge(deps: {
   search: SearchService["search"];
   fetch: FetchService["fetch"];
   resolve: FetchService["resolve"];
-  discover: (params: z.infer<typeof discoverSchema>) => Promise<CapabilitySearchResult>;
+  discover(params: z.infer<typeof discoverSchema>): Promise<CapabilitySearchResult>;
   publish: (path: string, signal: AbortSignal) => Promise<unknown>;
 }): (method: string, params: unknown, signal: AbortSignal) => Promise<unknown> {
   const handlers = new Map<string, Handler>([
     ["search", async (raw, signal) => {
-      const { query, engines, categories, limit, match, variants } = parseParams(searchSchema, raw);
       const outcome = checkOutcome(
-        await deps.search({
-          query,
-          ...(engines !== undefined ? { engines } : {}),
-          ...(categories !== undefined ? { categories } : {}),
-          ...(limit !== undefined ? { numResults: limit } : {}),
-          ...(match !== undefined ? { match } : {}),
-          ...(variants !== undefined ? { variants } : {}),
-          signal,
-        }),
+        await deps.search(toSearchParams(parseParams(searchSchema, raw), signal)),
         ErrorCodes.SEARCH_UPSTREAM,
       );
       return (outcome.results ?? []).map(toPublicCandidate);
