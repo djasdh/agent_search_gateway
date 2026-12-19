@@ -1,11 +1,13 @@
 # 更新日志
 
-## 未发布
+## 0.6.2 — 2026-12-19
 
-- HTTP `/mcp` 默认提供 `python`，保留原有工具，沿用网关的 Bearer 配置。与 stdio 共用执行和返回契约。升级后能调用网关的客户端可在网关机器上以服务用户权限运行脚本和安装依赖。
+**HTTP `/mcp` 默认提供 `python`。** 升级后直接使用原连接调用 `python`，例如 `{"code":"print(search('量子计算', limit=3))"}`。原有工具全部保留，无需另启 stdio 服务。详见 [Python 接入指南](https://github.com/djasdh/agent_search_gateway/blob/v0.6.2/docs/python.md)。
+
+- HTTP 和 stdio 共用参数及返回契约。HTTP 每次调用使用独立临时目录，可用 `publish()` 保留文件。沿用网关的 Bearer 配置，能调用网关的客户端可在网关机器上以服务用户权限运行脚本和安装依赖。
 - 用 `discover(tool="object")` 查看对象类型与范围搜索声明。`search(..., scope=对象)` 只查询所属插件，拒绝不支持的范围、冲突来源或不匹配的版本。`fetch` 可直接接收候选和对象引用，`resolve` 与 `fetch` 均可在 `links` 关系映射中模糊选择。
 - V2 对象可通过 `links` 返回带版本的关联引用，集合通过 `data.items` 和 `links.next` / `links.prev` 支持逐页读取。**已有扩展如果使用 `type: "collection"`，需要提供 `data.items` 引用记录数组，空集合传 `[]`；自定义非集合数据请改用独立类型。**
-- 适配器可通过 `ctx.mcp.call` 调用管理员配置的 MCP 实例，接收文本和结构化响应，详见 [V2 接口契约](docs/extension-v2-contract.md)。
+- 适配器可通过 `ctx.mcp.call` 调用 `mcp_sources` 指定的 MCP 实例，接收文本和结构化响应。`adapter_only: true` 允许纯抓取工具免填搜索映射，且不参与全局搜索。详见 [V2 接口契约](https://github.com/djasdh/agent_search_gateway/blob/v0.6.2/docs/extension-v2-contract.md)。
 - 模糊搜索保护全角查询语法及协议相对 URL，支持 Unicode 连字符分词。能力别名只参与发现，类别路由使用正式类别名和类别别名。
 - Python 模糊匹配可用关系名、`text`、`ref` 查找映射中的原对象；`parse_text` 优先解析 Markdown 中的 JSON 围栏。
 
