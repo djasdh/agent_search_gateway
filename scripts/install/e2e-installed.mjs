@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
  * 安装后真实 E2E：稳定入口 python --mcp，临时 V2 夹具，discover/模糊 search/resolve/fetch/publish。
+ * 覆盖对象 links/分页 data.items、scope 搜索与越界拒绝、Python fetch 候选/引用，并保持原搜索与文件交付验证。
  * 同时验证随包解释器无需 packages 即可导入 Polars、RapidFuzz、XlsxWriter，并交付 CSV 与分组 XLSX。
  */
 import assert from "node:assert/strict";
@@ -26,6 +27,36 @@ const FIXTURE_ITEMS = {
   "item=43": { title: "变体附加记录", group: "验收", amount: "金额 80.00 元" },
   "item=44": { title: "补充核验记录", group: "变体", amount: "金额 99.00 元" },
 };
+const COLLECTION_REF = "e2e-fixture@collection=2";
+const COLLECTION_NEXT_REF = "e2e-fixture@collection=3";
+const COLLECTION_PREV_REF = "e2e-fixture@collection=1";
+const FIXTURE_PAGES = {
+  "collection=1": {
+    page: 1,
+    version: "c1",
+    items: [{ ref: FIXTURE_REF, text: FIXTURE_ITEMS["item=42"].title }],
+    links: {
+      next: { ref: COLLECTION_REF, text: "下一页", version: "c2" },
+    },
+  },
+  "collection=2": {
+    page: 2,
+    version: "c2",
+    items: [{ ref: VARIANT_REF, text: FIXTURE_ITEMS["item=43"].title }],
+    links: {
+      next: { ref: COLLECTION_NEXT_REF, text: "下一页", version: "c3" },
+      prev: { ref: COLLECTION_PREV_REF, text: "上一页", version: "c1" },
+    },
+  },
+  "collection=3": {
+    page: 3,
+    version: "c3",
+    items: [{ ref: EXTRA_REF, text: FIXTURE_ITEMS["item=44"].title }],
+    links: {
+      prev: { ref: COLLECTION_REF, text: "上一页", version: "c2" },
+    },
+  },
+};
 
 const FIXTURE_MANIFEST = {
   id: FIXTURE_ID,
@@ -43,7 +74,27 @@ const FIXTURE_MANIFEST = {
     {
       type: "e2efixture.item",
       description: "安装后验收对象",
+      searchable: true,
       schema: { type: "object", properties: { address: { type: "string" } } },
+    },
+    {
+      type: "collection",
+      description: "安装后分页集合对象",
+      schema: {
+        type: "object",
+        properties: {
+          items: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                ref: { type: "string" },
+                text: { type: "string" },
+              },
+            },
+          },
+        },
+      },
     },
   ],
   config_schema: {
@@ -70,6 +121,25 @@ export const engine = {
     kind: "search",
     search: async (query, options, ctx) => {
       const label = ctx.pluginConfig?.label ?? "missing";
+      if (options.scope) {
+        const { ref, version } = options.scope;
+        if (ref !== "${FIXTURE_REF}" || version !== "v1") {
+          return {
+            ok: false,
+            latencyMs: 1,
+            error: { kind: "invalid", message: "scope 越界：" + ref + "@" + version },
+          };
+        }
+        return {
+          ok: true,
+          latencyMs: 1,
+          results: [{
+            ref: "${FIXTURE_REF}",
+            text: "fixture-scope:" + query + ":" + label + ":" + ref + ":" + version,
+            score: 0.99,
+          }],
+        };
+      }
       const results = [{
         ref: "${FIXTURE_REF}",
         text: "fixture:CSV 验收:" + label,
@@ -110,17 +180,37 @@ export const fetch = {
 };
 
 const items = ${JSON.stringify(FIXTURE_ITEMS)};
+const collections = ${JSON.stringify(FIXTURE_PAGES)};
 
-export const resolve = async (address, options, ctx) => ({
-  type: "e2efixture.item",
-  data: {
-    address,
-    label: ctx.pluginConfig?.label ?? "missing",
-    hasSignal: typeof options.signal?.aborted === "boolean",
-    ...(items[address] ?? {}),
-  },
-  version: "v1",
-});
+export const resolve = async (address, options, ctx) => {
+  if (address.startsWith("collection=")) {
+    const collection = collections[address];
+    if (!collection) {
+      const error = new Error("分页越界：" + address);
+      error.code = "OBJECT_NOT_FOUND";
+      throw error;
+    }
+    return {
+      type: "collection",
+      data: { page: collection.page, items: collection.items },
+      version: collection.version,
+      links: collection.links,
+    };
+  }
+  return {
+    type: "e2efixture.item",
+    data: {
+      address,
+      label: ctx.pluginConfig?.label ?? "missing",
+      hasSignal: typeof options.signal?.aborted === "boolean",
+      ...(items[address] ?? {}),
+    },
+    version: "v1",
+    links: {
+      collection: { ref: "${COLLECTION_REF}", text: "验收集合", version: "c2" },
+    },
+  };
+};
 `;
 
 function readJson(file) {
@@ -195,6 +285,8 @@ function pythonCode(root, work, pythonVersion) {
     `assert direct_hits[0]['ref'] == ${JSON.stringify(FIXTURE_REF)}, direct_hits`,
     "",
     `found = discover('Python 验收源', tool='search', match='exact')`,
+    `objects = discover('e2efixture.item', tool='object', match='exact')`,
+    `assert any(x['sourceId'] == '${FIXTURE_ID}' and x['capability']['searchable'] for x in objects), objects`,
     `matched = [item for item in found if item.get('sourceId') == ${JSON.stringify(FIXTURE_SOURCE_ID)}]`,
     "assert isinstance(found, list) and matched, found",
     `fetch_found = discover(${JSON.stringify(FIXTURE_ID)}, tool='fetch', match='exact')`,
@@ -239,6 +331,62 @@ function pythonCode(root, work, pythonVersion) {
     "version_error = reject('resolve 版本不匹配', lambda: resolve(hit['ref'], version='v2'), RuntimeError)",
     "assert getattr(version_error, 'code', None) == 'OBJECT_VERSION_MISMATCH', version_error",
     "reject('resolve 映射版本冲突', lambda: resolve({**hit, 'version': 'v1'}, version='v2'), ValueError)",
+    "",
+    `scoped_hits = search('CSV 验收', scope=obj)`,
+    "assert isinstance(scoped_hits, list) and len(scoped_hits) == 1, scoped_hits",
+    "scoped_hit = scoped_hits[0]",
+    `assert scoped_hit['ref'] == ${JSON.stringify(FIXTURE_REF)}, scoped_hit`,
+    `assert 'fixture-scope:CSV 验收:default-label:${FIXTURE_REF}:v1' in scoped_hit['text'], scoped_hit`,
+    "",
+    `item_links = obj['links']`,
+    "assert isinstance(item_links, dict) and 'collection' in item_links, item_links",
+    `collection_link = item_links['collection']`,
+    `assert collection_link['ref'] == ${JSON.stringify(COLLECTION_REF)}, collection_link`,
+    "collection = resolve(collection_link)",
+    "assert isinstance(collection, dict), type(collection)",
+    `assert collection['ref'] == ${JSON.stringify(COLLECTION_REF)}, collection`,
+    "assert collection['type'] == 'collection', collection",
+    "assert collection['version'] == 'c2', collection",
+    "page_items = collection['data']['items']",
+    "assert isinstance(page_items, list) and len(page_items) == 1, page_items",
+    `assert page_items[0]['ref'] == ${JSON.stringify(VARIANT_REF)}, page_items`,
+    "assert page_items[0]['text'] == '变体附加记录', page_items",
+    "links = collection['links']",
+    "assert isinstance(links, dict) and set(links) == {'next', 'prev'}, links",
+    `assert links['next']['ref'] == ${JSON.stringify(COLLECTION_NEXT_REF)}, links`,
+    "assert links['next']['text'] == '下一页' and links['next']['version'] == 'c3', links",
+    `assert links['prev']['ref'] == ${JSON.stringify(COLLECTION_PREV_REF)}, links`,
+    "assert links['prev']['text'] == '上一页' and links['prev']['version'] == 'c1', links",
+    "next_page = resolve('下一页', match='fuzzy', candidates=links)",
+    `assert next_page['ref'] == ${JSON.stringify(COLLECTION_NEXT_REF)}, next_page`,
+    "assert next_page['type'] == 'collection' and next_page['version'] == 'c3', next_page",
+    `assert next_page['data']['items'][0]['ref'] == ${JSON.stringify(EXTRA_REF)}, next_page`,
+    "assert set(next_page['links']) == {'prev'}, next_page",
+    `assert next_page['links']['prev']['ref'] == ${JSON.stringify(COLLECTION_REF)}, next_page`,
+    "prev_page = resolve('上一页', match='fuzzy', candidates=links)",
+    `assert prev_page['ref'] == ${JSON.stringify(COLLECTION_PREV_REF)}, prev_page`,
+    `assert prev_page['data']['items'][0]['ref'] == ${JSON.stringify(FIXTURE_REF)}, prev_page`,
+    "assert set(prev_page['links']) == {'next'}, prev_page",
+    `assert prev_page['links']['next']['ref'] == ${JSON.stringify(COLLECTION_REF)}, prev_page`,
+    `reject('集合分页越界', lambda: resolve(${JSON.stringify("e2e-fixture@collection=9")}), RuntimeError)`,
+    "reject('search 非 searchable scope 越界', lambda: search('CSV 验收', scope=collection), RuntimeError)",
+    "",
+    "fetched_candidate = fetch(hit)",
+    "assert isinstance(fetched_candidate, dict) and fetched_candidate.get('ok') is True, fetched_candidate",
+    `assert fetched_candidate.get('ref') == ${JSON.stringify(FIXTURE_REF)}, fetched_candidate`,
+    "assert (fetched_candidate.get('data') or {}).get('address') == 'item=42', fetched_candidate",
+    `fetched_ref = fetch(${JSON.stringify(FIXTURE_REF)})`,
+    "assert isinstance(fetched_ref, dict) and fetched_ref.get('ok') is True, fetched_ref",
+    `assert fetched_ref.get('ref') == ${JSON.stringify(FIXTURE_REF)}, fetched_ref`,
+    "assert (fetched_ref.get('data') or {}).get('address') == 'item=42', fetched_ref",
+    "fetched_next = fetch('下一页', match='fuzzy', candidates=links)",
+    "assert isinstance(fetched_next, dict) and fetched_next.get('ok') is True, fetched_next",
+    `assert fetched_next.get('ref') == ${JSON.stringify(COLLECTION_NEXT_REF)}, fetched_next`,
+    "assert (fetched_next.get('data') or {}).get('page') == 3, fetched_next",
+    "fetched_prev = fetch('上一页', match='fuzzy', candidates=links)",
+    "assert isinstance(fetched_prev, dict) and fetched_prev.get('ok') is True, fetched_prev",
+    `assert fetched_prev.get('ref') == ${JSON.stringify(COLLECTION_PREV_REF)}, fetched_prev`,
+    "assert (fetched_prev.get('data') or {}).get('page') == 1, fetched_prev",
     "",
     "amount = parse_text('金额 1,234.50 元', 'number')",
     "assert type(amount) is Decimal and amount == Decimal('1234.50'), (type(amount), amount)",
@@ -289,8 +437,8 @@ function pythonCode(root, work, pythonVersion) {
     "",
     "with open('out.csv', 'w', encoding='utf-8', newline='') as handle:",
     "    writer = csv.writer(handle)",
-    "    writer.writerow(['query', 'ref', 'type', 'version', 'label', 'fetch'])",
-    "    writer.writerow(['CSV 验收', obj['ref'], obj['type'], obj['version'], data['label'], fetched['text'].strip()])",
+    "    writer.writerow(['query', 'ref', 'type', 'version', 'label', 'fetch', 'next_ref', 'next_version', 'next_text', 'scope_ref'])",
+    "    writer.writerow(['CSV 验收', obj['ref'], obj['type'], obj['version'], data['label'], fetched['text'].strip(), next_page['ref'], next_page['version'], next_page['data']['items'][0]['text'], scoped_hit['ref']])",
     "expected = hashlib.sha256(pathlib.Path('out.csv').read_bytes()).hexdigest()",
     "published = publish('out.csv')",
     "assert isinstance(published, dict) and published.get('ref') == 'file@' + expected, published",
@@ -315,6 +463,7 @@ function pythonCode(root, work, pythonVersion) {
     "    'xlsx': {'ref': published_xlsx['ref'], 'version': xlsx_obj['version']},",
     "    'totals': totals,",
     "    'counts': counts,",
+    "    'collection': {'ref': collection['ref'], 'next': next_page['ref'], 'prev': prev_page['ref'], 'items': len(page_items)},",
     "}))",
   ].join("\n");
 }
@@ -371,6 +520,8 @@ async function main(argv) {
     assert.ok(text.includes("CSV 验收"), "CSV 缺少搜索查询");
     assert.ok(text.includes(FIXTURE_REF), "CSV 缺少对象引用");
     assert.ok(text.includes(FIXTURE_FETCH_TEXT), "CSV 缺少本地插件抓取内容");
+    assert.ok(text.includes(COLLECTION_NEXT_REF), "CSV 缺少分页 next 链接");
+    assert.ok(text.includes("补充核验记录"), "CSV 缺少分页 data.items 内容");
     const xlsx = readFileSync(join(work, "verify.xlsx"));
     const xlsxDigest = createHash("sha256").update(xlsx).digest("hex");
     assert.equal(xlsx.subarray(0, 2).toString("latin1"), "PK", "verify.xlsx 不是 ZIP 工作簿");
@@ -378,8 +529,11 @@ async function main(argv) {
     assert.equal(payload.xlsx?.version, xlsxDigest, "file 对象版本与 XLSX 摘要不一致");
     assert.deepEqual(payload.totals, { 验收: 131450, 变体: 9900 }, "XLSX 分组汇总不一致");
     assert.deepEqual(payload.counts, { 验收: 2, 变体: 1 }, "XLSX 分组计数不一致");
+    assert.equal(payload.collection?.next, COLLECTION_NEXT_REF, "分页 next 链接不一致");
+    assert.equal(payload.collection?.prev, COLLECTION_PREV_REF, "分页 prev 链接不一致");
+    assert.equal(payload.collection?.items, 1, "分页 data.items 数量不一致");
     console.log(
-      `[e2e] CPython ${pythonVersion}: direct search → discover → fuzzy search → resolve/fetch → CSV + 分组 XLSX → publish → resolve: ${payload.ref} / ${payload.xlsx.ref}`,
+      `[e2e] CPython ${pythonVersion}: direct search → discover → fuzzy/scoped search → links/fetch → CSV + 分组 XLSX → publish → resolve: ${payload.ref} / ${payload.xlsx.ref}`,
     );
   } finally {
     cleanup();
