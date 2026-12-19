@@ -82,12 +82,42 @@ describe("asg python --mcp", () => {
   it("只暴露 python 工具且输入契约严格", { timeout: TIMEOUT }, async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name)).toEqual(["python"]);
+    const description = tools[0]!.description ?? "";
+    expect(description).toContain("help");
+    expect(description).toContain("search");
+    expect(description).not.toMatch(
+      /from asg import\s+(discover|search|fetch|resolve|publish|fuzzy_search|fuzzy_match|parse_text)/,
+    );
     const schema = tools[0]!.inputSchema;
     const props = schema.properties as Record<string, Record<string, unknown>>;
     expect(schema.required).toContain("code");
     expect(props.code).toMatchObject({ type: "string" });
     expect(props.packages).toMatchObject({ type: "array", items: { type: "string" } });
     expect(props.timeout_ms).toMatchObject({ type: "integer", minimum: 1, maximum: 300000 });
+  });
+
+  it("直接注入函数，help(search) 可用且覆盖名字不影响下一次调用", { timeout: TIMEOUT }, async () => {
+    const direct = await callPython({
+      code: [
+        "assert callable(search)",
+        "import io, contextlib, asg",
+        "assert all(globals()[name] is getattr(asg, name) for name in asg.__all__)",
+        "out = io.StringIO()",
+        "with contextlib.redirect_stdout(out): help(search)",
+        "text = out.getvalue()",
+        "for word in ('engines', 'variants', 'match'):",
+        "    assert word in text, (word, text)",
+        "search = None",
+        "print('direct_ok')",
+      ].join("\n"),
+    });
+    expect(direct.isError, direct.text).toBe(false);
+    expect(direct.sc).toEqual({ stdout: "direct_ok\n", stderr: "", exitCode: 0 });
+    const next = await callPython({
+      code: "import asg\nassert callable(search) and search is asg.search\nprint('clean')",
+    });
+    expect(next.isError, next.text).toBe(false);
+    expect(next.sc).toEqual({ stdout: "clean\n", stderr: "", exitCode: 0 });
   });
 
   it("真实 discover('pdf', tool='fetch', match='exact') 命中内置抓取能力", { timeout: TIMEOUT }, async () => {

@@ -165,7 +165,6 @@ function pythonCode(root, work, pythonVersion) {
     "from decimal import Decimal",
     "import polars as pl, rapidfuzz, xlsxwriter",
     "from rapidfuzz import fuzz",
-    "from asg import discover, fetch, fuzzy_match, fuzzy_search, parse_text, publish, resolve, search",
     "",
     "def reject(label, fn, error_type):",
     "    try:",
@@ -190,6 +189,10 @@ function pythonCode(root, work, pythonVersion) {
     "assert conn.execute('select 1').fetchone() == (1,)",
     "conn.close()",
     "assert pathlib.Path.cwd().resolve() == WORK_DIR, pathlib.Path.cwd().resolve()",
+    "",
+    `direct_hits = search('42', engines=[${JSON.stringify(FIXTURE_SOURCE_ID)}])`,
+    "assert isinstance(direct_hits, list) and len(direct_hits) == 1, direct_hits",
+    `assert direct_hits[0]['ref'] == ${JSON.stringify(FIXTURE_REF)}, direct_hits`,
     "",
     `found = discover('Python 验收源', tool='search', match='exact')`,
     `matched = [item for item in found if item.get('sourceId') == ${JSON.stringify(FIXTURE_SOURCE_ID)}]`,
@@ -376,7 +379,7 @@ async function main(argv) {
     assert.deepEqual(payload.totals, { 验收: 131450, 变体: 9900 }, "XLSX 分组汇总不一致");
     assert.deepEqual(payload.counts, { 验收: 2, 变体: 1 }, "XLSX 分组计数不一致");
     console.log(
-      `[e2e] CPython ${pythonVersion}: discover → fuzzy search → resolve/fetch → CSV + 分组 XLSX → publish → resolve: ${payload.ref} / ${payload.xlsx.ref}`,
+      `[e2e] CPython ${pythonVersion}: direct search → discover → fuzzy search → resolve/fetch → CSV + 分组 XLSX → publish → resolve: ${payload.ref} / ${payload.xlsx.ref}`,
     );
   } finally {
     cleanup();

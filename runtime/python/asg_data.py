@@ -73,13 +73,35 @@ def _rank(query, items, key, threshold, limit):
 
 
 def fuzzy_search(query, items, *, key=None, threshold=70, limit=10):
-    """按 RapidFuzz 相似度降序返回原对象，同分保持输入顺序。"""
+    """在本地按相似度降序筛选原对象，不调用网关。
+
+    参数:
+        query: 要匹配的查询字符串。
+        items: 可迭代对象，元素可为字符串或 Mapping；返回其中原始对象。
+        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 取 text 或 ref。
+        threshold: 最低相似度分数（0-100），默认 70。
+        limit: 最多返回条数，默认 10。
+
+    返回:
+        按相似度从高到低排列的原对象列表，同分保持输入顺序。
+    """
     items, matches = _rank(query, items, key, threshold, limit)
     return [items[index] for _, _, index in matches]
 
 
 def fuzzy_match(query, items, *, key=None, threshold=70):
-    """返回唯一最高分的原对象；无命中返回 None，最高分并列报 ValueError。"""
+    """在本地返回唯一最高分的原对象，不调用网关。
+
+    参数:
+        query: 要匹配的查询字符串。
+        items: 可迭代对象，元素可为字符串或 Mapping；返回其中原始对象。
+        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 取 text 或 ref。
+        threshold: 最低相似度分数（0-100），默认 70。
+
+    返回:
+        唯一最高分的原对象；无分数达到 threshold 时返回 None；
+        最高分并列时抛出 ValueError，请改用 fuzzy_search 查看候选。
+    """
     items, matches = _rank(query, items, key, threshold, 2)
     if not matches:
         return None
@@ -250,7 +272,17 @@ def _parse_table(text):
 
 
 def parse_text(text, kind):
-    """按指定类型从文本提取 JSON、日期、数字或 Markdown 表格。"""
+    """从文本提取 JSON、日期、数字或 Markdown 表格。
+
+    参数:
+        text: 待解析的字符串。
+        kind: 目标类型，必须是 "json"、"date"、"number" 或 "table"。
+            json 返回对象或数组；date 返回 datetime.date；number 返回 Decimal；
+            table 返回由 Markdown 表格得到的字典列表。
+
+    返回:
+        解析结果；text 不是字符串、kind 不支持或无法解析时抛出 ValueError。
+    """
     if not isinstance(text, str):
         raise ValueError("text 必须是字符串")
     parsers = {

@@ -79,4 +79,51 @@ describe("Python 原子函数组合边界", () => {
       { method: "resolve", params: { ref: "web@https://example.com/b", version: "v2" } },
     ]);
   });
+
+  it("引导直接注入 asg.__all__ 八个函数且与显式导入同一引用", async () => {
+    const names = [
+      "discover", "search", "fetch", "resolve", "publish",
+      "fuzzy_search", "fuzzy_match", "parse_text",
+    ];
+    const { result, seen } = await run([
+      `expected = ${JSON.stringify(names)}`,
+      "missing = [name for name in expected if name not in globals()]",
+      "assert not missing, missing",
+      "injected = {name: globals()[name] for name in expected}",
+      "import asg",
+      "assert sorted(asg.__all__) == sorted(expected), asg.__all__",
+      "from asg import *",
+      "assert all(injected[name] is globals()[name] for name in expected)",
+      "print('injected_ok')",
+    ].join("\n"));
+    expect(result).toEqual({ exitCode: 0, stdout: "injected_ok\n", stderr: "" });
+    expect(seen).toEqual([]);
+  });
+
+  it("无需 import 直接调用 search 已知源仅产生 search 桥接", async () => {
+    const { result, seen } = await run("search('q', engines=['local_sx'])");
+    expect(result).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+    expect(seen).toEqual([
+      { method: "search", params: { query: "q", engines: ["local_sx"] } },
+    ]);
+  });
+
+  it("help(search) 含 engines/variants/match 且不调用宿主", async () => {
+    const { result, seen } = await run("help(search)");
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    for (const word of ["engines", "variants", "match"]) {
+      expect(result.stdout).toContain(word);
+    }
+    expect(seen).toEqual([]);
+  });
+
+  it("脚本覆盖注入名字不污染下一次调用", async () => {
+    const first = await run("assert callable(search)\nsearch = None");
+    expect(first.result).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+    expect(first.seen).toEqual([]);
+    const second = await run("import asg\nassert callable(search) and search is asg.search\nprint('clean')");
+    expect(second.result).toEqual({ exitCode: 0, stdout: "clean\n", stderr: "" });
+    expect(second.seen).toEqual([]);
+  });
 });

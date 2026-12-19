@@ -9,7 +9,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 const CSV = "k,v\n1,2\n";
 const CODE = [
-  "from asg import discover, publish",
+  "help(search)",
   'assert any(x["sourceId"] == "builtin:web" for x in discover("pdf", tool="fetch", match="exact"))',
   `with open("out.csv", "wb") as f: f.write(${JSON.stringify(CSV)}.encode("utf-8"))`,
   'print(publish("out.csv")["ref"])',
@@ -37,7 +37,8 @@ async function main(argv) {
     assert.ok(result.structuredContent, "缺少 structuredContent");
     const { exitCode, stdout } = result.structuredContent;
     assert.equal(exitCode, 0, `退出码非 0：${exitCode}`);
-    assert.equal(stdout.trim(), expected, "发布摘要不符");
+    assert.ok(stdout.includes("search"), "help(search) 缺少输出");
+    assert.equal(stdout.trim().split(/\r?\n/).at(-1), expected, "发布摘要不符");
   } finally {
     await client.close();
   }

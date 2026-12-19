@@ -22,7 +22,21 @@ __all__ = [
 
 
 def discover(query="", **kwargs):
-    """发现能力：query 字符串（可选，最多 256 字符）；kwargs 可含 tool（search/fetch）、match（regex/exact/fuzzy）、limit（1-50）。"""
+    """发现本地能力目录中的搜索或抓取能力，不调用上游。
+
+    参数:
+        query: 可选字符串，最多 256 字符；省略或空字符串用于枚举。
+        tool: 可选，"search" 或 "fetch"。
+        match: 可选，"regex"、"exact" 或 "fuzzy"。
+        limit: 可选整数，范围 1-50。
+
+    其他关键字参数会被严格拒绝。
+
+    返回:
+        list[dict]：能力结果列表，每项含 tool、sourceId、displayName、available、
+        capability 及可选 description。tool="search" 时 capability 含 category、
+        requiresQuery；tool="fetch" 时 capability 含 name。
+    """
     return _call("discover", {"query": query, **kwargs})
 
 
@@ -69,12 +83,43 @@ def _search_params(query, kwargs):
 
 
 def search(query, **kwargs):
-    """搜索：query 非空字符串；engines/categories 可为字符串或 tool 为 search 的发现记录数组，记录仅提取 sourceId 与 capability.category；可选 limit（正整数）。"""
+    """执行一次搜索并返回公开候选列表。
+
+    参数:
+        query: 必填非空白字符串，原始查询词。
+        engines: 可选非空列表；元素为来源 ID 字符串或 discover(tool="search")
+            返回的搜索能力记录，记录中只提取 sourceId。字符串须非空白且不含逗号。
+        categories: 可选非空列表；元素为类别名字符串或搜索能力记录，记录中只提取
+            capability.category。字符串须非空白且不含逗号；只传 engines 不会推断 categories。
+        limit: 可选正整数（>=1），限制合并后的交付数量。
+        match: 可选，仅支持 "fuzzy"：在正式目录中近似选择来源与类别，并为普通文本
+            生成规范化变体；省略时按原规则精确选择。
+        variants: 可选，最多三个非空字符串，作为额外上游查询；显式变体优先于
+            自动规范化变体，可能产生额外上游费用。
+
+    其他关键字参数会被严格拒绝。
+
+    返回:
+        list[dict]：按交付顺序排列的公开候选；每项含必填 "ref"、"text"，以及可选
+        "key"、"version"、"score" 与二元 "range"。内部字段不会暴露。整次搜索失败时
+        抛出 RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取）。
+    """
     return _call("search", _search_params(query, kwargs))
 
 
 def fetch(url, **kwargs):
-    """抓取：url 非空字符串；无其他合法参数。"""
+    """按 URL 抓取内容。
+
+    参数:
+        url: 必填非空白字符串。
+
+    不接受其他关键字参数。
+
+    返回:
+        dict：后端抓取结果对象（含 ok=True 与 text 等字段）；失败时抛出
+        RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取）。
+        读取已有对象引用请使用 resolve，不要用 fetch。
+    """
     return _call("fetch", {"url": url, **kwargs})
 
 
@@ -141,7 +186,28 @@ def _select_candidate(ref, candidates):
 
 
 def resolve(ref, **kwargs):
-    """解析对象：ref 可为字符串或含 ref/可选 version 的 Mapping；match='fuzzy' 时在 candidates 中先匹配再读取。"""
+    """解析对象引用，返回重新读取的对象。
+
+    参数:
+        ref: 必填；非空白引用字符串，或含 ref 与可选 version 的 Mapping。
+            可直接传入 search 候选、resolve 结果或 publish 返回值；从 Mapping
+            只读取 ref 与 version，其余字段不发送给网关。
+        version: 可选非空字符串；指定后必须与对象版本精确匹配。Mapping 中的
+            version 会被沿用，若同时传入不同的显式 version 则抛出 ValueError。
+        match: 可选，"exact"（默认规则）或 "fuzzy"；仅 "fuzzy" 启用候选匹配。
+        candidates: match="fuzzy" 时必填的非空候选列表，例如 search 返回的记录。
+            每项是含 ref、可选 text 和 version 的 Mapping。匹配时精确 ref
+            优先，否则取唯一最高分；无匹配或最高分并列抛出 ValueError，请先用
+            fuzzy_search 查看候选。选定后只向网关发送其 ref 与 version；未启用
+            match="fuzzy" 时传入 candidates 会被拒绝。
+
+    其他关键字参数会被严格拒绝。
+
+    返回:
+        dict：对象结果，含 ok=True、ref、type、data、可选 version 与 text；对象
+        不存在或指定版本不匹配时抛出 RuntimeError，带稳定错误码时为 AsgError
+        （可用 .code 读取，例如 OBJECT_NOT_FOUND、OBJECT_VERSION_MISMATCH）。
+    """
     ref = _resolve_ref(ref, kwargs)
     has_candidates = "candidates" in kwargs
     candidates = kwargs.pop("candidates", None)
@@ -157,5 +223,17 @@ def resolve(ref, **kwargs):
 
 
 def publish(path, **kwargs):
-    """发布本地产物：path 非空路径（支持 pathlib.Path）；无其他合法参数。"""
+    """将调用工作目录 cwd 内的本地产物发布为 file@sha256 引用。
+
+    参数:
+        path: 必填非空路径字符串或 os.PathLike（如 pathlib.Path）；bytes 按 UTF-8
+            解码。仅允许 cwd 内的常规文件，cwd 外路径、符号链接和特殊文件会被拒绝；
+            文件大小受 fetch.max_bytes 限制。
+
+    不接受其他关键字参数。
+
+    返回:
+        dict：{"ref": "file@<64 位小写 SHA-256>"}；失败时抛出 RuntimeError，
+        带稳定错误码时为 AsgError（可用 .code 读取）。该路径检查不是沙箱隔离。
+    """
     return _call("publish", {"path": os.fsdecode(path), **kwargs})

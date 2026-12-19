@@ -2,6 +2,18 @@
 
 > **开发中**：本文描述 `dev` 的本地可信脚本入口，v0.6.0 尚未包含此命令。Linux x64、Linux ARM64 和 Windows x64 发行构建各自内嵌 CPython 3.12.16，直接运行 `asg python -c 'import sys; print(sys.version)'` 即可。源码检出不含解释器二进制，请像下方开发示例一样设置 `ASG_PYTHON`。使用 `--with` 时，指定的解释器需自带 pip。
 
+## Agent 直接调用
+
+在[本地 stdio MCP](#本地-mcp-接入asg-python---mcp) 中只需调用 `python`，唯一必填参数是 `code`：
+
+```json
+{"code":"print(search('量子计算', limit=3))"}
+```
+
+`search` 默认按网关配置选源。若上下文已有来源 ID，直接传给 `engines`；已有对象引用，直接传给 `resolve`。仅在需要找新能力时使用 `discover()`，不要求每次调用先发现。每次执行都是新进程：跨调用可复用上下文里的 ID、引用和版本，同一次执行内可直接传原对象。
+
+CLI 和 MCP 的脚本入口都会把 `asg.__all__` 中的函数放进脚本全局作用域。`help(search)` 可按需查看参数和返回值。自己导入的模块仍使用正常的 Python 导入方式，例如 `from asg import search`。
+
 ## 定位与边界
 
 - `asg python` 在本地以当前用户权限运行可信 Python 脚本，并让脚本直接调用网关的五个原子函数：`discover`、`search`、`fetch`、`resolve`、`publish`。
@@ -36,7 +48,6 @@
 
 ```python
 import polars as pl
-from asg import fuzzy_search, fuzzy_match, parse_text
 
 rows = parse_text('''
 销售明细
@@ -110,11 +121,7 @@ ASG_PYTHON=python3 asg --root "$DEMO/root" python demo.py
 printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/root" python -
 ```
 
-## 五个原子函数
-
-```python
-from asg import discover, search, fetch, resolve, publish
-```
+## 五个网关原子函数
 
 每个函数同步执行一次主机调用；参数按 JSON 序列化后交给宿主的固定白名单桥接层。除下表和各自小节列出的字段外，**其他关键字参数会被严格校验拒绝**，不会透传给后端。返回值转换为 Python 原生 JSON 类型（`dict` / `list` / `str` / `bool` / `int` / `float` / `None`）；主机拒绝或调用失败时抛出 `RuntimeError`，带稳定错误码时抛出其子类 `AsgError`，可直接读取 `exc.code`（例如 `PYTHON_BRIDGE_INVALID_PARAMS`），仅捕获 `RuntimeError` 仍兼容。
 
@@ -214,8 +221,6 @@ from asg import discover, search, fetch, resolve, publish
 
 ```sh
 ASG_PYTHON=python3 asg --root /path/to/configured-root python - <<'PY'
-from asg import discover
-
 for item in discover("PDF", tool="fetch", match="exact", limit=10):
     print(item["sourceId"], item["displayName"], item["available"])
 PY
@@ -229,7 +234,6 @@ PY
 
 ```python
 import csv
-from asg import discover, search, resolve, publish
 
 query = "PDF"
 found = discover(query, tool="search")
@@ -313,7 +317,7 @@ stdio 只暴露一个工具 `python`：
 
 ```json
 {
-  "code": "from asg import publish\nwith open('out.txt', 'w', encoding='utf-8') as f:\n    f.write('ok')\nprint(publish('out.txt')['ref'])",
+  "code": "with open('out.txt', 'w', encoding='utf-8') as f:\n    f.write('ok')\nprint(publish('out.txt')['ref'])",
   "timeout_ms": 60000
 }
 ```

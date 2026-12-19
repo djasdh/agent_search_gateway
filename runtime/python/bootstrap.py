@@ -174,7 +174,11 @@ def _execute(code, bridge):
     module.call = bridge.call
     module.AsgError = AsgError
     sys.modules["_asg_bootstrap"] = module
+    import asg
+
     namespace = {"__name__": "__main__", "__file__": "<asg-python>", "__package__": None}
+    for name in asg.__all__:
+        namespace[name] = getattr(asg, name)
     exec(compile(code, "<asg-python>", "exec"), namespace, namespace)
 
 
