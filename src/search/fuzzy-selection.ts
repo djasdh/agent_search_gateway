@@ -139,7 +139,7 @@ function allCategoryCandidates(catalog: SourceCatalog): CategoryCandidate[] {
   }
   for (const source of catalog.sources) {
     for (const capability of source.capabilities) {
-      addAliases(map, capability.category, capability.aliases);
+      addAliases(map, capability.category, undefined);
     }
   }
   return categoryCandidatesFrom(map);
@@ -154,10 +154,7 @@ function scopedCategoryCandidates(
   const map = new Map<string, Set<string>>();
   for (const capability of source.capabilities) {
     const definition = catalog.categoryByName.get(capability.category);
-    addAliases(map, capability.category, [
-      ...(capability.aliases ?? []),
-      ...(definition?.aliases ?? []),
-    ]);
+    addAliases(map, capability.category, definition?.aliases);
   }
   return categoryCandidatesFrom(map);
 }

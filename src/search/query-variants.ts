@@ -42,9 +42,18 @@ export function validateVariants(value: unknown): VariantValidation {
   return { ok: true, variants };
 }
 
+const BOOLEAN_OPERATORS = new Set(["and", "or", "not"]);
+const PROTOCOL_RELATIVE_URL = /(?:^|\s)\/\/[^\s/]/u;
+const HYPHEN_SEPARATORS = /[-_\u2010\u2011]+/gu;
+
 function hasUrlLike(query: string): boolean {
   const lower = query.toLowerCase();
-  return lower.includes("://") || lower.includes("www.") || lower.includes("data:");
+  return (
+    lower.includes("://") ||
+    lower.includes("www.") ||
+    lower.includes("data:") ||
+    PROTOCOL_RELATIVE_URL.test(lower)
+  );
 }
 
 function hasImageLike(query: string): boolean {
@@ -71,24 +80,30 @@ function hasOperatorPrefix(lower: string): boolean {
 function isOperatorToken(raw: string): boolean {
   const lower = raw.toLowerCase();
   if (hasOperatorSyntax(raw) || hasOperatorPrefix(lower)) return true;
-  return lower === "and" || lower === "or" || lower === "not";
+  return BOOLEAN_OPERATORS.has(lower);
 }
 
 function hasSearchOperator(query: string): boolean {
   return query.toLowerCase().split(/\s+/u).some(isOperatorToken);
 }
 
-function isProtectedQuery(query: string): boolean {
-  if (query.length > MAX_AUTO_VARIANT_INPUT) return true;
-  if (query.includes("@")) return true;
-  return hasUrlLike(query) || hasImageLike(query) || hasSearchOperator(query);
+function isProtectedQuery(normalized: string): boolean {
+  if (normalized.includes("@")) return true;
+  return (
+    hasUrlLike(normalized) || hasImageLike(normalized) || hasSearchOperator(normalized)
+  );
+}
+
+function collapseWhitespace(value: string): string {
+  return value.replace(/\s+/gu, " ").trim();
 }
 
 function autoVariantCandidates(query: string): string[] {
-  if (isProtectedQuery(query)) return [];
+  if (query.length > MAX_AUTO_VARIANT_INPUT) return [];
   const nfkc = query.normalize("NFKC");
-  const collapsed = nfkc.replace(/\s+/gu, " ").trim();
-  const separated = collapsed.replace(/[-_]+/gu, " ").replace(/\s+/gu, " ").trim();
+  if (isProtectedQuery(nfkc)) return [];
+  const collapsed = collapseWhitespace(nfkc);
+  const separated = collapseWhitespace(nfkc.replace(HYPHEN_SEPARATORS, " "));
   return [nfkc, collapsed, separated];
 }
 
