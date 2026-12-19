@@ -176,25 +176,44 @@ const mcpOutputMappingSchema = z
   })
   .strict();
 
-export const mcpSourceSchema = z
+/** MCP 连接与工具绑定：普通搜索源与 adapter_only 来源共用。 */
+const mcpConnectionShape = {
+  transport: mcpTransportSchema,
+  tool: z.string().trim().min(1, "tool 不能为空"),
+  timeout_ms: z.number().int().positive().optional(),
+};
+
+export const mcpSearchSourceSchema = z
   .object({
     type: z.literal("mcp"),
     /** 可选显式选择字段；实例的正式标识仍是 search.sources.<id> 的键。 */
     id: sourceIdSchema.optional(),
-    transport: mcpTransportSchema,
-    tool: z.string().trim().min(1, "tool 不能为空"),
+    ...mcpConnectionShape,
     categories: z
       .array(z.string().trim().min(1, "categories 不能包含空项"))
       .min(1, "categories 至少需要一个类别")
       .refine((items) => new Set(items).size === items.length, "categories 不能包含重复项"),
     input: mcpInputMappingSchema,
     output: mcpOutputMappingSchema,
-    timeout_ms: z.number().int().positive().optional(),
     ...sourceMetadataSchema,
   })
   .strict();
 
-export const configuredSourceSchema = z.discriminatedUnion("type", [
+/** 仅供插件 ctx.mcp.call 使用的 MCP 来源：不进入搜索目录，只保留连接与工具绑定。 */
+export const mcpAdapterOnlySourceSchema = z
+  .object({
+    type: z.literal("mcp"),
+    adapter_only: z.literal(true),
+    ...mcpConnectionShape,
+  })
+  .strict();
+
+export const mcpSourceSchema = z.union([
+  mcpSearchSourceSchema,
+  mcpAdapterOnlySourceSchema,
+]);
+
+export const configuredSourceSchema = z.union([
   searxngSourceSchema,
   mcpSourceSchema,
 ]);

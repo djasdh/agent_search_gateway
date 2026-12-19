@@ -119,6 +119,23 @@
 
 搜索源实例在 `search.sources.<id>` 显式声明，键名即实例 ID；可选的 `id` 字段不替代键名。默认 `search.sources: {}`：未配置时不注册、不探测任何 SearXNG。旧顶层 `searxng`、`search.routing.searxng_role`、`search.engines` 等旧入口启动时明确拒绝并指出字段路径，不静默忽略或回退。
 
+对于只返回文本的工具或专用抓取工具，可用 `adapter_only: true` 仅绑定传输和工具。此模式允许可选的 `timeout_ms`，禁止填写 `categories`、`input`、`output`。实例不进入搜索源目录，也不会被全局搜索调用。示例中的 `reader` 是本地插件 ID，插件需声明 `services: ["mcp"]`，在实际调用中使用 `ctx.mcp.call("article", { url })` 并将返回数据转成标准对象。
+
+```yaml
+search:
+  sources:
+    article:
+      type: mcp
+      adapter_only: true
+      transport: { type: http, url: "https://example.org/mcp" }
+      tool: read_article
+extensions:
+  reader:
+    mcp_sources: [article]
+```
+
+直接参与搜索调度的普通来源仍需完整映射：
+
 | 类型 | 字段 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `type: searxng` | `url` | 是 | 合法 http/https 地址；加载时去除尾部 `/` |

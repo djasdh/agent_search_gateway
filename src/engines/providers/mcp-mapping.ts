@@ -1,10 +1,10 @@
 /** MCP 源显式字段映射：参数写入与结构化结果读取均只走配置路径，不解析自由文本。 */
 
-import type { McpSourceSettings } from "../../settings/index.js";
+import type { McpSearchSourceSettings } from "../../settings/index.js";
 import type { SearchCandidate } from "../provider.js";
 
-type McpInput = McpSourceSettings["input"];
-type McpOutput = McpSourceSettings["output"];
+type McpInput = McpSearchSourceSettings["input"];
+type McpOutput = McpSearchSourceSettings["output"];
 
 export interface McpMappedOutput {
   results: SearchCandidate[];
@@ -145,7 +145,7 @@ function firstItemBilling(output: McpOutput, items: unknown): unknown {
 
 /** 计费字段兼容响应级与逐条位置：优先读取结构化结果根字段，其次取条目首个值。 */
 export function extractMcpBilling(
-  settings: McpSourceSettings,
+  settings: McpSearchSourceSettings,
   structuredContent: unknown,
   items?: unknown,
 ): unknown {
@@ -155,7 +155,7 @@ export function extractMcpBilling(
 
 /** 失败工具结果也可能携带费用；根字段缺失时回退读取配置的 items 条目字段。 */
 export function extractMcpFailureBilling(
-  settings: McpSourceSettings,
+  settings: McpSearchSourceSettings,
   structuredContent: unknown,
 ): unknown {
   const root = rootBilling(settings.output, structuredContent);
@@ -166,7 +166,7 @@ export function extractMcpFailureBilling(
 
 /** 严格校验结构化结果；任一候选非法均使整源失败，不吞成空数组。 */
 export function mapMcpOutput(
-  settings: McpSourceSettings,
+  settings: McpSearchSourceSettings,
   structuredContent: unknown,
 ): McpMappingResult {
   if (!isRecord(structuredContent)) {

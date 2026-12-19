@@ -8,7 +8,7 @@
 import type { EngineProvider, EngineProviderContext } from "./provider.js";
 import { createNamedSearxngProvider, createSearxngProvider } from "./providers/searxng.js";
 import { createMcpProvider } from "./providers/mcp.js";
-import type { McpSourceSettings, SearxngSourceSettings } from "../settings/index.js";
+import type { McpSearchSourceSettings, SearxngSourceSettings } from "../settings/index.js";
 import { asObject } from "./values.js";
 
 export interface ProviderDescriptorTraits {
@@ -60,8 +60,8 @@ export function buildConfiguredSourceProviders(ctx: EngineProviderContext): Engi
     const entry = asObject(raw);
     if (entry.type === "searxng") {
       providers.push(createSearxngConfiguredProvider(id, entry as SearxngSourceSettings));
-    } else if (entry.type === "mcp") {
-      providers.push(createMcpProvider(id, entry as McpSourceSettings));
+    } else if (entry.type === "mcp" && entry.adapter_only !== true) {
+      providers.push(createMcpProvider(id, entry as McpSearchSourceSettings));
     }
   }
   return providers;

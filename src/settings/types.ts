@@ -8,6 +8,8 @@ import type {
   flaresolverrSchema,
   gatewaySchema,
   loggingSchema,
+  mcpAdapterOnlySourceSchema,
+  mcpSearchSourceSchema,
   mcpSourceSchema,
   pluginCacheSchema,
   pluginIndexSchema,
@@ -22,6 +24,13 @@ export type GatewaySettings = z.infer<typeof gatewaySchema>;
 export type LoggingSettings = z.infer<typeof loggingSchema>;
 export type SearxngSourceSettings = z.infer<typeof searxngSourceSchema>;
 export type McpSourceSettings = z.infer<typeof mcpSourceSchema>;
+export type McpSearchSourceSettings = z.infer<typeof mcpSearchSourceSchema>;
+export type McpAdapterOnlySourceSettings = z.infer<typeof mcpAdapterOnlySourceSchema>;
+/** MCP 调用只依赖的共享连接切片：普通搜索源与 adapter_only 来源相同。 */
+export type McpConnectionSettings = Pick<
+  McpSearchSourceSettings,
+  "transport" | "tool" | "timeout_ms"
+>;
 export type ConfiguredSource = z.infer<typeof configuredSourceSchema>;
 export type FlaresolverrSettings = z.infer<typeof flaresolverrSchema>;
 export type SearchSettings = z.infer<typeof searchSchema>;

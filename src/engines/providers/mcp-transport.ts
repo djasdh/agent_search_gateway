@@ -9,7 +9,7 @@ import {
   StreamableHTTPClientTransport,
   type StreamableHTTPClientTransportOptions,
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { McpSourceSettings } from "../../settings/index.js";
+import type { McpConnectionSettings } from "../../settings/index.js";
 import { startDeadline, type DeadlineHandle } from "../../utils/timeout.js";
 import { parseRetryAfter } from "../native/shared.js";
 
@@ -58,7 +58,7 @@ interface OperationState {
 }
 
 export interface McpInvocationRequest {
-  settings: McpSourceSettings;
+  settings: McpConnectionSettings;
   args: Record<string, unknown>;
   signal: AbortSignal;
   timeoutMs: number;
@@ -217,7 +217,7 @@ function attachClientErrorHandler(client: Client, operation: OperationState): vo
 }
 
 function createHttpTransport(
-  settings: McpSourceSettings,
+  settings: McpConnectionSettings,
   operation: OperationState,
 ): StreamableHTTPClientTransport {
   if (settings.transport.type !== "http") throw new Error("MCP transport mismatch");
@@ -236,7 +236,7 @@ function createHttpTransport(
   return new StreamableHTTPClientTransport(new URL(settings.transport.url), options);
 }
 
-function createStdioTransport(settings: McpSourceSettings): StdioClientTransport {
+function createStdioTransport(settings: McpConnectionSettings): StdioClientTransport {
   if (settings.transport.type !== "stdio") throw new Error("MCP transport mismatch");
   return new StdioClientTransport({
     command: settings.transport.command,
@@ -249,7 +249,7 @@ function createStdioTransport(settings: McpSourceSettings): StdioClientTransport
 }
 
 function createTransport(
-  settings: McpSourceSettings,
+  settings: McpConnectionSettings,
   operation: OperationState,
 ): StreamableHTTPClientTransport | StdioClientTransport {
   if (settings.transport.type === "http") return createHttpTransport(settings, operation);
@@ -308,7 +308,7 @@ function requestOptions(
 }
 
 async function executeSession(
-  settings: McpSourceSettings,
+  settings: McpConnectionSettings,
   args: Record<string, unknown>,
   deadline: DeadlineHandle,
   operation: OperationState,

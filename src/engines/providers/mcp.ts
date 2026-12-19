@@ -5,7 +5,7 @@
  * 仅使用官方 @modelcontextprotocol/sdk（MIT）；凭据只从已解析配置读取，不记录原始错误文本。
  */
 
-import type { McpSourceSettings } from "../../settings/index.js";
+import type { McpConnectionSettings, McpSearchSourceSettings } from "../../settings/index.js";
 import type { SourceErrorCategory } from "../../search/source-error.js";
 import { nonEmptyString } from "../values.js";
 import type {
@@ -207,7 +207,7 @@ function attachBilling<T extends object>(result: T, billing: unknown): T {
   return { ...result, billing } as T;
 }
 
-export function resolveMcpTimeoutMs(settings: McpSourceSettings): number {
+export function resolveMcpTimeoutMs(settings: McpConnectionSettings): number {
   const value = settings.timeout_ms;
   if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
   return DEFAULT_TIMEOUT_MS;
@@ -250,7 +250,7 @@ function successResult(
 
 function interpretToolResult(
   id: string,
-  settings: McpSourceSettings,
+  settings: McpSearchSourceSettings,
   result: McpToolResult,
   latencyMs: number,
 ): GatewaySearchResult {
@@ -286,7 +286,7 @@ function interpretToolResult(
 
 async function runMcpSearch(
   id: string,
-  settings: McpSourceSettings,
+  settings: McpSearchSourceSettings,
   query: string,
   options: SourceSearchOptions,
 ): Promise<GatewaySearchResult> {
@@ -314,7 +314,7 @@ async function runMcpSearch(
 /** 为 search.sources.<id> 中的 MCP 实例创建独立 provider。 */
 export function createMcpProvider(
   id: string,
-  settings: McpSourceSettings,
+  settings: McpSearchSourceSettings,
 ): EngineProvider {
   const displayName = nonEmptyString(settings.display_name) ?? id;
   const description = nonEmptyString(settings.description);

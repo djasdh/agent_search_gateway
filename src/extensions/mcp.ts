@@ -11,7 +11,7 @@ import {
   type McpToolResult,
 } from "../engines/providers/mcp-transport.js";
 import type { SourceErrorCategory } from "../search/source-error.js";
-import type { McpSourceSettings, Settings } from "../settings/index.js";
+import type { McpConnectionSettings, Settings } from "../settings/index.js";
 import { currentSignal, type ServiceSignal } from "./service-signal.js";
 
 export type { McpToolResult };
@@ -98,7 +98,7 @@ function assertSourceAllowed(
 function configuredSource(
   sources: McpSourceCatalog,
   sourceId: string,
-): McpSourceSettings {
+): McpConnectionSettings {
   const source = Object.hasOwn(sources, sourceId) ? sources[sourceId] : undefined;
   if (!source || source.type !== "mcp") throw unavailableError();
   return source;
