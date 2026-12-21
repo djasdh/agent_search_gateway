@@ -80,9 +80,9 @@ describe("Python 原子函数组合边界", () => {
     ]);
   });
 
-  it("引导直接注入 asg.__all__ 八个函数且与显式导入同一引用", async () => {
+  it("引导直接注入 asg.__all__ 九个函数且与显式导入同一引用", async () => {
     const names = [
-      "discover", "search", "fetch", "resolve", "publish",
+      "discover", "install", "search", "fetch", "resolve", "publish",
       "fuzzy_search", "fuzzy_match", "parse_text",
     ];
     const { result, seen } = await run([

@@ -23,11 +23,18 @@ import type {
   SourceCapability,
 } from "../engines/provider.js";
 import type { FetchCapability, FetchProvider } from "../fetch/plugins/types.js";
+import { hasBuiltinEngineProvider } from "../engines/registry.js";
 import type { Logger } from "../logger.js";
 import { mcpSourcesSchema } from "../settings/schema.js";
 import { resolveSecretValue } from "../settings/secret-ref.js";
 import { redactString } from "../utils/redact.js";
 import { abortError } from "../utils/timeout.js";
+import {
+  readInstalledAdapter,
+  type AdapterReceipt,
+  type PersistedAdapter,
+} from "./adapter-install.js";
+import { parseAdapterBindings, type AdapterBindings } from "./bindings.js";
 import { deepFreeze, resolvePluginConfig } from "./config.js";
 import {
   pluginLogger,
@@ -38,12 +45,14 @@ import {
 } from "./diagnostics.js";
 import { extensionsDir } from "./install.js";
 import { V2_MANIFEST_FILE, parseManifest, type ExtensionManifest } from "./manifest.js";
+import { createMcpSourceService, type McpServiceHost } from "./mcp.js";
 import {
   createObjectPlugin,
   type ObjectPlugin,
   type ObjectResolveFunction,
 } from "./objects.js";
 import { createPluginBackends, type PluginBackends } from "./paths.js";
+import { AdapterError } from "./repository/index.js";
 import {
   createPluginInvoker,
   type ExtensionServices,
@@ -726,6 +735,31 @@ interface ExtensionLoadContext {
   importModule: ExtensionModuleImporter;
   result: LoadedExtensions;
   objects: Map<string, ObjectPlugin>;
+  loadedAdapters: Map<string, AdapterState>;
+  hooks?: ExtensionLoadHooks;
+}
+
+export interface AdapterMissingState {
+  commands: string[];
+  credentials: string[];
+  configuration: string[];
+}
+
+export type AdapterState = {
+  receipt: AdapterReceipt;
+  available: boolean;
+  missing?: AdapterMissingState;
+};
+
+export interface CommitDelta {
+  manifest: ExtensionManifest;
+  engines: readonly EngineProvider[];
+  fetch: readonly FetchProvider[];
+}
+
+export interface ExtensionLoadHooks {
+  /** 所有校验完成后、提交 loader 内部表前同步调用；失败则不提交。 */
+  onCommit?(delta: CommitDelta): void;
 }
 
 interface PreparedExtension {
@@ -733,11 +767,20 @@ interface PreparedExtension {
   mod: Record<string, unknown>;
   privateContext: PluginPrivateContext;
   invoke: PluginInvoker;
+  resolvedConfig: ResolvedExtensionConfig;
+  bindings?: AdapterBindings;
 }
 
 interface ResolvedExtensionConfig {
   hasConfig: boolean;
   pluginConfig: Readonly<Record<string, unknown>>;
+  missingConfig: string[];
+}
+
+interface StagedExports {
+  object?: ObjectPlugin;
+  fetch?: FetchProvider;
+  engine?: EngineProvider;
 }
 
 async function readExtensionEntries(baseDir: string): Promise<Dirent[]> {
@@ -753,33 +796,18 @@ function isExtensionDirectory(entry: Dirent): boolean {
   return entry.isDirectory() && !entry.name.startsWith(".");
 }
 
-async function readExtensionManifest(
-  load: ExtensionLoadContext,
-  dirName: string,
-  dir: string,
-): Promise<ExtensionManifest | undefined> {
+async function readManifestFromDir(dirName: string, dir: string): Promise<ExtensionManifest> {
   const manifestPath = path.join(dir, V2_MANIFEST_FILE);
-  if (!fsSync.existsSync(manifestPath)) {
-    fail(load.result, load.opts.logger, dirName, `未找到 ${V2_MANIFEST_FILE}`);
-    return undefined;
-  }
+  if (!fsSync.existsSync(manifestPath)) throw new Error(`未找到 ${V2_MANIFEST_FILE}`);
   let text: string;
   try {
     text = await fs.readFile(manifestPath, "utf8");
   } catch (error) {
-    fail(load.result, load.opts.logger, dirName, `无法读取 ${V2_MANIFEST_FILE}：${messageOf(error)}`);
-    return undefined;
+    throw new Error(`无法读取 ${V2_MANIFEST_FILE}：${messageOf(error)}`);
   }
-  let manifest: ExtensionManifest;
-  try {
-    manifest = parseManifest(text, V2_MANIFEST_FILE);
-  } catch (error) {
-    fail(load.result, load.opts.logger, dirName, error);
-    return undefined;
-  }
+  const manifest = parseManifest(text, V2_MANIFEST_FILE);
   if (manifest.id !== dirName) {
-    fail(load.result, load.opts.logger, dirName, `目录名 ${dirName} 与 manifest.id ${manifest.id} 不一致`);
-    return undefined;
+    throw new Error(`目录名 ${dirName} 与 manifest.id ${manifest.id} 不一致`);
   }
   return manifest;
 }
@@ -788,25 +816,77 @@ function hasExplicitConfig(rawConfig: unknown): boolean {
   return isRecord(rawConfig) && Object.keys(rawConfig).length > 0;
 }
 
-function resolveExtensionConfig(
-  load: ExtensionLoadContext,
-  manifest: ExtensionManifest,
-  rawConfig: unknown,
-): ResolvedExtensionConfig | undefined {
-  const resolved = resolvePluginConfig(manifest.config_schema, rawConfig);
-  if (!resolved.ok) {
-    fail(load.result, load.opts.logger, manifest.id, `插件配置无效：${resolved.error}`);
-    return undefined;
-  }
-  // settings 经 zod 后 config 默认是 {}；空对象不算“配置”，避免无谓包装与注入。
-  const hasConfig = manifest.config_schema !== undefined || hasExplicitConfig(rawConfig);
-  return { hasConfig, pluginConfig: deepFreeze(resolved.value) };
+function requiredPropertyKeys(schema: Record<string, unknown>): string[] {
+  return Array.isArray(schema.required)
+    ? schema.required.filter((key): key is string => typeof key === "string")
+    : [];
 }
 
-function extensionBackendsOf(
-  root: string,
+function isPlaceholderConfigString(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return true;
+  if (/^\/path\/to(?:\/|$)/i.test(trimmed)) return true;
+  return /^env:[A-Za-z_][A-Za-z0-9_]*$/i.test(trimmed);
+}
+
+function isConfiguredValue(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === "string") return !isPlaceholderConfigString(value);
+  return true;
+}
+
+function missingRequiredKeys(manifest: ExtensionManifest, rawConfig: unknown): string[] {
+  const schema = manifest.config_schema;
+  if (!isRecord(schema)) return [];
+  const raw = isRecord(rawConfig) ? rawConfig : {};
+  const props = isRecord(schema.properties) ? schema.properties : {};
+  return requiredPropertyKeys(schema).filter((key) => {
+    if (Object.hasOwn(raw, key)) return !isConfiguredValue(raw[key]);
+    const prop = props[key];
+    if (!isRecord(prop) || !Object.hasOwn(prop, "default")) return true;
+    return !isConfiguredValue(prop.default);
+  });
+}
+
+function withoutTopLevelRequired(
+  schema: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!isRecord(schema)) return undefined;
+  const copy = { ...schema };
+  delete copy.required;
+  return copy;
+}
+
+function buildResolvedConfig(
   manifest: ExtensionManifest,
-): PluginBackends | undefined {
+  rawConfig: unknown,
+  value: Record<string, unknown>,
+  missingKeys: readonly string[],
+): ResolvedExtensionConfig {
+  return {
+    hasConfig: manifest.config_schema !== undefined || hasExplicitConfig(rawConfig),
+    pluginConfig: deepFreeze(value),
+    missingConfig: missingKeys.map((key) => `extensions.${manifest.id}.config.${key}`),
+  };
+}
+
+function resolveExtensionConfig(
+  manifest: ExtensionManifest,
+  rawConfig: unknown,
+  allowMissingRequired: boolean,
+): ResolvedExtensionConfig {
+  const missing = missingRequiredKeys(manifest, rawConfig);
+  if (allowMissingRequired && missing.length > 0) {
+    const resolved = resolvePluginConfig(withoutTopLevelRequired(manifest.config_schema), rawConfig);
+    if (!resolved.ok) throw new Error(`插件配置无效：${resolved.error}`);
+    return buildResolvedConfig(manifest, rawConfig, resolved.value, missing);
+  }
+  const resolved = resolvePluginConfig(manifest.config_schema, rawConfig);
+  if (!resolved.ok) throw new Error(`插件配置无效：${resolved.error}`);
+  return buildResolvedConfig(manifest, rawConfig, resolved.value, []);
+}
+
+function extensionBackendsOf(root: string, manifest: ExtensionManifest): PluginBackends | undefined {
   const backendIds = (manifest.backends ?? []).map((backend) => backend.id);
   if (backendIds.length === 0) return undefined;
   return createPluginBackends(root, manifest.id, backendIds);
@@ -816,18 +896,14 @@ async function importExtensionModule(
   load: ExtensionLoadContext,
   manifest: ExtensionManifest,
   dir: string,
-): Promise<Record<string, unknown> | undefined> {
+): Promise<Record<string, unknown>> {
   let mod: unknown;
   try {
     mod = await load.importModule(pathToFileURL(path.join(dir, manifest.entry)).href);
   } catch (error) {
-    fail(load.result, load.opts.logger, manifest.id, `导入 ${manifest.entry} 失败：${messageOf(error)}`);
-    return undefined;
+    throw new Error(`导入 ${manifest.entry} 失败：${messageOf(error)}`);
   }
-  if (!isRecord(mod)) {
-    fail(load.result, load.opts.logger, manifest.id, "入口模块没有可用的命名导出");
-    return undefined;
-  }
+  if (!isRecord(mod)) throw new Error("入口模块没有可用的命名导出");
   return mod;
 }
 
@@ -859,7 +935,8 @@ function createExtensionInvoker(
   manifest: ExtensionManifest,
   privateContext: PluginPrivateContext,
   storageAccount: unknown,
-): PluginInvoker | undefined {
+  mcp: { sources: readonly string[]; host?: McpServiceHost },
+): PluginInvoker {
   try {
     return createPluginInvoker({
       manifest,
@@ -867,38 +944,13 @@ function createExtensionInvoker(
       objectPlugins: load.objects,
       storageAccount,
       context: privateContext,
-      mcpSources: mcpSourcesOf(load.opts.extensionConfig, manifest.id),
+      mcpSources: mcp.sources,
+      ...(mcp.host ? { mcpHost: mcp.host } : {}),
     });
   } catch {
     // CLI 或嵌入方可能传入原始配置；无法确定作用域时不能复用其他账户的数据。
-    fail(
-      load.result,
-      load.opts.logger,
-      manifest.id,
-      "无法绑定插件存储作用域，请检查 storage_account 与私有配置",
-    );
-    return undefined;
+    throw new Error("无法绑定插件存储作用域，请检查 storage_account 与私有配置");
   }
-}
-
-interface PreparedExtensionBase {
-  manifest: ExtensionManifest;
-  storageAccount: unknown;
-  resolvedConfig: ResolvedExtensionConfig;
-}
-
-async function readExtensionManifestConfig(
-  load: ExtensionLoadContext,
-  dirName: string,
-  dir: string,
-): Promise<PreparedExtensionBase | undefined> {
-  const manifest = await readExtensionManifest(load, dirName, dir);
-  if (!manifest) return undefined;
-  // config 的键是 manifest id（不是 engineId）；校验失败时整包跳过。
-  const configEntry = extensionEntry(load.opts.extensionConfig, manifest.id);
-  const resolvedConfig = resolveExtensionConfig(load, manifest, configEntry?.config);
-  if (!resolvedConfig) return undefined;
-  return { manifest, storageAccount: configEntry?.storage_account, resolvedConfig };
 }
 
 function extensionSecretsOf(
@@ -910,22 +962,101 @@ function extensionSecretsOf(
   return deepFreeze(pluginSecretsOf(entry, load.opts.env ?? process.env));
 }
 
+async function readPrivateBindings(
+  dir: string,
+  manifest: ExtensionManifest,
+  overrides: unknown,
+  env: NodeJS.ProcessEnv,
+): Promise<AdapterBindings> {
+  let text: string;
+  try {
+    text = await fs.readFile(path.join(dir, "gateway.yaml"), "utf8");
+  } catch (error) {
+    throw new AdapterError(
+      "ADAPTER_CONFIG_INVALID",
+      `无法读取私有 gateway.yaml：${messageOf(error)}`,
+    );
+  }
+  return parseAdapterBindings(text, manifest, overrides, env);
+}
+
+async function resolveManifestForLoad(
+  dirName: string,
+  dir: string,
+  persisted?: PersistedAdapter,
+): Promise<ExtensionManifest> {
+  if (persisted) return persisted.manifest;
+  return readManifestFromDir(dirName, dir);
+}
+
+function loadEnv(load: ExtensionLoadContext): NodeJS.ProcessEnv {
+  return load.opts.env ?? process.env;
+}
+
+async function resolveBindingsForLoad(
+  dir: string,
+  manifest: ExtensionManifest,
+  overrides: unknown,
+  persisted?: PersistedAdapter,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<AdapterBindings | undefined> {
+  if (!persisted) return undefined;
+  return readPrivateBindings(dir, manifest, overrides, env);
+}
+
+function resolveMcpBinding(
+  load: ExtensionLoadContext,
+  manifest: ExtensionManifest,
+  bindings: AdapterBindings | undefined,
+): { sources: readonly string[]; host?: McpServiceHost } {
+  if (!bindings) return { sources: mcpSourcesOf(load.opts.extensionConfig, manifest.id) };
+  return {
+    sources: bindings.mcpSources,
+    host: createMcpSourceService(bindings.sources),
+  };
+}
+
 async function prepareExtension(
   load: ExtensionLoadContext,
   dirName: string,
   dir: string,
-): Promise<PreparedExtension | undefined> {
-  const base = await readExtensionManifestConfig(load, dirName, dir);
-  if (!base) return undefined;
-  const { manifest, resolvedConfig, storageAccount } = base;
-  const pluginBackends = extensionBackendsOf(load.root, manifest);
+  persisted?: PersistedAdapter,
+): Promise<PreparedExtension> {
+  const env = loadEnv(load);
+  const manifest = await resolveManifestForLoad(dirName, dir, persisted);
+  const configEntry = extensionEntry(load.opts.extensionConfig, manifest.id);
+  const resolvedConfig = resolveExtensionConfig(
+    manifest,
+    configEntry?.config,
+    persisted !== undefined,
+  );
+  const bindings = await resolveBindingsForLoad(
+    dir,
+    manifest,
+    configEntry?.bindings,
+    persisted,
+    env,
+  );
   const mod = await importExtensionModule(load, manifest, dir);
-  if (!mod) return undefined;
   const pluginSecrets = extensionSecretsOf(load, manifest);
+  const pluginBackends = extensionBackendsOf(load.root, manifest);
   const privateContext = buildPrivateContext(resolvedConfig, pluginSecrets, pluginBackends);
-  const invoke = createExtensionInvoker(load, manifest, privateContext, storageAccount);
-  if (!invoke) return undefined;
-  return { manifest, mod, privateContext, invoke };
+  const mcp = resolveMcpBinding(load, manifest, bindings);
+  const invoke = createExtensionInvoker(
+    load,
+    manifest,
+    privateContext,
+    configEntry?.storage_account,
+    mcp,
+  );
+  return {
+    manifest,
+    mod,
+    privateContext,
+    invoke,
+    resolvedConfig,
+    ...(bindings ? { bindings } : {}),
+  };
 }
 
 function withSafeObjectErrors(
@@ -936,6 +1067,7 @@ function withSafeObjectErrors(
     pluginId: plugin.pluginId,
     ...(plugin.displayName !== undefined ? { displayName: plugin.displayName } : {}),
     ...(plugin.description !== undefined ? { description: plugin.description } : {}),
+    ...(plugin.available !== undefined ? { available: plugin.available } : {}),
     objects: plugin.objects,
     resolve: (address, options) =>
       plugin.resolve(address, options).catch((error: unknown) => {
@@ -944,94 +1076,433 @@ function withSafeObjectErrors(
   };
 }
 
-function registerObjectExport(load: ExtensionLoadContext, prepared: PreparedExtension): void {
+function buildObjectExport(load: ExtensionLoadContext, prepared: PreparedExtension): ObjectPlugin | undefined {
   const { manifest, mod, privateContext, invoke } = prepared;
   const definitions = manifest.objects;
-  if (!definitions || definitions.length === 0) return;
+  if (!definitions || definitions.length === 0) return undefined;
   // 对象读取能力由 manifest.objects 声明，不依赖 search / fetch 导出；provides: [] 也可用。
   if (typeof mod.resolve !== "function") {
-    fail(load.result, load.opts.logger, manifest.id, "manifest 声明了 objects，但入口未导出 resolve 函数");
-    return;
+    throw new Error("manifest 声明了 objects，但入口未导出 resolve 函数");
   }
-  if (load.objects.has(manifest.id)) {
-    fail(load.result, load.opts.logger, manifest.id, `对象插件 id 重复：${manifest.id}`);
-    return;
+  const rawResolve = (mod.resolve as ObjectResolveFunction).bind(mod);
+  const plugin = createObjectPlugin({
+    pluginId: manifest.id,
+    displayName: manifest.name,
+    ...(manifest.description !== undefined ? { description: manifest.description } : {}),
+    definitions,
+    resolve: (address, options, ctx) =>
+      invoke(options.signal, (services) => rawResolve(address, options, { ...ctx, ...services })),
+    context: privateContext,
+    objectPlugins: load.objects,
+  });
+  return withSafeObjectErrors(plugin, pluginSecretValues(privateContext));
+}
+
+function buildFetchExport(load: ExtensionLoadContext, prepared: PreparedExtension): FetchProvider | undefined {
+  const { manifest, mod, privateContext, invoke } = prepared;
+  if (!manifest.provides.includes("fetch")) return undefined;
+  if (!isRecord(mod.fetch)) throw new Error("入口未导出 fetch 对象");
+  const plugin = toFetchProvider(manifest, mod.fetch);
+  return withFetchOptions(plugin, privateContext, invoke);
+}
+
+function buildSearchExport(load: ExtensionLoadContext, prepared: PreparedExtension): EngineProvider | undefined {
+  const { manifest, mod, privateContext, invoke } = prepared;
+  if (!manifest.provides.includes("search")) return undefined;
+  if (!isRecord(mod.engine)) throw new Error("入口未导出 engine 对象");
+  return withExtensionOptions(
+    toEngineProvider(manifest, mod.engine),
+    load.opts,
+    privateContext,
+    invoke,
+  );
+}
+
+function buildStagedExports(
+  load: ExtensionLoadContext,
+  prepared: PreparedExtension,
+): StagedExports {
+  const object = buildObjectExport(load, prepared);
+  const fetch = buildFetchExport(load, prepared);
+  const engine = buildSearchExport(load, prepared);
+  return {
+    ...(object ? { object } : {}),
+    ...(fetch ? { fetch } : {}),
+    ...(engine ? { engine } : {}),
+  };
+}
+
+function hasAdapterIdConflict(load: ExtensionLoadContext, id: string): boolean {
+  return (
+    load.objects.has(id) ||
+    load.result.fetch.some((plugin) => plugin.id === id) ||
+    load.result.engines.some((provider) => provider.pluginId === id)
+  );
+}
+
+function assertEngineAvailable(
+  load: ExtensionLoadContext,
+  engine: EngineProvider,
+  rejectBuiltin: boolean,
+): void {
+  if (load.result.engines.some((item) => item.id === engine.id)) {
+    throw new AdapterError("ADAPTER_CONFLICT", `search 插件 id 冲突：${engine.id}`);
   }
-  try {
-    const rawResolve = (mod.resolve as ObjectResolveFunction).bind(mod);
-    const plugin = createObjectPlugin({
-      pluginId: manifest.id,
-      displayName: manifest.name,
-      ...(manifest.description !== undefined ? { description: manifest.description } : {}),
-      definitions,
-      resolve: (address, options, ctx) =>
-        invoke(options.signal, (services) =>
-          rawResolve(address, options, { ...ctx, ...services }),
-        ),
-      context: privateContext,
-      objectPlugins: load.objects,
-    });
-    load.objects.set(
-      manifest.id,
-      withSafeObjectErrors(plugin, pluginSecretValues(privateContext)),
-    );
-  } catch (error) {
-    fail(load.result, load.opts.logger, manifest.id, error);
+  if (rejectBuiltin && hasBuiltinEngineProvider(engine.id)) {
+    throw new AdapterError("ADAPTER_CONFLICT", `search 插件 id 与内置源冲突：${engine.id}`);
   }
 }
 
-function registerFetchExport(load: ExtensionLoadContext, prepared: PreparedExtension): void {
-  const { manifest, mod, privateContext, invoke } = prepared;
-  if (!manifest.provides.includes("fetch")) return;
-  if (!isRecord(mod.fetch)) {
-    fail(load.result, load.opts.logger, manifest.id, "入口未导出 fetch 对象");
-    return;
-  }
-  if (load.result.fetch.some((plugin) => plugin.id === manifest.id)) {
-    fail(load.result, load.opts.logger, manifest.id, `fetch 插件 id 重复：${manifest.id}`);
-    return;
-  }
-  try {
-    const plugin = toFetchProvider(manifest, mod.fetch);
-    load.result.fetch.push(withFetchOptions(plugin, privateContext, invoke));
-  } catch (error) {
-    fail(load.result, load.opts.logger, manifest.id, error);
+function assertObjectConflict(manifest: ExtensionManifest, object: ObjectPlugin | undefined): void {
+  if (!object) return;
+  if (manifest.id === "web" || manifest.id === "file") {
+    throw new AdapterError("ADAPTER_CONFLICT", `对象命名空间保留：${manifest.id}`);
   }
 }
 
-function registerSearchExport(load: ExtensionLoadContext, prepared: PreparedExtension): void {
-  const { manifest, mod, privateContext, invoke } = prepared;
-  if (!manifest.provides.includes("search")) return;
-  if (!isRecord(mod.engine)) {
-    fail(load.result, load.opts.logger, manifest.id, "入口未导出 engine 对象");
-    return;
+function assertFetchConflict(load: ExtensionLoadContext, fetch: FetchProvider | undefined): void {
+  if (!fetch) return;
+  if (load.result.fetch.some((plugin) => plugin.id === fetch.id)) {
+    throw new AdapterError("ADAPTER_CONFLICT", `fetch 插件 id 冲突：${fetch.id}`);
   }
+}
+
+/** V1 新注册策略：跨类型适配器 ID 与内置命名空间都视为冲突。 */
+function assertV1Conflicts(
+  load: ExtensionLoadContext,
+  manifest: ExtensionManifest,
+  staged: StagedExports,
+): void {
+  if (hasAdapterIdConflict(load, manifest.id)) {
+    throw new AdapterError("ADAPTER_CONFLICT", `适配器 id 冲突：${manifest.id}`);
+  }
+  assertObjectConflict(manifest, staged.object);
+  assertFetchConflict(load, staged.fetch);
+  if (staged.engine) assertEngineAvailable(load, staged.engine, true);
+}
+
+/** 旧无收据 V2 兼容：保留原有加载语义，允许同名覆盖内置 provider。 */
+function assertLegacyConflicts(
+  load: ExtensionLoadContext,
+  manifest: ExtensionManifest,
+  staged: StagedExports,
+): void {
+  if (staged.object && load.objects.has(manifest.id)) {
+    throw new AdapterError("ADAPTER_CONFLICT", `对象插件 id 重复：${manifest.id}`);
+  }
+  if (staged.fetch && load.result.fetch.some((plugin) => plugin.id === staged.fetch!.id)) {
+    throw new AdapterError("ADAPTER_CONFLICT", `fetch 插件 id 重复：${staged.fetch.id}`);
+  }
+  if (staged.engine && load.result.engines.some((item) => item.id === staged.engine!.id)) {
+    throw new AdapterError("ADAPTER_CONFLICT", `search 插件 id 重复：${staged.engine.id}`);
+  }
+}
+
+function assertNoRegistrationConflicts(
+  load: ExtensionLoadContext,
+  manifest: ExtensionManifest,
+  staged: StagedExports,
+  adapterV1: boolean,
+): void {
+  if (adapterV1) assertV1Conflicts(load, manifest, staged);
+  else assertLegacyConflicts(load, manifest, staged);
+}
+
+function withEngineAdapterAvailability(
+  provider: EngineProvider,
+  available: boolean,
+): EngineProvider {
+  if (available) return provider;
+  return { ...provider, available: () => false };
+}
+
+function withFetchAdapterAvailability(
+  provider: FetchProvider,
+  available: boolean,
+): FetchProvider {
+  if (!available) return { ...provider, available: () => false };
+  if (provider.available) return provider;
+  return { ...provider, available: () => true };
+}
+
+function decorateStagedAvailability(
+  staged: StagedExports,
+  available: boolean,
+): StagedExports {
+  return {
+    ...(staged.object ? { object: { ...staged.object, available } } : {}),
+    ...(staged.fetch
+      ? { fetch: withFetchAdapterAvailability(staged.fetch, available) }
+      : {}),
+    ...(staged.engine
+      ? { engine: withEngineAdapterAvailability(staged.engine, available) }
+      : {}),
+  };
+}
+
+function singleList<T>(value: T | undefined): T[] {
+  return value === undefined ? [] : [value];
+}
+
+function notifyCommit(
+  load: ExtensionLoadContext,
+  prepared: PreparedExtension,
+  staged: StagedExports,
+): void {
+  const hook = load.hooks?.onCommit;
+  if (!hook) return;
+  hook({
+    manifest: prepared.manifest,
+    engines: singleList(staged.engine),
+    fetch: singleList(staged.fetch),
+  });
+}
+
+function commitStaged(
+  load: ExtensionLoadContext,
+  prepared: PreparedExtension,
+  staged: StagedExports,
+): void {
+  notifyCommit(load, prepared, staged);
+  if (staged.object) load.objects.set(prepared.manifest.id, staged.object);
+  if (staged.fetch) load.result.fetch.push(staged.fetch);
+  if (staged.engine) load.result.engines.push(staged.engine);
+}
+
+function isPathCommand(command: string): boolean {
+  return command.includes("/") || command.includes("\\") || /^[A-Za-z]:/.test(command);
+}
+
+function executableExtensions(env: NodeJS.ProcessEnv): string[] {
+  const raw = env.PATHEXT;
+  if (!raw && process.platform !== "win32") return [""];
+  const source = raw ?? ".COM;.EXE;.BAT;.CMD";
+  const extensions = new Set<string>([""]);
+  for (const part of source.split(";")) {
+    const trimmed = part.trim();
+    if (trimmed.length === 0) continue;
+    const normalized = trimmed.startsWith(".") ? trimmed : `.${trimmed}`;
+    extensions.add(normalized);
+    extensions.add(normalized.toLowerCase());
+  }
+  return [...extensions];
+}
+
+function isExecutableFile(candidate: string, extensionMatched: boolean): boolean {
   try {
-    const provider = withExtensionOptions(
-      toEngineProvider(manifest, mod.engine),
-      load.opts,
-      privateContext,
-      invoke,
-    );
-    if (load.result.engines.some((item) => item.id === provider.id)) {
-      fail(load.result, load.opts.logger, manifest.id, `search 插件 id 重复：${provider.id}`);
-      return;
+    const stat = fsSync.statSync(candidate);
+    if (!stat.isFile()) return false;
+    if (process.platform === "win32" || extensionMatched) return true;
+    fsSync.accessSync(candidate, fsSync.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function commandBases(command: string, env: NodeJS.ProcessEnv): string[] {
+  if (isPathCommand(command)) return [command];
+  const dirs = (env.PATH ?? "").split(path.delimiter).filter((dir) => dir.length > 0);
+  return dirs.map((dir) => path.join(dir, command));
+}
+
+function commandExists(command: string, env: NodeJS.ProcessEnv): boolean {
+  const trimmed = command.trim();
+  if (trimmed.length === 0) return false;
+  const extensions = executableExtensions(env);
+  return commandBases(trimmed, env).some((base) => extensions.some((extension) => (
+    isExecutableFile(`${base}${extension}`, extension.length > 0)
+  )));
+}
+
+function credentialExists(name: string, env: NodeJS.ProcessEnv): boolean {
+  return (env[name] ?? "").trim().length > 0;
+}
+
+function uniqueStrings(values: Iterable<string>): string[] {
+  return [...new Set(values)];
+}
+
+function filterReplacedRequirements(
+  base: readonly string[],
+  replaced: readonly string[] | undefined,
+): string[] {
+  if (!replaced || replaced.length === 0) return [...base];
+  const removed = new Set(replaced);
+  return base.filter((item) => !removed.has(item));
+}
+
+function requiredCommands(
+  persisted: PersistedAdapter,
+  bindings: AdapterBindings | undefined,
+): string[] {
+  const requirements = bindings?.requirements;
+  return uniqueStrings([
+    ...filterReplacedRequirements(persisted.requires.commands, requirements?.replacedCommands),
+    ...(requirements?.commands ?? []),
+  ]);
+}
+
+function requiredCredentials(
+  persisted: PersistedAdapter,
+  bindings: AdapterBindings | undefined,
+): string[] {
+  const requirements = bindings?.requirements;
+  return uniqueStrings([
+    ...filterReplacedRequirements(
+      persisted.requires.credentials,
+      requirements?.replacedCredentials,
+    ),
+    ...(requirements?.credentials ?? []),
+  ]);
+}
+
+function configValueAt(rawConfig: unknown, segments: readonly string[]): unknown {
+  let current: unknown = isRecord(rawConfig) ? rawConfig : {};
+  for (const segment of segments) {
+    if (!isRecord(current) || !Object.hasOwn(current, segment)) return undefined;
+    current = current[segment];
+  }
+  return current;
+}
+
+function missingEngineConfig(
+  manifestId: string,
+  engine: EngineProvider | undefined,
+  rawConfig: unknown,
+): string[] {
+  const prefix = `config:extensions.${manifestId}.config.`;
+  const missing: string[] = [];
+  for (const requirement of engine?.requires ?? []) {
+    if (!requirement.startsWith(prefix)) continue;
+    const pathText = requirement.slice(prefix.length);
+    const value = configValueAt(rawConfig, pathText.split("."));
+    if (!isConfiguredValue(value)) missing.push(requirement.slice("config:".length));
+  }
+  return missing;
+}
+
+function buildAdapterResult(
+  load: ExtensionLoadContext,
+  persisted: PersistedAdapter,
+  prepared: PreparedExtension,
+  staged: StagedExports,
+): AdapterState {
+  const env = loadEnv(load);
+  const commands = requiredCommands(persisted, prepared.bindings)
+    .filter((command) => !commandExists(command, env));
+  const credentials = requiredCredentials(persisted, prepared.bindings)
+    .filter((name) => !credentialExists(name, env));
+  const configuration = uniqueStrings([
+    ...prepared.resolvedConfig.missingConfig,
+    ...missingEngineConfig(
+      prepared.manifest.id,
+      staged.engine,
+      prepared.resolvedConfig.pluginConfig,
+    ),
+    ...(prepared.bindings?.requirements.configuration ?? []),
+  ]);
+  const missing = { commands, credentials, configuration };
+  const available =
+    missing.commands.length === 0 &&
+    missing.credentials.length === 0 &&
+    missing.configuration.length === 0;
+  return {
+    receipt: persisted.receipt,
+    available,
+    ...(available ? {} : { missing }),
+  };
+}
+
+async function loadDirectory(
+  load: ExtensionLoadContext,
+  dirName: string,
+  dir: string,
+  persisted?: PersistedAdapter,
+): Promise<AdapterState | undefined> {
+  const prepared = await prepareExtension(load, dirName, dir, persisted);
+  const staged = buildStagedExports(load, prepared);
+  assertNoRegistrationConflicts(load, prepared.manifest, staged, persisted !== undefined);
+  const result = persisted
+    ? buildAdapterResult(load, persisted, prepared, staged)
+    : undefined;
+  const committed = result ? decorateStagedAvailability(staged, result.available) : staged;
+  commitStaged(load, prepared, committed);
+  if (!result) return undefined;
+  load.loadedAdapters.set(prepared.manifest.id, result);
+  return result;
+}
+
+function createLoadContext(
+  loader: ExtensionLoader,
+  hooks?: ExtensionLoadHooks,
+): ExtensionLoadContext {
+  return {
+    root: loader.root,
+    baseDir: loader.baseDir,
+    opts: loader.opts,
+    importModule: loader.importModule,
+    result: loader.result,
+    objects: loader.result.objects as Map<string, ObjectPlugin>,
+    loadedAdapters: loader.loadedAdapters,
+    ...(hooks ? { hooks } : {}),
+  };
+}
+
+async function scanExtensions(loader: ExtensionLoader): Promise<LoadedExtensions> {
+  const load = createLoadContext(loader);
+  const entries = await readExtensionEntries(loader.baseDir);
+  // 排序保证错误与注册顺序稳定（import 顺序不影响已安装集合）。
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!isExtensionDirectory(entry)) continue;
+    const dir = path.join(loader.baseDir, entry.name);
+    try {
+      const persisted = await readInstalledAdapter(loader.root, entry.name);
+      await loadDirectory(load, entry.name, dir, persisted ?? undefined);
+    } catch (error) {
+      fail(load.result, load.opts.logger, entry.name, error);
     }
-    load.result.engines.push(provider);
-  } catch (error) {
-    fail(load.result, load.opts.logger, manifest.id, error);
   }
+  return load.result;
 }
 
-async function loadExtensionEntry(load: ExtensionLoadContext, entry: Dirent): Promise<void> {
-  if (!isExtensionDirectory(entry)) return;
-  const dirName = entry.name;
-  const dir = path.join(load.baseDir, dirName);
-  const prepared = await prepareExtension(load, dirName, dir);
-  if (!prepared) return;
-  registerObjectExport(load, prepared);
-  registerFetchExport(load, prepared);
-  registerSearchExport(load, prepared);
+/** 正式扩展加载器：启动扫描与进程内动态加载共用同一套校验、冲突检查与提交逻辑。 */
+export class ExtensionLoader {
+  readonly root: string;
+  readonly baseDir: string;
+  readonly opts: LoadExtensionsOptions;
+  readonly importModule: ExtensionModuleImporter;
+  readonly result: LoadedExtensions;
+  readonly loadedAdapters = new Map<string, AdapterState>();
+
+  constructor(root: string, opts: LoadExtensionsOptions = {}) {
+    this.root = root;
+    this.baseDir = extensionsDir(root);
+    this.opts = opts;
+    this.importModule = opts.importModule ?? DEFAULT_IMPORT;
+    this.result = { fetch: [], engines: [], objects: new Map(), errors: [] };
+  }
+
+  scan(): Promise<LoadedExtensions> {
+    return scanExtensions(this);
+  }
+
+  /** 动态加载一个已持久化 V1 适配器；失败时保持注册表不变并抛出稳定错误码。 */
+  async loadPersisted(
+    persisted: PersistedAdapter,
+    hooks?: ExtensionLoadHooks,
+  ): Promise<AdapterState> {
+    const load = createLoadContext(this, hooks);
+    let result: AdapterState | undefined;
+    try {
+      result = await loadDirectory(load, persisted.manifest.id, persisted.dir, persisted);
+    } catch (error) {
+      if (error instanceof AdapterError) throw error;
+      throw new AdapterError("ADAPTER_LOAD_FAILED", messageOf(error));
+    }
+    if (!result) throw new AdapterError("ADAPTER_LOAD_FAILED", "适配器加载未产生结果");
+    return result;
+  }
 }
 
 /**
@@ -1043,22 +1514,6 @@ export async function loadExtensions(
   root: string,
   opts: LoadExtensionsOptions = {},
 ): Promise<LoadedExtensions> {
-  const objects = new Map<string, ObjectPlugin>();
-  const result: LoadedExtensions = { fetch: [], engines: [], objects, errors: [] };
-  const baseDir = extensionsDir(root);
-  const entries = await readExtensionEntries(baseDir);
-  const load: ExtensionLoadContext = {
-    root,
-    baseDir,
-    opts,
-    importModule: opts.importModule ?? DEFAULT_IMPORT,
-    result,
-    objects,
-  };
-
-  // 排序保证错误与注册顺序稳定（import 顺序不影响已安装集合）。
-  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-    await loadExtensionEntry(load, entry);
-  }
-  return result;
+  const loader = new ExtensionLoader(root, opts);
+  return loader.scan();
 }

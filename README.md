@@ -12,8 +12,20 @@
 - [无状态搜索需求](docs/stateless-search-requirements.md)
 - [回归检查](docs/testing.md)
 - [Python MCP 与脚本](docs/python.md)
-- [适配器仓库协议（草案）](docs/adapter-repository-contract.md)
-- [适配器运行时契约（草案）](docs/adapter-runtime-contract.md)
+- [适配器仓库协议](docs/adapter-repository-contract.md)
+- [适配器运行时契约](docs/adapter-runtime-contract.md)
+
+## 扩展与适配器仓库
+
+扩展可从静态适配器仓库安装。仓库列表在独立的 `<root>/repositories.yaml`，不写入 `gateway.yaml`；`official` 默认指向 `github:djasdh/asg-adapters` 的 `main`。生产端 `asg-adapters` 或网关项目发布到 GitHub 之前，可先用本地仓库验证：
+
+```sh
+asg --root /path/to/asg-root extensions repo add local /path/to/asg-adapters
+asg --root /path/to/asg-root extensions search --repo local "天气"
+asg --root /path/to/asg-root extensions install local:open-meteo-cmer81
+```
+
+`extensions repo list/add/remove/enable/disable/update` 管理仓库配置与索引缓存；`extensions install [repo:]adapterId` 精确安装并支持同源有效安装的离线复用（旧 GitHub Release 安装和 `extensions search` 保留，`extensions search --repo <name>` 查询仓库索引）。随包安装的私有 `gateway.yaml` 定义包内 MCP 来源，可在主配置用 `extensions.<id>.bindings.<source>.transport` 完整替换传输；覆盖只在当前 Node 宿主装配进程内合成，不写回磁盘、不隐式同步，也不热替换已加载版本。详见 [扩展开发与适配器仓库](docs/extensions.md)。
 
 ## Agent 接入：直接调用 `python`
 
@@ -25,6 +37,7 @@
 
 无需导入网关函数或预先列出来源。已知源可直接传 `engines=[来源ID]`；需要找新来源时用 `discover('论文')`，查参数用 `help(search)`。脚本在网关所在机器上以服务进程的用户权限运行。
 
+- 适配器仓库使用 `discover(repository=...)` 发现、`install(target)` 安装并立即在当前 Node 宿主加载；不新增平台专用函数，业务由 agent 组合 `discover`、`install`、`search`、`fetch`、`resolve`、`publish`。HTTP `/mcp` 与 stdio 宿主持有已加载状态并在多个 Python 脚本间共享，每个脚本仍是新 Python 进程；已加载版本的更新/卸载在下一个 Node 宿主进程生效，不热替换或隐式同步。详见 [Python MCP 与脚本](docs/python.md)。
 - 只需 `python` 一个工具时，stdio 客户端也可启动 `node /安装目录/bin/asg.mjs python --mcp`。两种接入的参数与输出一致。
 - `asg python report.py`：发行包已预装 Polars、RapidFuzz 和 XlsxWriter，可离线处理表格、匹配对象和生成 Excel。其他依赖仍可通过 `--with` 指定。
 - 发行构建内嵌 CPython 3.12.16，源码开发可通过 `ASG_PYTHON` 指定解释器。详见 [Python MCP 与脚本入口](docs/python.md)。

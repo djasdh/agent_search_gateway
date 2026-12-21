@@ -16,7 +16,8 @@ import type { Reporter } from "../output.js";
 const USAGE =
   "用法: asg python [--with <name[==version]>]... (-c <code> | - | <script.py>)\n" +
   "      asg python --mcp  启动仅含 python 的 stdio 服务；HTTP /mcp 已默认提供 python\n\n" +
-  "在调用目录执行本地 Python；首次调用 discover/search/fetch/resolve/publish 时才按 --root 装配网关。";
+  "在调用目录执行本地 Python；首次调用 discover/search/fetch/resolve/publish 时才按 --root 装配网关。" +
+  "install 或其他本地业务调用同样按 --root 装配宿主；discover(repository=...) 仅查询仓库元数据，不调用上游且不装配宿主。";
 
 function usage(message: string): never {
   throw new CliError("UNEXPECTED", EXIT.USAGE, message);

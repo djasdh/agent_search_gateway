@@ -154,7 +154,7 @@ const mcpStdioTransportSchema = z
   })
   .strict();
 
-const mcpTransportSchema = z.discriminatedUnion("type", [
+export const mcpTransportSchema = z.discriminatedUnion("type", [
   mcpHttpTransportSchema,
   mcpStdioTransportSchema,
 ]);
@@ -550,12 +550,29 @@ export const mcpSourcesSchema = z
   .array(sourceIdSchema, "mcp_sources 必须是源 ID 字符串数组")
   .refine((items) => new Set(items).size === items.length, "mcp_sources 不能包含重复项");
 
+/** 用户对适配器私有 MCP 来源的传输覆盖：只为声明的来源完整替换 transport。 */
+const extensionBindingsSchema = z.preprocess(
+  (raw, ctx) => {
+    validateRecordKeys(raw, ctx, sourceIdSchema, "extensions.bindings");
+    return raw;
+  },
+  z.record(
+    z.string(),
+    z
+      .object({
+        transport: mcpTransportSchema,
+      })
+      .strict(),
+  ),
+);
+
 const extensionSchema = z
   .object({
     routing: extensionRoutingSchema.default(() => extensionRoutingSchema.parse({})),
     config: z.record(z.string(), z.unknown()).default(() => ({})),
     storage_account: storageAccountSchema.optional(),
     mcp_sources: mcpSourcesSchema.optional(),
+    bindings: extensionBindingsSchema.optional(),
   })
   .strict();
 

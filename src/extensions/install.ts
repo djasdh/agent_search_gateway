@@ -12,6 +12,7 @@ import path from "node:path";
 import { download, fetchJson, sha256File } from "../../scripts/install/http.mjs";
 import { CliError, EXIT } from "../cli/errors.js";
 import { GATEWAY_VERSION } from "../version.js";
+import { withWriteLock } from "./write-lock.js";
 import {
   V2_MANIFEST_FILE,
   isValidEntryName,
@@ -664,10 +665,11 @@ export async function installExtension(
     assertManifestMatchesRelease(manifest, version, release);
     const entryUrl = requireEntryAsset(manifest, release);
 
-    staging = path.join(baseDir, `.staging-${manifest.id}-${rand}`);
+    const stagedDir = path.join(baseDir, `.staging-${manifest.id}-${rand}`);
+    staging = stagedDir;
     await downloadStagedFiles(
       pending,
-      staging,
+      stagedDir,
       manifest,
       entryUrl,
       checksumsUrl,
@@ -675,9 +677,27 @@ export async function installExtension(
     );
 
     const target = path.join(baseDir, manifest.id);
-    const trash = await swapIntoPlace(target, staging, baseDir, manifest.id, rand);
-    success = true;
-    await removeTrashDirectory(trash, runtime.logger);
+    try {
+      await withWriteLock(runtime.root, manifest.id, async () => {
+        if (isAdapterRepositoryInstall(target)) {
+          throw new CliError(
+            "PLUGIN_FAILED",
+            EXIT.FAIL,
+            `扩展 ${manifest.id} 已由适配器仓库安装，拒绝用 Release 覆盖`,
+          );
+        }
+        const trash = await swapIntoPlace(target, stagedDir, baseDir, manifest.id, rand);
+        success = true;
+        await removeTrashDirectory(trash, runtime.logger);
+      });
+    } catch (error) {
+      if (error instanceof CliError) throw error;
+      throw new CliError(
+        "PLUGIN_FAILED",
+        EXIT.FAIL,
+        `安装 ${manifest.id} 失败：${messageOf(error)}`,
+      );
+    }
 
     runtime.logger(`已安装 ${manifest.id} ${manifest.version}`);
     return buildInstalledInfo(manifest, target);
@@ -823,6 +843,10 @@ export function loadInstalledManifest(root: string, id: string): ExtensionManife
   return manifest;
 }
 
+function isAdapterRepositoryInstall(target: string): boolean {
+  return fs.existsSync(path.join(target, ".installation.json"));
+}
+
 /** 卸载第三方插件：只删 data/extensions/<id>，不触碰网关配置。 */
 export async function removeExtension(
   root: string,
@@ -832,14 +856,27 @@ export async function removeExtension(
     throw new CliError("PLUGIN_UNKNOWN", EXIT.INVALID, `插件 id 不合法：${id}`);
   }
 
-  const target = path.join(extensionsDir(root), id);
-  if (!(await exists(target))) {
-    throw new CliError("PLUGIN_UNKNOWN", EXIT.INVALID, `未安装第三方扩展：${id}`);
-  }
-
+  const baseDir = extensionsDir(root);
+  const target = path.join(baseDir, id);
   try {
-    await fsp.rm(target, { recursive: true, force: true });
+    await withWriteLock(root, id, async () => {
+      if (!(await exists(target))) {
+        throw new CliError("PLUGIN_UNKNOWN", EXIT.INVALID, `未安装第三方扩展：${id}`);
+      }
+      const trash = path.join(baseDir, `.trash-${id}-${randomBytes(6).toString("hex")}`);
+      try {
+        await fsp.rename(target, trash);
+      } catch (error) {
+        throw new CliError(
+          "PLUGIN_FAILED",
+          EXIT.FAIL,
+          `删除扩展 ${id} 失败：${messageOf(error)}`,
+        );
+      }
+      await fsp.rm(trash, { recursive: true, force: true }).catch(() => {});
+    });
   } catch (error) {
+    if (error instanceof CliError) throw error;
     throw new CliError("PLUGIN_FAILED", EXIT.FAIL, `删除扩展 ${id} 失败：${messageOf(error)}`);
   }
   return { id, removed: true };

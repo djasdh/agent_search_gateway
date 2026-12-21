@@ -344,6 +344,7 @@ function sanitizeObjectPlugin(
     ...(plugin.description !== undefined
       ? { description: sanitizePublicText(plugin.description, secretValues) }
       : {}),
+    ...(plugin.available !== undefined ? { available: plugin.available } : {}),
     objects: plugin.objects.map((item) => sanitizeObjectDefinition(item, secretValues)),
   };
 }

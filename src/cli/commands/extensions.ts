@@ -60,6 +60,12 @@ import {
   type RunPluginSetupResult,
 } from "../../extensions/setup/runner.js";
 import type { SetupAction } from "../../extensions/setup/types.js";
+import {
+  parseAdapterTarget,
+  runAdapterInstall,
+  runRepositoryCommand,
+  runRepositorySearch,
+} from "./extensions-adapter.js";
 
 const RESTART_NOTICE = "整栈重启会断开所有 MCP 连接。";
 
@@ -73,18 +79,22 @@ const SECRET_USAGE =
   "用法: asg extensions secret <id> --name <name> --stdin | --clear";
 
 const INSTALL_USAGE =
-  "用法: asg extensions install <owner/repo>[@version] [--backend <id>]... [--no-setup]";
+  "用法: asg extensions install <target> [--backend <id>]... [--no-setup]\n" +
+  "  <target> 为仓库适配器 [repo:]adapterId，或旧版 GitHub 插件 owner/repo[@version]";
 
 const SETUP_USAGE =
   "用法: asg extensions setup <id> [--backend <id>]... [--status] [--uninstall]";
 
 const REMOVE_USAGE = "用法: asg extensions remove <id> [--keep-data] [--force]";
 
-const USAGE = `用法: asg extensions <search|install|setup|list|remove|config|secret> ...
+const USAGE = `用法: asg extensions <search|install|setup|list|remove|config|secret|repo> ...
 
-  search [query] [--limit N]       搜索 topic:asg-plugin 的 GitHub 仓库
-  install <owner/repo>[@version] [--backend <id>]... [--no-setup]
-                                   下载、校验并安装第三方插件；默认执行 manifest 声明的全部后端 setup
+  search [query] [--limit N] [--repo <name>]
+                                   默认搜索 topic:asg-plugin 的 GitHub 仓库；
+                                   --repo 时从已配置适配器仓库索引发现能力
+  install <target> [--backend <id>]... [--no-setup]
+                                   <target> 为仓库适配器 [repo:]adapterId，幂等持久化并报告版本与状态；
+                                   或旧版 GitHub 插件 owner/repo[@version]，下载、校验并执行 manifest 声明的全部后端 setup
   setup <id> [--backend <id>]... [--status] [--uninstall]
                                    单独执行已安装插件的 setup（默认 action=install）
   list                             列出已安装的第三方插件与后端状态
@@ -94,9 +104,12 @@ const USAGE = `用法: asg extensions <search|install|setup|list|remove|config|s
                                    读写 gateway.yaml → extensions.<id>.config
   secret <id> --name <name> --stdin | --clear
                                    写/删 secrets.yaml → extensions.<id>.<name>
+  repo <list|add|remove|enable|disable|update> ...
+                                   管理适配器仓库配置与索引缓存
 
 说明：install/setup/remove 执行插件 setup 后不会自动重启网关；
-重启服务（或下次运行 asg engines）后生效。config / secret 写入后会整栈重启一次。`;
+重启服务（或下次运行 asg engines）后生效。仓库适配器安装不加载运行时，
+已运行进程执行 install 可复用；config / secret 写入后会整栈重启一次。`;
 
 export type SetupRunner = (options: RunPluginSetupOptions) => Promise<RunPluginSetupResult>;
 
@@ -279,10 +292,10 @@ export function parseInstallTarget(value: string): { repo: string; version?: str
   return { repo, version };
 }
 
-function validateSearchLimit(limit: number | undefined): void {
+function validateSearchLimit(limit: number | undefined, max = 100): void {
   if (limit === undefined) return;
-  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
-    throw usageError("--limit 必须是 1..100 的整数");
+  if (!Number.isInteger(limit) || limit < 1 || limit > max) {
+    throw usageError(`--limit 必须是 1..${max} 的整数`);
   }
 }
 
@@ -303,12 +316,29 @@ function searchRequestParams(
   };
 }
 
-async function runSearch(args: string[]): Promise<CommandResult> {
+function parseRepositoryOption(args: string[]): string | undefined {
+  const repository = takeValue(args, "--repo");
+  if (repository === undefined) return undefined;
+  if (repository.length === 0 || repository.startsWith("-")) {
+    usage("--repo 需要仓库名");
+  }
+  return repository;
+}
+
+async function runSearch(
+  root: string,
+  reporter: Reporter,
+  args: string[],
+): Promise<CommandResult> {
+  const repository = parseRepositoryOption(args);
   const limit = takeNumber(args, "--limit");
-  validateSearchLimit(limit);
+  validateSearchLimit(limit, repository === undefined ? 100 : 50);
   assertNoUnknownSearchFlags(args);
 
   const query = args.join(" ").trim();
+  if (repository !== undefined) {
+    return runRepositorySearch(root, reporter, repository, query, limit);
+  }
   const results = await api.search(searchRequestParams(query, limit));
   return {
     data: { query: query || null, results },
@@ -430,12 +460,21 @@ function formatSetupResult(value: unknown): string {
   }
 }
 
-interface InstallArgs {
+interface LegacyInstallArgs {
+  kind: "legacy";
   noSetup: boolean;
   requested: string[];
   repo: string;
   version: string | undefined;
 }
+
+interface AdapterInstallArgs {
+  kind: "adapter";
+  requested: string[];
+  target: string;
+}
+
+type InstallArgs = LegacyInstallArgs | AdapterInstallArgs;
 
 function parseInstallArgs(args: string[]): InstallArgs {
   const noSetup = takeFlag(args, "--no-setup");
@@ -445,11 +484,16 @@ function parseInstallArgs(args: string[]): InstallArgs {
     throw usageError(INSTALL_USAGE);
   }
 
-  const { repo, version } = parseInstallTarget(positional[0]!);
-  if (!isValidRepo(repo)) {
-    throw usageError(`仓库格式应为 owner/name：${repo}`);
+  const target = positional[0]!;
+  if (target.includes("/")) {
+    const { repo, version } = parseInstallTarget(target);
+    if (!isValidRepo(repo)) {
+      throw usageError(`仓库格式应为 owner/name：${repo}`);
+    }
+    return { kind: "legacy", noSetup, requested, repo, version };
   }
-  return { noSetup, requested, repo, version };
+  parseAdapterTarget(target);
+  return { kind: "adapter", requested, target };
 }
 
 // 安装 API 不返回 manifest，无法在下载前校验 --backend；这里包装错误，
@@ -517,13 +561,11 @@ function formatInstallSetupLine(setupReport: SetupReport, noSetup: boolean): str
   return `setup: 已跳过${noSetup ? "（--no-setup）" : ""}`;
 }
 
-async function runInstall(
+async function runLegacyInstall(
   root: string,
   reporter: Reporter,
-  args: string[],
+  { noSetup, requested, repo, version }: LegacyInstallArgs,
 ): Promise<CommandResult> {
-  const { noSetup, requested, repo, version } = parseInstallArgs(args);
-
   const result = await api.install({
     root,
     repo,
@@ -564,6 +606,19 @@ async function runInstall(
       "重启网关后生效。",
     ].join("\n"),
   };
+}
+
+async function runInstall(
+  root: string,
+  reporter: Reporter,
+  args: string[],
+): Promise<CommandResult> {
+  const parsed = parseInstallArgs(args);
+  if (parsed.kind === "legacy") return runLegacyInstall(root, reporter, parsed);
+  if (parsed.requested.length > 0) {
+    throw usageError("--backend 不适用于仓库适配器安装");
+  }
+  return runAdapterInstall(root, parsed.target);
 }
 
 function runList(root: string, reporter: Reporter, args: string[]): CommandResult {
@@ -1429,7 +1484,8 @@ type ExtensionsSubcommandHandler = (
 ) => Promise<CommandResult> | CommandResult;
 
 const EXTENSION_SUBCOMMANDS = new Map<string, ExtensionsSubcommandHandler>([
-  ["search", (_root, _reporter, args) => runSearch(args)],
+  ["search", (root, reporter, args) => runSearch(root, reporter, args)],
+  ["repo", (root, reporter, args) => runRepositoryCommand(root, reporter, args)],
   ["install", (root, reporter, args) => runInstall(root, reporter, args)],
   ["setup", (root, reporter, args) => runSetup(root, reporter, args)],
   ["list", (root, reporter, args) => runList(root, reporter, args)],
@@ -1450,6 +1506,6 @@ export const run: CommandFn = async ({ root, reporter, rest }) => {
   const message =
     subcommand === undefined
       ? USAGE
-      : `未知 extensions 子命令：${subcommand}（可用: search | install | setup | list | remove | config | secret）`;
+      : `未知 extensions 子命令：${subcommand}（可用: search | install | setup | list | remove | config | secret | repo）`;
   throw usageError(message);
 };

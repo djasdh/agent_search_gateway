@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.7.0 — 2026-12-21
+
+**新增静态适配器仓库 V1 分发、安装与进程内使用。** 生产端 `asg-adapters` 按协议提供 `repository.json`、`catalog/index.json` 与 `adapters/<adapterId>/`；网关通过独立 `<root>/repositories.yaml` 消费。两个项目发布到 GitHub 之前可先用 `type: local` 本地仓库验证。详见 [适配器仓库协议](https://github.com/djasdh/agent_search_gateway/blob/v0.7.0/docs/adapter-repository-contract.md)与[适配器运行时契约](https://github.com/djasdh/agent_search_gateway/blob/v0.7.0/docs/adapter-runtime-contract.md)。
+
+- 新增 `asg extensions repo list|add <name> <source> [--ref]|remove|enable|disable|update [name]` 管理仓库配置与索引缓存；`asg extensions search --repo <name>` 查询指定仓库能力目录，旧 GitHub `topic:asg-plugin` 搜索保留。
+- 新增 `asg extensions install [repo:]adapterId` 精确安装静态仓库适配器，支持同源有效安装离线复用、幂等返回与冲突/完整性错误码；旧 `<owner/repo>[@version]` GitHub Release 安装与 `--backend`/`--no-setup` 保留。
+- 安装包必须包含稳定 `adapter.json`、V2 manifest、单文件 `index.mjs` 与私有 `gateway.yaml`；索引/安装按原始字节校验 `packageSha256` 与文件摘要。私有 `gateway.yaml` 仅定义包内 `adapter_only` MCP 来源与 `mcp_sources`；用户可在主配置 `extensions.<id>.bindings.<source>.transport` 完整替换传输，不写回磁盘、不跨进程隐式同步。
+- Python 仅扩展 `discover(query, tool=..., match=..., limit=..., repository=...)` 与新增 `install(target)`；`search`、`fetch`、`resolve`、`publish` 及其他接口保持兼容，不新增平台专用函数，平台业务由 agent 组合调用。`install` 成功后返回 ACK 并立即在当前 Node 宿主可见；缺少外部命令/凭据/配置时返回 `available=False` 与 `missing`，不阻止落盘加载。
+- 明确进程模型：HTTP `/mcp` 与 stdio 长期 Node 宿主持有加载状态并在多个 Python 脚本子进程间共享；每次 Python 脚本仍是新子进程，CLI `asg python` 每次新 Node 宿主。已加载版本不热替换，更新/卸载在下一个 Node 宿主进程生效；磁盘 `data/extensions/<id>/` 是共享事实，无全局 IPC、后台同步或隐式升级。
+- 目录、配置与文档更新：`repositories.yaml` 与 `gateway.yaml` 一样作为本地实例配置被 `.gitignore` 忽略；README、扩展开发、Python 指南与插件作者 skill 同步补充生产端/网关本地仓库流程、前提与最小脚本。
+
 ## 0.6.2 — 2026-12-19
 
 **HTTP `/mcp` 默认提供 `python`。** 升级后直接使用原连接调用 `python`，例如 `{"code":"print(search('量子计算', limit=3))"}`。原有工具全部保留，无需另启 stdio 服务。详见 [Python 接入指南](https://github.com/djasdh/agent_search_gateway/blob/v0.6.2/docs/python.md)。

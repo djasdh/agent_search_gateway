@@ -1,10 +1,10 @@
 # Adapter Repository Protocol V1
 
-> **状态：Draft / 尚未实现。** 本文定义静态适配器仓库的目录、元数据、校验与发布规则；当前网关、`asg-adapters` 生产目录和 Python 接口均尚未实现本协议。示例与新增字段不代表现有行为。运行时安装、加载与调用语义见 [Adapter Runtime Contract V1](adapter-runtime-contract.md)。
+> 本文定义静态适配器仓库的目录、元数据、校验与发布规则；自网关 0.7.0 起实现本协议。运行时安装、加载与调用语义见 [Adapter Runtime Contract V1](adapter-runtime-contract.md)。
 
 ## 1. 范围、标识与消费端配置
 
-静态仓库可为 GitHub 仓库、HTTPS 静态站点或本地目录，只提供不可变文件与索引，不提供动态服务端。
+静态仓库可为 GitHub 仓库、HTTPS 静态站点或本地目录，只提供不可变文件与索引，不提供动态服务端。生产端项目（`asg-adapters`）或网关项目尚未发布到 GitHub 时，可先用本地目录作为 `type: local` 仓库验证；发布后再使用 GitHub/HTTPS 来源。
 
 | 名称 | 规则 |
 | --- | --- |
@@ -15,7 +15,7 @@
 | 运行时对象引用 | `adapterId@address`；网关按第一个 `@` 分发 |
 | 搜索源 ID | 独立于 `adapterId`（例如 `gateway.search:<name>` 或配置实例键），不得当作安装 ID |
 
-消费端仓库配置位于**独立文件** `<root>/repositories.yaml`，不是 `gateway.yaml` 的顶层字段（**草案新增，当前 schema 不接受**）：
+消费端仓库配置位于**独立文件** `<root>/repositories.yaml`，不是 `gateway.yaml` 的顶层字段：
 
 ```yaml
 version: 1
@@ -125,7 +125,7 @@ repositories:
     "name": "示例笔记",
     "description": "读取示例笔记对象与搜索能力。",
     "aliases": ["notes"],
-    "gatewayMin": "0.6.2",
+    "gatewayMin": "0.7.0",
     "packageSha256": "<adapter.json 原始字节的 64 位小写 SHA-256>",
     "requires": {
       "commands": ["npx"],
@@ -177,7 +177,7 @@ repositories:
   "id": "example-notes",
   "version": "1.2.0",
   "kind": "extension",
-  "gateway_min": "0.6.2",
+  "gateway_min": "0.7.0",
   "requires": {
     "commands": ["npx"],
     "credentials": ["NOTES_API_KEY"]
@@ -225,9 +225,9 @@ repositories:
 
 包内容变化必须提高 `version`，不得在同一 `adapterId`/`version` 下用不同字节覆盖已发布包。
 
-### 3.4 现有实现差异
+### 3.4 与既有安装的兼容
 
-- `asg-adapters/catalog/index.json` 目前只含现有字段子集，尚无 `adapter.json`、`repository.json` 与增强字段；`factory/publish.mjs` 当前发布 `verification.json`、`generation.json`，生产端须按本协议调整。
-- `asg-adapters/factory/files.mjs` 现有 `validId` 为 `^[a-z][a-z0-9_-]{0,99}$` 且排除 `web`/`file`；V1 要求改用网关 V2 ID 规则并保留排除。
-- `factory/check.mjs` 目前只检查配置与入口语法；生产端须补充正式 ASG 验证、正式能力目录提取、入口独立性与结构/实测状态分离。
-- 网关当前 `src/settings/schema.ts` 没有 `repositories.yaml` 支持；`src/extensions/install.ts` 仍是 GitHub Release 路径，V1 静态仓库发现与安装由运行时契约实现，旧路径保持兼容。
+- V1 仓库安装与旧 V2、旧 GitHub Release 安装并存；旧目录没有 `.installation.json` 收据时继续按既有兼容规则加载并使用主配置，V1 安装不得静默覆盖无收据目录。
+- 生产端 `asg-adapters` 的 `factory` 工具链须按本协议生成 `repository.json`、稳定的 `adapter.json`、入口单文件及增强字段目录索引；`adapter.json` 与 `repository.json` 不得包含易变信息。
+- 生产端发布前的结构校验与业务实测必须通过正式 ASG 验证（真实 manifest 解析、真实网关加载与运行验证，并从正式能力目录提取 `capabilities`），静态语法检查不能替代。
+- 仓库缓存与安装失败保留上一份有效数据；消费端不以 HTTP 200、提交锁定或文件存在代替摘要校验。

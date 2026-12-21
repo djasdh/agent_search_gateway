@@ -1,7 +1,7 @@
 # Extension V2 接口契约
 
 - 状态：运行期唯一契约
-- 当前版本：0.6.0 只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）
+- 当前版本：0.7.0 只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）；静态适配器仓库分发格式见 [适配器仓库协议](adapter-repository-contract.md)，运行时安装与 Python 接口见 [适配器运行时契约](adapter-runtime-contract.md)
 - 本文描述现行 V2 接口
 
 ---
@@ -1149,16 +1149,22 @@ interface SetupContext {
 ```text
 data/
 ├── extensions/<extension-id>/
+│   ├── adapter.json           # V1 仓库包元数据（旧式安装可无）
 │   ├── asg-extension.json
-│   └── <entry>
+│   ├── index.mjs              # V1 固定入口（旧式安装入口名由 manifest 指定）
+│   ├── gateway.yaml           # V1 随包私有配置（旧式安装可无）
+│   ├── .installation.json     # V1 安装收据（旧式安装可无）
 ├── extension-data/<extension-id>/
 │   ├── state.json
 │   ├── backends.json
 │   ├── backends/<backend-id>/
 │   └── tmp/
+├── repository-cache/          # 静态适配器仓库索引缓存
 ├── plugin-cache.sqlite        # 插件缓存库；仅声明 cache 且实际使用 ctx.cache 时按需创建
 └── plugin-index.sqlite        # 插件向量索引库；仅声明 index 且实际调用 ctx.index 时按需创建
 ```
+
+`<root>/repositories.yaml` 是独立的静态适配器仓库配置（不写入 `gateway.yaml`）；V1 包的安装、来源与 Python 接口见[适配器运行时契约](adapter-runtime-contract.md)。
 
 ### 6.2 配置
 
@@ -1169,6 +1175,7 @@ gateway.yaml
   embedding                   # 共享文本向量来源配置（索引与语义重排复用，见 3.7）
   extensions.<extension-id>.config
   extensions.<extension-id>.storage_account   # 可选、非敏感账户别名（持久缓存/索引/文件授权共用，见 3.6）
+  extensions.<extension-id>.bindings.<source>.transport   # 仅 V1 包内来源的传输覆盖
 
 secrets.yaml
   extensions.<extension-id>.<name>
@@ -1182,6 +1189,7 @@ secrets.yaml
 - config / secret 写入后整站重启。
 - extension 生命周期不自动重启。
 - `plugin_cache` 与 `plugin_index` 为网关顶层配置；`storage_account` 由宿主显式配置，不属于 `config` / secret，也不写入 `pluginConfig`；其持久作用域隔离适用于缓存、向量索引与文件授权/元数据，语义见 3.6。缓存库与索引库均按需创建；Node 运行环境缺少内置 `node:sqlite` 时 `ctx.cache` 缺省，索引另需启用 embedding 探针成功与 `sqlite-vec`。
+- `extensions.<extension-id>.bindings.<source>.transport` 只用于 V1 包内声明的私有 MCP 来源，按来源完整替换 `transport`；只在该 Node 宿主进程装配时合成，不写回包内文件或磁盘主配置，不跨进程隐式同步或热替换。规则见[适配器运行时契约](adapter-runtime-contract.md) 3.4。
 
 ### 6.3 backends.json
 
@@ -1207,7 +1215,15 @@ secrets.yaml
 ### 7.1 V2 命令
 
 ```text
+asg extensions repo list
+asg extensions repo add <name> <source> [--ref <ref>]
+asg extensions repo remove <name>
+asg extensions repo enable <name>
+asg extensions repo disable <name>
+asg extensions repo update [name]
+asg extensions search [query] [--limit N] [--repo <name>]
 asg extensions install <owner/repo>[@version] [--backend <id>]... [--no-setup]
+asg extensions install [repo:]adapterId
 asg extensions setup <id> [--backend <id>]... [--status] [--uninstall]
 asg extensions list
 asg extensions remove <id> [--keep-data] [--force]
@@ -1219,9 +1235,13 @@ asg extensions secret <id> ...
 
 | 命令 | 自动重启 |
 | --- | --- |
-| `extensions install` / `setup` / `remove` | 否 |
+| `extensions repo ...` / `extensions search` | 否，只读配置/索引缓存或只读 |
+| `extensions install [repo:]adapterId` | 否，只写磁盘；已运行进程不热加载 |
+| 旧式 `extensions install` / `setup` / `remove` | 否 |
 | `extensions config` / `secret` | 是，整站重启一次 |
 | `extensions list` | 否，只读 |
+
+用户对包内私有 MCP 来源的传输覆盖写入 `gateway.yaml → extensions.<id>.bindings.<source>.transport`（按来源完整替换 `transport`，不写回包内文件；规则见[适配器运行时契约](adapter-runtime-contract.md) 3.4）。
 
 ### 7.3 `extensions list --json`
 

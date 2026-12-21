@@ -165,7 +165,7 @@ describe("asg extensions install", () => {
   it("缺少参数 / 非法仓库 / 非法版本按用法错误处理", async () => {
     for (const args of [
       ["install"],
-      ["install", "owner"],
+      ["install", "owner/"],
       ["install", "owner/repo@nope"],
       ["install", "owner/repo@1.0.0", "extra"],
     ]) {

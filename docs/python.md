@@ -12,11 +12,13 @@
 
 `search` 默认按网关配置选源。若上下文已有来源 ID，直接传给 `engines`；已有对象引用，直接传给 `resolve`。仅在需要找新能力时使用 `discover()`，不要求每次调用先发现。每次执行都是新进程：跨调用可复用上下文里的 ID、引用和版本，同一次执行内可直接传原对象。
 
+从静态适配器仓库发现和安装也使用同一组函数：`discover(repository=...)` 查询已启用的仓库，`install(target)` 安装并立即在当前宿主加载。Python 只扩展这两个入口，不提供平台专用函数；搜索、抓取和对象读取等业务由脚本（agent）按需组合。仓库配置位于独立的 `<root>/repositories.yaml`，详见[适配器仓库协议](adapter-repository-contract.md)与[适配器运行时契约](adapter-runtime-contract.md)。
+
 CLI 和 MCP 的脚本入口都会把 `asg.__all__` 中的函数放进脚本全局作用域。`help(search)` 可按需查看参数和返回值。自己导入的模块仍使用正常的 Python 导入方式，例如 `from asg import search`。
 
 ## 定位与边界
 
-- `asg python` 在本地以当前用户权限运行可信 Python 脚本，并让脚本直接调用网关的五个原子函数：`discover`、`search`、`fetch`、`resolve`、`publish`。
+- `asg python` 在本地以当前用户权限运行可信 Python 脚本，并让脚本直接调用网关的六个原子函数：`discover`、`install`、`search`、`fetch`、`resolve`、`publish`。
 - **不是沙箱**：不要用它运行不可信代码；除 `publish` 的本地产物路径检查外，不要依赖它提供系统级隔离。
 - **本地不依赖 HTTP 监听**：执行脚本和调用原子函数不需要先启动网关的 HTTP/MCP 服务，也不需要通过 HTTP 回环访问网关；配置中的搜索源或插件仍可能按自身配置访问外部网络。
 - **HTTP 执行**：脚本在网关机器运行，使用网关已有的搜索、抓取、扩展和文件存储服务。能够调用 `/mcp` 的客户端也能以网关用户权限执行 Python。配置了 `gateway.token` 时沿用原有 Bearer 认证。
@@ -34,9 +36,16 @@ CLI 和 MCP 的脚本入口都会把 `asg.__all__` 中的函数放进脚本全�
 
 ## 配置根与工作目录
 
-- **本地 CLI 与 stdio 的配置根（config root）**：由全局选项 `--root <dir>` 指定（未指定时沿用 `asg` 现有的根解析）。首次调用任一原子函数时，才按需从该根读取 `gateway.yaml`、`secrets.yaml` 和本地扩展配置并装配本地宿主。
+- **本地 CLI 与 stdio 的配置根（config root）**：由全局选项 `--root <dir>` 指定（未指定时沿用 `asg` 现有的根解析）。冷启动的仓库发现（`discover(..., repository=...)`）只读取该根下的 `repositories.yaml`、本地安装收据与当前宿主加载状态，不读取 `gateway.yaml`、`secrets.yaml`、扩展配置或扩展入口；首次其它原子调用（本地 `discover`/`search`/`fetch`/`resolve`/`publish`/`install`）时才按需读取配置并装配本地宿主。
 - **工作目录（cwd）**：Python 子进程的工作目录是调用 `asg` 时所在的目录，不是 `--root`。脚本相对路径、脚本内的相对文件读写以及 `publish` 的路径边界都以这个 cwd 为准。
 - 两者相互独立：可以从任意工作目录通过 `--root` 指向另一套配置根。只做纯计算时，配置根可以是空目录，不需要存在 `gateway.yaml`，也不会启动网关。
+
+### 宿主装配与多进程
+
+- 每次 `asg python` CLI 调用启动一个独立的 Node 宿主进程；每个 Python 脚本又在新的 Python 子进程中执行，脚本变量与模块状态不跨调用共享。
+- HTTP `/mcp` 与 `asg python --mcp` 是长期运行的 Node 宿主；同一宿主处理的多个 Python 脚本共享该宿主的已加载扩展与注册表，但每个脚本仍是独立 Python 子进程。
+- `install` 成功返回即表示同一脚本以及同一 Node 宿主后续脚本可立即使用新能力；它不会替换当前宿主已经加载的旧版本。已加载版本的更新或卸载只在下一个 Node 宿主进程生效（重启 HTTP/stdio 服务或新开 CLI 进程）。
+- `data/extensions/<id>/` 是各进程共享的磁盘安装事实；普通 `search` / `fetch` / `resolve` / `publish` 不读取仓库、不扫描安装目录。没有后台同步或热替换；需要其他宿主生效时由其新进程按需加载磁盘上的最新包。
 
 脚本执行期限为 5 分钟，标准输出和错误输出各保留前 1 MiB。大量数据请写文件并用 `publish` 交付。需要在脚本退出后继续运行的后台程序，应将其标准流显式重定向到文件或 `subprocess.DEVNULL`；继承脚本的管道会导致 CLI 等待管道关闭。
 
@@ -121,26 +130,62 @@ ASG_PYTHON=python3 asg --root "$DEMO/root" python demo.py
 printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/root" python -
 ```
 
-## 五个网关原子函数
+## 六个网关原子函数
 
 每个函数同步执行一次主机调用；参数按 JSON 序列化后交给宿主的固定白名单桥接层。除下表和各自小节列出的字段外，**其他关键字参数会被严格校验拒绝**，不会透传给后端。返回值转换为 Python 原生 JSON 类型（`dict` / `list` / `str` / `bool` / `int` / `float` / `None`）；主机拒绝或调用失败时抛出 `RuntimeError`，带稳定错误码时抛出其子类 `AsgError`，可直接读取 `exc.code`（例如 `PYTHON_BRIDGE_INVALID_PARAMS`），仅捕获 `RuntimeError` 仍兼容。
 
-### `discover(query="", **kwargs)`
+### `discover(query="", *, tool=None, match="fuzzy", limit=10, repository=False)`
 
-发现搜索、抓取和对象能力。`discover` 只读本地能力目录，不调用上游。
+发现搜索、抓取和对象能力。`repository=False`（默认）只读本地能力目录，不调用上游、不读取仓库；`repository=True` 查询所有已启用仓库，`repository="<name>"` 查询指定仓库，只读取仓库索引/有效缓存与本地收据、宿主状态，不下载或执行包代码、不探测上游。
 
 | 参数 | 类型 | 必填 | 约束 |
 | --- | --- | --- | --- |
 | `query` | `str` | 否 | 最长 256 字符；省略或空字符串可用于枚举 |
-| `tool` | `str` | 否 | `"search"`、`"fetch"` 或 `"object"`。对象行的 `capability.type` 是对象类型，`searchable` 表示是否声明范围搜索 |
-| `match` | `str` | 否 | `"regex"`、`"exact"` 或 `"fuzzy"` |
-| `limit` | `int` | 否 | 1–50 |
+| `tool` | `str` | 否 | `"search"`、`"fetch"` 或 `"object"`；`None` 表示不过滤（桥接转发时省略，不传 `null`）。对象行的 `capability.type` 是对象类型，`searchable` 表示是否声明范围搜索 |
+| `match` | `str` | 否 | `"regex"`、`"exact"` 或 `"fuzzy"`（默认） |
+| `limit` | `int` | 否 | 1–50，默认 10 |
+| `repository` | `bool` 或 `str` | 否 | `False` 只查本地；`True` 查所有已启用仓库；非空字符串为仓库名 |
 
-返回能力结果列表。每项包含 `tool`、`sourceId`、`displayName`、`available`、`capability`，以及可选的 `description`：
+返回能力结果列表。本地结果每项包含 `tool`、`sourceId`、`displayName`、`available`、`capability`，以及可选的 `description`：
 
 - `tool == "search"` 时，`capability` 包含 `category`、`requiresQuery`，可选 `description`、`aliases`、`examples`。
 - `tool == "fetch"` 时，`capability` 包含 `name`，可选 `description`、`aliases`、`examples`。
 - `tool == "object"` 时，`sourceId` 是对象命名空间，不是搜索引擎 ID。使用 `scope` 传入实际对象引用，而非发现记录。
+
+`repository=True` 或字符串时，每条结果在能力字段之外还包含 `repository`（仓库名）、`adapterId`、`version`、`packageSha256`、`verification`（仓库业务实测状态 `passed`/`partial`/`failed`/`untested`）、`requires`、`installed`、`loaded`、`available`。静态字段取自仓库索引，`installed` / `loaded` / `available` 取自本地收据与当前宿主状态；多仓结果按仓库与能力去重。未配置或禁用仓库报 `REPOSITORY_NOT_FOUND`，`repositories.yaml` 声明非法报 `REPOSITORY_INVALID`；每个仓库独立读取，单仓失败时回退有效缓存并记录日志，全部失败才抛错，部分失败仍返回其他仓库候选。
+
+### `install(target)`
+
+从静态适配器仓库安装并加载扩展。`target` 只接受两种形式：
+
+1. **精确字符串** `"[repository:]adapterId"`：省略仓库名时为 `official`；按精确 ID 解析，不做模糊匹配、别名解析或把搜索源 ID 当作安装目标。仓库未配置或已禁用报 `REPOSITORY_NOT_FOUND`。
+2. **发现记录**（来自 `discover(..., repository=...)` 的映射）：只读取并转发 `repository`、`adapterId`、`packageSha256`，其余字段忽略；索引重新解析后若摘要不一致报 `ADAPTER_SNAPSHOT_CHANGED`。
+
+安装前先查找同源且有效的现有安装：命中时直接离线复用，不下载、不隐式升级，返回实际安装版本且 `changed=False`。不同来源或当前宿主已加载另一版本/摘要会报 `ADAPTER_CONFLICT`；摘要、文件集合、路径/符号链接或 manifest/入口身份校验失败报 `ADAPTER_INTEGRITY_FAILED`；包不兼容报 `ADAPTER_INCOMPATIBLE`；仓库数据不可用报 `REPOSITORY_UNAVAILABLE`。需要外部命令、凭据或配置但缺失时，安装仍落盘并加载，返回 `available=False` 与 `missing` 对象（`commands` / `credentials` / `configuration` 三个字符串数组）；不会自动安装外部条件。
+
+成功返回安装确认（ACK）字典，包含 `id`、`repository`、`version`、`packageSha256`、`installed`、`loaded`、`available`、`changed`，可选 `missing`。成功返回后当前脚本与同一 Node 宿主后续脚本立即可用；它**不包含** `tool` / `sourceId` / `capability`，不能传给 `search`。失败抛出 `RuntimeError`/`AsgError`，可通过 `exc.code` 读取稳定错误码。
+
+最小离线/本地仓库完整链路（前提：`<root>/repositories.yaml` 中已启用名为 `local` 的本地仓库，仓库根含 `repository.json`、`catalog/index.json` 和 `adapters/<adapterId>/`；目标适配器所需外部命令、凭据或绑定按 `requires`/私有配置准备，例如示例需要 `npx` 与外网）：
+
+```python
+ack = install("local:open-meteo-cmer81")
+print(ack["id"], ack["version"], ack["changed"], ack["available"])
+if ack["available"]:
+    place = fetch("open-meteo-cmer81@geocoding=Berlin")
+    print(resolve(place["links"]["forecast"])["data"]["daily"])
+```
+
+也可以先发现再按记录安装，并把同一搜索记录用于搜索（前提：仓库已启用、适配器所需上游 transport/凭据已配置；示例须准备好 `bilibili-mcp` 的 `mcp_server.py` 绑定）：
+
+```python
+rec = next(
+    r for r in discover("bilibili-mcp", tool="search", match="exact", repository="local")
+    if r["capability"]["category"] == "videos"
+)
+ack = install(rec)
+print(ack["id"], ack["version"], ack["available"])
+hits = search("Python", engines=[rec], categories=[rec], limit=2)
+```
 
 ### `search(query, **kwargs)`
 
@@ -156,7 +201,7 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 | `variants` | `list[str]` | 否 | 最多三个非空查询，例如 `search('pyhton', variants=['python'])`；拼写纠错或同义词可由调用方提供 |
 | `limit` | `int` | 否 | 大于等于 1 |
 
-`engines`、`categories` 若提供则必须非空，可混用字符串和 `discover(tool="search")` 返回的记录。只传 `engines` 不会推断 `categories`。元素提取后必须是非空白且不含逗号的字符串。模糊选源有歧义时调用失败。原查询先执行，显式变体优先于自动变体（全半角规范化、空白合并、连字符或下划线分词），去重后最多追加三个查询，可能产生额外上游费用。`limit` 限制合并后的交付数量。返回列表中的每个候选只投影公开字段：
+`engines`、`categories` 若提供则必须非空，可混用字符串和 `discover(tool="search")` 返回的记录（包括仓库发现记录）。只传 `engines` 不会推断 `categories`。元素提取后必须是非空白且不含逗号的字符串。模糊选源有歧义时调用失败。原查询先执行，显式变体优先于自动变体（全半角规范化、空白合并、连字符或下划线分词），去重后最多追加三个查询，可能产生额外上游费用。`limit` 限制合并后的交付数量。不要把 `install` 的返回字典传给 `search`。返回列表中的每个候选只投影公开字段：
 
 ```python
 {
@@ -317,7 +362,7 @@ PY
 | `packages` | `string[]` | 否 | 元素规则与 `--with` 相同；省略时不安装依赖 |
 | `timeout_ms` | 正整数 | 否 | 1–300000；默认 300000（5 分钟） |
 
-每次调用启动新的 Python 解释器，变量和模块状态互不共享。HTTP 每次调用使用网关机器上的独立临时工作目录，调用结束后清理。需要保留文件时，在同一次执行中用 `print(publish(path)["ref"])` 将文件引用交给客户端。stdio 使用启动时的工作目录，配置根由 `--root` 决定。两者的依赖与缓存规则同 `--with`。
+每次调用启动新的 Python 解释器，变量和模块状态互不共享。HTTP/stdio 的 Node 宿主会保留已加载扩展与注册表，因此同一宿主后续脚本可立即使用前一个脚本安装并加载的新能力；已加载版本的更新或卸载需重启宿主或新开 CLI 进程后生效。HTTP 每次调用使用网关机器上的独立临时工作目录，调用结束后清理。需要保留文件时，在同一次执行中用 `print(publish(path)["ref"])` 将文件引用交给客户端。stdio 使用启动时的工作目录，配置根由 `--root` 决定。两者的依赖与缓存规则同 `--with`。
 
 stdio 配置示例（仅示意启动程序与参数，字段名和结构以所用客户端文档为准）：
 
@@ -342,4 +387,4 @@ stdio 配置示例（仅示意启动程序与参数，字段名和结构以所�
 - Python 官方文档：[Command line and environment](https://docs.python.org/3/using/cmdline.html)
 - MCP 官方文档：[Transports — stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
 - pip 官方文档：[pip install](https://pip.pypa.io/en/stable/cli/pip_install/)、[Caching](https://pip.pypa.io/en/stable/topics/caching/)、[Repeatable Installs](https://pip.pypa.io/en/stable/topics/repeatable-installs/)
-- 项目内契约：[网关协议](gateway-protocol.md)、[Extension V2 接口契约](extension-v2-contract.md)
+- 项目内契约：[网关协议](gateway-protocol.md)、[Extension V2 接口契约](extension-v2-contract.md)、[适配器仓库协议](adapter-repository-contract.md)、[适配器运行时契约](adapter-runtime-contract.md)

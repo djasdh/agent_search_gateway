@@ -1,12 +1,14 @@
 # V2 插件开发指南
 
-本文只讲现行 V2 插件契约（`api_version: 2`）。
+本文讲 V2 插件契约（`api_version: 2`）以及静态适配器仓库 V1 发布方式。仓库目录、`adapter.json` 与摘要协议以 [`docs/adapter-repository-contract.md`](../../docs/adapter-repository-contract.md) 为准；安装、加载、进程与 Python 语义以 [`docs/adapter-runtime-contract.md`](../../docs/adapter-runtime-contract.md) 为准。
 
 ## 0. 契约边界
 
 - 只接受 V2 manifest：`asg-extension.json`，`api_version: 2`；目录名必须等于 `manifest.id`。
 - 插件私有配置写入 `gateway.yaml → extensions.<manifest id>.config`，密钥写入
   `secrets.yaml → extensions.<manifest id>.<name>`；配置键、密钥键都按 manifest id，不是 engineId。
+- V1 适配器包根目录必须有非空私有 `gateway.yaml`（随包安装，不合并进主配置），只允许 `search.sources` 与 `extensions.<id>.mcp_sources`；来源 `type: mcp`、`adapter_only: true`，仅在本包内有效，manifest `services` 必须含 `"mcp"`。用户可用主配置 `extensions.<id>.bindings.<source>.transport` 完整替换传输（不改磁盘包文件）。
+- 生产端目录按仓库 V1 提供 `repository.json`、`catalog/index.json`、`adapters/<id>/{adapter.json,asg-extension.json,index.mjs,gateway.yaml}`；可选 `README.md`、`verification.json`、`generation.json` 不安装。生产端或网关项目发布到 GitHub 前，先用本地目录仓库验证。
 - `search_engines` 可选，仅用于展示；运行时以入口导出的 `engine` 为准。
 - `objects` 可选声明业务对象；非空时入口需导出 `resolve(address, { version?, signal }, ctx)`，`provides` 可为 `[]`；对象按 `manifest.id@address` 寻址。
 - `services` 可选，元素限 `cache` / `index` / `http` / `fetch` / `browser` / `files`（允许缺省或 `[]`，拒绝重复与未知项；不改变 `provides`）。仅 `runtime.search` / `fetch.fetch` / 对象 `resolve` 实际调用且已声明、可用时获得对应 `ctx.*`；元数据钩子（`capabilities` / `enabled` / `available` / `timeoutMs`）、`match` 与 `setup` 不注入任何服务。可用性：`cache` 需 `plugin_cache.enabled` 与内置 `node:sqlite`；`index` 需 `plugin_index.enabled=true`（默认 `false`）、embedding 启用且启动探针成功、`node:sqlite` 与 `sqlite-vec`；`http` / `fetch` / `files` 声明后沿用现有 fetch 配置；`browser` 需 `browser.enabled` 开启（已装配浏览器池；启用后的启动/渲染失败是调用错误，不会使字段缺省）。未满足时字段缺省，完整规则见 `docs/extension-v2-contract.md` 3.6–3.8。
@@ -670,6 +672,60 @@ extensions:
 }
 ```
 
+### 8.1 静态适配器仓库 V1（推荐）
+
+生产端 `asg-adapters` 仓库根目录：
+
+```text
+<repository>/
+├── repository.json              # schema_version: 1，catalog: "catalog/index.json"
+├── catalog/
+│   └── index.json               # 目录条目：版本、能力、packageSha256、status 等
+└── adapters/
+    └── <adapterId>/
+        ├── adapter.json         # 安装元数据；原始字节摘要即 packageSha256
+        ├── asg-extension.json   # V2 manifest
+        ├── index.mjs            # 单文件入口，entry 固定 index.mjs，不得依赖包外文件
+        ├── gateway.yaml         # 非空私有 MCP 来源与 mcp_sources
+        ├── README.md            # 可选，不安装
+        ├── verification.json    # 可选，不安装
+        └── generation.json      # 可选，不安装
+```
+
+`adapter.json` 形状（`files` 只含三个安装文件，值为原始字节的 64 位小写 SHA-256；`adapter.json` 自身不放进 `files`，由索引 `packageSha256` 锁定，内容必须稳定、不含时间等易变信息）：
+
+```json
+{
+  "schema_version": 1,
+  "id": "example-plugin",
+  "version": "0.2.0",
+  "kind": "extension",
+  "gateway_min": "0.7.0",
+  "requires": { "commands": [], "credentials": [] },
+  "files": {
+    "asg-extension.json": "<sha256>",
+    "index.mjs": "<sha256>",
+    "gateway.yaml": "<sha256>"
+  }
+}
+```
+
+发布前必须用正式 ASG 做 manifest 解析、真实加载/运行验证，并从正式 `discover(tool="search")` 能力目录提取 `catalog/index.json` 的 `capabilities`（非空；`object.sourceId` 等于 `adapterId`）。`status` 只记录真实业务状态 `passed`/`partial`/`failed`/`untested`；结构失败或摘要不符的包不得进入索引，也不得发布为可安装包。包内容变化必须提升 `version`。按协议 3.3 顺序发布（先文件、最后目录索引；GitHub 单提交）。
+
+**GitHub 发布前本地验证**（生产端与网关项目都可先使用本地目录仓库）：在网关根创建独立 `repositories.yaml`，或运行：
+
+```sh
+asg --root /path/to/asg-root extensions repo add local /path/to/asg-adapters
+asg --root /path/to/asg-root extensions repo list
+asg --root /path/to/asg-root extensions repo update local
+asg --root /path/to/asg-root extensions search --repo local "示例"
+asg --root /path/to/asg-root extensions install local:example-plugin
+```
+
+前提：本地仓库根已包含上面的 V1 文件，适配器所需命令/凭据/绑定已准备（缺失时安装返回不可用及 `missing`，不阻止落盘）。安装后，Python 脚本可用 `install("local:example-plugin")` 在当前宿主立即使用，或先 `discover(..., repository="local")` 再 `install(record)`。CLI 安装只写磁盘，不会重启运行中的网关；同源有效安装离线复用，不隐式升级。若残留在另一宿主加载的版本，需重启该宿主后生效；没有热替换或后台同步。
+
+### 8.2 旧式 GitHub Release（保留兼容）
+
 Release 至少三个资产：
 
 ```text
@@ -685,7 +741,7 @@ sha256sum index.mjs asg-extension.json > SHA256SUMS
 gh release create v0.2.0 index.mjs asg-extension.json SHA256SUMS
 ```
 
-Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
+旧式 Release 仍可由 `asg extensions install <owner/repo>[@version]` 安装（只带 V2 manifest；缺失 `asg-extension.json` 会失败）。新分发优先使用静态适配器仓库 V1。
 
 ---
 
@@ -725,7 +781,11 @@ Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
 - [ ] 使用后端时读 `pluginBackends.dir(id)` / `state(id)`
 - [ ] `match` 只读 URL，不读配置
 - [ ] `npm run typecheck` / `npm test` 通过
-- [ ] Release 带 `asg-extension.json`、entry、`SHA256SUMS`
+- [ ] 旧式 Release 带 `asg-extension.json`、entry、`SHA256SUMS`
+- [ ] 静态仓库 V1：根有 `repository.json` 与 `catalog/index.json`；每个包有 `adapter.json`、稳定 `packageSha256`、三个文件的原始字节摘要、非空合法私有 `gateway.yaml`（仅 `search.sources` + `extensions.<id>.mcp_sources`，`adapter_only: true`，manifest `services` 含 `"mcp"`）
+- [ ] 已用正式 ASG 验证并从正式能力目录生成非空 `capabilities`；`status` 是业务实测而非结构结果；包内容变化已提升 `version`
+- [ ] 发布到 GitHub 前已用本地 `type: local` 仓库跑通 `extensions repo add/update`、`extensions search --repo`、`extensions install local:<id>` 与 Python `discover(..., repository="local")` / `install`
+- [ ] 理解当前宿主立即加载与多进程边界：CLI 安装不热加载、已加载版本不热替换、绑定在宿主装配时读取且不写回磁盘/不隐式同步
 
 ## 10. 常见错误
 
@@ -758,3 +818,6 @@ Release 只带 V2 manifest；`asg-extension.json` 缺失时安装会失败。
 | fetch 插件未及时取消上游请求 | 没把只读 `ctx.signal` 传给自有 HTTP / CLI 请求；宿主仍会在总期限返回 `FETCH_TIMEOUT`，插件应协作释放资源 |
 | 对象读取超时被误判为调用方取消 | 只有真正调用方 `signal` 取消才返回 `OBJECT_ABORTED`；宿主总期限是 `OBJECT_TIMEOUT`，`web@` 超时沿用 `FETCH_TIMEOUT` |
 | 插件私有 `timeout_ms` 与宿主总期限混淆 | 顶层 `fetch.timeout_ms` 约束整次 `fetch` / `web@` / 第三方对象请求；私有 `timeout_ms` 只是更短的上游超时 |
+| 静态仓库安装报 `ADAPTER_CONFIG_INVALID` | 检查包内 `gateway.yaml` 为非空映射且仅有 `search.sources` / `extensions.<id>.mcp_sources`，来源 `type: mcp` + `adapter_only: true`，manifest `services` 含 `mcp`，`bindings` 只覆盖已声明来源且只含 `transport` |
+| 安装/更新后当前进程未变化 | 当前宿主已加载版本不热替换；已加载版本的更新或卸载在下一个 Node 宿主进程生效；CLI 安装只写磁盘，不自动重启网关。Python `install` 新装入当前宿主的包才立即可用 |
+| 重复安装触发下载或版本变了 | 同源有效安装可离线复用且不隐式升级；只有 `changed=true` 才表示本次写入；发生来源/加载冲突报 `ADAPTER_CONFLICT` |

@@ -1,7 +1,9 @@
 # 第三方扩展：声明、安装与后端 setup
 
-本文说明第三方插件（extension）的 manifest、`setup` 钩子、安装/数据目录与
+本文说明第三方插件（extension）的 manifest、`setup` 钩子、安装/数据目录、静态适配器仓库与
 `asg extensions` 命令。可运行的最小 fetch 示例见 [`examples/asg-plugin/`](../examples/asg-plugin/)。
+
+静态适配器仓库的分发格式、摘要校验与发布规则见 [适配器仓库协议](adapter-repository-contract.md)；发现、安装、加载与 Python 调用语义见 [适配器运行时契约](adapter-runtime-contract.md)。旧的 GitHub Release 安装方式仍保留兼容。
 
 > **只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）。**
 >
@@ -21,15 +23,15 @@
 
 | 路径 | 用途 | 插件可写 |
 | --- | --- | --- |
-| `<root>/data/extensions/<id>/` | 已安装插件目录：`asg-extension.json`（V2）、入口与插件自带只读资源 | 否 |
+| `<root>/data/extensions/<id>/` | 已安装插件目录：`asg-extension.json`（V2）、入口、私有 `gateway.yaml` 与自带只读资源；V1 仓库安装另含 `adapter.json` 与 `.installation.json` 收据 | 否 |
 | `<root>/data/extension-data/<id>/` | 插件数据目录：`state.json`、`backends.json`、`backends/<backend-id>/`、`tmp/` | 是 |
-| `<root>/gateway.yaml` | 网关配置；`extensions.<id>.config` 由 CLI 或 setup 配置 API 写入，`extensions.<id>.storage_account` 与顶层 `plugin_cache` / `plugin_index` 由宿主显式配置 | 仅 config API |
+| `<root>/repositories.yaml` | 静态适配器仓库实例配置（独立于 `gateway.yaml`，不入库） | 否（由 CLI 或手工维护） |
+| `<root>/gateway.yaml` | 网关配置；`extensions.<id>.config` 由 CLI 或 setup 配置 API 写入，`extensions.<id>.storage_account`、`extensions.<id>.bindings.<source>.transport` 与顶层 `plugin_cache` / `plugin_index` 由宿主显式配置 | 仅 config API |
 | `<root>/secrets.yaml` | 密钥；由 `asg extensions secret` 写入 | setup 无写接口 |
 | `<root>/data/plugin-cache.sqlite` | 插件缓存库；仅声明 `cache` 且实际使用 `ctx.cache` 时按需创建 | 仅通过 `ctx.cache` |
 | `<root>/data/plugin-index.sqlite` | 插件向量索引库；仅声明 `index` 且实际调用 `ctx.index` 时按需创建 | 仅通过 `ctx.index` |
 
-- 安装根目录是 `data/extensions/<id>/`，**目录存在即视为已安装**；目录名必须等于
-  manifest 的 `id`，没有额外注册表或数据库。
+- 目录名必须等于 manifest 的 `id`。旧 V2 与旧 GitHub Release 安装继续兼容（目录存在即按既有规则加载）；V1 静态仓库安装以 `.installation.json` 收据、来源与摘要校验为准，不得静默覆盖无收据旧目录。
 - 安装过程中会短暂出现 `.staging-*` 与 `.trash-*` 目录；命令结束后会清理。
   插件更新是“替换整个 `data/extensions/<id>`”，因此**可写数据必须放在
   `data/extension-data/<id>`**，否则更新会丢数据。
@@ -38,9 +40,7 @@
 - `asg extensions list` 遇到损坏的安装目录时只把该条标记为错误（JSON 里有 `error`
   字段），不会让整条命令失败；`backends.json` 损坏只告警并按“未安装”展示。
 
-`bilibili`、`weibo`、`cnki` 是官方插件 id：核心不再内置对应实现，需通过
-`asg extensions install` 安装官方插件仓库；安装后由扩展机制加载。它们与其他插件一样
-使用本文的 manifest、setup 与数据布局。
+`bilibili`、`weibo`、`cnki` 是官方平台插件 id：核心不内置对应实现，需从适配器仓库或旧 GitHub Release 安装；安装后由扩展机制加载。它们与其他插件一样使用本文的 manifest、setup 与数据布局。
 
 ## 2. manifest
 
@@ -440,7 +440,7 @@ CLI 在以下时机启动独立子进程执行它：
 
 | 命令 | action |
 | --- | --- |
-| `asg extensions install ...`（默认） | `install` |
+| 旧式 `asg extensions install <owner/repo>...`（默认） | `install` |
 | `asg extensions setup <id>` | `install` |
 | `asg extensions setup <id> --status` | `status` |
 | `asg extensions setup <id> --uninstall` | `uninstall` |
@@ -687,10 +687,102 @@ export async function setup(ctx) {
 - 插件不得 import 网关内部模块，也不得依赖宿主 `node_modules` 中的非内置包；
   需要第三方库时 bundle 进入口文件。
 
-## 6. 发布资产
+## 6. 分发、安装与发布
 
-一个插件 Release（推荐 tag 为 `v<version>`，例如 `v0.1.0`；安装器也兼容不带 `v` 的 tag）
-至少包含三个资产：
+有两条来源：**静态适配器仓库 V1**（推荐）与**旧 GitHub Release**（保留兼容）。静态仓库的完整目录、元数据、摘要与发布顺序以[适配器仓库协议](adapter-repository-contract.md)为准；安装、加载与 Python 语义以[适配器运行时契约](adapter-runtime-contract.md)为准。
+
+### 6.1 静态适配器仓库与本地仓库
+
+消费端仓库配置位于独立的 `<root>/repositories.yaml`，不是 `gateway.yaml` 字段，不应提交到版本库（`.gitignore` 已忽略）。格式：
+
+```yaml
+version: 1
+repositories:
+  official:                 # 内置项，可显式禁用，但不能改源
+    type: github
+    repo: djasdh/asg-adapters
+    ref: main
+    enabled: true
+  team:
+    type: https
+    url: https://example.invalid/asg-adapters
+    enabled: true
+  local:
+    type: local
+    path: /path/to/asg-adapters
+    enabled: true
+```
+
+- `version` 必须为 `1`，仓库名匹配 `^[a-z][a-z0-9_-]{0,31}$`，`enabled` 缺省为 `true`。`github` 用 `repo`（`owner/name`）与 `ref`（分支/标签/提交）；`https` 用 `url`；`local` 用 `path`（相对路径按配置根解析）。
+- 未配置 `official` 时使用内置定义（`github:djasdh/asg-adapters` 的 `main`）；`official` 不允许改为其他仓库。未启用仓库不参与 `discover(repository=True)`；显式指定未配置或已禁用仓库报 `REPOSITORY_NOT_FOUND`，声明不符合 schema 报 `REPOSITORY_INVALID`。
+- **生产端 `asg-adapters` 或网关项目尚未发布到 GitHub 时，可先使用本地仓库**：把 `local.path` 指向本地 `asg-adapters` 检出目录（或在 CLI 添加该目录），用 `local:adapterId` 安装与 `discover(..., repository="local")` 发现，不需要先发布 GitHub Release/静态站点。发布后再改用 GitHub/HTTPS 来源或 `official`。
+
+生产端 `asg-adapters` 发布时仓库根须按协议提供 `repository.json`、`catalog/index.json` 与 `adapters/<adapterId>/`；每个适配器目录含必选的 `adapter.json`、`asg-extension.json`、单文件 `index.mjs`、私有 `gateway.yaml`，可选 `README.md`、`verification.json`、`generation.json`（可选文件不进入安装目录）。发布前必须通过正式 ASG 校验（真实 manifest、加载/运行验证，并从正式能力目录提取 `capabilities`）；`status` 是业务实测状态（`passed`/`partial`/`failed`/`untested`），不是完整性或安全性保证。包内容变化必须提高 `version`；发布顺序见协议 3.3。
+
+网关端配置与安装示例（CLI 全局选项 `--root` 指向安装根）：
+
+```sh
+asg --root /path/to/asg-root extensions repo add local /path/to/asg-adapters
+asg --root /path/to/asg-root extensions repo list
+asg --root /path/to/asg-root extensions repo update local
+asg --root /path/to/asg-root extensions search --repo local "天气"
+asg --root /path/to/asg-root extensions install local:open-meteo-cmer81
+```
+
+- `asg extensions repo` 子命令只管理 `repositories.yaml` 与仓库索引缓存：`asg extensions repo list`、`asg extensions repo add <name> <source> [--ref <ref>]`、`asg extensions repo remove <name>`、`asg extensions repo enable <name>`、`asg extensions repo disable <name>`、`asg extensions repo update [name]`。`<source>` 接受 GitHub `owner/repo`、HTTPS URL 或本地目录；`--ref` 仅用于 GitHub 来源。
+- `asg extensions install [repo:]adapterId` 精确解析目标（省略仓库名为 `official`，不支持模糊/别名/搜索源 ID），先检查现有有效安装：同源有效安装可离线复用（不下载、不隐式升级、`changed=false`）；不会按 ID 盲复用，跨来源或不同包冲突，也不静默覆盖无收据旧目录。
+- `asg extensions search --repo <name>` 从指定仓库索引发现能力，不执行包代码或探测上游；不带 `--repo` 时仍保留旧 GitHub `topic:asg-plugin` 仓库搜索。
+
+**前提与最小脚本**：仓库已启用且适配器所需外部命令/凭据/私有绑定已准备（下例以 `open-meteo-cmer81` 为例，需要 `npx`、网络访问及可用上游；本地仓库目录按 6.1 配置）。`asg --root <root> python` 不要求 HTTP 服务先启动：
+
+```python
+ack = install("local:open-meteo-cmer81")
+print(ack["id"], ack["version"], ack["changed"], ack["available"])
+place = fetch("open-meteo-cmer81@geocoding=Berlin")
+print(resolve(place["links"]["forecast"])["data"]["daily"])
+```
+
+缺少 `requires.commands` / `credentials` 或必要配置不会阻止安装落盘和加载：Python `install` 返回 `available=False` 与 `missing` 对象（`commands` / `credentials` / `configuration` 三个数组），网关不会自动安装外部条件或探测上游；CLI 安装只报告依赖与磁盘状态。Python `install` 成功返回即对当前脚本与同一 Node 宿主的后续脚本可见；`install` 返回值不能传给 `search`。完整 Python 说明见 [Python MCP 与脚本](python.md)。
+
+### 6.2 私有 `gateway.yaml` 与用户绑定
+
+V1 安装包自带私有 `gateway.yaml`，随包安装到 `data/extensions/<id>/gateway.yaml`，不会合并进主配置。它必须是**非空映射**，只允许：
+
+```yaml
+search:
+  sources:
+    example_notes_api:        # 包内来源键，只在本包命名空间有效
+      type: mcp
+      adapter_only: true
+      tool: read_note
+      transport:
+        type: stdio
+        command: npx
+        args: ["example-notes-mcp"]
+extensions:
+  example-notes:
+    mcp_sources: [example_notes_api]   # 必须是本包 search.sources 的非空子集
+```
+
+- 顶层只允许 `search.sources` 与 `extensions.<adapterId>.mcp_sources`；来源必须 `type: mcp` 且 `adapter_only: true`，manifest 的 `services` 必须包含 `"mcp"`。来源键只在包内检查重复/引用，跨包同名互不冲突，不进入全局搜索目录。
+- 用户可在主配置覆盖传输，完整替换 `transport`（不逐项合并），不改 `type` / `adapter_only` / `tool` / `timeout_ms`，也不写回磁盘主配置或包内文件：
+
+```yaml
+extensions:
+  example-notes:
+    bindings:
+      example_notes_api:
+        transport:
+          type: stdio
+          command: /opt/venv/bin/python3
+          args: ["/opt/upstream/mcp_server.py"]
+```
+
+未知来源或非法传输报 `ADAPTER_CONFIG_INVALID`。配置与绑定在 Node 宿主装配时读取并在该进程内合成；修改后需新启动宿主进程（重启 HTTP/stdio 或新开 CLI 进程）生效，不热替换当前进程、不隐式同步到其他进程。旧 V2 与 GitHub Release 安装的主配置 `extensions.<id>.config` / `routing` / `storage_account` / `mcp_sources` 与 `secrets.yaml` 键继续兼容。
+
+### 6.3 旧 GitHub Release 资产
+
+一个旧式插件 Release（推荐 tag 为 `v<version>`，例如 `v0.1.0`；安装器也兼容不带 `v` 的 tag）至少包含三个资产：
 
 | 资产 | 必填 | 说明 |
 | --- | --- | --- |
@@ -698,7 +790,7 @@ export async function setup(ctx) {
 | `index.mjs`（或 manifest `entry` 指定的文件名） | 是 | 单文件 ESM 产物；不能依赖同目录其它文件；可同时导出 `fetch` / `engine` / `setup` / `resolve` |
 | `SHA256SUMS` | 是 | `sha256sum` 格式，必须覆盖 manifest 与 entry |
 
-生成并发布示例：
+旧式 GitHub Release 生成并发布示例：
 
 ```bash
 npm ci
@@ -707,7 +799,7 @@ sha256sum index.mjs asg-extension.json > SHA256SUMS
 gh release create v0.2.0 index.mjs asg-extension.json SHA256SUMS
 ```
 
-安装器会：
+旧式安装器会：
 
 1. 解析 GitHub Release（指定版本时先查 `v<version>`，再回退到 `<version>`；否则查 `latest`）。
 2. 下载 `asg-extension.json`，到 staging 并校验；缺失即失败。
@@ -720,14 +812,20 @@ gh release create v0.2.0 index.mjs asg-extension.json SHA256SUMS
 所有下载地址只接受 **https**。下载复用 `scripts/install/http.mjs`，因此会自动遵循
 `HTTPS_PROXY` / `https_proxy` 等代理变量。
 
-限制：私有仓库的 Release 资产目前按 `browser_download_url` 下载，不会额外带
-GitHub Release asset API 的鉴权；私有仓库安装暂不保证可用。
+限制：私有仓库的旧式 Release 资产按 `browser_download_url` 下载，不会额外带 GitHub Release asset API 的鉴权；私有仓库旧式安装暂不保证可用。新静态仓库按协议进行索引与摘要校验。
 
 ## 7. CLI
 
 ```text
-asg extensions search [query] [--limit N]
+asg extensions repo list
+asg extensions repo add <name> <source> [--ref <ref>]
+asg extensions repo remove <name>
+asg extensions repo enable <name>
+asg extensions repo disable <name>
+asg extensions repo update [name]
+asg extensions search [query] [--limit N] [--repo <name>]
 asg extensions install <owner/repo>[@version] [--backend <id>]... [--no-setup]
+asg extensions install [repo:]adapterId
 asg extensions setup <id> [--backend <id>]... [--status] [--uninstall]
 asg extensions list
 asg extensions remove <id> [--keep-data] [--force]
@@ -735,18 +833,23 @@ asg extensions config <id> [--get [key]] [--set key=value]... [--unset key]... [
 asg extensions secret <id> --name <name> --stdin | --clear
 ```
 
-### 7.1 `install`
+### 7.1 `repo`
 
-- 从 `owner/repo` 的 GitHub Release 安装；`@version` 可锁定版本。
-- `--backend <id>` 可重复，用来只 setup 部分后端；给未声明后端的插件传 `--backend`，
-  或 id 不在 manifest 中，会报 `CONFIG_INVALID`（退出码 4）。
-- 默认对 manifest 声明的**全部后端**执行 `action=install`；`--no-setup` 只跳过执行，
-  仍会报告后端列表。
-- setup 失败时命令返回 `PLUGIN_FAILED`（退出码 1），但**插件目录保留**；修复后可运行
-  `asg extensions setup <id>` 重试。
+管理独立 `<root>/repositories.yaml` 与仓库索引缓存，不安装扩展、不启动或重启网关：
+
+- `repo list`：列出仓库配置（名称、启用状态、来源类型、来源、ref）。
+- `repo add <name> <source> [--ref <ref>]`：添加仓库；`<source>` 接受 GitHub `owner/repo`、`https://` URL 或本地目录。GitHub 来源可用 `--ref` 指定分支/标签/提交；本地目录便于两个项目发布到 GitHub 前验证。
+- `repo remove <name>`、`repo enable <name>` / `repo disable <name>`：修改仓库配置；内置 `official` 可禁用但不能改源。
+- `repo update [name]`：刷新指定或全部仓库的索引缓存（GitHub 内部锁定单一提交），输出入口数与修订；失败保留上一份有效缓存。它不会自动安装、加载或同步到已运行进程。
+
+### 7.2 `install`
+
+- 新目标形式 `[repo:]adapterId`：从已配置静态仓库精确安装到 `data/extensions/<id>/`，先查现有有效安装，同源命中可离线复用（不下载、不隐式升级、`changed=false`）；返回版本、摘要、依赖与 `changed` 等。`--backend` 不适用于仓库适配器安装。CLI 只写磁盘，不加载/重启正在运行的网关；下次启动的 Node 宿主按需加载（同一网关进程内的 Python `install` 会立即加载并对当前宿主后续脚本可见）。
+- 旧目标形式 `owner/repo[@version]`：从 GitHub Release 安装；`@version` 可锁定版本；`--backend <id>` 可重复，只 setup 部分后端；`--no-setup` 跳过执行但仍报告后端列表。给未声明后端的插件传 `--backend`，或 id 不在 manifest 中，报 `CONFIG_INVALID`（退出码 4）。
+- 旧式安装默认对 manifest 声明的**全部后端**执行 `action=install`；setup 失败时命令返回 `PLUGIN_FAILED`（退出码 1），但**插件目录保留**；修复后可运行 `asg extensions setup <id>` 重试。
 - 安装完成不会自动重启网关。
 
-人类输出示例：
+旧式 `owner/repo` 安装的人类输出示例：
 
 ```text
 已安装 Example Plugin (example-plugin) v0.1.0
@@ -757,11 +860,14 @@ setup: 已完成（action=install，后端 example-api, example-cli）
 重启网关后生效。
 ```
 
-JSON（`--json`）的 `data` 包含安装结果、`backend_ids`（manifest 声明的全部 id）与
-`setup` 报告；顶层不再输出兼容别名 `backends`。`setup.backends` 保留在 setup 报告内部，
-表示本次实际执行的后端（传 `--backend` 时为子集）。
+旧式安装 JSON（`--json`）的 `data` 包含安装结果、`backend_ids`（manifest 声明的全部 id）与 `setup` 报告；顶层不再输出兼容别名 `backends`。`setup.backends` 保留在 setup 报告内部，表示本次实际执行的后端（传 `--backend` 时为子集）。静态仓库安装结果字段见[适配器运行时契约](adapter-runtime-contract.md)。
 
-### 7.2 `setup`
+### 7.3 `search`
+
+- 默认搜索 GitHub `topic:asg-plugin` 仓库（旧 `search` 保留），`--limit` 最大 100。
+- `asg extensions search --repo <name>` 从指定静态适配器仓库索引发现能力，输出适配器 ID、版本、实测状态、可用性与能力条目；`--limit` 最大 50；不执行包代码、不探测上游。未配置/禁用仓库、缓存不可用或声明非法按仓库错误码报错。
+
+### 7.4 `setup`
 
 - 对已安装插件单独执行 setup；默认 `action=install`。
 - `--status` 切到 `status`，`--uninstall` 切到 `uninstall`，两者互斥。
@@ -773,7 +879,7 @@ JSON（`--json`）的 `data` 包含安装结果、`backend_ids`（manifest 声�
   传给 setup 的后端）/ `ok` / `result` / `setup` 报告 / `restarted`；顶层不含 `backends`，
   实际执行列表见 `setup.backends`。
 
-### 7.3 `list`
+### 7.5 `list`
 
 表格列固定为 `ID / VERSION / PROVIDES / BACKENDS / CHANNELS / ENGINES / ENTRY`。
 
@@ -788,7 +894,7 @@ JSON（`--json`）的 `data` 包含安装结果、`backend_ids`（manifest 声�
   `installed` / `enabled`，有值时附加 `version` / `path`。
 - 扩展同时返回 `fetch_channels` 与 `search_engines`。
 
-### 7.4 `remove`
+### 7.6 `remove`
 
 - 默认先对全部已声明后端执行 `action=uninstall`；成功后才删除插件目录。
   卸载 setup 失败时不删除插件，返回 `PLUGIN_FAILED`。
@@ -801,7 +907,7 @@ JSON（`--json`）的 `data` 包含安装结果、`backend_ids`（manifest 声�
   id）/ `setup`（未执行卸载 setup 时为 `null`）/ `data_removed` / `restarted`；顶层不含
   `backends`；执行卸载 setup 时，实际执行列表见 `setup.backends`。
 
-### 7.5 `config` / `secret`
+### 7.7 `config` / `secret`
 
 - `config`：读写 `gateway.yaml → extensions.<id>.config`。
   - 无参数：输出补齐默认值后的完整配置；
@@ -815,18 +921,21 @@ JSON（`--json`）的 `data` 包含安装结果、`backend_ids`（manifest 声�
 - 两者都是**先整体校验、再写一次文件、最后整栈重启一次**；校验失败不落盘、不重启。
   `secret` 写入的 `secrets.yaml` 权限固定为 `0600`。
 
-### 7.6 重启矩阵
+### 7.8 重启矩阵
 
 | 命令 | 自动重启 |
 | --- | --- |
-| `extensions install` / `setup` / `remove` | 否，重启网关后生效 |
+| `extensions repo list/add/remove/enable/disable/update` | 否，只改配置/索引缓存；不加载扩展 |
+| `extensions search`（含 `--repo`） | 否，只读 |
+| `extensions install [repo:]adapterId` | 否，只写磁盘；正在运行的网关进程不热加载 |
+| 旧式 `extensions install` / `setup` / `remove` | 否，重启网关后生效 |
 | `extensions config` / `secret` | 是，整栈重启一次 |
 
 所有子命令都支持全局 `--json`（输出单个 result 对象）。
 
-### 7.7 GitHub API 限流
+### 7.9 GitHub API 限流
 
-`search` 以及私有仓库的 Release 查询会读取 `GITHUB_TOKEN`（或 `GH_TOKEN`）。
+旧式 `search` 以及私有仓库的 Release 查询会读取 `GITHUB_TOKEN`（或 `GH_TOKEN`）。静态仓库的 GitHub 来源解析同样可复用该环境变量。
 未设置 token 时 GitHub 对匿名请求限制较严；遇到 403 / 429 时请设置 token 后重试：
 
 ```bash
@@ -841,8 +950,7 @@ export GITHUB_TOKEN=ghp_xxx
 
 - manifest 的 `id`、`backends[].id` 与 `entry` 都做了路径约束，安装目录不会逃出
   `data/extensions/`；setup 的写操作被限制在插件自己的 `data/extension-data/<id>`。
-- 只接受 https 资产地址，并用 `SHA256SUMS` 校验 manifest 与 entry；setup 下载同样只允许 https，
-  推荐始终提供 `sha256`。
+- 静态仓库 V1 对所有来源都以原始字节核对索引 `packageSha256` 与 `adapter.json.files` 三个安装文件摘要，并校验路径/符号链接与单文件入口独立；不以提交锁定、HTTP 200 或文件存在代替摘要。安装/更新使用 staging 与原子替换，仓库缓存损坏或刷新失败保留上一份有效数据；`status` 不是完整性或安全性保证。旧式安装只接受 https 资产地址，并用 `SHA256SUMS` 校验 manifest 与 entry；setup 下载同样只允许 https，推荐始终提供 `sha256`。
 - 官方 id（`bilibili` / `weibo` / `cnki`）与普通第三方 id 一样安装/卸载。
 - 插件代码在网关进程内 import，**没有沙箱**；第三方插件只通过宿主注入的
   `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends` 与 manifest 显式声明且可用的服务句柄
@@ -862,8 +970,10 @@ export GITHUB_TOKEN=ghp_xxx
 
 ## 9. 运行时加载
 
+**进程模型**：磁盘 `data/extensions/<id>/`（含 V1 收据与包文件）是所有进程共享的安装事实；已加载模块与注册表只存在于 Node 宿主进程内。HTTP `/mcp` 与 `asg python --mcp` 是长期 Node 宿主，多个 Python 脚本子进程共享同一宿主状态；每个 Python 脚本本身仍是新子进程。CLI `asg python` 每次命令启动新的 Node 宿主，每次调用结束即释放加载状态。没有全局 IPC、跨进程快照、后台同步或热替换：`install` 通过的当前宿主立即使用新安装；已加载版本的更新/卸载只对下一个 Node 宿主生效；`search` / `fetch` / `resolve` / `publish` 等普通业务调用不读取仓库、不扫描安装目录、不重建注册表。
+
 首次 MCP 会话初始化时（进程级只执行一次，此时 HTTP 监听已先启动）以及
-`asg engines list|enable|disable|route|secret`、`asg categories ...` 等 CLI 命令会扫描 `data/extensions`：
+`asg engines list|enable|disable|route|secret`、`asg categories ...` 等 CLI 命令会扫描 `data/extensions`，按需加载已安装扩展：
 
 - `data/extensions` 目录不存在视为正常（没有已安装扩展），不报错。
 - 宿主级加载器整体异常（区别于单个插件包错误）会让首次 MCP 会话初始化失败（HTTP 500，可重试）并让相关 CLI 命令明确失败，不静默降级为空扩展。
@@ -915,6 +1025,7 @@ export GITHUB_TOKEN=ghp_xxx
    [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8。
 9. 同一批外部插件内 id 重复视为扩展自身错误；重复插件会被跳过并记录错误。
 10. 单个插件包加载失败只隔离该插件并记录错误，不影响其它插件与 MCP/CLI 装配；宿主级整体异常按上文导致首次 MCP 会话初始化失败（HTTP 500，可重试）或 CLI 明确失败。
+11. V1 仓库安装包在加载前校验收据与磁盘文件摘要；入口必须为单文件且不依赖包外文件。缺少 `requires.commands` / `credentials` 或必要配置时仍可加载，但 `available=False` 并报告 `missing`（三个数组：`commands` / `credentials` / `configuration`），网关不自动安装外部条件、不探测上游。注册冲突或导入失败保留已落盘安装但当前宿主注册表不变；已加载版本不允许热替换。
 
 加载器为每个插件单独构造上下文，没有私有配置或凭据时也不会透传宿主配置或密钥树；对象 `resolve` 也
 只收到自身私有信息，不提供宿主 `logger` / 配置 / 密钥；`signal` 仅在 `resolve` 的 `options` 中传入。

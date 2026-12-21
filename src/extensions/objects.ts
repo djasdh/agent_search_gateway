@@ -70,6 +70,8 @@ export interface ObjectPlugin {
   /** manifest 展示名与说明；仅用于本地对象能力发现。 */
   readonly displayName?: string;
   readonly description?: string;
+  /** 可选运行期可用性元数据；仅 V1 适配器缺依赖时显式标为 false，普通 V2 省略表示可用。 */
+  readonly available?: boolean;
   readonly objects: readonly ExtensionObjectDefinition[];
   resolve(address: string, options?: ObjectResolveOptions): Promise<ResolvedObject>;
 }
@@ -317,12 +319,13 @@ export function createObjectPlugin(params: {
   pluginId: string;
   displayName?: string;
   description?: string;
+  available?: boolean;
   definitions: readonly ExtensionObjectDefinition[];
   resolve: ObjectResolveFunction;
   context: PluginPrivateContext;
   objectPlugins?: ReadonlyMap<string, unknown>;
 }): ObjectPlugin {
-  const { pluginId, displayName, description, definitions, resolve: rawResolve, context } = params;
+  const { pluginId, displayName, description, available, definitions, resolve: rawResolve, context } = params;
   const objectPlugins = params.objectPlugins ?? new Map<string, unknown>([[pluginId, true]]);
   if (typeof rawResolve !== "function") {
     throw new Error("对象插件缺少 resolve 函数");
@@ -339,6 +342,7 @@ export function createObjectPlugin(params: {
     pluginId,
     ...(displayName !== undefined ? { displayName } : {}),
     ...(description !== undefined ? { description } : {}),
+    ...(available !== undefined ? { available } : {}),
     objects: declared,
     async resolve(address: string, options: ObjectResolveOptions = {}): Promise<ResolvedObject> {
       assertObjectAddress(pluginId, address);

@@ -1,0 +1,34 @@
+{
+  "id": "__ADAPTER_ID__",
+  "name": "__DISPLAY_NAME__",
+  "description": "离线端到端验收适配器",
+  "version": "1.0.0",
+  "api_version": 2,
+  "provides": ["search"],
+  "entry": "index.mjs",
+  "services": ["mcp"],
+  "search_engines": [
+    {
+      "id": "__ENGINE_ID__",
+      "name": "__ENGINE_DISPLAY_NAME__",
+      "description": "离线验收搜索源"
+    }
+  ],
+  "objects": [
+    {
+      "type": "__OBJECT_TYPE__",
+      "description": "离线验收笔记对象",
+      "ref_syntax": "__ADAPTER_ID__@note={id}",
+      "examples": ["__ADAPTER_ID__@note=__PREFIX__-1"],
+      "searchable": true,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" }
+        },
+        "required": ["id"]
+      }
+    }
+  ]
+}

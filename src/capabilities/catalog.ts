@@ -13,7 +13,19 @@ import type { ObjectPlugin } from "../extensions/objects.js";
 import type { ExtensionObjectDefinition } from "../extensions/manifest.js";
 import { nativeCategoryDefinition } from "../search/categories.js";
 
-type BaseItem = { sourceId: string; displayName: string; description?: string; available: boolean };
+export interface RepositoryCapabilityMetadata {
+  repository: string;
+  adapterId: string;
+  version: string;
+  packageSha256: string;
+  verification: string;
+  requires: { commands: string[]; credentials: string[] };
+  installed: boolean;
+  loaded: boolean;
+}
+
+type BaseItem = { sourceId: string; displayName: string; description?: string; available: boolean } &
+  Partial<RepositoryCapabilityMetadata>;
 type SearchCapabilityResult = Pick<ResolvedSourceCapability, "category" | "requiresQuery" | "description" | "aliases" | "examples">;
 type FetchCapabilityResult = Pick<FetchCapability, "name" | "description" | "aliases" | "examples">;
 type ObjectCapabilityResult = {
@@ -35,7 +47,7 @@ export interface CapabilitySearchResult {
 
 type ResultItem = CapabilitySearchResult["results"][number];
 type CategoryInfo = Pick<CategoryDefinitionEntry, "name" | "description" | "requiresQuery" | "aliases">;
-type CapabilityTool = "fetch" | "search" | "object";
+export type CapabilityTool = "fetch" | "search" | "object";
 interface DiscoverInput {
   search?: SourceCatalog;
   fetch?: readonly FetchProvider[];
@@ -45,6 +57,22 @@ interface DiscoverInput {
 interface Candidate {
   item: ResultItem; capKey: string; normalizedSourceId: string; normalizedCombinedId: string;
   fields: string[]; normalizedFields: string[]; exactId: boolean; score: number;
+  tieBreak?: readonly string[];
+}
+
+export interface CapabilityMatchCandidate {
+  item: ResultItem;
+  capKey: string;
+  fields: string[];
+  dedupeKey?: string;
+  tieBreak?: readonly string[];
+}
+
+export interface CapabilityMatchOptions {
+  query?: string;
+  limit?: number;
+  tool?: CapabilityTool;
+  match?: "regex" | "exact" | "fuzzy";
 }
 
 const DEFAULT_LIMIT = 10, MAX_LIMIT = 50, MAX_FIELD_CHARS = 2048, MAX_OUTPUT_TEXT_CHARS = 500;
@@ -84,6 +112,17 @@ function addField(fields: string[], value: unknown): void {
 }
 function addListFields(fields: string[], values: readonly string[] | undefined): void {
   for (const value of values ?? []) addField(fields, value);
+}
+
+/** 供仓库发现复用同一字段裁剪与清洗规则。 */
+export function collectCapabilityMatchFields(
+  values: readonly unknown[],
+  lists: readonly (readonly string[] | undefined)[] = [],
+): string[] {
+  const fields: string[] = [];
+  for (const value of values) addField(fields, value);
+  for (const list of lists) addListFields(fields, list);
+  return fields;
 }
 function categoryDefinition(catalog: SourceCatalog, name: string): CategoryInfo | undefined {
   return catalog.categoryByName.get(name) ??
@@ -125,7 +164,12 @@ function searchFields(source: SourceDescriptor, capability: ResolvedSourceCapabi
   addListFields(fields, capability.examples);
   return fields;
 }
-function makeCandidate(item: ResultItem, capKey: string, fields: string[]): Candidate {
+function makeCandidate(
+  item: ResultItem,
+  capKey: string,
+  fields: string[],
+  tieBreak?: readonly string[],
+): Candidate {
   const combinedId = `${item.sourceId}:${capKey}`;
   const allFields = [...fields, combinedId];
   return {
@@ -136,6 +180,7 @@ function makeCandidate(item: ResultItem, capKey: string, fields: string[]): Cand
     normalizedFields: allFields.map(normalizeText),
     exactId: false,
     score: 0,
+    ...(tieBreak !== undefined ? { tieBreak } : {}),
   };
 }
 function addCandidate(seen: Map<string, Candidate>, candidate: Candidate): void {
@@ -239,7 +284,7 @@ function addObjectPlugin(plugin: ObjectPlugin, seen: Map<string, Candidate>): vo
     if (type.trim().length === 0) continue;
     const item: ResultItem = {
       tool: "object", sourceId: plugin.pluginId, displayName,
-      ...optionalField("description", description), available: true,
+      ...optionalField("description", description), available: plugin.available !== false,
       capability: objectCapabilityResult(definition),
     };
     addCandidate(seen, makeCandidate(item, type, objectFields(plugin, definition)));
@@ -332,25 +377,44 @@ function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function compareCandidates(a: Candidate, b: Candidate): number {
-  const availability = Number(b.item.available) - Number(a.item.available);
-  if (availability !== 0) return availability;
-  const exact = Number(b.exactId) - Number(a.exactId);
-  if (exact !== 0) return exact;
-  if (a.score !== b.score) return a.score - b.score;
-  const bySource = compareText(a.item.sourceId, b.item.sourceId);
-  if (bySource !== 0) return bySource;
-  const byCapability = compareText(a.capKey, b.capKey);
-  if (byCapability !== 0) return byCapability;
-  return compareText(a.item.tool, b.item.tool);
+function compareTieBreak(a: Candidate, b: Candidate): number {
+  const left = a.tieBreak ?? [];
+  const right = b.tieBreak ?? [];
+  const count = Math.min(left.length, right.length);
+  for (let index = 0; index < count; index += 1) {
+    const diff = compareText(left[index]!, right[index]!);
+    if (diff !== 0) return diff;
+  }
+  return 0;
 }
 
-/** 在本地搜索源与抓取能力目录中检索；结果只含白名单字段。 */
-export async function discoverCapabilities(
-  input: DiscoverInput = {},
-  options: { query?: string; limit?: number; tool?: CapabilityTool; match?: "regex" | "exact" | "fuzzy" } = {},
-): Promise<CapabilitySearchResult> {
-  const candidates = collectCandidates(input, options.tool);
+function compareCandidates(a: Candidate, b: Candidate): number {
+  return (
+    Number(b.item.available) - Number(a.item.available) ||
+    Number(b.exactId) - Number(a.exactId) ||
+    a.score - b.score ||
+    compareText(a.item.sourceId, b.item.sourceId) ||
+    compareText(a.capKey, b.capKey) ||
+    compareText(a.item.tool, b.item.tool) ||
+    compareTieBreak(a, b)
+  );
+}
+
+function addMatchCandidate(
+  seen: Map<string, Candidate>,
+  input: CapabilityMatchCandidate,
+  tool: CapabilityTool | undefined,
+): void {
+  if (!includesTool(tool, input.item.tool)) return;
+  const key = input.dedupeKey ?? `${input.item.tool}\u0000${input.item.sourceId}\u0000${input.capKey}`;
+  if (seen.has(key)) return;
+  seen.set(key, makeCandidate(input.item, input.capKey, input.fields, input.tieBreak));
+}
+
+function finalizeCandidates(
+  candidates: Candidate[],
+  options: CapabilityMatchOptions,
+): CapabilitySearchResult {
   const query = typeof options.query === "string" ? options.query.trim() : "";
   const matched = query ? applyMatch(candidates, query, options.match ?? "fuzzy") : candidates;
   matched.sort(compareCandidates);
@@ -358,4 +422,22 @@ export async function discoverCapabilities(
     total: matched.length,
     results: matched.slice(0, normalizeLimit(options.limit)).map((candidate) => candidate.item),
   };
+}
+
+/** 对已投影的能力记录复用同一匹配、排序与去重规则；供仓库发现与本地目录共用。 */
+export function matchCapabilityCandidates(
+  inputs: readonly CapabilityMatchCandidate[],
+  options: CapabilityMatchOptions = {},
+): CapabilitySearchResult {
+  const seen = new Map<string, Candidate>();
+  for (const input of inputs) addMatchCandidate(seen, input, options.tool);
+  return finalizeCandidates([...seen.values()], options);
+}
+
+/** 在本地搜索源与抓取能力目录中检索；结果只含白名单字段。 */
+export async function discoverCapabilities(
+  input: DiscoverInput = {},
+  options: CapabilityMatchOptions = {},
+): Promise<CapabilitySearchResult> {
+  return finalizeCandidates(collectCandidates(input, options.tool), options);
 }

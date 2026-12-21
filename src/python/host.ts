@@ -5,7 +5,8 @@ import process from "node:process";
 import { Logger } from "../logger.js";
 import { closeGatewayRuntime, createGatewayServices } from "../server.js";
 import { loadSettings } from "../settings/index.js";
-import { createGatewayPythonBridge } from "./bridge.js";
+import { redactString } from "../utils/redact.js";
+import { createGatewayPythonBridge, createReadOnlyRepositoryBridge } from "./bridge.js";
 
 export interface PythonHostOptions {
   root: string;
@@ -27,9 +28,25 @@ interface HostRuntime {
   logger: Logger;
 }
 
+function isRepositoryDiscovery(method: string, params: Record<string, unknown>): boolean {
+  if (method !== "discover") return false;
+  const repository = params.repository;
+  return repository !== undefined && repository !== false;
+}
+
+function writeSafeWarning(message: string): void {
+  const safe = redactString(message)
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (safe) process.stderr.write(`警告：${safe}\n`);
+}
+
 export function createPythonHost(options: PythonHostOptions): PythonHost {
   let runtime: Promise<HostRuntime> | null = null;
   let cwdMoved = false;
+  const readOnlyBridge = createReadOnlyRepositoryBridge(options.root, writeSafeWarning);
 
   const restoreCwd = (): void => {
     if (!cwdMoved) return;
@@ -53,6 +70,7 @@ export function createPythonHost(options: PythonHostOptions): PythonHost {
         logger,
         services,
         cwd: options.cwd,
+        root: options.root,
       });
       return { logger, bridge };
     } catch (error) {
@@ -75,6 +93,9 @@ export function createPythonHost(options: PythonHostOptions): PythonHost {
 
   return {
     async call(method, params, signal) {
+      if (!runtime && isRepositoryDiscovery(method, params)) {
+        return readOnlyBridge(method, params, signal);
+      }
       if (signal.aborted) throw new Error("调用已取消");
       const current = await getRuntime();
       return current.bridge(method, params, signal);

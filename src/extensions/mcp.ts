@@ -86,7 +86,7 @@ function upstreamError(classification: McpErrorClassification): McpServiceError 
   );
 }
 
-type McpSourceCatalog = Settings["search"]["sources"];
+export type McpSourceCatalog = Settings["search"]["sources"];
 
 function assertSourceAllowed(
   sourceId: unknown,
@@ -130,12 +130,16 @@ async function callSource(
   return invocation.result;
 }
 
-/** 构造不发起任何网络的进程级服务；只在本插件白名单与已配置来源交叉匹配后调用单工具。 */
-export function createMcpService(settings: Settings): McpServiceHost {
+/** 使用显式来源表构造 MCP 服务；适配器私有来源只在自身作用域内使用。 */
+export function createMcpSourceService(sources: McpSourceCatalog): McpServiceHost {
   return {
     bind: (allowedSources, signal) => ({
-      call: (sourceId, args) =>
-        callSource(settings.search.sources, allowedSources, signal, sourceId, args),
+      call: (sourceId, args) => callSource(sources, allowedSources, signal, sourceId, args),
     }),
   };
+}
+
+/** 构造不发起任何网络的进程级服务；只在本插件白名单与已配置来源交叉匹配后调用单工具。 */
+export function createMcpService(settings: Settings): McpServiceHost {
+  return createMcpSourceService(settings.search.sources);
 }

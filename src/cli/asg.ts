@@ -20,7 +20,7 @@ const USAGE = `用法: asg <命令> [选项]
   config get|set|validate      gateway.yaml / secrets.yaml
   engines list|enable|disable|route|secret  搜索引擎（searxng + 网关原生源）
   categories list|explain|route|clear   类别索引与类别路由策略
-  extensions search|install|setup|list|remove|config|secret  第三方插件
+  extensions search|install|setup|list|remove|config|secret|repo  第三方插件与适配器仓库
   browser status|install       Playwright 浏览器
   python [--with <name[==version]>]... (-c <code> | - | <file>)  在调用目录运行本地 Python 脚本
   python --mcp                仅提供 python 的 stdio 服务；HTTP /mcp 已默认提供 python

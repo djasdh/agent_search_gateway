@@ -14,6 +14,8 @@ data/chrome.log
 data/
 # 实例配置（含环境相关项，不入库；模板见 gateway.yaml.example）
 gateway.yaml
+# 适配器仓库实例配置（不入库；格式见 docs/adapter-repository-contract.md）
+repositories.yaml
 # 密钥（不入库；模板见 secrets.yaml.example）
 secrets.yaml
 .tmp/

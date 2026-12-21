@@ -157,15 +157,21 @@ function resolveCredentialRecord(
   }
 }
 
+function resolveTransportCredentials(
+  transport: { type: string; headers?: Record<string, string>; env?: Record<string, string> },
+  env: NodeJS.ProcessEnv,
+): void {
+  if (transport.type === "http") resolveCredentialRecord(transport.headers, env);
+  else resolveCredentialRecord(transport.env, env);
+}
+
 /** 归一化：URL 去尾斜杠；MCP 连接凭据支持显式 `env:NAME` 引用。 */
 function normalizeSettings(settings: Settings, env: NodeJS.ProcessEnv): Settings {
   for (const source of Object.values(settings.search.sources)) {
     if (source.type === "searxng") {
       source.url = stripTrailingSlashes(source.url);
-    } else if (source.transport.type === "http") {
-      resolveCredentialRecord(source.transport.headers, env);
     } else {
-      resolveCredentialRecord(source.transport.env, env);
+      resolveTransportCredentials(source.transport, env);
     }
   }
   settings.flaresolverr.url = stripTrailingSlashes(settings.flaresolverr.url);

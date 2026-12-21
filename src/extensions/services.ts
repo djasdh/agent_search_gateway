@@ -159,6 +159,8 @@ interface PluginBinding {
   context: PluginPrivateContext;
   objectPlugins: ReadonlyMap<string, unknown>;
   mcpSources?: readonly string[];
+  /** 适配器私有 MCP 来源服务；缺省沿用宿主共享服务。 */
+  mcpHost?: McpServiceHost;
 }
 
 /** 账户由宿主绑定。没有显式别名时，按生效配置和已解析凭据隔离，落库只用摘要。 */
@@ -213,12 +215,12 @@ function grantedStorage(host: ExtensionServices | undefined, declared: ReadonlyS
 }
 
 function grantedMcp(
-  host: ExtensionServices | undefined,
+  host: McpServiceHost | undefined,
   declared: ReadonlySet<ExtensionService>,
   sources?: readonly string[],
 ): { service: McpServiceHost; allowed: ReadonlySet<string> } | undefined {
-  if (!declared.has("mcp") || !host?.mcp) return undefined;
-  return { service: host.mcp, allowed: new Set(sources ?? []) };
+  if (!declared.has("mcp") || !host) return undefined;
+  return { service: host, allowed: new Set(sources ?? []) };
 }
 
 /** 在加载时确定授权，在每次实际调用时绑定取消信号；正常返回也会收回句柄。 */
@@ -226,7 +228,7 @@ export function createPluginInvoker(binding: PluginBinding): PluginInvoker {
   const { services, manifest, objectPlugins } = binding;
   const declared = new Set(manifest.services);
   const { cache, index, files } = grantedStorage(services, declared);
-  const mcp = grantedMcp(services, declared, binding.mcpSources);
+  const mcp = grantedMcp(binding.mcpHost ?? services?.mcp, declared, binding.mcpSources);
   const scope = cache || index || files ? storageScope(binding) : "";
   return async (parent, run, input) => {
     const lifetime = new AbortController();

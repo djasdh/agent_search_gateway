@@ -15,8 +15,9 @@ import { createFetchProviderRegistry } from "./fetch/plugins/index.js";
 import type { FetchProviderRegistry } from "./fetch/plugins/registry.js";
 import { createFetchService } from "./fetch/service.js";
 import type { FetchStore, StoredFileRef } from "./fetch/store.js";
-import { loadExtensions, type LoadedExtensions } from "./extensions/loader.js";
+import { ExtensionLoader, type LoadedExtensions } from "./extensions/loader.js";
 import type { ObjectPlugin } from "./extensions/objects.js";
+import { createAdapterRuntime, type AdapterRuntime } from "./extensions/runtime.js";
 import {
   createBrowserPool,
   createFetchStoreRuntime,
@@ -198,6 +199,7 @@ export function getFetchStore(settings: Settings, logger: Logger): FetchStore {
 interface SharedExtensions {
   registry: FetchProviderRegistry;
   objects: LoadedExtensions["objects"];
+  adapters: AdapterRuntime;
 }
 
 interface SharedExtensionsRuntime {
@@ -234,13 +236,15 @@ function getExtensions(
         store: resources.fetchStore,
       }),
     );
+    const loader = new ExtensionLoader(root, {
+      services,
+      extensionConfig: settings.extensions,
+      extensionSecrets: secrets.extensions,
+    });
     const runtime: SharedExtensionsRuntime = {
       close: () => services.close(),
-      extensions: loadExtensions(root, {
-        services,
-        extensionConfig: settings.extensions,
-        extensionSecrets: secrets.extensions,
-      })
+      extensions: loader
+        .scan()
         .then((loaded) => {
           for (const error of loaded.errors) {
             logger.warn(
@@ -251,9 +255,11 @@ function getExtensions(
           logger.info(
             `第三方扩展已加载：fetch ${loaded.fetch.length} 个，engine ${loaded.engines.length} 个，对象 ${loaded.objects.size} 个`,
           );
+          const registry = createFetchProviderRegistry(loaded.fetch);
           return {
-            registry: createFetchProviderRegistry(loaded.fetch),
+            registry,
             objects: loaded.objects,
+            adapters: createAdapterRuntime({ root, loader, fetchRegistry: registry }),
           };
         })
         .catch((err) => {

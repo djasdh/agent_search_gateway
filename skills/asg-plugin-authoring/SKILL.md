@@ -1,18 +1,19 @@
 ---
 name: asg-plugin-authoring
-description: 为 agent-search-gateway（asg）编写或发布 V2 插件时使用。适用于：从零生成 V2 插件仓库、编写 asg-extension.json（api_version 2）、打包单文件 ESM（index.mjs），以及配置 v* Release 与 asg-plugin topic。
+description: 为 agent-search-gateway（asg）编写或发布 V2 插件时使用。适用于：从零生成 V2 插件仓库、编写 asg-extension.json（api_version 2）、打包单文件 ESM（index.mjs）、私有 gateway.yaml 与静态适配器仓库 V1（repository.json、catalog/index.json、adapter.json），以及旧式 v* GitHub Release 与 asg-plugin topic。
 ---
 
 # 编写 asg 第三方插件（V2）
 
-本 skill 面向现行 V2 插件开发。
+本 skill 面向 V2 插件开发与静态适配器仓库分发。
 
 > **现行契约只接受 V2 manifest（`asg-extension.json`，`api_version: 2`）。**
 
 ## 怎么用
 
 - **新插件 / 发布**：直接读 [`v2skills.md`](v2skills.md)，那里有完整步骤、
-  manifest 模板、`FetchProvider` / `EngineProvider`、`setup(ctx)`、配置与密钥、CI 发布。
+  manifest 模板、`FetchProvider` / `EngineProvider`、`setup(ctx)`、配置与密钥、静态适配器仓库 V1 与旧式 Release 发布。
+- **仓库分发契约**：生产端目录、摘要与发布顺序见 [`docs/adapter-repository-contract.md`](../../docs/adapter-repository-contract.md)，安装、加载与 Python 调用见 [`docs/adapter-runtime-contract.md`](../../docs/adapter-runtime-contract.md)。生产端 `asg-adapters` 或网关项目尚未发布到 GitHub 时，先用 `type: local` 本地仓库验证。
 - **Q&A 与示例**：V2 的 fetch 示例见 [`examples/fetch-plugin.ts`](examples/fetch-plugin.ts)，
   搜索源示例见 [`examples/search-engine.ts`](examples/search-engine.ts)。两个模板均需在 manifest 声明 `services: ["http"]`。
   不再提供 V1 教程或旧版 manifest 入口。
@@ -35,6 +36,7 @@ description: 为 agent-search-gateway（asg）编写或发布 V2 插件时使用
    - `ctx.files` 私有读写仅限自身插件 + 账户作用域；`fetch.files_route` 开启时返回的 `url` 是公开 `/files/<sha256>` 链接（不按账号鉴权，持有 URL 即可访问），关闭路由时没有 `url`。
 4. 配置只写 `gateway.yaml → extensions.<manifest id>.config`；密钥只写
    `secrets.yaml → extensions.<manifest id>.<name>`；键都按 manifest id，不是 engineId。
+   V1 适配器包根目录另需私有 `gateway.yaml`（非空映射，只允许 `search.sources` 与 `extensions.<id>.mcp_sources`；来源由本包含义，`type: mcp`、`adapter_only: true`，manifest `services` 含 `"mcp"`），随包安装并只在包内命名空间生效。用户主配置可用 `extensions.<id>.bindings.<source>.transport` 完整替换传输，不写回包内文件、不跨进程隐式同步或热替换。
 5. 搜索源必填 `capabilities(ctx)` 与 `runtime.search(query, options, ctx)`，`id` 必须是
    `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`；`SourceCapability` 的
    `description` / `aliases` / `examples` 供本地能力目录发现（`aliases` 仅发现，不参与类别路由）；`options` 为
@@ -55,7 +57,8 @@ description: 为 agent-search-gateway（asg）编写或发布 V2 插件时使用
 6. fetch provider 身份统一使用 `manifest.id` / `id`（能力 `capabilities[].name` 仍必填保留）；`enabled(ctx)` 返回 false 或 URL 未匹配时走后续/通用抓取，`enabled` / `match` 抛错会中止本次请求；插件接管的 URL 其自身失败结果直接返回，不再回退通用抓取、FlareSolverr 或浏览器渲染，`web@` 保留通用抓取路径。入口 `capabilities` 可省略，元素为 `{ name, description?, aliases?, examples? }`（`description` / `aliases` / `examples` 可选），供本地 `search_capabilities` 发现，内部 `channels[].capabilities` 仍为字符串数组；`fetch.timeout_ms` 是 `fetch` / `web@` / 第三方对象读取共用的整次总期限，宿主超时或调用方取消返回 `FETCH_TIMEOUT`；插件自身异常仍走原契约（错误码透传或不回退失败）。对象读取宿主超时返回 `OBJECT_TIMEOUT`（`web@` 为 `FETCH_TIMEOUT`），`resolve` 仅真正调用方取消返回 `OBJECT_ABORTED`。
 7. `manifest.objects` 可声明业务对象；非空时入口导出 `resolve(address, { version?, signal }, ctx)`（`provides` 可为 `[]`），`type`/`schema` 必填且 `type` 插件内唯一，`schema` 仅作发现元数据（不走 `config_schema` 校验，当前不用于校验或 Catalog/CLI 展示）。对象按 `manifest.id@address` 寻址，网关保留 `web` / `file`；失败不转交、不猜测；插件自身异常仍按原契约透传 `code` 或 `OBJECT_RESOLVE_FAILED`。
 8. 扩展目录 `data/extensions` 不存在按无扩展正常处理；单个坏包只记录该插件加载错误并隔离，不影响其它插件与装配；宿主加载器整体异常（非单包错误）会使首次 MCP 会话初始化失败（HTTP 500，可重试）与 CLI engines/categories 明确失败，而不是服务器启动失败。
+9. V1 静态仓库安装由网关 `asg extensions repo ...`/`install [repo:]adapterId` 或 Python `discover(repository=...)`/`install(target)` 消费；生产端必须在正式 ASG 验证后发布 `repository.json`、`catalog/index.json` 与每个 `adapters/<id>/`，包变化必须提升 `version`。不要再向旧 Release 资产加入易变信息。`status`（`passed`/`partial`/`failed`/`untested`）是业务实测，不是结构校验结果。
 
 ## 交付前
 
-按 [`v2skills.md`](v2skills.md) 第 9 节的检查清单逐项确认。
+按 [`v2skills.md`](v2skills.md) 第 9 节的检查清单逐项确认（含静态仓库 V1 和本地仓库验证）。

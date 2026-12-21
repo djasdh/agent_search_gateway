@@ -12,6 +12,7 @@ from asg_data import fuzzy_match, fuzzy_search, parse_text
 
 __all__ = [
     "discover",
+    "install",
     "search",
     "fetch",
     "resolve",
@@ -22,14 +23,32 @@ __all__ = [
 ]
 
 
-def discover(query="", **kwargs):
-    """发现本地能力目录中的搜索、抓取或对象能力，不调用上游。
+def _discover_params(query, tool, match, limit, repository, extra):
+    """按显式关键字构造 discover 参数；缺省值不转发，tool=None 明确省略。"""
+    params = {"query": query, **extra}
+    if tool is not None:
+        params["tool"] = tool
+    if match != "fuzzy":
+        params["match"] = match
+    if limit != 10:
+        params["limit"] = limit
+    if repository is not False:
+        params["repository"] = repository
+    return params
+
+
+def discover(query="", *, tool=None, match="fuzzy", limit=10, repository=False, **kwargs):
+    """发现本地或适配器仓库中的搜索、抓取与对象能力，不调用上游或执行包代码。
 
     参数:
         query: 可选字符串，最多 256 字符；省略或空字符串用于枚举。
-        tool: 可选，"search"、"fetch" 或 "object"。
-        match: 可选，"regex"、"exact" 或 "fuzzy"。
-        limit: 可选整数，范围 1-50。
+        tool: 可选，"search"、"fetch"、"object" 或 None（不按工具过滤）。
+        match: "fuzzy"（默认，模糊匹配）、"exact" 或 "regex"。
+        limit: 整数范围 1-50，默认 10。
+        repository: False（默认）只查本地能力目录；True 查所有已启用仓库；
+            字符串查询指定名称的仓库。仓库记录额外含 repository、adapterId、
+            version、packageSha256、verification、requires、installed、loaded、
+            available，静态字段来自仓库索引，本地字段来自收据与宿主状态。
 
     其他关键字参数会被严格拒绝。
 
@@ -38,8 +57,43 @@ def discover(query="", **kwargs):
         capability 及可选 description。tool="search" 时 capability 含 category、
         requiresQuery；tool="fetch" 时 capability 含 name；tool="object" 时
         capability 含 type、searchable 及可选 description、refSyntax、examples。
+        仓库发现失败时抛出 RuntimeError，带稳定错误码时为 AsgError（可用
+        .code 读取，例如 REPOSITORY_NOT_FOUND、REPOSITORY_UNAVAILABLE、
+        REPOSITORY_INVALID）。
     """
-    return _call("discover", {"query": query, **kwargs})
+    return _call(
+        "discover",
+        _discover_params(query, tool, match, limit, repository, kwargs),
+    )
+
+
+def _install_target(target):
+    """只接受精确字符串或映射；映射仅投影 repository/adapterId/packageSha256。"""
+    if isinstance(target, str):
+        return target
+    if isinstance(target, Mapping):
+        keys = ("repository", "adapterId", "packageSha256")
+        return {key: target[key] for key in keys if key in target}
+    raise TypeError("install 的 target 必须是字符串或 collections.abc.Mapping")
+
+
+def install(target):
+    """从静态适配器仓库安装并加载扩展，供当前及后续桥接调用立即使用。
+
+    参数:
+        target: 精确字符串 "[repository:]adapterId"（省略仓库为 official，禁止
+            模糊匹配、别名或搜索源 ID），或 discover(..., repository=...) 返回的
+            发现记录；映射只读取并转发 repository、adapterId、packageSha256，
+            其余字段忽略。字段缺失或类型错误会被严格拒绝。
+
+    返回:
+        dict：安装确认，含 id、repository、version、packageSha256、installed、
+        loaded、available、changed，以及可选 missing 对象
+        {"commands": [...], "credentials": [...], "configuration": [...]}。
+        缺少外部条件时 available=False 但不抛错；失败时抛出 RuntimeError，
+        带稳定错误码时为 AsgError（可用 .code 读取）。
+    """
+    return _call("install", {"target": _install_target(target)})
 
 
 def _search_source_id(record):

@@ -34,6 +34,11 @@ for (const provider of ENGINE_PROVIDERS) {
 /** 运行期外部 provider：同 id 覆盖内置，其余追加在内置之后。 */
 let externalProviders: readonly EngineProvider[] = [];
 
+/** 内置引擎 ID 属于保留命名空间；适配器注册前不得占用。 */
+export function hasBuiltinEngineProvider(id: string): boolean {
+  return ENGINE_PROVIDERS.some((provider) => provider.id === id);
+}
+
 export function setExternalEngineProviders(list: readonly EngineProvider[]): void {
   const ids = new Set<string>();
   for (const provider of list) {
@@ -43,6 +48,27 @@ export function setExternalEngineProviders(list: readonly EngineProvider[]): voi
     ids.add(provider.id);
   }
   externalProviders = [...list];
+}
+
+/** 校验运行期增量追加：不得与内置保留命名空间或已有外部 provider 冲突。 */
+export function validateExternalEngineProviders(list: readonly EngineProvider[]): void {
+  const ids = new Set(externalProviders.map((provider) => provider.id));
+  for (const provider of list) {
+    if (ids.has(provider.id)) {
+      throw new Error(`外部扩展内重复的引擎 provider id：${provider.id}`);
+    }
+    if (hasBuiltinEngineProvider(provider.id)) {
+      throw new Error(`引擎 provider id 与内置源冲突：${provider.id}`);
+    }
+    ids.add(provider.id);
+  }
+}
+
+/** 进程内增量追加外部 provider；先整体校验重复，再原子提交，旧数组引用无需重建。 */
+export function appendExternalEngineProviders(list: readonly EngineProvider[]): void {
+  if (list.length === 0) return;
+  validateExternalEngineProviders(list);
+  externalProviders = [...externalProviders, ...list];
 }
 
 /** 当前生效的 provider 列表（内置 + 外部 overlay）。 */

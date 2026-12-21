@@ -11,6 +11,10 @@ import type { FetchProviderRegistry } from "../fetch/plugins/registry.js";
 import type { FetchResolveOutcome, FetchService } from "../fetch/service.js";
 import type { FetchStore } from "../fetch/store.js";
 import type { Logger } from "../logger.js";
+import process from "node:process";
+import type { InstallTarget } from "../extensions/adapter-install.js";
+import { discoverRepository } from "../extensions/repository/discovery.js";
+import type { AdapterRuntime } from "../extensions/runtime.js";
 import type { SearchUnit } from "../search/candidate.js";
 import type { CleanedResult } from "../search/clean.js";
 import type { SearchService } from "../search/service-types.js";
@@ -60,6 +64,15 @@ const discoverSchema = z.strictObject({
   tool: z.enum(["search", "fetch", "object"]).optional(),
   match: z.enum(["regex", "exact", "fuzzy"]).optional(),
   limit: positiveInt.max(50, "不能超过 50").optional(),
+  repository: z.union([z.boolean(), nonBlank]).optional(),
+});
+const installRecordSchema = z.object({
+  repository: nonBlank,
+  adapterId: nonBlank,
+  packageSha256: nonBlank,
+});
+const installSchema = z.strictObject({
+  target: z.union([nonBlank, installRecordSchema]),
 });
 const publishSchema = z.strictObject({ path: nonBlank });
 
@@ -118,6 +131,7 @@ export interface GatewayPythonServices {
   extensions: {
     registry: Pick<FetchProviderRegistry, "list">;
     objects: ReadonlyMap<string, ObjectPlugin>;
+    adapters: AdapterRuntime;
   };
 }
 
@@ -127,69 +141,64 @@ export interface GatewayPythonBridgeOptions {
   logger: Logger;
   services: GatewayPythonServices;
   cwd: string;
+  root?: string;
+}
+
+function projectInstallTarget(
+  target: string | z.infer<typeof installRecordSchema>,
+): InstallTarget {
+  if (typeof target === "string") return target;
+  return {
+    repository: target.repository,
+    adapterId: target.adapterId,
+    packageSha256: target.packageSha256,
+  };
 }
 
 /** 基于已装配的网关服务创建 Python 桥接，HTTP 与本地宿主共用。 */
 export function createGatewayPythonBridge(options: GatewayPythonBridgeOptions) {
   const { settings, secrets, logger, services, cwd } = options;
+  const root = options.root ?? process.cwd();
+  const adapters = services.extensions.adapters;
   return createPythonBridge({
     search: (params) => services.searchService.search(params),
     fetch: (params) => services.fetchService.fetch(params),
     resolve: (ref, params) => services.fetchService.resolve(ref, params),
-    discover: async (params) =>
-      (
-        await searchCapabilityCatalog({
-          settings,
-          secrets,
-          logger,
-          fetchProviders: services.extensions.registry.list(),
-          objectPlugins: services.extensions.objects,
-          ...params,
-        })
-      ).structuredContent,
+    discover: async (params, signal) => {
+      const { repository, ...local } = params;
+      if (repository === undefined || repository === false) {
+        return (
+          await searchCapabilityCatalog({
+            settings,
+            secrets,
+            logger,
+            fetchProviders: services.extensions.registry.list(),
+            objectPlugins: services.extensions.objects,
+            ...local,
+          })
+        ).structuredContent;
+      }
+      return discoverRepository(
+        root,
+        { repository, ...local },
+        adapters.loaded,
+        signal,
+        (message) => logger.warn(message),
+      );
+    },
+    install: (target, signal) => adapters.install(target, signal),
     publish: (path, signal) =>
       publishFile(services.fetchStore, cwd, path, settings.fetch.max_bytes, signal),
   });
 }
 
-/** 创建固定方法表的桥接函数；任意其它方法名在触碰后端前拒绝。 */
-export function createPythonBridge(deps: {
-  search: SearchService["search"];
-  fetch: FetchService["fetch"];
-  resolve: FetchService["resolve"];
-  discover(params: z.infer<typeof discoverSchema>): Promise<CapabilitySearchResult>;
-  publish: (path: string, signal: AbortSignal) => Promise<unknown>;
-}): (method: string, params: unknown, signal: AbortSignal) => Promise<unknown> {
-  const handlers = new Map<string, Handler>([
-    ["search", async (raw, signal) => {
-      const outcome = checkOutcome(
-        await deps.search(toSearchParams(parseParams(searchSchema, raw), signal)),
-        ErrorCodes.SEARCH_UPSTREAM,
-      );
-      return (outcome.results ?? []).map(toPublicCandidate);
-    }],
-    ["fetch", async (raw, signal) => {
-      const { url } = parseParams(fetchSchema, raw);
-      return checkOutcome(await deps.fetch({ url, signal }), ErrorCodes.FETCH_NETWORK);
-    }],
-    ["resolve", async (raw, signal): Promise<FetchResolveOutcome> => {
-      const { ref, version } = parseParams(resolveSchema, raw);
-      const outcome = checkOutcome(
-        await deps.resolve(ref, { ...(version !== undefined ? { version } : {}), signal }),
-        "OBJECT_RESOLVE_FAILED",
-      );
-      return outcome;
-    }],
-    ["discover", async (raw) => {
-      const input = parseParams(discoverSchema, raw);
-      return (await deps.discover(input)).results;
-    }],
-    ["publish", async (raw, signal) => {
-      const { path } = parseParams(publishSchema, raw);
-      return deps.publish(path, signal);
-    }],
-  ]);
+type PythonBridgeCall = (
+  method: string,
+  params: unknown,
+  signal: AbortSignal,
+) => Promise<unknown>;
 
+function createBridgeExecutor(handlers: ReadonlyMap<string, Handler>): PythonBridgeCall {
   return async (method, params, signal) => {
     if (signal.aborted) {
       throw new PythonBridgeError(PythonBridgeErrorCodes.ABORTED, "调用已取消");
@@ -210,4 +219,94 @@ export function createPythonBridge(deps: {
       throw error;
     }
   };
+}
+
+function repositoryDiscoverInput(
+  raw: unknown,
+): { repository: true | string; local: Omit<z.infer<typeof discoverSchema>, "repository"> } {
+  const input = parseParams(discoverSchema, raw);
+  const { repository, ...local } = input;
+  if (repository === undefined || repository === false) {
+    throw new PythonBridgeError(
+      PythonBridgeErrorCodes.INVALID_PARAMS,
+      "参数无效：repository 必须是 true 或仓库名",
+    );
+  }
+  return { repository, local };
+}
+
+/** 冷启动仅仓库发现使用的只读桥接：复用 discover 校验、取消与错误码投影。 */
+export function createReadOnlyRepositoryBridge(
+  root: string,
+  warn?: (message: string) => void,
+): PythonBridgeCall {
+  const handlers = new Map<string, Handler>([
+    ["discover", async (raw, signal) => {
+      const { repository, local } = repositoryDiscoverInput(raw);
+      const result = await discoverRepository(
+        root,
+        { repository, ...local },
+        undefined,
+        signal,
+        warn,
+      );
+      return result.results;
+    }],
+  ]);
+  return createBridgeExecutor(handlers);
+}
+
+/** 创建固定方法表的桥接函数；任意其它方法名在触碰后端前拒绝。 */
+export function createPythonBridge(deps: {
+  search: SearchService["search"];
+  fetch: FetchService["fetch"];
+  resolve: FetchService["resolve"];
+  discover(
+    params: z.infer<typeof discoverSchema>,
+    signal?: AbortSignal,
+  ): Promise<CapabilitySearchResult>;
+  install?: (target: InstallTarget, signal: AbortSignal) => Promise<Record<string, unknown>>;
+  publish: (path: string, signal: AbortSignal) => Promise<unknown>;
+}): PythonBridgeCall {
+  const handlers = new Map<string, Handler>([
+    ["search", async (raw, signal) => {
+      const outcome = checkOutcome(
+        await deps.search(toSearchParams(parseParams(searchSchema, raw), signal)),
+        ErrorCodes.SEARCH_UPSTREAM,
+      );
+      return (outcome.results ?? []).map(toPublicCandidate);
+    }],
+    ["fetch", async (raw, signal) => {
+      const { url } = parseParams(fetchSchema, raw);
+      return checkOutcome(await deps.fetch({ url, signal }), ErrorCodes.FETCH_NETWORK);
+    }],
+    ["resolve", async (raw, signal): Promise<FetchResolveOutcome> => {
+      const { ref, version } = parseParams(resolveSchema, raw);
+      const outcome = checkOutcome(
+        await deps.resolve(ref, { ...(version !== undefined ? { version } : {}), signal }),
+        "OBJECT_RESOLVE_FAILED",
+      );
+      return outcome;
+    }],
+    ["discover", async (raw, signal) => {
+      const input = parseParams(discoverSchema, raw);
+      const repository = input.repository;
+      const result = repository === undefined || repository === false
+        ? await deps.discover(input)
+        : await deps.discover(input, signal);
+      return result.results;
+    }],
+    ["install", async (raw, signal) => {
+      const { target } = parseParams(installSchema, raw);
+      if (!deps.install) {
+        throw new PythonBridgeError(PythonBridgeErrorCodes.UNKNOWN_METHOD, "未配置 install 处理");
+      }
+      return deps.install(projectInstallTarget(target), signal);
+    }],
+    ["publish", async (raw, signal) => {
+      const { path } = parseParams(publishSchema, raw);
+      return deps.publish(path, signal);
+    }],
+  ]);
+  return createBridgeExecutor(handlers);
 }
