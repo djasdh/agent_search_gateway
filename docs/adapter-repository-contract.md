@@ -202,8 +202,8 @@ repositories:
 
 ### 3.1 来源快照与校验
 
-- **GitHub**：每次安装内部把 `ref` 解析为单个提交 SHA，之后 `repository.json`、索引与包文件都从该提交读取，不混用提交；安装收据的 `revision` 为该 40 位小写提交 SHA。提交锁定仅服务本次安装，不跨发现/安装或跨仓库共享；发现记录只绑定 `packageSha256`，不绑定提交；无关仓库提交变化或失败不影响已安装包复用或其他仓库结果。
-- **HTTPS / local**：按摘要校验：索引 `packageSha256` 校验 `adapter.json` 原始字节，`adapter.json.files` 校验三个安装文件原始字节；不得以 HTTP 200 或文件存在代替摘要。
+- **GitHub 提交解析**：仅在需要读取仓库时才把 `ref` 解析为单个提交 SHA；本次读取的 `repository.json`、索引与包文件都从该提交读取，不混用提交；安装收据的 `revision` 为该 40 位小写提交 SHA。无需读取仓库的离线复用不解析提交。提交锁定只服务本次读取，不跨发现/安装或跨仓库共享；发现记录只绑定 `packageSha256`，不绑定提交；无关仓库提交变化或失败不影响已安装包复用或其他仓库结果。
+- **摘要校验（所有来源一致）**：GitHub 与 HTTPS/local 都必须以索引 `packageSha256` 校验 `adapter.json` 原始字节，以 `adapter.json.files` 校验三个安装文件原始字节；不得以提交锁定、HTTP 200 或文件存在代替摘要。
 - 索引/元数据缓存必须原子写入；刷新失败保留上一份有效旧版，不得截断或半写覆盖。没有有效缓存且源不可用报 `REPOSITORY_UNAVAILABLE`；缓存结构损坏报 `REPOSITORY_INVALID`。
 - 安装重新解析索引得到的 `packageSha256` 与发现记录不一致报 `ADAPTER_SNAPSHOT_CHANGED`；文件摘要/集合/路径/符号链接或 manifest/entry 身份不符报 `ADAPTER_INTEGRITY_FAILED`；包 `schema_version`/`kind`/`gateway_min` 不兼容报 `ADAPTER_INCOMPATIBLE`。
 
@@ -211,7 +211,7 @@ repositories:
 
 生产端发布前必须通过正式 ASG 校验（真实 manifest 解析、真实网关加载与运行验证，并从正式能力目录提取 `capabilities`），不能以本地静态检查替代。
 
-- **结构失败**：`repositories.yaml` 声明（schema 不支持）、`repository.json`、`adapter.json`、`files` 摘要、`capabilities` 非空与来源、入口独立性、manifest、`gateway.yaml`、导出、路径或兼容版本不满足契约。结构失败不得进入 `catalog/index.json`，不得发布为可安装包。
+- **结构失败**：`repository.json`、`adapter.json`、`files` 摘要、`capabilities` 非空与来源、入口独立性、manifest、`gateway.yaml`、导出、路径或兼容版本不满足契约。结构失败不得进入 `catalog/index.json`，不得发布为可安装包。
 - **业务实测状态**：`status` 只表达真实 ASG 验收结果，区分 `passed`、`partial`、`failed`、`untested`。缺少凭据或上游不可用等未实测可为 `untested` / `partial`，不是结构失败；消费端不得将 `status` 当作完整性或安全性保证。
 - `verification.json`、`generation.json` 可保存验收/生成细节，但不参与安装；易变时间信息不得写入 `adapter.json` 或要求摘要稳定的包文件。
 

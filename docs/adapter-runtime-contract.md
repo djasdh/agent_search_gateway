@@ -6,7 +6,7 @@
 
 - **磁盘共享安装事实**：所有进程通过同一安装根 `data/extensions/<id>/` 观察已安装扩展与收据；磁盘是唯一跨进程共享事实。
 - **Node 宿主进程持有加载状态**：HTTP 服务与 stdio 服务是长期 Node 宿主，持有已加载模块与注册表，并在其生命周期内处理多份 Python 脚本子进程；这些脚本共享同一宿主的加载状态与注册表。CLI `asg python` 每次启动独立 Node 宿主进程。**Python 子进程每次脚本新建**，只持有脚本局部状态，不跨脚本复用。
-- **进程独立与无同步成本**：不引入全局 IPC、跨进程快照、generation 或后台同步。进程内按需加载并复用；普通 `search` / `fetch` / `resolve` / `publish` 不读取仓库、不扫描安装目录、不重建注册表、不获取提交锁。`discover` 只读本地目录或仓库索引，绝不执行包代码。
+- **进程独立与无同步成本**：不引入全局 IPC、跨进程快照、generation 或后台同步。进程内按需加载并复用；普通 `search` / `fetch` / `resolve` / `publish` 不读取仓库、不扫描安装目录、不重建注册表、不获取提交锁。`discover` 只读本地目录、收据/宿主状态或仓库索引，绝不执行包代码或探测上游。
 - **仅在持久化写入时协调**：安装、更新、卸载按 `adapterId` 获取跨进程提交锁。已加载版本的更新或卸载只在下一个 Node 宿主进程生效；动态新增安装可在当前宿主同步可见（见第 5 节）。
 
 ## 2. Python 接口
@@ -16,14 +16,14 @@
 ### 2.1 `discover`
 
 ```python
-discover(query='', *, tool=None, match='fuzzy', limit=10, repository=False)
+def discover(query='', *, tool=None, match='fuzzy', limit=10, repository=False): ...
 ```
 
 - 现行实现为 `discover(query="", **kwargs)`，仅支持 `query`、`tool`、`match`、`limit`；草案改为显式关键字参数并新增 `repository`，其余校验沿用现有桥接层严格白名单。
 - `query` 最长 256 字符；`tool` 为 `"search"`、`"fetch"`、`"object"` 或 `None`；`match` 为 `"fuzzy"`/`"exact"`/`"regex"`，默认 `"fuzzy"`；`limit` 范围 1–50，默认 10；限制与匹配规则沿用现有能力目录。
 - `tool=None` 表示不按工具过滤：Python 层向桥接转发时须省略该键，不能传 `null`；现行桥接 `discover` 为严格白名单，`tool: null` 会被拒绝为 `PYTHON_BRIDGE_INVALID_PARAMS`。
 - `repository=False`：只查**本地**能力目录，返回字段与现有实现**完全一致**（`tool`、`sourceId`、`displayName`、`description?`、`available`、`capability`），不增加任何新字段，不读取仓库。
-- `repository=True`：查所有已启用仓库索引；`repository="<name>"`：查指定仓库。仅读索引（含有效缓存），不下载或执行包、不访问上游、不调用 `tools/list`。
+- `repository=True`：查所有已启用仓库索引；`repository="<name>"`：查指定仓库。静态元数据字段（能力字段与 `repository`、`adapterId`、`version`、`packageSha256`、`verification`、`requires`）取自仓库索引（含有效缓存）；本地状态字段（`installed`、`loaded`、`available`）可读取本地安装收据与当前 Node 宿主状态，但不得下载或执行包、不得探测上游、不得调用 `tools/list`。
 - **多仓独立失败**：每个被请求仓库独立处理。读取/刷新失败时若有上一份有效缓存则回退缓存并记录告警；无有效缓存则记录该仓库失败并跳过；其余仓库候选仍返回；仅当所有被请求仓库都失败时抛错（单仓抛自身错误，多仓按稳定顺序取首个失败码）。日志报告仓库名与错误类别，不泄露凭据。
 - 显式指定未配置或已禁用仓库报 `REPOSITORY_NOT_FOUND`；`repositories.yaml` 声明 schema 不支持报 `REPOSITORY_INVALID`。
 
@@ -43,7 +43,7 @@ discover(query='', *, tool=None, match='fuzzy', limit=10, repository=False)
 | `loaded` | bool | 当前 Node 宿主是否已加载该安装包（版本与摘要一致） |
 | `available` | bool | 现有可用性语义；仓库记录须已安装、已加载、外部条件满足且运行时可用才为 `true` |
 
-- 索引条目按 `capabilities` 展开为多条结果：`tool`、`sourceId`、`capability` 取自能力记录；`displayName` 使用索引 `name`；`capabilityKey` 为 `search` 的 `category`、`fetch` 的 `name`、`object` 的 `type`。索引能力非空，`search` 的 `sourceId`/`category` 来自正式能力目录，`object.sourceId` 等于 `adapterId`。
+- 索引条目按 `capabilities` 展开为多条结果：`tool`、`sourceId`、`capability` 取自能力记录；`displayName` 使用索引 `name`；`capabilityKey` 是从 `capability` 现有字段（`search.category`、`fetch.name`、`object.type`）导出的**内部去重键，不是返回字段**。索引能力非空，`search` 的 `sourceId`/`category` 来自正式能力目录，`object.sourceId` 等于 `adapterId`。
 - 多仓按 `(repository, adapterId, tool, sourceId, capabilityKey)` 去重；匹配与排序复用现有本地目录规则，并覆盖 `adapterId`、`name`、`description`、`aliases` 与能力字段。
 
 ### 2.2 `install`
@@ -99,15 +99,15 @@ print(resolve(place["links"]["forecast"])["data"]["daily"])
 '
 ```
 
-B 站搜索示例（**前提**：官方仓库启用、`bilibili-mcp` 已安装并配置可用上游 transport，例如 `mcp<2` 及有效的 `mcp_server.py` 路径/绑定）：
+B 站搜索示例（**前提**：官方仓库启用、B 站适配器所需上游 transport 已配置，例如 `mcp<2` 及有效的 `mcp_server.py` 路径/绑定；不要求已预装）：
 
 ```python
-install("official:bilibili-mcp")
 rec = next(
-    r for r in discover("", tool="search", repository="official")
-    if r["adapterId"] == "bilibili-mcp"
+    r for r in discover("bilibili-mcp", tool="search", match="exact", repository="official")
+    if r["capability"]["category"] == "videos"
 )
-# rec 是 tool=search 的仓库发现记录，同时传给 engines 与 categories；不是 install 返回值。
+install(rec)
+# rec 是 discover(tool="search") 的仓库发现记录，不是 install 返回值；同时传给 engines 与 categories。
 hits = search("Python", engines=[rec], categories=[rec], limit=2)
 ```
 
@@ -147,7 +147,7 @@ data/extensions/<adapterId>/
 
 持久化写操作顺序必须为：
 
-1. **目标与来源校验**：校验目标、仓库声明 `version: 1` schema 与别名；仓库未配置/禁用报 `REPOSITORY_NOT_FOUND`，声明 schema 不支持报 `REPOSITORY_INVALID`；读取别名当前 origin。
+1. **目标与来源校验**：校验目标、本地 `<root>/repositories.yaml` 声明（`version: 1` schema）与别名；仓库未配置/禁用报 `REPOSITORY_NOT_FOUND`，声明 schema 不支持报 `REPOSITORY_INVALID`；读取别名当前 origin。该步只读本地配置，离线命中复用不要求读取远程 `repository.json`。
 2. **先查现有有效安装（不下载）**：无论磁盘是否存在，先记录当前 Node 宿主是否已加载同 `adapterId`；存在安装时校验收据、磁盘文件摘要与配置有效性：
    - 收据 origin 与目标来源不同 -> `ADAPTER_CONFLICT`；
    - 字符串目标且为同源有效安装 -> 直接复用（可完全离线，不访问仓库、不下载），`EnsureLoaded` 后返回 `changed=False`；不隐式升级；若当前宿主已加载另一版本/摘要 -> `ADAPTER_CONFLICT`，不得返回成功；
@@ -242,7 +242,7 @@ extensions:
 
 | 编号 | 验收内容 |
 | --- | --- |
-| C01 | 仓库发现：`repository=False` 返回字段与现行完全一致；`True/<name>` 返回扩展字段；支持 `query/tool/match/limit`；多仓按 `(repository, adapterId, tool, sourceId, capabilityKey)` 去重；每仓独立失败、有效缓存回退、部分失败仍返回其他候选并记录日志、全部失败抛错；禁用/未配置仓库抛 `REPOSITORY_NOT_FOUND`，声明 schema 非法抛 `REPOSITORY_INVALID`；索引能力非空、search sourceId/category 来自正式能力目录、object sourceId=adapterId；只读索引不执行包。 |
+| C01 | 仓库发现：`repository=False` 返回字段与现行完全一致；`True/<name>` 返回扩展字段；支持 `query/tool/match/limit`；多仓按 `(repository, adapterId, tool, sourceId, capabilityKey)` 去重（`capabilityKey` 为内部键、非返回字段）；每仓独立失败、有效缓存回退、部分失败仍返回其他候选并记录日志、全部失败抛错；禁用/未配置仓库抛 `REPOSITORY_NOT_FOUND`，声明 schema 非法抛 `REPOSITORY_INVALID`；索引能力非空、search sourceId/category 来自正式能力目录、object sourceId=adapterId；静态字段读索引（含有效缓存），本地状态读收据/宿主状态，不执行包、不探测上游。 |
 | C02 | 精确安装：`install("[repo:]adapterId")` 默认 `official`，拒绝模糊/别名/搜索源 ID；`install(record)` 只取 `repository`/`adapterId`/`packageSha256` 并按配置索引重解析；返回值含 `id/repository/version/packageSha256/installed/loaded/available/changed` 与可选 `missing` 对象 `{commands,credentials,configuration}`。 |
 | C03 | 幂等与冲突：先查现有有效安装，字符串命中同源安装可离线复用且不下载、`changed=False`、不隐式升级；不按 ID 盲复用；同别名指向不同 origin、跨来源或不同包冲突；当前宿主已加载另一版本时不得返回成功；记录仅绑定 `packageSha256`，摘要不符 `ADAPTER_SNAPSHOT_CHANGED`；无关仓库提交变化/失败不影响复用。 |
 | C04 | 即时使用：安装 ACK 后同脚本立即 `discover`/`search`/`fetch`/`resolve` 新能力，同一 HTTP/stdio 宿主的后续脚本亦可见；同脚本可安装多个；`search` 的 `engines`/`categories` 使用 `discover(tool="search")` 记录并同时传入，或使用字符串，绝不传 `install` 返回值。 |
