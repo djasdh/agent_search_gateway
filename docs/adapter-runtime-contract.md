@@ -21,6 +21,7 @@ discover(query='', *, tool=None, match='fuzzy', limit=10, repository=False)
 
 - 现行实现为 `discover(query="", **kwargs)`，仅支持 `query`、`tool`、`match`、`limit`；草案改为显式关键字参数并新增 `repository`，其余校验沿用现有桥接层严格白名单。
 - `query` 最长 256 字符；`tool` 为 `"search"`、`"fetch"`、`"object"` 或 `None`；`match` 为 `"fuzzy"`/`"exact"`/`"regex"`，默认 `"fuzzy"`；`limit` 范围 1–50，默认 10；限制与匹配规则沿用现有能力目录。
+- `tool=None` 表示不按工具过滤：Python 层向桥接转发时须省略该键，不能传 `null`；现行桥接 `discover` 为严格白名单，`tool: null` 会被拒绝为 `PYTHON_BRIDGE_INVALID_PARAMS`。
 - `repository=False`：只查**本地**能力目录，返回字段与现有实现**完全一致**（`tool`、`sourceId`、`displayName`、`description?`、`available`、`capability`），不增加任何新字段，不读取仓库。
 - `repository=True`：查所有已启用仓库索引；`repository="<name>"`：查指定仓库。仅读索引（含有效缓存），不下载或执行包、不访问上游、不调用 `tools/list`。
 - **多仓独立失败**：每个被请求仓库独立处理。读取/刷新失败时若有上一份有效缓存则回退缓存并记录告警；无有效缓存则记录该仓库失败并跳过；其余仓库候选仍返回；仅当所有被请求仓库都失败时抛错（单仓抛自身错误，多仓按稳定顺序取首个失败码）。日志报告仓库名与错误类别，不泄露凭据。
