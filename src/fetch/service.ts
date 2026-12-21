@@ -236,8 +236,8 @@ function allPluginsFailedOutcome(attempts: readonly ProviderAttemptFailure[]): F
   };
 }
 
-function isExplicitNativeSource(source: string | undefined, nativeDeps: FetchServiceDeps["native"]): source is string {
-  return source !== undefined && isNativeSourceId(source, nativeDeps?.providers ?? []);
+function isExplicitNativeSource(source: string | undefined): source is string {
+  return source !== undefined && isNativeSourceId(source);
 }
 
 function nativeProvidersFor(nativeDeps: FetchServiceDeps["native"]): readonly NativeFetchProvider[] {
@@ -1043,9 +1043,13 @@ export function createFetchService(
     return allPluginsFailedOutcome(attempts);
   }
 
-  async function nativeStateFallback(stage: NativeStateStage, ctx: FetchRunContext): Promise<FetchOutcome> {
+  function warnNativeStateFault(stage: NativeStateStage, ctx: FetchRunContext): void {
     // 只记录阶段与脱敏 URL，不输出底层异常文本，避免泄露状态库路径/密钥。
     logger.warn(`fetch native state failure (${stage}): ${ctx.logUrl}`);
+  }
+
+  async function nativeStateFallback(stage: NativeStateStage, ctx: FetchRunContext): Promise<FetchOutcome> {
+    warnNativeStateFault(stage, ctx);
     return runDirectAttempt(ctx);
   }
 
@@ -1064,8 +1068,6 @@ export function createFetchService(
     ctx: FetchRunContext,
     nativeDeps: NonNullable<FetchServiceDeps["native"]>,
   ): Promise<FetchOutcome> {
-    // 禁止把带用户名/密码的 URL 转发给第三方商业源；入口已拦截，这里再兜底。
-    if (credentialRejectMessage(url)) return runDirectAttempt(ctx);
     // 沿用协议、凭据与 SSRF 规则；校验失败原样走 Web 保留错误语义，不调用第三方。
     const check = await raceWithAbort(checkUrlAllowed(fetchSettings, url), ctx.deadline.signal, ctx.deadline.timedOut);
     checkDeadline(ctx.deadline);
@@ -1078,6 +1080,7 @@ export function createFetchService(
       timeoutMs: fetchSettings.timeout_ms,
       url,
       log: (message) => logger.debug(`${message} ${ctx.logUrl}`),
+      warnStateFault: (stage) => warnNativeStateFault(stage, ctx),
     });
     if (result.status === "state_fault") return nativeStateFallback(result.stage, ctx);
     if (result.status === "failed") return finishNativeFailure(result.attempts, ctx);
@@ -1120,7 +1123,7 @@ export function createFetchService(
     if (!url) return runDirectAttempt(baseCtx);
     const nativeDeps = deps.native;
     const source = params.source;
-    if (isExplicitNativeSource(source, nativeDeps)) {
+    if (isExplicitNativeSource(source)) {
       return runNativeOrFallback(source, url, baseCtx, nativeProvidersFor(nativeDeps));
     }
     const registry = deps.plugins.registry;

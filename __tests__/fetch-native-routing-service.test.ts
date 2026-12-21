@@ -456,7 +456,7 @@ describe("FetchService 商业源真实路由", () => {
     expect(webCalls).toBe(0);
   });
 
-  it("状态库故障记录脱敏日志并回退 Web，不伪装来源无效、不泄漏异常", async () => {
+  it("状态库故障记录脱敏日志；进入请求前回退 Web，成功后结算故障不再请求", async () => {
     const lines: string[] = [];
     const logger = createSilentLogger();
     logger.warn = (msg: string) => lines.push(msg);
@@ -507,14 +507,27 @@ describe("FetchService 商业源真实路由", () => {
     expect(reserveResult.text).toContain("Web 回退正文");
     expect(providerFetch).not.toHaveBeenCalled();
 
+    let reserveCalls = 0;
+    const settleProviders = [
+      makeNativeProvider("native:tavily", async () => ({
+        ok: false,
+        code: "E_FIRST",
+        message: "第一源失败",
+      })),
+      makeNativeProvider("native:firecrawl", async () => ({ ok: true, text: "商业正文" })),
+    ];
     const settleFault = setup({
-      providers,
+      providers: settleProviders,
       logger,
       state: {
         order: (_scope, items) => [...items],
         status: () => ({ available: true, used: 0 }),
-        reserve: () => () => {
-          throw secretError;
+        reserve: () => {
+          reserveCalls += 1;
+          const current = reserveCalls;
+          return () => {
+            if (current === 2) throw secretError;
+          };
         },
         close: () => {},
       },
@@ -523,9 +536,13 @@ describe("FetchService 商业源真实路由", () => {
       url: `${base}/web-ok`,
       source: "native:tavily",
     });
-    expect(settleResult.ok).toBe(true);
-    expect(settleResult.text).toContain("Web 回退正文");
-    expect(providerFetch).toHaveBeenCalledTimes(1);
+    expect(settleResult).toMatchObject({
+      ok: true,
+      text: "商业正文",
+      errorCounts: { E_FIRST: 1 },
+    });
+    expect(providerFetch).not.toHaveBeenCalled();
+    expect(reserveCalls).toBe(2);
 
     const joined = lines.join("\n");
     expect(joined).toContain("state failure (status)");
@@ -539,7 +556,7 @@ describe("FetchService 商业源真实路由", () => {
       expect(result.text).not.toContain("/home/umr");
       expect(result.text).not.toContain("token=abc");
     }
-    expect(webCalls).toBe(3);
+    expect(webCalls).toBe(2);
   });
 
   it("URL 凭据与 SSRF 限制生效，不把 URL 转发给第三方商业源", async () => {

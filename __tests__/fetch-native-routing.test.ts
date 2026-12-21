@@ -584,18 +584,22 @@ describe("runNativeFetchAttempts 路由、记账与回退顺序", () => {
     }
   });
 
-  it("reserve/settle 异常返回 state_fault，不伪装额度不足或静默成功", async () => {
+  it("reserve 异常返回 state_fault；成功后结算异常只 warn 并保留正文与失败统计", async () => {
     const settings = baseSettings();
     const secrets = makeSecrets();
     const realState = newState();
-    const fetchSpy = vi.fn<NativeFetchProvider["fetch"]>(async () => ({
+    const reserveFetch = vi.fn<NativeFetchProvider["fetch"]>(async () => ({
       ok: true,
       text: "成功",
     }));
-    const providers = [makeProvider("native:tavily", fetchSpy)];
-    const selection = selectNativeCandidates({ providers, settings, secrets, state: realState });
-    expect(selection.ok).toBe(true);
-    if (!selection.ok) return;
+    const reserveSelection = selectNativeCandidates({
+      providers: [makeProvider("native:tavily", reserveFetch)],
+      settings,
+      secrets,
+      state: realState,
+    });
+    expect(reserveSelection.ok).toBe(true);
+    if (!reserveSelection.ok) return;
 
     const reserveFaultState: SourceState = {
       order: (_scope, items) => [...items],
@@ -608,7 +612,7 @@ describe("runNativeFetchAttempts 路由、记账与回退顺序", () => {
     const deadline1 = startDeadline(1000);
     try {
       const result = await runNativeFetchAttempts({
-        candidates: selection.candidates,
+        candidates: reserveSelection.candidates,
         explicit: false,
         state: reserveFaultState,
         deadline: deadline1,
@@ -616,31 +620,60 @@ describe("runNativeFetchAttempts 路由、记账与回退顺序", () => {
         url: new URL("https://example.test/page"),
       });
       expect(result).toEqual({ status: "state_fault", stage: "reserve" });
-      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(reserveFetch).not.toHaveBeenCalled();
     } finally {
       deadline1.dispose();
     }
 
+    let reserveCalls = 0;
+    const warn = vi.fn();
     const settleFaultState: SourceState = {
       order: (_scope, items) => [...items],
       status: () => ({ available: true, used: 0 }),
-      reserve: () => () => {
-        throw new Error("write failed");
+      reserve: () => {
+        reserveCalls += 1;
+        const current = reserveCalls;
+        return () => {
+          if (current === 2) throw new Error("write failed");
+        };
       },
       close: () => {},
     };
+    const settleProviders = [
+      makeProvider("native:tavily", async () => ({
+        ok: false,
+        code: "E_FIRST",
+        message: "第一源失败",
+      })),
+      makeProvider("native:firecrawl", async () => ({ ok: true, text: "Firecrawl 正文" })),
+    ];
+    const settleSelection = selectNativeCandidates({
+      providers: settleProviders,
+      settings,
+      secrets,
+      state: realState,
+    });
+    expect(settleSelection.ok).toBe(true);
+    if (!settleSelection.ok) return;
     const deadline2 = startDeadline(1000);
     try {
       const result = await runNativeFetchAttempts({
-        candidates: selection.candidates,
+        candidates: settleSelection.candidates,
         explicit: false,
         state: settleFaultState,
         deadline: deadline2,
         timeoutMs: 1000,
         url: new URL("https://example.test/page"),
+        warnStateFault: warn,
       });
-      expect(result).toEqual({ status: "state_fault", stage: "settle" });
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(result).toEqual({
+        status: "success",
+        text: "Firecrawl 正文",
+        attempts: [{ id: "native:tavily", code: "E_FIRST", reason: "第一源失败" }],
+      });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith("settle");
+      expect(reserveCalls).toBe(2);
     } finally {
       deadline2.dispose();
     }

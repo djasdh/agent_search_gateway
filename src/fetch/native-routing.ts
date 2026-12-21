@@ -12,8 +12,6 @@ import { ErrorCodes } from "../utils/errors.js";
 import { raceWithAbort, startDeadline, type DeadlineHandle } from "../utils/timeout.js";
 import type { NativeFetchProvider, NativeFetchResult } from "./providers/native.js";
 
-export type { NativeFetchProvider, NativeFetchResult } from "./providers/native.js";
-
 export const NATIVE_FETCH_SCOPE = "fetch:native";
 export const NATIVE_EXPLICIT_SCOPE = "fetch:native:explicit";
 export const WEB_RESERVE_RATIO = 0.25;
@@ -52,10 +50,11 @@ export interface RunNativeFetchOptions {
   timeoutMs: number;
   url: URL;
   log?: ((message: string) => void) | undefined;
+  warnStateFault?: ((stage: NativeStateStage) => void) | undefined;
 }
 
-export function isNativeSourceId(source: string, providers: readonly NativeFetchProvider[]): boolean {
-  return source.startsWith("native:") || providers.some((provider) => provider.id === source);
+export function isNativeSourceId(source: string): boolean {
+  return source.startsWith("native:");
 }
 
 function orderCandidates(settings: Settings, state: SourceState, items: readonly NativeCandidate[], scope: string): NativeCandidate[] | "fault" {
@@ -163,7 +162,11 @@ function settleOrFault(settle: (feedback: SourceFeedback) => void, feedback: Sou
 function resultOutcome(result: NativeFetchResult, ctx: AttemptContext, policy: SourcePolicy, settle: (feedback: SourceFeedback) => void): AttemptOutcome {
   if (ctx.deadline.expired()) return settleOrFault(settle, {}) ?? { kind: deadlineKind(ctx.deadline) };
   if (result.ok) {
-    return settleOrFault(settle, sourceFeedback(policy, result.billing)) ?? { kind: "success", text: result.text };
+    // 已成功即止：结算故障只脱敏告警，保留正文与前面失败统计，不再回退 Web。
+    if (settleOrFault(settle, sourceFeedback(policy, result.billing))) {
+      ctx.warnStateFault?.("settle");
+    }
+    return { kind: "success", text: result.text };
   }
   return settleOrFault(settle, sourceFeedback(policy, result.billing, result.error)) ?? {
     kind: "failure",
