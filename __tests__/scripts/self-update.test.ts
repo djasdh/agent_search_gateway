@@ -73,6 +73,127 @@ describe("参数与版本", () => {
     expect(su.versionGte("1.10.0", "1.9.9")).toBe(true);
     expect(su.versionGte("1.9.9", "1.10.0")).toBe(false);
   });
+
+  it("版本比较兼容 v 前缀与缺省数字段", () => {
+    expect(su.versionGte("v1.2.3", "1.2.3")).toBe(true);
+    expect(su.versionGte("1.2", "1.2.0")).toBe(true);
+    expect(su.versionGte("1.2.0", "1.2")).toBe(true);
+    expect(su.versionGte("1.2", "1.2.1")).toBe(false);
+  });
+
+  it("按 SemVer 比较预发布版与正式版", () => {
+    expect(su.versionGte("0.7.0-rc.2", "0.7.0-rc.1")).toBe(true);
+    expect(su.versionGte("0.7.0-rc.1", "0.7.0-rc.2")).toBe(false);
+    expect(su.versionGte("0.7.0-rc.10", "0.7.0-rc.2")).toBe(true);
+    expect(su.versionGte("0.7.0-rc.2", "0.7.0-rc.10")).toBe(false);
+    expect(su.versionGte("0.7.0", "0.7.0-rc.1")).toBe(true);
+    expect(su.versionGte("0.7.0-rc.1", "0.7.0")).toBe(false);
+    expect(su.versionGte("v0.7.0-rc.2", "v0.7.0-rc.1")).toBe(true);
+    expect(su.versionGte("0.7.0-rc.1", "0.7.0-rc.1")).toBe(true);
+  });
+
+  it("预发布标识遵循数字、ASCII 与字段数量顺序", () => {
+    const chain = [
+      "1.0.0-alpha",
+      "1.0.0-alpha.1",
+      "1.0.0-alpha.beta",
+      "1.0.0-beta",
+      "1.0.0-beta.2",
+      "1.0.0-beta.11",
+      "1.0.0-rc.1",
+      "1.0.0",
+    ];
+    for (let i = 1; i < chain.length; i += 1) {
+      expect(su.versionGte(chain[i], chain[i - 1])).toBe(true);
+      expect(su.versionGte(chain[i - 1], chain[i])).toBe(false);
+    }
+    expect(su.versionGte("1.0.0-1", "1.0.0-alpha")).toBe(false);
+    expect(su.versionGte("1.0.0-alpha", "1.0.0-1")).toBe(true);
+  });
+
+  it("版本比较仅忽略 build 元数据", () => {
+    expect(su.versionGte("1.2.3+build.1", "1.2.3+build.2")).toBe(true);
+    expect(su.versionGte("1.2.3+build.2", "1.2.3+build.1")).toBe(true);
+    expect(su.versionGte("1.2.3-rc.1+sha.abc", "1.2.3-rc.1")).toBe(true);
+    expect(su.versionGte("1.2.3-rc.1", "1.2.3-rc.1+sha.abc")).toBe(true);
+    expect(su.versionGte("1.2.3-rc.1+sha.abc", "1.2.3")).toBe(false);
+    expect(su.versionGte("1.2.3+foo-bar", "1.2.3+other")).toBe(true);
+  });
+
+  it("解析 --version v0.7.0-rc.1 并选择对应版本资产", () => {
+    const opts = su.parseArgs(["--version", "v0.7.0-rc.1"]);
+    expect(opts.version).toBe("v0.7.0-rc.1");
+    const normalized = su.normalizeVersion(opts.version);
+    expect(normalized).toBe("0.7.0-rc.1");
+    expect(su.buildAssetName(normalized, "linux-x64")).toBe(
+      "agent-search-gateway-0.7.0-rc.1-linux-x64.tar.gz",
+    );
+    expect(su.buildAssetName(su.normalizeVersion("0.7.0"), "linux-x64")).toBe(
+      "agent-search-gateway-0.7.0-linux-x64.tar.gz",
+    );
+  });
+});
+
+describe("Release 解析", () => {
+  it("指定 v0.7.0-rc.1 时按 tag 选择预发布版，指定 0.7.0 时选择正式版", async () => {
+    const originalFetch = globalThis.fetch;
+    const requested: string[] = [];
+    const proxyKeys = [
+      "HTTPS_PROXY",
+      "https_proxy",
+      "HTTP_PROXY",
+      "http_proxy",
+      "ALL_PROXY",
+      "all_proxy",
+    ];
+    const backup = Object.fromEntries(proxyKeys.map((k) => [k, process.env[k]]));
+    globalThis.fetch = async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requested.push(url);
+      const tag = url.slice(url.lastIndexOf("/") + 1);
+      const version = tag.replace(/^v/, "");
+      return new Response(
+        JSON.stringify({
+          tag_name: tag,
+          assets: [{ name: `agent-search-gateway-${version}-linux-x64.tar.gz` }],
+        }),
+      );
+    };
+    try {
+      for (const key of proxyKeys) delete process.env[key];
+
+      const prerelease = await su.resolveRelease({
+        repo: "djasdh/agent_search_gateway",
+        version: su.normalizeVersion("v0.7.0-rc.1"),
+        token: "",
+      });
+      expect(requested[0]).toBe(
+        "https://api.github.com/repos/djasdh/agent_search_gateway/releases/tags/v0.7.0-rc.1",
+      );
+      expect(prerelease.version).toBe("0.7.0-rc.1");
+      expect(su.buildAssetName(prerelease.version, "linux-x64")).toBe(
+        "agent-search-gateway-0.7.0-rc.1-linux-x64.tar.gz",
+      );
+
+      const stable = await su.resolveRelease({
+        repo: "djasdh/agent_search_gateway",
+        version: su.normalizeVersion("v0.7.0"),
+        token: "",
+      });
+      expect(requested[1]).toBe(
+        "https://api.github.com/repos/djasdh/agent_search_gateway/releases/tags/v0.7.0",
+      );
+      expect(stable.version).toBe("0.7.0");
+      expect(su.versionGte("0.7.0-rc.1", stable.version)).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+      for (const key of proxyKeys) {
+        if (backup[key] === undefined) delete process.env[key];
+        else process.env[key] = backup[key];
+      }
+    }
+  });
 });
 
 describe("代理环境", () => {

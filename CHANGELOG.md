@@ -1,13 +1,29 @@
 # 更新日志
 
-## 0.7.0 — 2026-12-21
+## 0.7.0-rc.1 — 2026-12-22
 
-**新增静态适配器仓库 V1 分发、安装与进程内使用。** 生产端 `asg-adapters` 按协议提供 `repository.json`、`catalog/index.json` 与 `adapters/<adapterId>/`；网关通过独立 `<root>/repositories.yaml` 消费。两个项目发布到 GitHub 之前可先用 `type: local` 本地仓库验证。详见 [适配器仓库协议](https://github.com/djasdh/agent_search_gateway/blob/v0.7.0/docs/adapter-repository-contract.md)与[适配器运行时契约](https://github.com/djasdh/agent_search_gateway/blob/v0.7.0/docs/adapter-runtime-contract.md)。
+**0.7 系列首个候选版。** 现在可以在同一条 Python 命令里发现、安装并调用适配器。搜索和通用抓取支持跨请求轮询、额度管理及自动换源。
+
+### 升级与配置
+
+- 这是预发布版。通过安装脚本显式选择 `--version 0.7.0-rc.1`；默认稳定版通道仍为 `v0.6.2`。
+- 运行时需要内置 `node:sqlite`，推荐 Node.js 22.13+ 的 LTS 版本。安装器会检测实际支持情况。默认在 `<root>/data/source-state.sqlite` 共享调度状态，设置 `source_state.persistent: false` 可改为宿主进程内存。
+- 原生商业抓取默认关闭。启用 `fetch.tavily.enabled` 或 `fetch.firecrawl.enabled` 后复用对应搜索源凭据。官方 DeepSeek 接口没有固定免费预算，本地默认上限为 `0`；知乎在未设上限时先查询对应的免费余额。详见[配置指南](https://github.com/djasdh/agent_search_gateway/blob/v0.7.0-rc.1/docs/usage.md)与[厂商计量规则](https://github.com/djasdh/agent_search_gateway/blob/v0.7.0-rc.1/docs/source-quota-providers.md)。
+
+### 搜索与抓取
+
+- `search.routing.distribution` 和 `fetch.distribution` 使用同一套规则：`0` 等概率随机，`1` 严格轮询，`2` 按顺序优先用完靠前来源的额度（默认）。搜索保留类别路由、常驻来源、分批并发和结果融合。
+- 用 `asg engines status` 查看来源状态与本地预算。`quota.limit`、`period` 和 `retry_interval` 按来源配置。上游明确报告耗尽时，默认等待 24 小时再试；重试不重置本地预算。Tavily 和 Firecrawl 各自按同一密钥共享搜索与抓取预算。
+- 普通 URL 优先使用匹配的平台插件；无人接管时依次尝试启用的 Tavily Extract 和 Firecrawl Scrape，失败后由内置 Web 兜底。`fetch(url, source=...)` 支持指定优先来源，`builtin:web` 直达内置抓取。回退成功仅附错误码计数，全部失败才逐项报告。
+
+### 静态适配器仓库 V1
+
+官方仓库为 [asg-adapters](https://github.com/djasdh/asg-adapters)。网关通过独立的 `<root>/repositories.yaml` 管理 GitHub、HTTPS 和本地静态仓库。详见[仓库协议](https://github.com/djasdh/agent_search_gateway/blob/v0.7.0-rc.1/docs/adapter-repository-contract.md)与[运行时契约](https://github.com/djasdh/agent_search_gateway/blob/v0.7.0-rc.1/docs/adapter-runtime-contract.md)。
 
 - 新增 `asg extensions repo list|add <name> <source> [--ref]|remove|enable|disable|update [name]` 管理仓库配置与索引缓存；`asg extensions search --repo <name>` 查询指定仓库能力目录，旧 GitHub `topic:asg-plugin` 搜索保留。
 - 新增 `asg extensions install [repo:]adapterId` 精确安装静态仓库适配器，支持同源有效安装离线复用、幂等返回与冲突/完整性错误码；旧 `<owner/repo>[@version]` GitHub Release 安装与 `--backend`/`--no-setup` 保留。
-- 安装包必须包含稳定 `adapter.json`、V2 manifest、单文件 `index.mjs` 与私有 `gateway.yaml`；索引/安装按原始字节校验 `packageSha256` 与文件摘要。私有 `gateway.yaml` 仅定义包内 `adapter_only` MCP 来源与 `mcp_sources`；用户可在主配置 `extensions.<id>.bindings.<source>.transport` 完整替换传输，不写回磁盘、不跨进程隐式同步。
-- Python 仅扩展 `discover(query, tool=..., match=..., limit=..., repository=...)` 与新增 `install(target)`；`search`、`fetch`、`resolve`、`publish` 及其他接口保持兼容，不新增平台专用函数，平台业务由 agent 组合调用。`install` 成功后返回 ACK 并立即在当前 Node 宿主可见；缺少外部命令/凭据/配置时返回 `available=False` 与 `missing`，不阻止落盘加载。
+- 安装包包含 `adapter.json`、V2 manifest 和 `index.mjs`；只有声明 `mcp` 服务的包才带私有 `gateway.yaml`。安装时校验包与文件摘要，支持通过主配置 `extensions.<id>.bindings.<source>.transport` 覆盖包内传输。
+- Python 支持 `discover(..., repository=True)` 与 `install(target)`。安装成功后当前宿主立即可用，包级 `available` 分为 `full`、`partial`、`none`，缺失条件由 `missing` 报告；发现记录仍按能力返回布尔值。
 - 明确进程模型：HTTP `/mcp` 与 stdio 长期 Node 宿主持有加载状态并在多个 Python 脚本子进程间共享；每次 Python 脚本仍是新子进程，CLI `asg python` 每次新 Node 宿主。已加载版本不热替换，更新/卸载在下一个 Node 宿主进程生效；磁盘 `data/extensions/<id>/` 是共享事实，无全局 IPC、后台同步或隐式升级。
 - 目录、配置与文档更新：`repositories.yaml` 与 `gateway.yaml` 一样作为本地实例配置被 `.gitignore` 忽略；README、扩展开发、Python 指南与插件作者 skill 同步补充生产端/网关本地仓库流程、前提与最小脚本。
 

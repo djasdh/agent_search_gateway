@@ -704,7 +704,7 @@ interface PluginCache {
 
 - 数据写入 `data/plugin-cache.sqlite`，跨会话与重启可用。
 - 顶层 `gateway.yaml` 配置 `plugin_cache.enabled`（默认 `true`）、`max_bytes`（默认 `67108864`）、`max_entries`（默认 `10000`）；全库按 JSON UTF-8 字节数与条数做 LRU 淘汰。
-- 运行期使用 Node 内置 `node:sqlite` 且需支持 `StatementSync.iterate`（Node 22.13+，不引入第三方依赖；安装脚本兼容 Node 20）。
+- 运行期使用 Node 内置 `node:sqlite` 且需支持 `StatementSync.iterate`。安装器会探测 SQLite 支持，建议使用 Node.js 22.13 或更新的 LTS，详见[运行环境](usage.md#运行环境)。
 - 同一 SQLite 文件可被多个网关进程打开：进程间只共享已提交数据，不做在途任务合并、取消或失效协调；短事务冲突会短暂等待，仍失败时按存储错误拒绝。
 
 **操作与值**

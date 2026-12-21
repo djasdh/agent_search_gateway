@@ -142,6 +142,18 @@ function compareSemVer(left: string, right: string): number {
   return comparePrerelease(a.pre, b.pre);
 }
 
+const V1_RC_BASELINE = "0.7.0";
+const V1_RC_GATEWAY_RE = /^0\.7\.0-rc\.[1-9]\d*$/;
+
+/**
+ * V1 协议基线特例：仅当网关自身为本轮 0.7.0-rc.N 发行候选，
+ * 且包精确声明 gateway_min 为稳定 0.7.0 时视为兼容。
+ * 不剥离其他预发布后缀，也不改变真实网关版本与 SemVer 比较器。
+ */
+function isV1ReleaseCandidateBaseline(gatewayMin: string, gatewayVersion: string): boolean {
+  return gatewayMin === V1_RC_BASELINE && V1_RC_GATEWAY_RE.test(gatewayVersion);
+}
+
 function assertGatewayCompatible(gatewayMin: string): void {
   if (!parseSemVer(gatewayMin)) {
     throw new AdapterError(
@@ -149,7 +161,10 @@ function assertGatewayCompatible(gatewayMin: string): void {
       `adapter.json 的 gateway_min 不是合法语义化版本：${gatewayMin}`,
     );
   }
-  if (compareSemVer(gatewayMin, GATEWAY_VERSION) > 0) {
+  if (
+    compareSemVer(gatewayMin, GATEWAY_VERSION) > 0 &&
+    !isV1ReleaseCandidateBaseline(gatewayMin, GATEWAY_VERSION)
+  ) {
     throw new AdapterError(
       "ADAPTER_INCOMPATIBLE",
       `适配器要求网关版本 >= ${gatewayMin}，当前为 ${GATEWAY_VERSION}`,

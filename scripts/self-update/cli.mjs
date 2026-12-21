@@ -167,25 +167,84 @@ function assertInside(child, parent, label) {
   }
 }
 
-/** 解析版本号数字段，用于 Node.js 版本比较 */
-function versionParts(value) {
-  return String(value)
-    .replace(/^v/i, '')
-    .split('-')[0]
-    .split('.')
-    .map((part) => Number.parseInt(part, 10) || 0);
+/**
+ * 解析版本号：仅忽略 build 元数据，保留 SemVer 预发布标识。
+ * 兼容原有 v 前缀与缺省数字段（如 1.2 视为 1.2.0）。
+ */
+function parseVersion(value) {
+  const raw = String(value).trim().replace(/^v/i, '').split('+')[0];
+  const dash = raw.indexOf('-');
+  const core = dash === -1 ? raw : raw.slice(0, dash);
+  const prerelease = dash === -1 ? '' : raw.slice(dash + 1);
+  return {
+    numbers: core.split('.').map((part) => Number.parseInt(part, 10) || 0),
+    prerelease: prerelease ? prerelease.split('.') : [],
+  };
+}
+
+function compareVersionCore(left, right) {
+  for (let i = 0; i < Math.max(left.length, right.length, 3); i += 1) {
+    const x = left[i] || 0;
+    const y = right[i] || 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+function compareNumericIdentifier(left, right) {
+  const x = BigInt(left);
+  const y = BigInt(right);
+  if (x === y) return 0;
+  return x > y ? 1 : -1;
+}
+
+/** 按 SemVer 2.0.0：数字标识比较数值，非数字按 ASCII，数字优先级低于非数字。 */
+function comparePrereleaseIdentifier(left, right) {
+  const numericLeft = /^\d+$/.test(left);
+  const numericRight = /^\d+$/.test(right);
+  if (numericLeft !== numericRight) return numericLeft ? -1 : 1;
+  if (numericLeft) return compareNumericIdentifier(left, right);
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
+function comparePrereleaseFields(left, right) {
+  for (let i = 0; i < Math.min(left.length, right.length); i += 1) {
+    const diff = comparePrereleaseIdentifier(left[i], right[i]);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function comparePrereleasePresence(left, right) {
+  if (left.length === 0 && right.length === 0) return 0;
+  return left.length === 0 ? 1 : -1;
+}
+
+function comparePrereleaseLength(left, right) {
+  if (left.length === right.length) return 0;
+  return left.length > right.length ? 1 : -1;
+}
+
+/** SemVer 2.0.0：无预发布标识的正式版高于预发布版；标识更多者更高。 */
+function comparePrerelease(left, right) {
+  if (left.length === 0 || right.length === 0) return comparePrereleasePresence(left, right);
+  const shared = comparePrereleaseFields(left, right);
+  if (shared !== 0) return shared;
+  return comparePrereleaseLength(left, right);
+}
+
+function compareVersions(a, b) {
+  const left = parseVersion(a);
+  const right = parseVersion(b);
+  const core = compareVersionCore(left.numbers, right.numbers);
+  if (core !== 0) return core;
+  return comparePrerelease(left.prerelease, right.prerelease);
 }
 
 /** a >= b */
 export function versionGte(a, b) {
-  const left = versionParts(a);
-  const right = versionParts(b);
-  for (let i = 0; i < Math.max(left.length, right.length, 3); i += 1) {
-    const x = left[i] || 0;
-    const y = right[i] || 0;
-    if (x !== y) return x > y;
-  }
-  return true;
+  return compareVersions(a, b) >= 0;
 }
 
 // ---------------------------------------------------------------------------

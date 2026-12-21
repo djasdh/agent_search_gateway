@@ -195,6 +195,7 @@ repositories:
 ```
 
 - `schema_version` 必须为 `1`；`id` 按第 1 节规则；`version` 符合 SemVer 与 `EXTENSION_VERSION_RE`；`kind` 必须为 `"extension"`；`gateway_min` 为最低网关版本。
+- `gateway_min` 按 SemVer 2.0.0 与网关版本比较。`0.7.0-rc.N` 候选版已支持 `0.7.0` 的 V1 协议，因此额外接受精确声明 `gateway_min: "0.7.0"` 的包。其他最低版本仍按实际发布版本判断，例如 `0.7.0-rc.1` 不接受要求 `0.7.0-rc.2` 或 `0.7.1` 的包。
 - `requires` 必填对象，含 `commands` 与 `credentials` 两个字符串数组（可为空数组），元素非空且不重复；只声明名称，不得包含密钥值。
 - `files` 必须包含 `asg-extension.json` 和 `index.mjs`。当且仅当 manifest 的 `services` 包含 `"mcp"`（包括与其他服务混用）时，必须另含 `gateway.yaml`。`services` 缺省、为空或仅含其他服务时只列前两个文件，不提供空 YAML 占位。不得声明其他键、路径或符号链接。每个值是对应文件原始字节的 64 位小写十六进制 SHA-256。
 - V2 manifest 的 `entry` 固定为 `index.mjs`，`id` 与目录名一致，`api_version` 为 `2`。
@@ -209,7 +210,7 @@ repositories:
 - **GitHub 提交解析**：仅在需要读取仓库时才把 `ref` 解析为单个提交 SHA；本次读取的 `repository.json`、索引与包文件都从该提交读取，不混用提交；安装收据的 `revision` 为该 40 位小写提交 SHA。无需读取仓库的离线复用不解析提交。提交锁定只服务本次读取，不跨发现/安装或跨仓库共享；发现记录只绑定 `packageSha256`，不绑定提交；无关仓库提交变化或失败不影响已安装包复用或其他仓库结果。
 - **摘要校验（所有来源一致）**：先以索引 `packageSha256` 校验 `adapter.json` 原始字节，再按 `adapter.json.files` 读取并逐个校验文件原始字节，核对文件集合与 manifest 的服务声明一致；不得以提交锁定、HTTP 200 或文件存在代替摘要。
 - 索引/元数据缓存必须原子写入；刷新失败保留上一份有效旧版，不得截断或半写覆盖。没有有效缓存且源不可用报 `REPOSITORY_UNAVAILABLE`；缓存结构损坏报 `REPOSITORY_INVALID`。
-- 安装重新解析索引得到的 `packageSha256` 与发现记录不一致报 `ADAPTER_SNAPSHOT_CHANGED`；文件摘要/集合/路径/符号链接或 manifest/entry 身份不符报 `ADAPTER_INTEGRITY_FAILED`；包 `schema_version`/`kind`/`gateway_min` 不兼容报 `ADAPTER_INCOMPATIBLE`。
+- 安装重新解析索引得到的 `packageSha256` 与发现记录不一致报 `ADAPTER_SNAPSHOT_CHANGED`；文件摘要/集合/路径/符号链接或 manifest/entry 身份不符报 `ADAPTER_INTEGRITY_FAILED`；包 `schema_version`/`kind`/`gateway_min` 不兼容报 `ADAPTER_INCOMPATIBLE`（`gateway_min` 兼容规则见 2.3）。
 
 ### 3.2 结构校验与业务实测状态
 

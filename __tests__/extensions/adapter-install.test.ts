@@ -14,6 +14,14 @@ import { installExtension } from "../../src/extensions/index.js";
 import { AdapterError } from "../../src/extensions/repository/index.js";
 import { normalizeOrigin } from "../../src/extensions/repository/origin.js";
 
+const gatewayVersion = vi.hoisted(() => ({ value: "0.7.0" }));
+
+vi.mock("../../src/version.js", () => ({
+  get GATEWAY_VERSION() {
+    return gatewayVersion.value;
+  },
+}));
+
 interface PackageSpec {
   id?: string;
   version?: string;
@@ -831,6 +839,67 @@ describe("V1 适配器完整性与配置校验", () => {
     await expectAdapterError(
       readInstalledAdapter(missing.root, "demo-adapter"),
       "ADAPTER_INTEGRITY_FAILED",
+    );
+  });
+});
+
+describe("V1 适配器 gateway_min 发行候选基线例外", () => {
+  afterEach(() => {
+    gatewayVersion.value = "0.7.0";
+  });
+
+  it("0.7.0-rc.1 接受精确 gateway_min 0.7.0，拒绝 0.7.1 与 0.7.0-rc.2", async () => {
+    gatewayVersion.value = "0.7.0-rc.1";
+
+    const accepted = createLocalFixture({ gatewayMin: "0.7.0" });
+    const installed = await ensurePersisted(accepted.root, "local:demo-adapter");
+    expect(installed.changed).toBe(true);
+
+    const higher = createLocalFixture({ gatewayMin: "0.7.1" });
+    await expectAdapterError(
+      ensurePersisted(higher.root, "local:demo-adapter"),
+      "ADAPTER_INCOMPATIBLE",
+    );
+
+    const nextRc = createLocalFixture({ gatewayMin: "0.7.0-rc.2" });
+    await expectAdapterError(
+      ensurePersisted(nextRc.root, "local:demo-adapter"),
+      "ADAPTER_INCOMPATIBLE",
+    );
+  });
+
+  it("稳定版 0.7.0 接受 gateway_min 0.7.0 并拒绝更高版本", async () => {
+    gatewayVersion.value = "0.7.0";
+
+    const accepted = createLocalFixture({ gatewayMin: "0.7.0" });
+    const installed = await ensurePersisted(accepted.root, "local:demo-adapter");
+    expect(installed.changed).toBe(true);
+
+    const higher = createLocalFixture({ gatewayMin: "0.7.1" });
+    await expectAdapterError(
+      ensurePersisted(higher.root, "local:demo-adapter"),
+      "ADAPTER_INCOMPATIBLE",
+    );
+  });
+
+  it("例外仅限本轮 0.7.0-rc.N，不放行 dev 或其他版本候选", async () => {
+    gatewayVersion.value = "0.7.0-rc.2";
+    const rc2 = createLocalFixture({ gatewayMin: "0.7.0" });
+    const installed = await ensurePersisted(rc2.root, "local:demo-adapter");
+    expect(installed.changed).toBe(true);
+
+    gatewayVersion.value = "0.7.0-dev.1";
+    const dev = createLocalFixture({ gatewayMin: "0.7.0" });
+    await expectAdapterError(
+      ensurePersisted(dev.root, "local:demo-adapter"),
+      "ADAPTER_INCOMPATIBLE",
+    );
+
+    gatewayVersion.value = "0.7.1-rc.1";
+    const nextReleaseRc = createLocalFixture({ gatewayMin: "0.7.1" });
+    await expectAdapterError(
+      ensurePersisted(nextReleaseRc.root, "local:demo-adapter"),
+      "ADAPTER_INCOMPATIBLE",
     );
   });
 });
