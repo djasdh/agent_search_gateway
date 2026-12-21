@@ -704,4 +704,33 @@ describe("错误脱敏与响应读取上限", () => {
     expect(result.error?.upstreamCode).toBe("RESPONSE_TOO_LARGE");
     expect(result.message).toContain("超过大小上限");
   });
+
+  it("无 Content-Length 的超大响应按 truncated 映射超限；无 body 的真实 Response 视为空体", async () => {
+    let response = new Response("x".repeat(1_100_000), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+    installFetch(() => response);
+    const providers = nativeFetchProviders(
+      configured({ tavily: { enabled: true }, max_bytes: 4 }),
+      secretsWith("tavily", "tvly-key"),
+    );
+    const tavily = providerOf(providers, "native:tavily");
+
+    const large = expectFail(
+      await tavily.fetch(new URL("https://example.com"), signal()),
+    );
+    expect(large.code).toBe("FETCH_TOO_LARGE");
+    expect(large.error?.upstreamCode).toBe("RESPONSE_TOO_LARGE");
+
+    response = new Response(null, {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+    const empty = expectFail(
+      await tavily.fetch(new URL("https://example.com"), signal()),
+    );
+    expect(empty.error?.category).toBe("protocol_error");
+    expect(empty.message).not.toContain("超过大小上限");
+  });
 });

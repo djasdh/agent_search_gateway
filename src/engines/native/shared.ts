@@ -7,7 +7,7 @@
 
 import type { GatewaySearchError, GatewaySearchResult } from "../provider.js";
 import { isAbortLikeError } from "../../utils/timeout.js";
-import { cancelBody, cancelReader } from "../../fetch/streams.js";
+import { cancelBody, readBoundedResponse } from "../../fetch/streams.js";
 
 export type NativeSearchSource = "exa" | "tavily" | "firecrawl" | "zhihu" | "zhihu-web";
 export type NativeSearchCategory = "general" | "news" | "finance";
@@ -391,48 +391,6 @@ function responseTooLargeFailure(
   });
 }
 
-type ChunkRead =
-  | { ok: true; buf: Buffer }
-  | { ok: false; overflow: boolean; err?: unknown };
-
-async function readBodyChunks(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  limit: number,
-  deadline: Deadline,
-): Promise<ChunkRead> {
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await withAbortSignal(reader.read(), deadline.signal);
-      if (done) return { ok: true, buf: Buffer.concat(chunks) };
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > limit) return { ok: false, overflow: true };
-      chunks.push(value);
-    }
-  } catch (err) {
-    return { ok: false, overflow: false, err };
-  }
-}
-
-async function readFallbackText(
-  spec: JsonRequestSpec,
-  res: Response,
-  deadline: Deadline,
-  limit: number,
-): Promise<TextReadOutcome> {
-  try {
-    const text = await withAbortSignal(res.text(), deadline.signal);
-    if (Buffer.byteLength(text, "utf8") > limit) {
-      return { type: "error", result: responseTooLargeFailure(spec, res.status, limit) };
-    }
-    return { type: "text", text };
-  } catch (err) {
-    return { type: "error", result: abortedFailure(spec, deadline, err) };
-  }
-}
-
 async function readBoundedText(
   spec: JsonRequestSpec,
   res: Response,
@@ -445,17 +403,20 @@ async function readBoundedText(
     return { type: "error", result: responseTooLargeFailure(spec, res.status, limit) };
   }
   const body = res.body;
-  if (!body) return await readFallbackText(spec, res, deadline, limit);
+  if (!body) return { type: "text", text: "" };
   const reader = body.getReader();
   try {
-    const chunks = await readBodyChunks(reader, limit, deadline);
-    if (chunks.ok) return { type: "text", text: new TextDecoder().decode(chunks.buf) };
-    const result = chunks.overflow
-      ? responseTooLargeFailure(spec, res.status, limit)
-      : abortedFailure(spec, deadline, chunks.err);
-    return { type: "error", result };
-  } finally {
-    cancelReader(reader);
+    const { buf, truncated } = await readBoundedResponse(reader, limit, {
+      signal: deadline.signal,
+      timedOut: deadline.timedOut,
+      expired: () => deadline.signal.aborted,
+    });
+    if (truncated) {
+      return { type: "error", result: responseTooLargeFailure(spec, res.status, limit) };
+    }
+    return { type: "text", text: new TextDecoder().decode(buf) };
+  } catch (err) {
+    return { type: "error", result: abortedFailure(spec, deadline, err) };
   }
 }
 

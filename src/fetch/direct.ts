@@ -10,7 +10,7 @@ import { baseContentType, classifyContentType, formatBytes, looksLikeText, type 
 import { safeLogUrl } from "./page-content.js";
 import type { FetchProvider, FetchProviderResult } from "./plugins/types.js";
 import { isPrivateHost } from "./ssrf.js";
-import { cancelBody, cancelReader } from "./streams.js";
+import { cancelBody, readBoundedResponse } from "./streams.js";
 import type { FetchSettings } from "../settings/index.js";
 
 /** directFetch 所需设置切片。 */
@@ -155,60 +155,6 @@ export function declaredContentLength(headers: Headers): number | undefined {
   if (raw === null || raw.trim() === "") return undefined;
   const value = Number(raw);
   return Number.isFinite(value) && value >= 0 ? value : undefined;
-}
-
-export interface BoundedReadResult {
-  buf: Buffer;
-  truncated: boolean;
-}
-
-function ensureReadActive(deadline: DeadlineHandle): void {
-  if (deadline.expired()) throw abortError(deadline.timedOut());
-}
-
-async function readBoundedChunks(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  limit: number,
-  deadline: DeadlineHandle,
-  overflowError: (() => Error) | undefined,
-): Promise<BoundedReadResult> {
-  const chunks: Uint8Array[] = [];
-  let received = 0;
-  for (;;) {
-    ensureReadActive(deadline);
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    ensureReadActive(deadline);
-    received += value.byteLength;
-    if (received > limit) {
-      if (overflowError) throw overflowError();
-      ensureReadActive(deadline);
-      chunks.push(value.subarray(0, Math.max(0, limit - (received - value.byteLength))));
-      return { buf: Buffer.concat(chunks), truncated: true };
-    }
-    chunks.push(value);
-  }
-  ensureReadActive(deadline);
-  return { buf: Buffer.concat(chunks), truncated: false };
-}
-
-/** 在统一期限内读取响应流并在 finally 释放 reader；超限可截断或抛出调用方错误。 */
-export async function readBoundedResponse(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  limit: number,
-  deadline: DeadlineHandle,
-  overflowError?: () => Error,
-): Promise<BoundedReadResult> {
-  try {
-    return await raceWithAbort(
-      readBoundedChunks(reader, limit, deadline, overflowError),
-      deadline.signal,
-      deadline.timedOut,
-    );
-  } finally {
-    cancelReader(reader);
-  }
 }
 
 /** 统一出站请求与迟到响应释放：期限已到后到达的响应体会被取消。 */

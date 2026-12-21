@@ -17,10 +17,9 @@ import {
   declaredContentLength,
   fetchWithDeadline,
   MAX_REDIRECTS,
-  readBoundedResponse,
   resolveUserAgent,
 } from "../fetch/direct.js";
-import { cancelBody } from "../fetch/streams.js";
+import { cancelBody, readBoundedResponse } from "../fetch/streams.js";
 import { ErrorCodes } from "../utils/errors.js";
 import {
   raceWithAbort,
