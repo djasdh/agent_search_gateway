@@ -109,6 +109,7 @@ interface ModelRequest {
   status: "queued" | "active" | "done";
   started: boolean;
   startTime?: number;
+  deadlineAt: number;
   modeAtStart?: FaultKind;
   expectedDoneAt?: number;
   expected?: ExpectedSpec;
@@ -165,7 +166,13 @@ function beginModelRequest(request: ModelRequest, model: ConnectionModel, at: nu
   request.started = true;
   request.startTime = at;
   request.modeAtStart = model.mode;
-  request.expectedDoneAt = at + DURATION_BY_MODE[model.mode];
+  const duration = DURATION_BY_MODE[model.mode];
+  request.expectedDoneAt = Math.min(at + duration, request.deadlineAt);
+}
+
+function finishQueuedTimeout(request: ModelRequest): void {
+  request.status = "done";
+  request.expected = TIMEOUT_SPEC;
 }
 
 function startQueued(model: ConnectionModel, at: number): void {
@@ -173,6 +180,10 @@ function startQueued(model: ConnectionModel, at: number): void {
     if (activeRequests(model).length >= TARGET_MAX_CONCURRENT) return;
     const next = model.requests.find((request) => request.status === "queued");
     if (!next) return;
+    if (next.deadlineAt <= at) {
+      finishQueuedTimeout(next);
+      continue;
+    }
     beginModelRequest(next, model, at);
   }
 }
@@ -183,10 +194,15 @@ function dueRequest(model: ConnectionModel, target: number): ModelRequest | unde
     .sort((a, b) => (a.expectedDoneAt ?? 0) - (b.expectedDoneAt ?? 0) || a.id - b.id)[0];
 }
 
+function expectedForCompletion(request: ModelRequest): ExpectedSpec {
+  if ((request.expectedDoneAt ?? Infinity) >= request.deadlineAt) return TIMEOUT_SPEC;
+  return EXPECTED_BY_MODE[request.modeAtStart!];
+}
+
 function finishDue(model: ConnectionModel, request: ModelRequest, at: number): void {
   request.status = "done";
   if (!request.canceled) {
-    request.expected = request.modeAtStart === "gated_ok" ? TIMEOUT_SPEC : EXPECTED_BY_MODE[request.modeAtStart!];
+    request.expected = expectedForCompletion(request);
   }
   void at;
   startQueued(model, at);
@@ -221,7 +237,14 @@ async function issueRequest(
 ): Promise<ModelRequest> {
   const id = model.nextId++;
   const query = `q${id}`;
-  const request: ModelRequest = { id, query, selection, status: "queued", started: false };
+  const request: ModelRequest = {
+    id,
+    query,
+    selection,
+    status: "queued",
+    started: false,
+    deadlineAt: model.now + TARGET_REQUEST_TIMEOUT_MS,
+  };
   model.requests.push(request);
   if (activeRequests(model).length < TARGET_MAX_CONCURRENT) {
     beginModelRequest(request, model, model.now);
