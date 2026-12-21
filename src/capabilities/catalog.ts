@@ -49,9 +49,21 @@ export interface CapabilitySearchResult {
 type ResultItem = CapabilitySearchResult["results"][number];
 type CategoryInfo = Pick<CategoryDefinitionEntry, "name" | "description" | "requiresQuery" | "aliases">;
 export type CapabilityTool = "fetch" | "search" | "object";
+
+/** 原生商业抓取源的独立元数据；与 FetchProvider 解耦，不要求 match/fetch 实现。 */
+export interface NativeFetchCapabilitySource {
+  id: string;
+  displayName: string;
+  description?: string;
+  aliases?: readonly string[];
+  available: boolean;
+  capabilities: readonly FetchCapability[];
+}
+
 interface DiscoverInput {
   search?: SourceCatalog;
   fetch?: readonly FetchProvider[];
+  nativeFetch?: readonly NativeFetchCapabilitySource[];
   builtinFetch?: readonly FetchCapability[];
   objectPlugins?: ReadonlyMap<string, ObjectPlugin>;
 }
@@ -250,8 +262,18 @@ function addFetchProvider(provider: FetchProvider, seen: Map<string, Candidate>)
   );
 }
 
+function addNativeFetchSource(source: NativeFetchCapabilitySource, seen: Map<string, Candidate>): void {
+  addFetchCapabilities(
+    source.id, clipText(source.displayName || source.id), boundedText(source.description),
+    source.available === true,
+    [source.id, source.displayName, source.description, ...(source.aliases ?? [])],
+    source.capabilities ?? [], seen,
+  );
+}
+
 function addFetchSources(input: DiscoverInput, seen: Map<string, Candidate>): void {
   for (const provider of input.fetch ?? []) addFetchProvider(provider, seen);
+  for (const source of input.nativeFetch ?? []) addNativeFetchSource(source, seen);
   addFetchCapabilities(
     BUILTIN_FETCH_SOURCE_ID, BUILTIN_FETCH_DISPLAY_NAME, undefined, true,
     [BUILTIN_FETCH_SOURCE_ID, BUILTIN_FETCH_DISPLAY_NAME], input.builtinFetch ?? [], seen,

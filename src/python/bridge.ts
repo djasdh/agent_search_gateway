@@ -19,6 +19,7 @@ import type { SearchUnit } from "../search/candidate.js";
 import type { CleanedResult } from "../search/clean.js";
 import type { SearchService } from "../search/service-types.js";
 import type { Secrets, Settings } from "../settings/index.js";
+import type { SourceState } from "../sources/state.js";
 import { ErrorCodes } from "../utils/errors.js";
 import { collectSecretStrings, redactString } from "../utils/redact.js";
 import { raceWithAbort } from "../utils/timeout.js";
@@ -134,6 +135,8 @@ export interface GatewayPythonServices {
     objects: ReadonlyMap<string, ObjectPlugin>;
     adapters: AdapterRuntime;
   };
+  /** 与网关共享的来源状态；本地发现按同一配额/冷却状态计算可用性。 */
+  sourceState?: SourceState;
 }
 
 export interface GatewayPythonBridgeOptions {
@@ -185,6 +188,7 @@ export function createGatewayPythonBridge(options: GatewayPythonBridgeOptions) {
             logger,
             fetchProviders: services.extensions.registry.list(),
             objectPlugins: services.extensions.objects,
+            ...(services.sourceState ? { sourceState: services.sourceState } : {}),
             ...local,
           })
         ).structuredContent;

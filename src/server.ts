@@ -39,6 +39,7 @@ import { createGatewayPythonBridge } from "./python/bridge.js";
 import { registerPythonTool } from "./python/mcp.js";
 import { createPythonSession } from "./python/session.js";
 import { createRuntimeSearchService } from "./search/runtime-service.js";
+import { closeSharedSourceState, sharedSourceState } from "./sources/runtime.js";
 import { searchScopeSchema } from "./search/object-scope.js";
 import type { EmbeddingProvider } from "./search/embedding/provider.js";
 import { collectSecretStrings, redactString } from "./utils/redact.js";
@@ -366,6 +367,7 @@ export async function closeGatewayRuntime(): Promise<void> {
   }
   adListInit = null;
   sharedDomainFilter = null;
+  closeSharedSourceState();
   closeExtensionsRuntime();
   sharedSemantic = null;
   closeSharedFetchStore();
@@ -442,29 +444,35 @@ export async function createGatewayServices(
   const fetchStore = getFetchStore(settings, logger);
   const flareSolverr = getFlareSolverrClient(settings);
   const extensions = await getExtensions(settings, secrets, logger, { semantic, browserPool, fetchStore });
+  // 来源状态按安装根共享：HTTP /mcp、本地 Python 宿主与搜索/抓取服务看到同一份配额与游标。
+  const sourceState = sharedSourceState(settings, process.cwd());
 
   // searchService / fetchService 仍按会话持有；
   // 但广告过滤器通过进程级 getter 现取，fetch 共享进程级 FlareSolverr 闸门。
-  const searchService = createRuntimeSearchService(settings, secrets, logger, {
+  const searchOptions = {
     domainFilter: () => getDomainFilter(settings.ad_filter, logger),
     embeddingProvider: semantic.provider,
     objectPlugins: extensions.objects,
     files: createReverseImageFiles(fetchStore, settings.search.reverse_image.local_max_bytes),
-  });
+    sourceState,
+  };
+  const searchService = createRuntimeSearchService(settings, secrets, logger, searchOptions);
+  const fetchDeps = {
+    fetch: settings.fetch,
+    flaresolverr: settings.flaresolverr,
+    browser: settings.browser,
+    files_base_url: filesBaseUrl(settings.gateway),
+    plugins: { registry: extensions.registry, objects: extensions.objects },
+    native: { settings, secrets, state: sourceState },
+  };
   const fetchService = createFetchService(
-    {
-      fetch: settings.fetch,
-      flaresolverr: settings.flaresolverr,
-      browser: settings.browser,
-      files_base_url: filesBaseUrl(settings.gateway),
-      plugins: { registry: extensions.registry, objects: extensions.objects },
-    },
+    fetchDeps,
     logger,
     browserPool,
     fetchStore,
     flareSolverr,
   );
-  return { semantic, browserPool, fetchStore, extensions, searchService, fetchService };
+  return { semantic, browserPool, fetchStore, extensions, searchService, fetchService, sourceState };
 }
 
 export async function createServer(settings: Settings, secrets: Secrets, logger: Logger): Promise<McpServer> {
@@ -479,7 +487,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
   );
 
   const services = await createGatewayServices(settings, secrets, logger);
-  const { semantic, browserPool, extensions, searchService, fetchService } = services;
+  const { semantic, browserPool, extensions, searchService, fetchService, sourceState } = services;
   const root = process.cwd();
   const pythonSession = createPythonSession(root, root, (cwd) =>
     createGatewayPythonBridge({ settings, secrets, logger, services, cwd }),
@@ -560,6 +568,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           logger,
           fetchProviders: extensions.registry.list(),
           objectPlugins: extensions.objects,
+          sourceState,
           query: args.query,
           limit: args.limit,
           tool: args.tool,

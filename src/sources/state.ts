@@ -109,7 +109,7 @@ function periodKey(period: SourcePeriod, now: number): string {
   return period === "daily" ? `d:${iso.slice(0, 10)}` : `m:${iso.slice(0, 7)}`;
 }
 
-function nextPeriodStart(period: SourcePeriod, now: number): number | undefined {
+export function nextPeriodStart(period: SourcePeriod, now: number): number | undefined {
   if (period === "once") return undefined;
   const d = new Date(now);
   return period === "daily"

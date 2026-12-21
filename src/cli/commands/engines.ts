@@ -37,6 +37,7 @@ import {
 import { renderSearxngEngineApiKey } from "../config/searxng.js";
 import { validateConfigTexts } from "../config/validate.js";
 import { applyCategoryRoute, loadCliExtensions } from "./categories.js";
+import { runSourceStatus } from "./source-status.js";
 
 const RESTART_NOTICE = "整栈重启会断开所有 MCP 连接。";
 
@@ -798,31 +799,37 @@ async function runSecret(
   };
 }
 
+type SubcommandHandler = (
+  root: string,
+  reporter: Reporter,
+  args: string[],
+) => Promise<CommandResult>;
+
+const SUBCOMMAND_HANDLERS = new Map<string, SubcommandHandler>([
+  ["list", runList],
+  ["status", runSourceStatus],
+  ["enable", (root, reporter, args) => runToggle(root, reporter, "enable", args)],
+  ["disable", (root, reporter, args) => runToggle(root, reporter, "disable", args)],
+  ["route", runRoute],
+  ["secret", runSecret],
+]);
+
 export const run: CommandFn = async ({ root, reporter, rest }) => {
   const [sub, ...args] = rest;
-
-  switch (sub) {
-    case "list":
-      return runList(root, reporter, args);
-    case "enable":
-      return runToggle(root, reporter, "enable", args);
-    case "disable":
-      return runToggle(root, reporter, "disable", args);
-    case "route":
-      return runRoute(root, reporter, args);
-    case "secret":
-      return runSecret(root, reporter, args);
-    case undefined:
-      throw new CliError(
-        "UNEXPECTED",
-        EXIT.USAGE,
-        "用法: asg engines list|enable|disable|route|secret ...",
-      );
-    default:
-      throw new CliError(
-        "UNEXPECTED",
-        EXIT.USAGE,
-        `未知 engines 子命令：${sub}（可用: list | enable | disable | route | secret）`,
-      );
+  if (!sub) {
+    throw new CliError(
+      "UNEXPECTED",
+      EXIT.USAGE,
+      "用法: asg engines list|status|enable|disable|route|secret ...",
+    );
   }
+  const handler = SUBCOMMAND_HANDLERS.get(sub);
+  if (!handler) {
+    throw new CliError(
+      "UNEXPECTED",
+      EXIT.USAGE,
+      `未知 engines 子命令：${sub}（可用: list | status | enable | disable | route | secret）`,
+    );
+  }
+  return handler(root, reporter, args);
 };

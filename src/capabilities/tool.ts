@@ -21,14 +21,19 @@ import {
   type SourceDescriptor,
 } from "../engines/source-catalog.js";
 import { builtinFetchCapabilities } from "../fetch/capabilities.js";
+import { nativeFetchProviders } from "../fetch/providers/native.js";
 import type {
   FetchCapability,
   FetchProvider,
 } from "../fetch/plugins/types.js";
+import { sourcePolicy } from "../sources/policy.js";
+import { isNativeCommercialSearch, sourceStatusAvailable } from "../sources/runtime.js";
+import { createSourceState, type SourceState } from "../sources/state.js";
 import {
   discoverCapabilities,
   includesTool,
   type CapabilitySearchResult,
+  type NativeFetchCapabilitySource,
 } from "./catalog.js";
 
 const MAX_FIELD_CHARS = 160;
@@ -49,6 +54,8 @@ type SearchCapabilityOptions = SearchOptions & {
   fetchProviders?: readonly FetchProvider[];
   /** 已加载的对象插件；仅在检索对象目录时读取。 */
   objectPlugins?: ReadonlyMap<string, ObjectPlugin>;
+  /** 运行期共享来源状态；缺省时用临时内存状态计算可用性。 */
+  sourceState?: SourceState;
 };
 type CapabilityResultItem = CapabilitySearchResult["results"][number];
 type CapabilityToolResult = {
@@ -202,6 +209,65 @@ function sanitizeFetchProvider(
       sanitizeFetchCapability(capability, secretValues),
     ),
   };
+}
+
+/** 原生商业抓取源对外只暴露“普通网页正文（Markdown）”这一项能力元数据。 */
+const NATIVE_FETCH_CAPABILITIES: readonly FetchCapability[] = [
+  {
+    name: "html",
+    description: "提取普通网页正文并转换为 Markdown",
+    aliases: ["普通网页正文", "网页正文", "网页抓取", "markdown", "web_page"],
+    examples: ["https://example.com/article"],
+  },
+];
+
+/** 原生商业搜索源默认关闭：仅隐藏这些内置商业源，插件/对象/其他旧非商业源保持可见。 */
+function filterNativeSearchSources(catalog: SourceCatalog): SourceCatalog {
+  const sources = catalog.sources.filter(
+    (source) => !isNativeCommercialSearch(source.id) || source.enabled !== false,
+  );
+  return { ...catalog, sources, byId: new Map(sources.map((source) => [source.id, source])) };
+}
+
+/** 可用性结合凭据（source.available）与共享来源状态（配额/冷却）。 */
+function applySearchSourceStatus(
+  catalog: SourceCatalog,
+  options: SearchCapabilityOptions,
+  state: SourceState,
+): SourceCatalog {
+  const sources = catalog.sources.map((source) => {
+    if (!source.available) return source;
+    const policy = sourcePolicy(options.settings, options.secrets, "search", source.id);
+    const available = sourceStatusAvailable(state, policy);
+    return available === source.available ? source : { ...source, available };
+  });
+  return { ...catalog, sources, byId: new Map(sources.map((source) => [source.id, source])) };
+}
+
+function nativeFetchMetadata(
+  options: SearchCapabilityOptions,
+  state: SourceState,
+  secretValues: readonly string[],
+): NativeFetchCapabilitySource[] {
+  return nativeFetchProviders(options.settings, options.secrets)
+    .filter((provider) => provider.enabled === true)
+    .map((provider) => {
+      const policy = sourcePolicy(options.settings, options.secrets, "fetch", provider.id);
+      const available =
+        provider.available === true && sourceStatusAvailable(state, policy);
+      const displayName = sanitizePublicText(provider.displayName || provider.id, secretValues);
+      const vendor = provider.id.startsWith("native:") ? provider.id.slice("native:".length) : provider.id;
+      return {
+        id: provider.id,
+        displayName,
+        description: sanitizePublicText(`${displayName}：提取普通网页正文并转换为 Markdown`, secretValues),
+        aliases: [vendor, "普通网页正文", "网页正文", "markdown"],
+        available,
+        capabilities: NATIVE_FETCH_CAPABILITIES.map((capability) =>
+          sanitizeFetchCapability(capability, secretValues),
+        ),
+      };
+    });
 }
 
 function truncateText(value: string, maxChars: number): string {
@@ -363,15 +429,21 @@ function sanitizeObjectPlugins(
 function selectedCatalogInput(
   options: SearchCapabilityOptions,
   secretValues: readonly string[],
+  state: SourceState,
 ): CatalogInput {
   const input: CatalogInput = {};
   if (includesTool(options.tool, "search")) {
-    const catalog = buildCapabilityCatalog(options.settings, options.secrets, options.logger);
+    const catalog = applySearchSourceStatus(
+      filterNativeSearchSources(buildCapabilityCatalog(options.settings, options.secrets, options.logger)),
+      options,
+      state,
+    );
     input.search = sanitizeCatalogMetadata(catalog, secretValues);
   }
   if (includesTool(options.tool, "fetch")) {
     const providers = options.fetchProviders ?? [];
     input.fetch = providers.map((provider) => sanitizeFetchProvider(provider, secretValues));
+    input.nativeFetch = nativeFetchMetadata(options, state, secretValues);
     input.builtinFetch = builtinFetchCapabilities.map((capability) =>
       sanitizeFetchCapability(capability, secretValues),
     );
@@ -387,14 +459,18 @@ export async function searchCapabilityCatalog(
   options: SearchCapabilityOptions,
 ): Promise<CapabilityToolResult> {
   const secretValues = capabilitySecretValues(options.settings, options.secrets);
-  const structuredContent = await discoverCapabilities(
-    selectedCatalogInput(options, secretValues),
-    options,
-  );
-  return {
-    structuredContent,
-    text: renderCapabilityText(structuredContent),
-  };
+  let ownedState: SourceState | undefined;
+  const state = options.sourceState ?? (ownedState = createSourceState());
+  try {
+    const input = selectedCatalogInput(options, secretValues, state);
+    const structuredContent = await discoverCapabilities(input, options);
+    return {
+      structuredContent,
+      text: renderCapabilityText(structuredContent),
+    };
+  } finally {
+    ownedState?.close();
+  }
 }
 
 export function capabilityErrorMessage(): string {

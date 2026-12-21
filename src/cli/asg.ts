@@ -18,7 +18,7 @@ const USAGE = `用法: asg <命令> [选项]
   serve                       前台 supervisor（供服务管理器调用）
   logs [service...] [-f]      日志；默认合并 gateway + supervisor
   config get|set|validate      gateway.yaml / secrets.yaml
-  engines list|enable|disable|route|secret  搜索引擎（searxng + 网关原生源）
+  engines list|status|enable|disable|route|secret  搜索引擎（searxng + 网关原生源）
   categories list|explain|route|clear   类别索引与类别路由策略
   extensions search|install|setup|list|remove|config|secret|repo  第三方插件与适配器仓库
   browser status|install       Playwright 浏览器

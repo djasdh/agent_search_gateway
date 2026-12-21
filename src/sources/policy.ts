@@ -105,6 +105,25 @@ export function sourcePolicy(
   };
 }
 
+/** 来源是否显式配置了 quota 字段（值恰好等于默认也算覆盖）；判定规则与 quota 读取一致。 */
+function targetHasOverride(target: Target): boolean {
+  return target.overrides.some((item) => Object.keys(item).length > 0);
+}
+
+export function sourcePolicyOverridden(
+  config: unknown,
+  kind: "search" | "fetch",
+  id: string,
+): boolean {
+  if (kind === "search") {
+    const reverse = reverseTarget(config, {}, id);
+    if (reverse) return targetHasOverride(reverse);
+  }
+  const configured = configuredTarget(config, {}, kind, id);
+  if (configured) return targetHasOverride(configured);
+  return targetHasOverride(unknownTarget(config, kind, id));
+}
+
 export function sourceFeedback(
   p: SourcePolicy,
   billing?: GatewayBillingInfo,
