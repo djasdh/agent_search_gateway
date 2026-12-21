@@ -12,6 +12,8 @@
 - [无状态搜索需求](docs/stateless-search-requirements.md)
 - [回归检查](docs/testing.md)
 - [Python MCP 与脚本](docs/python.md)
+- [适配器仓库协议（草案）](docs/adapter-repository-contract.md)
+- [适配器运行时契约（草案）](docs/adapter-runtime-contract.md)
 
 ## Agent 接入：直接调用 `python`
 
