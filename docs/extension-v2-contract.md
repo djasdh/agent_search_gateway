@@ -546,13 +546,13 @@ interface GatewaySearchError {
 
 - `manifest.search_engines[].description`（缺省回退入口 `engine.description` / `manifest.description`）作为源说明；`displayName` 按 2.5 优先级；入口 `aliases` 进入源目录，既用于能力目录检索，也参与显式选源/路由等源标识解析（精确 `sourceId` 优先，按源名 / 源 ID / 别名唯一匹配，歧义或未知拒绝）。
 - `capabilities(ctx)` 返回项的 `category`、`requiresQuery`、`description`、`aliases`、`examples` 作为类别与能力说明/示例/发现别名；能力未提供 `description` 时回退到类别定义说明。`aliases` 仅用于本地能力目录发现，不参与类别路由；公开展示/说明文本每项或单条示例最多 500 字，`examples` 最多保留 10 条。
-- fetch provider 入口可声明 `description`、`aliases` 与可选的 `capabilities: { name, description?, aliases?, examples? }[]`（`capabilities` 可省略，省略时为 `[]`；`description`、`aliases`、`examples` 均可选；`description` 缺省回退 `manifest.description`）。loader 校验并拒绝旧的非空字符串数组；内部 `FetchChannel.capabilities` 仍为字符串数组。本地通用抓取 `sourceId` 为 `builtin:web`，提供 `html` / `text` / `pdf` / `binary` 能力（见 `src/fetch/capabilities.ts`）；普通 URL 默认自动分发，可通过 `source` 指定优先 provider 的 `sourceId`。
+- fetch provider 入口可声明 `description`、`aliases` 与可选的 `capabilities: { name, description?, aliases?, examples? }[]`（`capabilities` 可省略，省略时为 `[]`；`description`、`aliases`、`examples` 均可选；`description` 缺省回退 `manifest.description`）。loader 校验并拒绝旧的非空字符串数组；内部 `FetchChannel.capabilities` 仍为字符串数组。本地通用抓取 `sourceId` 为 `builtin:web`，提供 `html` / `text` / `pdf` / `binary` 能力（见 `src/fetch/capabilities.ts`）；已启用的原生商业抓取源以 `native:tavily` / `native:firecrawl` 出现在抓取目录（禁用原生源隐藏，缺凭据或配额耗尽/冷却时 `available: false`）。普通 URL 优先平台插件匹配，未匹配时依次尝试原生商业抓取源并由内置 Web 兜底；显式 native 优先，显式 `builtin:web` / `web@` 直达内置 Web。详见[使用指南](usage.md)。
 - 输出项为 `{ tool, sourceId, displayName, description?, available, capability }`：`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`，结果中的 `sourceId` 可直接用于 `search` 的 `engines`、`capability.category` 可直接用于 `categories`；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`。loader 会在加载时与查询输出前对公开说明/示例/展示文本、能力 `aliases` 及 fetch `capability.name` 脱敏，但 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖；未提供说明或示例时对应字段省略；`query` 原文不回显在文本或结构化结果中。
 - MCP 标准 `tools/list` 是客户端发现网关自身工具定义的协议方法，`search_capabilities` 是通过 `tools/call` 调用的网关工具，只返回搜索源/类别与抓取能力目录；两者不是同一层概念。完整参数、匹配和输出契约见 [网关协议](gateway-protocol.md) 6.3。
 
-**无状态契约**：一次搜索只取决于本次请求、显式配置、能力、外部输入与本次执行条件。网关不跨请求保存冷却、额度封禁、健康评分、轮换游标或累计账本；某次 429、额度耗尽或失败不阻止后续请求调用同源。插件可显式使用隔离的 `ctx.cache` / 文件 / `ctx.index`，但核心不自动读写历史结果。
+**执行与源状态**：一次搜索的候选、融合和当次用量观测只来自本次请求、显式配置、能力、外部输入与本次执行条件，核心不保存历史搜索结果供后续请求复用。源级配额用量、轮换游标以及明确耗尽/限流等待由网关 `SourceState` 按逐源配额和官方默认策略管理，默认持久化于 `<root>/data/source-state.sqlite`（跨进程事务），`source_state.persistent: false` 时使用宿主内存；插件本身不读取或修改该状态，由网关按策略调度或临时跳过。配置、默认值与分发见[使用指南](usage.md)。插件可显式使用隔离的 `ctx.cache` / 文件 / `ctx.index`。
 
-**可选 `billing`**：成功与失败结果都可带 `billing`；源可不报告，缺失不等于零，显式零保留。`upstreamCalls` 为非负整数；`usage[]` 的 `unit` 非空、`amount` 有限且非负；`cost` 的 `currency` 非空、`amount` 有限且非负、`estimated` 必填布尔。非法字段/项由网关丢弃并记录诊断，不丢弃合法候选；旧字段（`calls` / `billedCalls` / `estimatedCostUsd` / `billingKnown` 等）不解释为已知用量。汇总只按相同单位、相同币种与相同实报/估算口径进行，部分已知时标明覆盖范围；仅输出到本次观测，不跨请求累计（见 [网关协议](gateway-protocol.md) 6.1）。
+**可选 `billing`**：成功与失败结果都可带 `billing`；源可不报告，缺失不等于零，显式零保留。`upstreamCalls` 为非负整数；`usage[]` 的 `unit` 非空、`amount` 有限且非负；`cost` 的 `currency` 非空、`amount` 有限且非负、`estimated` 必填布尔。非法字段/项由网关丢弃并记录诊断，不丢弃合法候选；旧字段（`calls` / `billedCalls` / `estimatedCostUsd` / `billingKnown` 等）不解释为已知用量。汇总只按相同单位、相同币种与相同实报/估算口径进行，部分已知时标明覆盖范围；当次观测汇总不跨请求累计，源配额用量另由网关按显式策略记录（见 [网关协议](gateway-protocol.md) 6.1）。
 
 **错误分类**：适配器只提取事实（类别证据、合法状态码、脱敏有界上游码、明确重试提示、`networkStage`、取消/期限事实）；网关用 `normalizeSourceError` 归一化一次。插件自报 `invalid_request` 视为 `invalid_response`，不得冒充调用者参数错误。标准类别与公开码：`invalid_request`→`SEARCH_INVALID`；`authentication` / `permission_denied`→`SEARCH_AUTH_REQUIRED`；`timeout`→`SEARCH_TIMEOUT`；`cancelled` 保持内部取消终态（不映射公开码）；`rate_limited` / `quota_exhausted` / `network` / `unsupported` / `unavailable` / `protocol_error` / `invalid_response` / `unknown`→`SEARCH_UPSTREAM`。本地终态优先（取消优先于期限，期限后迟到成功不覆盖），其次明确类别证据，再按 HTTP 状态兜底；HTTP 200 不覆盖业务失败，400/422 不自动归宿主调用者非法，402 单独不推断额度耗尽。完整表见 [网关协议](gateway-protocol.md) 6.2。
 
@@ -635,7 +635,7 @@ type ObjectResolveFunction = (
 - 入口 `engine` 必填 `id` / `group` / `name` / `runtime.search` / `capabilities`，`id` 必须为 `${group}:${name}`。
 - 扩展根目录 `data/extensions` 不存在按无扩展正常处理；宿主加载器整体异常使首次 MCP 会话初始化失败（HTTP 500，可重试）与 CLI engines/categories 明确失败；单个坏包只记录该插件加载错误并隔离，不影响其它插件。
 - `FetchProvider` 的 provider 身份统一为 `id`（等于 `manifest.id`）；`FetchCapability.name` 仍为必填能力名。
-- 抓取服务在通用缓存前选源：普通 URL 可指定优先插件，插件执行失败仅回退到剩余匹配插件；`enabled` / `match` 抛错中止选源；自动未匹配、显式 `builtin:web` 或 `web@` 走通用抓取。详见[抓取插件契约](fetch-plugin-contract.md#普通-url-的选源与回退)。
+- 抓取服务在通用缓存前选源：普通 URL 优先平台插件匹配，显式插件来源沿用旧规则，插件执行失败仅回退到剩余匹配插件，`enabled` / `match` 抛错中止选源；没有平台插件接管时按 `fetch.distribution` 依次尝试启用的原生商业抓取源 `native:tavily` / `native:firecrawl`，最后由内置 Web 兜底；显式 native 优先，显式 `builtin:web`、`web@` 与 `ctx.fetch.page` 直达内置 Web。详见[使用指南](usage.md)与[抓取插件契约](fetch-plugin-contract.md#普通-url-的选源与回退)。
 - manifest `objects` 只作对象声明；非空时 `id` 不能为 `web` / `file`、`type` 唯一，入口需导出 `resolve`；`schema` 仅随声明保留，未进入 Catalog/CLI 展示。
 - `resolve` 返回的 `type` 必须属于 `manifest.objects`；网关不按 `schema` 校验 `data`，失败不回退；插件自定义错误码透传规则见 3.4。
 - 搜索结果只认 `SearchCandidate`；`display` 仅展示、按 `results` 原始下标对齐，不参与身份或排序。
@@ -816,7 +816,7 @@ interface PluginFetch {
 }
 ```
 
-- `page`：走通用直连抓取并显式跳过插件分发（不递归进入 fetch 插件），不调用 FlareSolverr，不自动写缓存；沿用上述安全/大小限制，将 HTML 转 Markdown、文本/JSON/PDF 提取为文本，无法提取正文的二进制返回提示使用 `ctx.files.download` 的文本。
+- `page`：走内置通用 Web 直接抓取并显式跳过插件分发与原生商业抓取（不递归进入 fetch 插件），不调用 FlareSolverr，不自动写缓存；沿用上述安全/大小限制，将 HTML 转 Markdown、文本/JSON/PDF 提取为文本，无法提取正文的二进制返回提示使用 `ctx.files.download` 的文本。
 - `render`：默认 `"auto"`（正文疑似 JS 空壳且本地浏览器可用时回退渲染），`"always"` 对 HTML 尝试渲染，`"never"` 仅用直连结果。渲染失败时可保留直连正文，无正文则报 `FETCH_RENDER_FAIL`。`maxChars` 覆盖输出上限（缺省 `fetch.max_output_chars`，上限 200000）。
 - `extract(html, baseUrl?)`：本地提取，不访问网络。输入受 `fetch.max_bytes` 限制；`baseUrl` 解析相对链接并剥离凭据，不落盘 `data:` 图片。
 
@@ -1160,6 +1160,7 @@ data/
 │   ├── backends/<backend-id>/
 │   └── tmp/
 ├── repository-cache/          # 静态适配器仓库索引缓存
+├── source-state.sqlite        # 源配额/轮换/临时等待状态库；source_state.persistent=true（默认）时按需创建
 ├── plugin-cache.sqlite        # 插件缓存库；仅声明 cache 且实际使用 ctx.cache 时按需创建
 └── plugin-index.sqlite        # 插件向量索引库；仅声明 index 且实际调用 ctx.index 时按需创建
 ```
@@ -1170,10 +1171,13 @@ data/
 
 ```text
 gateway.yaml
+  source_state                # 源状态持久化（persistent 默认 true；false 使用宿主内存，详见使用指南）
+  search.routing.distribution / fetch.distribution  # 分发模式 0/1/2（默认 2，详见使用指南）
   plugin_cache                # 顶层插件缓存配置（字段与默认值见 3.6）
   plugin_index                # 顶层插件向量索引配置（enabled 默认 false，见 3.7）
   embedding                   # 共享文本向量来源配置（索引与语义重排复用，见 3.7）
   extensions.<extension-id>.config
+  extensions.<engine-id>.quota                # 第三方搜索扩展逐源配额（完整 engineId，语义见使用指南）
   extensions.<extension-id>.storage_account   # 可选、非敏感账户别名（持久缓存/索引/文件授权共用，见 3.6）
   extensions.<extension-id>.bindings.<source>.transport   # 仅 V1 包内来源的传输覆盖
 

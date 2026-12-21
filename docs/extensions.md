@@ -28,6 +28,7 @@
 | `<root>/repositories.yaml` | 静态适配器仓库实例配置（独立于 `gateway.yaml`，不入库） | 否（由 CLI 或手工维护） |
 | `<root>/gateway.yaml` | 网关配置；`extensions.<id>.config` 由 CLI 或 setup 配置 API 写入，`extensions.<id>.storage_account`、`extensions.<id>.bindings.<source>.transport` 与顶层 `plugin_cache` / `plugin_index` 由宿主显式配置 | 仅 config API |
 | `<root>/secrets.yaml` | 密钥；由 `asg extensions secret` 写入 | setup 无写接口 |
+| `<root>/data/source-state.sqlite` | 源配额/轮换/临时等待状态库；`source_state.persistent: true`（默认）时按需创建，`false` 使用宿主内存 | 仅网关 |
 | `<root>/data/plugin-cache.sqlite` | 插件缓存库；仅声明 `cache` 且实际使用 `ctx.cache` 时按需创建 | 仅通过 `ctx.cache` |
 | `<root>/data/plugin-index.sqlite` | 插件向量索引库；仅声明 `index` 且实际调用 `ctx.index` 时按需创建 | 仅通过 `ctx.index` |
 
@@ -201,7 +202,7 @@ platform 从 `fetch_channels[].id` 前缀派生。
 该插件会被跳过并在日志中告警，不影响其它插件与内置实现。成功搜索返回的 `results` 是
 `SearchCandidate[]`，可另带可选 `display`（详见 [`extension-v2-contract.md`](extension-v2-contract.md)）。
 
-搜索插件结果无跨请求状态：失败、429 或额度信息只影响当次调用，网关不保存冷却、封禁、健康分或累计账本。成功/失败结果均可带可选 `billing`（`upstreamCalls?`、`usage?[]`、`cost?{currency, amount, estimated}`）；缺项不等于零、旧计费字段不被解释为已知用量，非法项只记录诊断而不丢弃合法候选。错误由插件提供事实、网关统一归一化为标准类别；插件自报的 `invalid_request` 不冒充调用者错误，非法候选/畸形响应归 `invalid_response` → `SEARCH_UPSTREAM`；公开码与类别表见 [网关协议](gateway-protocol.md) 6.1–6.2。
+搜索插件自身只返回本次调用结果，不读取或修改网关的跨请求源状态：逐源配额用量、轮换游标及明确耗尽/限流等待由网关按显式 `quota`／官方默认策略管理（默认持久化于 `<root>/data/source-state.sqlite`，可切换宿主内存；详见[使用指南](usage.md)），不做健康评分或永久封禁，其他失败只影响本次请求。成功/失败结果均可带可选 `billing`（`upstreamCalls?`、`usage?[]`、`cost?{currency, amount, estimated}`）；缺项不等于零、旧计费字段不被解释为已知用量，非法项只记录诊断而不丢弃合法候选。错误由插件提供事实、网关统一归一化为标准类别；插件自报的 `invalid_request` 不冒充调用者错误，非法候选/畸形响应归 `invalid_response` → `SEARCH_UPSTREAM`；公开码与类别表见 [网关协议](gateway-protocol.md) 6.1–6.2。
 
 网关搜索源实例（含 SearXNG 与 MCP HTTP/stdio）在 `gateway.yaml → search.sources.<id>` 显式配置，不通过插件 manifest 配置；字段与字段映射见 [网关协议](gateway-protocol.md) 1.1。旧顶层 `searxng`、`search.routing.searxng_role` 等旧入口启动即拒绝。
 
@@ -285,6 +286,7 @@ extensions:
 ```
 
 - 键是 **manifest 的 `id`**（安装目录名），不是 `gateway.search:weibo` 这类 engineId。
+- 逐源配额则按完整 **engineId** 写在 `extensions.<engineId>.quota`（与 `routing` 同惯例），字段与语义见[使用指南](usage.md)。
 - 默认值只在运行期补齐，不写回 `gateway.yaml`；`asg extensions config` 也只落盘用户显式设置的值。
 - 读取完整配置（含默认值）：`asg extensions config example-fetch`。
 - 插件也可以在 setup 里通过 `ctx.config` 读写同一段配置；规则见 5.5。
@@ -362,7 +364,7 @@ interface PluginBackendState {
 - 服务句柄仅在实际调用（`runtime.search` / `fetch` / `resolve`）且 manifest 声明对应 `services`、可用性满足时注入；元数据钩子与 `setup` 不注入，未满足时字段缺省。缓存、索引、HTTP/抓取/浏览器与文件的完整 API、可用性、超时/取消及安全边界只以 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8 为准。
 - 持久缓存、向量索引（默认关闭，需 `plugin_index.enabled`、embedding 探针成功与 `sqlite-vec`）与文件授权/元数据共用宿主作用域，可用 `gateway.yaml → extensions.<manifest id>.storage_account` 作为稳定非敏感账户别名（独立于 `.config` / secret 与 `engine.account`；多账户插件仍须把业务用户维度纳入 key/索引身份）。
 - `ctx.files` 的持久读写授权按自身插件 + 账户隔离；开启 `fetch.files_route` 时返回的 `url` 属于公开的 `/files/<sha256>` 下载链接，不按账号鉴权，持有 URL 即可访问到 TTL/GC。
-- 第三方 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消与顶层 `fetch.timeout_ms` 整次总期限合并）；插件自有 HTTP / CLI 请求等应协作响应它。`fetch.timeout_ms`（默认 15000 ms）是 `fetch`、`web@` 与第三方对象读取共用的整次总期限，DNS、重定向、浏览器回退、插件切换与正文处理都不重置期限；宿主超时或调用方取消返回 `FETCH_TIMEOUT`。插件自身抛错、自设超时或主动中止视为该插件失败，仍可尝试其他匹配插件。
+- 第三方 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消与顶层 `fetch.timeout_ms` 整次总期限合并）；插件自有 HTTP / CLI 请求等应协作响应它。`fetch.timeout_ms`（默认 15000 ms）是 `fetch`、`web@`、原生商业抓取回退链与第三方对象读取共用的整次总期限，DNS、重定向、浏览器回退、插件切换、原生源切换与正文处理都不重置期限；宿主超时或调用方取消返回 `FETCH_TIMEOUT`。插件自身抛错、自设超时或主动中止视为该插件失败，仍可尝试其他匹配插件。
 - 第三方扩展的配置、密钥与后端只通过 `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends` 获取；基础设施只通过显式声明且可用的 `ctx.cache` / `ctx.index` / `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files` / `ctx.mcp`；
   `ctx.config` / `ctx.secrets` 仅供内置源使用，第三方搜索插件收到的是空对象。
   `ctx.logger` 可选，仅搜索端提供；fetch 与对象 `resolve` 不提供 `logger`。
@@ -1014,8 +1016,8 @@ export GITHUB_TOKEN=ghp_xxx
      旧的非空字符串数组会被拒绝。platform 优先级为入口 `platform` > `fetch_channels[0].id` 前缀 > `manifest.id`；
      实际 `fetch` 调用注入只读 `ctx.signal`（调用方取消 + `fetch.timeout_ms` 整次总期限）与按声明可用的服务句柄；
      `enabled` / `available` 只拿私有上下文，不注入 `signal` 或任何服务；`match(url)` 保持原函数；
-      普通 URL 支持 `source` 指定优先来源，默认顺序匹配。插件执行失败仅尝试其他匹配插件，不转交内置抓取或浏览器；
-      自动未匹配、显式 `builtin:web` 与 `web@` 走通用抓取；插件结果不写通用抓取缓存。详见[选源与回退](fetch-plugin-contract.md#普通-url-的选源与回退)；
+      普通 URL 平台插件匹配优先，支持 `source` 指定优先来源；插件接管后执行失败仅尝试其他匹配插件，不转交原生商业抓取、内置抓取或浏览器；
+      未匹配普通 URL 依次尝试启用的原生商业抓取源 `native:tavily` / `native:firecrawl`，最后由内置 Web 兜底；显式 native 优先，显式 `builtin:web`、`web@` 与 `ctx.fetch.page` 直达内置 Web；插件结果不写通用抓取缓存。禁用原生源在能力发现中隐藏，缺凭据或配额耗尽/冷却时暂不可用。成功回退只附 `errorCounts`，全部失败才详细列出；所有尝试共用取消与 `fetch.timeout_ms` 总期限。详见[使用指南](usage.md)与[选源与回退](fetch-plugin-contract.md#普通-url-的选源与回退)；
      宿主超时/取消返回 `FETCH_TIMEOUT`，插件自身异常仍走原契约；
    - `engine`：搜索源对象（必填 `id` / `group` / `name` / `runtime.search` / `capabilities`，
      `id` 必须为 `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`）；
@@ -1023,7 +1025,7 @@ export GITHUB_TOKEN=ghp_xxx
      扩展入口元数据只读 `enabledPathV2`（指向 `extensions.<manifest id>.config.<path>`）与
      `requiresV2`（限 `secret:<name>` 或 `config:extensions.<manifest id>.config.<path>`），
      加载时归一化为内部 `enabledPath` / `requires`。成功结果必须为 `SearchCandidate[]`，可另带可选
-     `display`；网关不双读旧网页数据项。结果可带可选 `billing`，错误由网关统一分类；插件不使用跨请求网关历史。
+     `display`；网关不双读旧网页数据项。结果可带可选 `billing`，错误由网关统一分类；插件不读写网关跨请求源状态（配额/轮换/临时等待，详见[使用指南](usage.md)）。
 7. 声明了 `backends` 时，构造 `pluginBackends`（`ids` / `dir` / `state`）；
 8. 注入上下文：包装 `enabled` / `available` / `fetch` / `runtime`，把递归冻结的 `pluginConfig`、
    `pluginSecrets` 与 `pluginBackends` 放进私有上下文，再传给 `FetchProviderContext` /

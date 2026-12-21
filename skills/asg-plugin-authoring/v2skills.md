@@ -12,7 +12,7 @@
 - `search_engines` 可选，仅用于展示；运行时以入口导出的 `engine` 为准。
 - `objects` 可选声明业务对象；非空时入口需导出 `resolve(address, { version?, signal }, ctx)`，`provides` 可为 `[]`；对象按 `manifest.id@address` 寻址。
 - `services` 可选，元素限 `cache` / `index` / `http` / `fetch` / `browser` / `files`（允许缺省或 `[]`，拒绝重复与未知项；不改变 `provides`）。仅 `runtime.search` / `fetch.fetch` / 对象 `resolve` 实际调用且已声明、可用时获得对应 `ctx.*`；元数据钩子（`capabilities` / `enabled` / `available` / `timeoutMs`）、`match` 与 `setup` 不注入任何服务。可用性：`cache` 需 `plugin_cache.enabled` 与内置 `node:sqlite`；`index` 需 `plugin_index.enabled=true`（默认 `false`）、embedding 启用且启动探针成功、`node:sqlite` 与 `sqlite-vec`；`http` / `fetch` / `files` 声明后沿用现有 fetch 配置；`browser` 需 `browser.enabled` 开启（已装配浏览器池；启用后的启动/渲染失败是调用错误，不会使字段缺省）。未满足时字段缺省，完整规则见 `docs/extension-v2-contract.md` 3.6–3.8。
-- 第三方 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消与顶层 `fetch.timeout_ms` 整次总期限合并），自有请求/子进程应协作取消；元数据钩子、`setup` 与 `match` 不注入 `signal` 或任何服务（`match` 只读 URL）。`fetch.timeout_ms` 同样约束 `web@` 与第三方对象读取：`web@` 超时 `FETCH_TIMEOUT`，第三方对象宿主超时 `OBJECT_TIMEOUT`，`resolve` 仅真正调用方取消 `OBJECT_ABORTED`，插件自身异常仍按原契约。
+- 第三方 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消与顶层 `fetch.timeout_ms` 整次总期限合并），自有请求/子进程应协作取消；元数据钩子、`setup` 与 `match` 不注入 `signal` 或任何服务（`match` 只读 URL）。`fetch.timeout_ms` 同样约束 `web@`、原生商业抓取回退链与第三方对象读取：`web@` 超时 `FETCH_TIMEOUT`，第三方对象宿主超时 `OBJECT_TIMEOUT`，`resolve` 仅真正调用方取消 `OBJECT_ABORTED`，插件自身异常仍按原契约。
 - 安装、setup、卸载不会自动重启网关；`asg extensions config` / `secret` 会整栈重启一次。
 
 ---
@@ -331,14 +331,13 @@ V2 manifest 不写 `platform` 字段。provider 身份统一使用 `id`（由 `m
 
 入口 `capabilities` 可省略，元素为 `{ name, description?, aliases?, examples? }`（`description` / `aliases` / `examples` 可选），
 用于本地能力目录 `search_capabilities` 的检索与展示；旧的非空字符串数组会被拒绝。通道 `channels[].capabilities`
-仍为字符串数组。通用抓取能力来自本地 `builtin:web`（能力名 `html` / `text` / `pdf` / `binary`，见 `src/fetch/capabilities.ts`）。普通 URL 默认按注册顺序匹配，`source` 可指定优先尝试的 provider ID。
+仍为字符串数组。抓取目录还包含本地 `builtin:web`（能力名 `html` / `text` / `pdf` / `binary`，见 `src/fetch/capabilities.ts`）与已启用的原生商业抓取源 `native:tavily` / `native:firecrawl`（禁用原生源隐藏，缺凭据或配额耗尽/冷却时 `available: false`）。
 
-抓取服务在通用抓取缓存前按 `enabled(ctx)` → `match(url)` 检查各插件。自动模式下跳过禁用或不匹配的插件；显式指定未知、禁用或不匹配的插件报 `FETCH_SOURCE_INVALID`。自动未匹配、显式 `builtin:web` 与 `web@` 走通用抓取。
-`enabled` 或 `match` 抛错会**中止本次请求**，不再视为未接管而回退；`available(ctx)` 只用于维护面，不参与选源。
-
-插件执行失败只尝试其他匹配插件，每个插件最多一次，成功即停。回退成功仅汇总错误码和次数，全部失败才逐个报告。插件接管后不回退到通用抓取、FlareSolverr 或浏览器渲染，也不读写通用抓取缓存。
+抓取服务先检查平台插件 `enabled(ctx)` → `match(url)`：未显式指定来源时按注册顺序匹配，插件接管后执行失败只尝试其他匹配插件，每个插件最多一次，成功即停；插件接管后不回退到原生商业抓取、内置 Web、FlareSolverr 或浏览器渲染，也不读写通用抓取缓存。`enabled` 或 `match` 抛错会**中止本次请求**；`available(ctx)` 只用于维护面，不参与选源。显式插件来源未知、禁用或不匹配 URL 报 `FETCH_SOURCE_INVALID`，不发起抓取；失败同样只在其他匹配插件间回退。
+没有平台插件接管的普通 URL，按 `fetch.distribution`（`0` 随机 / `1` 严格轮询 / `2` 顺序打满，默认 `2`）依次尝试启用且可用的原生商业抓取源，最后内置 Web 抓取兜底；显式 `source: "native:tavily"` / `"native:firecrawl"` 时，该源未知、禁用或不可用（含额度耗尽）报 `FETCH_SOURCE_INVALID` 且不回退，有效时排在最前，执行失败后继续其余可用原生源与内置 Web 兜底。显式 `builtin:web`、`web@` 与 `ctx.fetch.page` 直达内置 Web；原生成功不写 Web 通用缓存，回退 Web 成功沿用 Web 缓存。能力发现隐藏禁用的原生搜索/抓取源，缺凭据或配额耗尽/冷却时源标记 `available: false`。
+回退成功仅附 `errorCounts`（错误码和次数），全部失败才按尝试顺序逐个报告来源/错误码/原因；所有插件、原生与 Web 尝试共用取消信号和 `fetch.timeout_ms` 整次总期限（不因回退重置），原生源自身 `timeout_ms` 默认 5000 ms，单源超时记为本次失败并继续后续路径（总期限未到）。配置与默认额度依据见 `docs/usage.md` 与 `docs/source-quota-providers.md`。
 `enabled(ctx)` / `available(ctx)` 只收到私有上下文（不注入 `signal` 或任何服务），`match(url)` 只读 URL。
-`fetch.timeout_ms`（默认 15000 ms）是 `fetch` / `web@` / 第三方对象读取共用的整次总期限；接管后的
+`fetch.timeout_ms`（默认 15000 ms）是 `fetch` / `web@` / 原生商业抓取回退链 / 第三方对象读取共用的整次总期限；接管后的
 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消 + 总期限），插件应协作取消自有 HTTP / CLI 请求。
 宿主超时或调用方取消返回 `FETCH_TIMEOUT`，插件自身异常视为该插件执行失败。
 
@@ -456,7 +455,7 @@ URL 输入不建立额外文件授权（未声明 `"files"` 时 `ctx.files` 缺�
 `cost?: { currency: string; amount: number; estimated: boolean }`（币种非空、金额有限且非负、`estimated` 必填）。
 非法字段/项由网关丢弃并记录诊断，不丢弃合法候选；旧字段 `calls` / `billedCalls` / `estimatedCostUsd` /
 `billingKnown` 不解释为已知用量。汇总只按相同单位、相同币种、相同实报/估算口径，部分已知标明覆盖；
-只用于本次请求观测，不跨请求累计。
+当次观测汇总只用于本次请求，不跨请求累计；源配额用量由网关 `SourceState` 按显式策略单独记录（见 `docs/usage.md`）。
 
 **错误分类**：插件只提取事实（状态码、明确的类别证据、脱敏有界上游码、明确重试提示、网络阶段等），
 网关统一归一化一次并输出标准类别与公开码：`invalid_request`→`SEARCH_INVALID`；
@@ -464,8 +463,7 @@ URL 输入不建立额外文件授权（未声明 `"files"` 时 `ctx.files` 缺�
 `rate_limited`/`quota_exhausted`/`network`/`unsupported`/`unavailable`/`protocol_error`/`invalid_response`/`unknown`→`SEARCH_UPSTREAM`；
 `cancelled` 是内部取消终态。插件自报的 `invalid_request` 按 `invalid_response` 处理；非法候选/畸形响应归
 `invalid_response`，不归咎调用者参数。HTTP 200 不覆盖业务失败，400/422 不自动等于调用者非法，402/429
-不凭状态或关键词推断额度耗尽。搜索无跨请求网关状态：429、余额耗尽或失败只影响本次请求，不封禁后续调用
-（插件可显式使用隔离缓存/文件/索引，但核心不自动读写历史结果）。
+不凭状态或关键词推断额度耗尽。插件自身只返回当次调用结果；逐源配额、轮换游标及明确耗尽/限流等待由网关 `SourceState` 按显式 `quota`／官方默认策略统一管理（默认持久化于 `<root>/data/source-state.sqlite`，可切宿主内存），插件不读写该状态；配置与分发见 `docs/usage.md`。插件可显式使用隔离缓存/文件/索引，但核心不自动读写历史搜索结果。
 
 `manifest.search_engines` 可选，用于本地展示名与能力目录：按 `id` 匹配入口 `engine` 补展示名和说明
 （`search_engines[].description` 优先，缺省回退入口 `description` / `manifest.description`）；运行时仍以入口
@@ -521,7 +519,7 @@ export async function resolve(address, { version, signal }, ctx) {
 - 结果项字段：`{ tool, sourceId, displayName, description?, available, capability }`。`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`（`sourceId` 可直接填入 `search` 的 `engines`，`category` 可直接填入 `categories`）；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`。能力未提供 `description` 时回退到类别说明；公开展示/说明文本每项或单条示例最多 500 字，`examples` 最多 10 条；仅输出公开元数据，敏感文本、能力 `aliases` 与 fetch `capability.name` 会脱敏但不覆盖 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段。
 - 匹配范围：`search` 匹配源名、源 ID、别名、类别与类别别名/说明、源说明、能力说明、能力别名与示例；`fetch` 匹配 provider ID、展示名、别名、说明与能力对象的 `name` / `description` / `aliases` / `examples`。默认 `fuzzy` 使用 Fuse.js，多词要求全部命中；`exact` 忽略大小写并按 NFKC 归一化后匹配完整字段；`regex` 使用 `iu` 标志且单次限时 50ms；`query` 在所有模式下统一最长 256 字符。**不访问上游**，不调用 SearXNG / MCP / 搜索 runtime，不执行源预检；本地匹配**不依赖或承诺语义模型**。
 - 让 search 插件可被发现：填好 `manifest.search_engines[].description`、入口 `displayName` / `description` / `aliases`、`capabilities` 返回项的 `description` / `aliases` / `examples`（能力 `aliases` 仅用于本地发现，不参与类别路由）。让 fetch 插件可被发现：填好入口 `description` / `aliases` 与可选的 `capabilities: { name, description?, aliases?, examples? }[]`（可省略；`channels[].capabilities` 仍为字符串数组）。
-- 通用抓取能力来自本地 `builtin:web`（`tool: "fetch"` 可查到，能力名 `html` / `text` / `pdf` / `binary`），抓取来源的 `sourceId` 可传给 `fetch` 的 `source`。
+- 抓取目录包含本地 `builtin:web`（能力名 `html` / `text` / `pdf` / `binary`）、已启用原生商业抓取源 `native:tavily` / `native:firecrawl` 与已加载平台插件；禁用原生源隐藏，缺凭据或配额耗尽/冷却中的源暂不可用（`available: false`）。抓取来源的 `sourceId` 可传给 `fetch` 的 `source`。
 - **与 MCP 标准 `tools/list` 区分**：`tools/list` 是 MCP 客户端发现网关工具 schema 的协议方法；`search_capabilities` 是通过 `tools/call` 调用的网关只读能力目录工具，不自动调用或枚举上游 MCP 的 `tools/list`。
 
 示例结果（`structuredContent`）：
@@ -647,7 +645,7 @@ extensions:
 
 配置键与密钥键都按 manifest id（不是 engineId）读写。运行期只读 `ctx.pluginConfig` /
 `ctx.pluginSecrets`；搜索端可选使用 `ctx.logger`，fetch 不提供 `logger`。插件私有 `config.timeout_ms`
-只约束自身上游请求；宿主顶层 `fetch.timeout_ms` 仍是 `fetch` / `web@` / 第三方对象读取的整次总期限，
+只约束自身上游请求；宿主顶层 `fetch.timeout_ms` 仍是 `fetch` / `web@` / 原生商业抓取回退链 / 第三方对象读取的整次总期限，
 不能被私有配置替代。配置与密钥不写进 `gateway.yaml` 顶层。
 
 基础设施宿主配置（`gateway.yaml → plugin_cache`、`plugin_index`、`embedding`、`extensions.<manifest id>.storage_account`）及存储、作用域、可用性与 API 规则见 `docs/extension-v2-contract.md` 3.6–3.8。`plugin_index.enabled` 默认关闭，复用 `embedding` 配置且需启动探针成功与 `sqlite-vec`。`storage_account` 是宿主可选的稳定非敏感账户别名，独立于 `.config` / secret 与 `engine.account`，仅用于插件 + 账户的持久作用域隔离（缓存、向量索引与文件授权/元数据共用）；多账户插件仍应将业务用户维度纳入缓存 key / 索引身份，换账号必须换别名。`ctx.files` 的私有授权不约束 HTTP 下载路由：`fetch.files_route` 开启时返回的 `url` 是公开 `/files/<sha256>` 链接，不按账号鉴权，持有 URL 即可访问；关闭路由时没有 `url`。
@@ -750,15 +748,15 @@ gh release create v0.2.0 index.mjs asg-extension.json SHA256SUMS
 - [ ] `provides` 与入口导出一致
 - [ ] `fetch_channels[].id` 是 `platform:channel`，platform 前缀一致
 - [ ] fetch provider 身份统一为 `id` / `manifest.id`；能力 `capabilities[].name` 保留；可选 `capabilities` 为 `{ name, description?, aliases?, examples? }[]`（可省略，`description` / `aliases` / `examples` 可选）；`channels[].capabilities` 仍为字符串数组
-- [ ] 普通 URL 可指定优先来源，每个插件最多尝试一次，已接管后仅在匹配插件间回退；自动未匹配、显式 `builtin:web` 或 `web@` 走通用抓取；`enabled` / `match` 抛错中止选源
+- [ ] 普通 URL 平台插件匹配优先，可指定优先来源；每个插件最多尝试一次，已接管后仅在匹配插件间回退，不回退原生源或内置 Web；未匹配时依次尝试启用的原生商业抓取源并由内置 Web 兜底；显式 native 优先（未知/禁用/不可用报 `FETCH_SOURCE_INVALID`，不回退），显式 `builtin:web`、`web@` 与 `ctx.fetch.page` 直达内置 Web；`enabled` / `match` 抛错中止选源；回退成功仅 `errorCounts`，全败详细且共用取消/总期限
 - [ ] `search_engines` 可选；声明时 `id` 是 `gateway.search:*` / `gateway.reverse_image:*`，并填 `description`（仅本地展示与能力目录元数据）
 - [ ] `engine` 的 `displayName` / `description` / `aliases` 与 `capabilities` 的 `description` / `aliases` / `examples` 完整准确，便于 `search_capabilities` 发现（能力 `aliases` 仅发现，不参与类别路由）；不依赖上游 `tools/list` 或语义模型
 - [ ] 声明 `backends` 时导出了 `setup(ctx)`
 - [ ] setup 幂等，`install` / `status` / `uninstall` 都能重复跑
 - [ ] setup 只写 `ctx.paths.backendDir(id)` / `tempDir`
 - [ ] 搜索返回 `results` 为 `SearchCandidate[]`（不再返回旧网页字段），展示信息放可选 `display.items` 且按 `results` 原始下标对齐
-- [ ] 如报告用量，只用新 `billing` 字段（`upstreamCalls` / `usage[] { unit, amount }` / `cost { currency, amount, estimated }`），不伪造缺失为零、不跨请求累计、不依赖旧计费字段
-- [ ] 错误只提供事实；不把源侧错误标成 `invalid_request`，非法候选/畸形响应走 `invalid_response` → `SEARCH_UPSTREAM`；不假设网关保存跨请求冷却/额度/健康状态
+- [ ] 如报告用量，只用新 `billing` 字段（`upstreamCalls` / `usage[] { unit, amount }` / `cost { currency, amount, estimated }`），不伪造缺失为零、当次观测不跨请求累计、不依赖旧计费字段
+- [ ] 错误只提供事实；不把源侧错误标成 `invalid_request`，非法候选/畸形响应走 `invalid_response` → `SEARCH_UPSTREAM`；插件不读写网关跨请求源状态（配额/轮换/临时等待，由网关 `SourceState` 管理，见 `docs/usage.md`）
 - [ ] 声明 `objects` 时 `type` 唯一、`schema` 按规则声明且不走 `config_schema` 校验，入口导出 `resolve`；`manifest.id` 不为 `web` / `file`
 - [ ] `engine` 必填 `capabilities(ctx)` 与 `runtime.search`，`id` 为 `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`
 - [ ] 没有 `routing()` / `runtime.plan()`；`options` 只用 `categories` / `recallLimit` / `signal` / `language` / `safesearch`
@@ -793,7 +791,7 @@ gh release create v0.2.0 index.mjs asg-extension.json SHA256SUMS
 | 搜索源展示名/说明不对 | 入口 `engine.displayName` 优先于 `search_engines[].name`；`search_engines[].description` 优先于入口 `description` 与 `manifest.description` |
 | 插件在 `search_capabilities` 搜不到或没有说明 | search 未填 `search_engines[].description`、入口 `description` / `aliases` 或 `capabilities` 的 `description` / `aliases` / `examples`；fetch 未填入口 `description` / `aliases` 或可选 `capabilities` 的对象字段；工具只读本地元数据，不访问上游也不自动 `tools/list` |
 | fetch 插件加载失败或能力目录没有说明 | 入口 `capabilities` 仍写成旧字符串数组或非法字段；应改为 `{ name, description?, aliases?, examples? }[]`（可省略），`channels[].capabilities` 才用字符串数组 |
-| `enabled` / `match` 抛错后抓取没有回退 | 选源中 `enabled` 或 `match` 抛错会中止本次请求（不再当作未接管）；正常未匹配、`enabled` 返回 false 或 `web@` 才走通用抓取 |
+| `enabled` / `match` 抛错后抓取没有回退 | 选源中 `enabled` 或 `match` 抛错会中止本次请求（不再当作未接管）；正常未匹配、`enabled` 返回 false 进入原生商业抓取/内置 Web 兜底，显式 `builtin:web`、`web@` 与 `ctx.fetch.page` 直达内置 Web；插件匹配接管后失败不回退内置 Web |
 | `data/extensions` 不存在或单个坏包 / 加载器异常 | 扩展目录不存在按无扩展正常处理；单个坏包只隔离该插件；宿主加载器整体异常会使首次 MCP 会话初始化失败（HTTP 500，可重试）与 CLI engines/categories 明确失败 |
 | 搜索返回旧网页字段 | 插件仍返回 `url/title/content/engine`；应改为 `SearchCandidate` + `display.items` |
 | 旧计费字段无效 | 不要返回 `calls` / `billedCalls` / `estimatedCostUsd` / `billingKnown`；改用 `upstreamCalls` / `usage[]` / `cost`，缺失保留缺项，勿写零 |

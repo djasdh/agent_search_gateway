@@ -47,14 +47,14 @@ description: 为 agent-search-gateway（asg）编写或发布 V2 插件时使用
    缺项不等于零，旧计费字段不被解释为已知用量，非法项由网关记录诊断而不丢弃合法候选。
    插件只报告错误事实，网关统一分类（13 类标准类别，公开码 `SEARCH_INVALID` / `SEARCH_AUTH_REQUIRED` /
    `SEARCH_TIMEOUT` / `SEARCH_UPSTREAM`）；自报 `invalid_request` 不冒充调用者错误，非法候选/畸形响应为
-   `invalid_response` → `SEARCH_UPSTREAM`。搜索无跨请求网关状态：429、额度或失败不影响后续请求。
+   `invalid_response` → `SEARCH_UPSTREAM`。插件自身只返回当次结果；逐源配额、轮换游标及明确耗尽/限流等待由网关 `SourceState` 统一管理（默认持久化于 `<root>/data/source-state.sqlite`，可切宿主内存），插件不读写该状态；配置与分发见 `docs/usage.md`。
    `manifest.search_engines` 可选且仅用于展示；外部元数据只写 `requiresV2`
    （限 `secret:<name>` 或 `config:extensions.<manifest id>.config.<path>`）与
    `enabledPathV2`（指向 `extensions.<manifest id>.config.<path>`），加载时归一化为
    `requires` / `enabledPath`。网关自身搜索源实例（SearXNG、MCP HTTP/stdio）在
    `gateway.yaml → search.sources.<id>` 显式配置；旧顶层 `searxng` 与
    `search.routing.searxng_role` 等旧入口启动即拒绝。
-6. fetch provider 身份统一使用 `manifest.id` / `id`。普通 URL 默认按注册顺序匹配，可用 `source` 指定优先插件；`enabled` / `match` 抛错中止选源。插件执行失败只尝试其他匹配插件，回退成功只汇总错误码和次数，全部失败才列出详情。自动未匹配、显式 `builtin:web` 与 `web@` 使用通用抓取。入口 `capabilities` 可省略，元素为 `{ name, description?, aliases?, examples? }`，供本地 `search_capabilities` 发现，内部 `channels[].capabilities` 仍为字符串数组。所有尝试共用 `fetch.timeout_ms` 总期限，宿主超时或调用方取消返回 `FETCH_TIMEOUT`。对象读取宿主超时返回 `OBJECT_TIMEOUT`（`web@` 为 `FETCH_TIMEOUT`），`resolve` 仅真正调用方取消返回 `OBJECT_ABORTED`。
+6. fetch provider 身份统一使用 `manifest.id` / `id`。普通 URL 平台插件匹配优先，可用 `source` 指定优先插件；`enabled` / `match` 抛错中止选源。插件接管后失败只尝试其他匹配插件，不回退原生商业抓取或内置 Web；回退成功只汇总 `errorCounts`，全部失败才列出详情。未匹配普通 URL 依次尝试启用的原生商业抓取源 `native:tavily` / `native:firecrawl`，最后由内置 Web 兜底；显式 native 优先（未知/禁用/不可用报 `FETCH_SOURCE_INVALID`，不回退），显式 `builtin:web`、`web@` 与 `ctx.fetch.page` 直达内置 Web。禁用原生源在能力发现中隐藏，缺凭据或配额耗尽/冷却时暂不可用；原生成功不写 Web 缓存，配置见 `docs/usage.md`。入口 `capabilities` 可省略，元素为 `{ name, description?, aliases?, examples? }`，供本地 `search_capabilities` 发现，内部 `channels[].capabilities` 仍为字符串数组。所有插件/原生/Web 尝试共用取消与 `fetch.timeout_ms` 总期限（原生源自身 `timeout_ms` 默认 5000 ms），宿主超时或调用方取消返回 `FETCH_TIMEOUT`。对象读取宿主超时返回 `OBJECT_TIMEOUT`（`web@` 为 `FETCH_TIMEOUT`），`resolve` 仅真正调用方取消返回 `OBJECT_ABORTED`。
 7. `manifest.objects` 可声明业务对象；非空时入口导出 `resolve(address, { version?, signal }, ctx)`（`provides` 可为 `[]`），`type`/`schema` 必填且 `type` 插件内唯一，`schema` 仅作发现元数据（不走 `config_schema` 校验，当前不用于校验或 Catalog/CLI 展示）。对象按 `manifest.id@address` 寻址，网关保留 `web` / `file`；失败不转交、不猜测；插件自身异常仍按原契约透传 `code` 或 `OBJECT_RESOLVE_FAILED`。
 8. 扩展目录 `data/extensions` 不存在按无扩展正常处理；单个坏包只记录该插件加载错误并隔离，不影响其它插件与装配；宿主加载器整体异常（非单包错误）会使首次 MCP 会话初始化失败（HTTP 500，可重试）与 CLI engines/categories 明确失败，而不是服务器启动失败。
 9. V1 静态仓库安装由网关 `asg extensions repo ...`/`install [repo:]adapterId` 或 Python `discover(repository=...)`/`install(target)` 消费；生产端必须在正式 ASG 验证后发布 `repository.json`、`catalog/index.json` 与每个 `adapters/<id>/`，包变化必须提升 `version`。不要再向旧 Release 资产加入易变信息。`status`（`passed`/`partial`/`failed`/`untested`）是业务实测，不是结构校验结果。

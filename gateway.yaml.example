@@ -1,6 +1,8 @@
 # agent_search_gateway 网关配置（非敏感设置）
 # 复制为 gateway.yaml 使用；密钥请单独写入 secrets.yaml（模板见 secrets.yaml.example）。
 # 这里出现任何原始密钥字段都会在启动时被拒绝；MCP 凭据请用 env:NAME 引用环境变量。
+# 本地配额/预算只覆盖 ASG 观测到的调用（预扣与用量反馈），不是厂商实际账单；厂商账单以官方平台为准。
+# 同厂商不同 API Key 分别计算本地预算，同一 API Key 的搜索/抓取共享预算；内置 Web 抓取不参与逐源配额。
 
 gateway:
   host: 127.0.0.1
@@ -11,7 +13,7 @@ logging:
   file: ""             # 空=输出到 stdout，否则写文件
 
 source_state:
-  persistent: true     # 源运行状态（配额/轮询等）持久化；false=仅进程内
+  persistent: true     # 源运行状态（配额/轮询等）持久化；true=跨进程共享，false=当前宿主/CLI 进程内存
 
 flaresolverr:
   url: http://127.0.0.1:8192
@@ -29,12 +31,12 @@ search:
       type: searxng
       url: http://127.0.0.1:8888
       timeout_ms: 5000   # 单源超时；类别超时见 search.category_timeout_ms
-      # quota:               # 可选逐源配额；省略字段沿用来源默认（SearXNG/MCP 默认 -1 不限 / daily）
+      # quota:               # 可选逐源配额；省略字段沿用来源默认（SearXNG/MCP 默认不设本地次数上限 -1 / daily）
       #   limit: 100         # 单位按厂商（SearXNG/MCP 为 requests）；0=禁用，-1=明确不限
       #   period: daily      # 预算周期 daily | monthly | once（与耗尽后重试间隔独立）
       #   retry_interval: 3600 # 耗尽后重试间隔（正整数秒；默认 86400 秒=24 小时）
     # 供应商 MCP 示例（按需取消注释；仅调用指定工具，凭据可用 env:NAME 引用环境变量）：
-    # 普通 MCP 搜索源同样支持上述 quota 字段（默认 -1 不限 / daily）；adapter_only 来源不支持。
+    # 普通 MCP 搜索源同样支持上述 quota 字段（默认不设本地次数上限 -1 / daily）；adapter_only 来源不支持。
     # vendor:
     #   type: mcp
     #   transport:
@@ -82,7 +84,7 @@ search:
         order: []
         # fanout: 1             # 仅控制本类别 rotating 轮换批次宽度
   # 原生商业搜索源（直连官方接口，默认关闭；凭据在 secrets.yaml 或对应环境变量）。
-  # 以下原生搜索源均支持可选 quota：省略 quota/字段时沿用来源默认免费额度与周期。
+  # 以下原生搜索源均支持可选 quota：省略 quota/字段时沿用来源默认（额度、周期与特殊校验见 docs/source-quota-providers.md）。
   #   quota:
   #     limit: 100         # 单位按厂商：Exa=USD、Tavily/Firecrawl=credits、知乎/DeepSeek=requests；0=禁用，-1=明确不限
   #     period: daily      # 预算周期 daily | monthly | once（独立于耗尽后重试间隔）
@@ -102,10 +104,17 @@ search:
     limit: 10
     timeout_ms: 15000
     # 省略 quota 时默认免费额度：1000 credits/month（搜索/抓取共享预算与周期）
-  # 知乎站内与全网是两个可独立调度的源（共用 search.zhihu.api_key 与计费账户）。
+  # 知乎站内与全网是两个可独立调度的源（共用 search.zhihu.api_key、计费账户与 quota 配置）。
+  # 未显式设置 quota.limit 时（即使配置 period/retry_interval），每次业务搜索前先调用官方免费
+  # GET /api/v1/quota?APIIDs=zhihu_search 或 global_search 检查 RemainingQuota；
+  # RemainingQuota 为 0、查询失败或结构异常（未确认免费余额）时不发送业务请求。
+  # 显式配置 quota.limit（0/-1/正整数）时跳过该查询，站内与全网共享同一本地额度与周期。
   zhihu:
     timeout_ms: 15000
-    # 省略 quota 时默认 -1（明确不限）/ daily；官方免费额度不固定，可按 /api/v1/quota 配置
+    # quota:
+    #   limit: 100       # requests；0=禁用，-1=明确不限
+    #   period: daily    # daily | monthly | once
+    #   retry_interval: 3600 # 耗尽后重试正整数秒；默认 86400 秒
     site:
       enabled: false
       limit: 10
@@ -169,14 +178,19 @@ search:
 
   # DeepSeek 通用搜索上游（ADR-0023）：默认关闭。
   # 开启后作为 general 类别源参与角色策略调度（是否与 SearXNG 并发由 routing 策略决定）；不新增 MCP 工具/参数。
-  # raw 调 /search（按成功请求计费，约 $0.75/1000 次，空结果不计费）；
-  # harness 调 /messages 的服务端 deepseek_web_search（搜索不额外计费，但耗模型 token、延迟更高）。
+  # raw 调 /search（官方按成功非空请求计费，约 $0.75/1000 次，空结果不计费）；
+  # harness 调 /messages 的服务端 deepseek_web_search（搜索不额外计费，但仍有模型 token 成本、延迟更高）。
   # api_key 写在 secrets.yaml 的 search.deepseek.api_key（或环境变量 DEEPSEEK_API_KEY）。
+  # 官方 API（生效 base_url 主机为 api.deepseek.com）未提供固定免费额度，省略 quota.limit 时默认 0（不会调用）；
+  # 需启用源、配置密钥并显式配置正整数 limit 或 -1 明确不限才可调用。自建或代理 base_url 默认 -1（不设本地次数上限）/ daily。
   deepseek:
     enabled: false
     mode: raw                # raw | harness
     limit: 10                # 单次最多返回条数（1-50）
-    # 省略 quota 时默认 -1（明确不限）/ daily（无固定公开免费额度可核验）
+    # quota:                 # 可选；显式配置覆盖上述默认（官方 API 不配 limit 时默认 0）
+    #   limit: 100           # requests；0=禁用，-1=明确不限
+    #   period: daily        # daily | monthly | once
+    #   retry_interval: 3600 # 耗尽后重试正整数秒；默认 86400 秒
     api:                     # mode=raw
       base_url: https://api.deepseek.com/v1/tools
       need_content: false

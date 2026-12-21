@@ -10,7 +10,7 @@
 {"code":"print(search('量子计算', limit=3))"}
 ```
 
-`search` 默认按网关配置选源。若上下文已有来源 ID，直接传给 `engines`；已有对象引用，直接传给 `resolve`。仅在需要找新能力时使用 `discover()`，不要求每次调用先发现。每次执行都是新进程：跨调用可复用上下文里的 ID、引用和版本，同一次执行内可直接传原对象。
+`search` 默认按网关配置选源。若上下文已有来源 ID，直接传给 `engines`；已有对象引用，直接传给 `resolve`。仅在需要找新能力时使用 `discover()`，不要求每次调用先发现。每次执行都是新进程：跨调用可复用上下文里的 ID、引用和版本，同一次执行内可直接传原对象。逐源配额、轮换游标、明确耗尽/限流等待与原生商业抓取由网关自动管理（默认持久化于 `<root>/data/source-state.sqlite`，可切换宿主内存）；Agent 不需要配置这些能力，也没有新增参数，详见[使用指南](usage.md)。
 
 从静态适配器仓库发现和安装也使用同一组函数：`discover(repository=...)` 查询已启用的仓库，`install(target)` 安装并立即在当前宿主加载。Python 只扩展这两个入口，不提供平台专用函数；搜索、抓取和对象读取等业务由脚本（agent）按需组合。仓库配置位于独立的 `<root>/repositories.yaml`，详见[适配器仓库协议](adapter-repository-contract.md)与[适配器运行时契约](adapter-runtime-contract.md)。
 
@@ -222,9 +222,9 @@ if any(item["available"] and item["capability"]["category"] == "videos"
 
 ### `fetch(url, **kwargs)`
 
-直接传入 HTTP(S) URL 时按[抓取插件匹配规则](fetch-plugin-contract.md#provider-契约)分发，路径或查询中的 `@` 不改变分发。已加载的插件可以用 MCP、HTTP 接口或本机 CLI 完成抓取，未匹配时走内置通用抓取。返回后端 `FetchOutcome`（含 `ok: true` 与 `text`），失败时抛出 `RuntimeError`。
+直接传入 HTTP(S) URL 时按[抓取选源规则](fetch-plugin-contract.md#普通-url-的选源与回退)分发，路径或查询中的 `@` 不改变分发。已加载的平台插件可以用 MCP、HTTP 接口或本机 CLI 完成抓取；没有平台插件接管时，网关按 `fetch.distribution` 依次尝试启用的原生商业抓取源 `native:tavily` / `native:firecrawl`，最后使用内置 Web 抓取兜底。返回后端 `FetchOutcome`（含 `ok: true` 与 `text`），失败时抛出 `RuntimeError`。
 
-普通 URL 的 `source` 可传精确 `sourceId` 或一条 `discover(tool="fetch")` 记录。指定的插件优先尝试，执行失败再按注册顺序试其余匹配插件；只要有插件接管，就不会回退到内置抓取。未知、禁用或不匹配 URL 的指定来源报 `FETCH_SOURCE_INVALID`。显式指定 `source="builtin:web"` 只用内置抓取。
+普通 URL 的 `source` 可传精确 `sourceId` 或一条 `discover(tool="fetch")` 记录：插件 `sourceId` 沿用旧规则（必须已注册、启用且匹配 URL，失败只尝试其他匹配插件，不回退原生源或内置 Web；未知/禁用/不匹配报 `FETCH_SOURCE_INVALID`）；显式 `native:tavily` / `native:firecrawl` 时该源未知、禁用或不可用（含额度耗尽）报 `FETCH_SOURCE_INVALID`，不出站也不回退；有效时优先使用该原生源，执行失败后按分发顺序尝试其余可用原生源并由内置 Web 兜底；显式 `source="builtin:web"` 只用内置 Web 抓取。禁用原生源不出现在 `discover(tool="fetch")` 结果中；缺凭据或配额耗尽/冷却中的源暂不可用（`available: false`），自动链路会跳过。原生成功不写 Web 通用缓存，回退 Web 成功沿用 Web 缓存；配置与顺序见[使用指南](usage.md)。
 
 ```python
 # 假设已安装且启用了能抓取该 URL 的 example-fetch 插件
@@ -236,9 +236,9 @@ for code, count in result.get("errorCounts", {}).items():
     print(f"{code} × {count}")
 ```
 
-仅回退成功时附加 `errorCounts`，正文 `text` 不混入错误信息。全部失败时异常消息按尝试顺序列出各插件的 ID、错误码和原因。
+回退成功（含插件回退、原生源回退或 Web 兜底）只在正文外附加 `errorCounts`，正文 `text` 不混入错误信息，不列来源失败详情；全部失败时异常消息按尝试顺序列出各来源的 ID、错误码和原因。所有尝试共用调用方取消与 `fetch.timeout_ms` 整次总期限，原生源自身 `timeout_ms` 默认 5000 ms 且不能延长总期限。
 
-传入 `namespace@address`、候选映射或指定模糊候选时复用 `resolve` 的参数与返回契约，包括版本检查。对象读取失败不回退到 URL 抓取。注意：`fetch("web@https://example.org/")` 和读取含此 `ref` 的搜索候选都走保留的 `web@` 对象路径，跳过 URL 插件。
+传入 `namespace@address`、候选映射或指定模糊候选时复用 `resolve` 的参数与返回契约，包括版本检查。对象读取失败不回退到 URL 抓取。注意：`fetch("web@https://example.org/")` 和读取含此 `ref` 的搜索候选都走保留的 `web@` 对象路径，直达内置 Web 抓取，跳过 URL 插件与原生商业抓取。
 
 ### `resolve(ref, **kwargs)`
 
@@ -264,7 +264,7 @@ for code, count in result.get("errorCounts", {}).items():
 
 失败时抛出 `RuntimeError`；带稳定错误码时为 `AsgError`，可直接读取 `exc.code`（例如 `OBJECT_NOT_FOUND`、`OBJECT_VERSION_MISMATCH`）。指定 `version` 但对象版本不匹配会失败，不会静默改读其他版本。
 
-显式传入 `resolve('近似标题', match='fuzzy', candidates=hits)` 时，先在本次提供的候选中匹配，选定后只向网关发送原对象引用和版本。没有候选或存在歧义时，请先用 `fuzzy_search('近似标题', hits)` 查看匹配列表。网关不保存历史搜索结果供下一次脚本查找。
+显式传入 `resolve('近似标题', match='fuzzy', candidates=hits)` 时，先在本次提供的候选中匹配，选定后只向网关发送原对象引用和版本。没有候选或存在歧义时，请先用 `fuzzy_search('近似标题', hits)` 查看匹配列表。网关不保存历史搜索结果供下一次脚本查找；源配额/轮换等运行状态由网关单独管理，见[使用指南](usage.md)。
 
 ### 从关联对象继续读取
 
@@ -303,7 +303,7 @@ for item in discover("PDF", tool="fetch", match="exact", limit=10):
 PY
 ```
 
-结果应包含 `builtin:web`。抓取记录可传给 `fetch` 的 `source`；只有 `tool="search"` 的来源 ID 可用于 `search` 的 `engines` 参数。
+结果应包含 `builtin:web`（启用原生商业抓取时也会包含对应 `native:*` 源，禁用原生源不会出现）。抓取记录可传给 `fetch` 的 `source`；只有 `tool="search"` 的来源 ID 可用于 `search` 的 `engines` 参数。
 
 ## 示例：search → 按版本 resolve → 写 CSV → publish（仅标准库）
 
