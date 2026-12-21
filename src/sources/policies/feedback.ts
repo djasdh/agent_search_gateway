@@ -2,8 +2,6 @@
 import type { GatewayBillingInfo } from "../../engines/provider.js";
 import type { SourceFeedback, SourcePolicy } from "../state.js";
 
-const DEFAULT_RETRY_MS = 86_400_000;
-
 export function usedFromBilling(unit: string, billing?: GatewayBillingInfo): number | undefined {
   if (!billing) return undefined;
   const wanted = unit.trim().toLowerCase();
@@ -26,7 +24,7 @@ function isRateLimited(error?: { category?: string }): boolean {
 }
 
 function exhaustedFields(p: SourcePolicy, wait?: number): Partial<SourceFeedback> {
-  return { exhausted: true, retryAfterMs: wait ?? positiveDelay(p.retryMs) ?? DEFAULT_RETRY_MS };
+  return { exhausted: true, retryAfterMs: wait ?? p.retryMs };
 }
 
 export function retryFields(

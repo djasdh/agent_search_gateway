@@ -5,7 +5,7 @@
  * 只负责把上游协议错误转换为现有 GatewaySearchError 结构，不引入新依赖。
  */
 
-import type { GatewaySearchError, GatewaySearchResult } from "../provider.js";
+import type { GatewayBillingInfo, GatewaySearchError, GatewaySearchResult } from "../provider.js";
 import { isAbortLikeError } from "../../utils/timeout.js";
 import { cancelBody, readBoundedResponse } from "../../fetch/streams.js";
 
@@ -21,6 +21,8 @@ export interface NativeSearchOptions {
   safeSearch?: string;
   /** 可选的单次调用超时覆盖；未指定时使用 DEFAULT_NATIVE_TIMEOUT_MS。 */
   timeoutMs?: number;
+  /** 内部标记：仅缺省动态免费额度的知乎搜索在业务请求前校验官方额度。 */
+  freeQuotaOnly?: boolean;
 }
 
 export interface NativeSearchError extends GatewaySearchError {
@@ -44,6 +46,7 @@ export interface NativeSearchFailure {
   ok: false;
   error: NativeSearchError;
   latencyMs: number;
+  billing?: GatewayBillingInfo;
 }
 
 export type NativeSearchResult = NativeSearchSuccess | NativeSearchFailure;

@@ -43,6 +43,8 @@ function nativeCtx(
   if (source === "zhihu" || source === "zhihu-web") {
     search.zhihu = {
       timeout_ms: 1000,
+      // 保留既有 recall 断言：显式不限额度，跳过在线免费额度校验。
+      quota: { limit: -1 },
       site: { enabled: source === "zhihu", limit: source === "zhihu" ? limit : 1 },
       web: { enabled: source === "zhihu-web", limit: source === "zhihu-web" ? limit : 1 },
     };

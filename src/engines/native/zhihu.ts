@@ -6,6 +6,7 @@
  * 全网搜索额外带 SearchDB=all；响应 Data.Items[]。
  */
 
+import type { GatewayBillingInfo } from "../provider.js";
 import { webSearchResult, type WebHit } from "../web.js";
 import {
   clampLimit,
@@ -30,6 +31,7 @@ const ENDPOINTS = {
   "zhihu-web": "/api/v1/content/global_search",
 } as const;
 const MAX_RESULTS = { zhihu: 10, "zhihu-web": 20 } as const;
+const QUOTA_API_IDS = { zhihu: "zhihu_search", "zhihu-web": "global_search" } as const;
 const CONTENT_MAX_CHARS = 500;
 
 const NAMED_ENTITIES = new Map<string, string>([
@@ -352,6 +354,140 @@ function zhihuHeaders(apiKey: string): Record<string, string> {
   };
 }
 
+function quotaLabel(source: "zhihu" | "zhihu-web"): string {
+  return source === "zhihu-web" ? "知乎全网免费额度" : "知乎免费额度";
+}
+
+function zhihuQuotaUrl(source: "zhihu" | "zhihu-web"): string {
+  return `${BASE_URL}/api/v1/quota?APIIDs=${encodeURIComponent(QUOTA_API_IDS[source])}`;
+}
+
+function requestsBilling(amount: number): GatewayBillingInfo {
+  return { usage: [{ unit: "requests", amount }] };
+}
+
+function noUsage(failureResult: NativeSearchFailure): NativeSearchFailure {
+  return { ...failureResult, billing: requestsBilling(0) };
+}
+
+function zhihuQuotaUnknownFailure(
+  source: "zhihu" | "zhihu-web",
+  label: string,
+  status: number,
+  reason: string,
+  started: number,
+): NativeSearchFailure {
+  return failure(source, started, {
+    kind: "api",
+    category: "unavailable",
+    message: `${label}未知：${reason}`,
+    status,
+    retryable: false,
+  });
+}
+
+function zhihuQuotaExhaustedFailure(
+  source: "zhihu" | "zhihu-web",
+  label: string,
+  status: number,
+  started: number,
+): NativeSearchFailure {
+  return failure(source, started, {
+    kind: "api",
+    category: "quota_exhausted",
+    message: `${label}已耗尽`,
+    status,
+    retryable: false,
+    quotaExhausted: true,
+  });
+}
+
+function findZhihuQuotaRow(rows: unknown[], apiId: string): Record<string, unknown> | undefined {
+  for (const row of rows) {
+    if (isRecord(row) && row.APIID === apiId) return row;
+  }
+  return undefined;
+}
+
+function zhihuQuotaRemainingFailure(
+  source: "zhihu" | "zhihu-web",
+  label: string,
+  status: number,
+  started: number,
+  remaining: unknown,
+): NativeSearchFailure | undefined {
+  if (typeof remaining !== "number" || !Number.isFinite(remaining)) {
+    return zhihuQuotaUnknownFailure(source, label, status, "缺少有效 RemainingQuota", started);
+  }
+  return remaining > 0 ? undefined : zhihuQuotaExhaustedFailure(source, label, status, started);
+}
+
+function zhihuQuotaPayloadFailure(
+  source: "zhihu" | "zhihu-web",
+  label: string,
+  apiKey: string,
+  status: number,
+  data: unknown,
+  started: number,
+): NativeSearchFailure | undefined {
+  if (!isRecord(data)) {
+    return zhihuQuotaUnknownFailure(source, label, status, "响应不是对象", started);
+  }
+  if (data.Code === undefined || data.Code === null) {
+    return zhihuQuotaUnknownFailure(source, label, status, "缺少 Code", started);
+  }
+  const codeFailure = zhihuCodeFailure(data, source, label, apiKey, status, started);
+  if (codeFailure) return codeFailure;
+  if (!Array.isArray(data.Data)) {
+    return zhihuQuotaUnknownFailure(source, label, status, "Data 不是数组", started);
+  }
+  const row = findZhihuQuotaRow(data.Data, QUOTA_API_IDS[source]);
+  if (!row) return zhihuQuotaUnknownFailure(source, label, status, "未返回对应额度项", started);
+  return zhihuQuotaRemainingFailure(source, label, status, started, row.RemainingQuota);
+}
+
+/** 免费额度校验：仅在缺省动态免费模式（freeQuotaOnly）下、业务请求校验通过后调用，不消耗业务额度。 */
+async function checkZhihuFreeQuota(
+  source: "zhihu" | "zhihu-web",
+  apiKey: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+  started: number,
+): Promise<NativeSearchFailure | undefined> {
+  const label = quotaLabel(source);
+  const outcome = await requestJson({
+    source,
+    label,
+    url: zhihuQuotaUrl(source),
+    method: "GET",
+    headers: zhihuHeaders(apiKey),
+    apiKey,
+    timeoutMs,
+    externalSignal: signal,
+    started,
+  });
+  if (outcome.type === "error") return outcome.result;
+  if (outcome.type === "http") {
+    return zhihuHttpFailure(
+      source,
+      label,
+      outcome.status,
+      outcome.headers,
+      outcome.text,
+      apiKey,
+      started,
+    );
+  }
+  return zhihuQuotaPayloadFailure(
+    source,
+    label,
+    apiKey,
+    outcome.status,
+    outcome.data,
+    started,
+  );
+}
+
 function zhihuCodeFailure(
   payload: Record<string, unknown>,
   source: NativeSearchSource,
@@ -472,17 +608,15 @@ function collectZhihuHits(
   return hits;
 }
 
-export async function searchZhihu(
+async function executeZhihuSearch(
   source: "zhihu" | "zhihu-web",
-  query: string,
+  label: string,
+  url: string,
+  count: number,
   options: NativeSearchOptions,
   timeoutMs: number,
   started: number,
 ): Promise<NativeSearchResult> {
-  const label = source === "zhihu-web" ? "知乎全网" : "知乎";
-  const count = clampLimit(options.limit, 1, MAX_RESULTS[source]);
-  const url = buildZhihuUrl(source, query, count);
-
   const outcome = await requestJson({
     source,
     label,
@@ -495,9 +629,9 @@ export async function searchZhihu(
     started,
   });
 
-  if (outcome.type === "error") return outcome.result;
+  if (outcome.type === "error") return noUsage(outcome.result);
   if (outcome.type === "http") {
-    return zhihuHttpFailure(
+    return noUsage(zhihuHttpFailure(
       source,
       label,
       outcome.status,
@@ -505,7 +639,7 @@ export async function searchZhihu(
       outcome.text,
       options.apiKey,
       started,
-    );
+    ));
   }
 
   const parsedPayload = zhihuPayloadResult(
@@ -516,7 +650,7 @@ export async function searchZhihu(
     outcome.status,
     started,
   );
-  if (!parsedPayload.ok) return parsedPayload.failure;
+  if (!parsedPayload.ok) return noUsage(parsedPayload.failure);
 
   const parsedItems = zhihuItems(
     parsedPayload.payload,
@@ -525,8 +659,34 @@ export async function searchZhihu(
     outcome.status,
     started,
   );
-  if (!parsedItems.ok) return parsedItems.failure;
+  if (!parsedItems.ok) return noUsage(parsedItems.failure);
 
   const hits = collectZhihuHits(parsedItems.items, source);
-  return webSearchResult(hits.slice(0, count), Math.max(0, Date.now() - started));
+  const result = webSearchResult(hits.slice(0, count), Math.max(0, Date.now() - started));
+  return { ...result, billing: requestsBilling(1) };
+}
+
+export async function searchZhihu(
+  source: "zhihu" | "zhihu-web",
+  query: string,
+  options: NativeSearchOptions,
+  timeoutMs: number,
+  started: number,
+): Promise<NativeSearchResult> {
+  const label = source === "zhihu-web" ? "知乎全网" : "知乎";
+  const count = clampLimit(options.limit, 1, MAX_RESULTS[source]);
+  const url = buildZhihuUrl(source, query, count);
+
+  if (options.freeQuotaOnly) {
+    const quotaFailure = await checkZhihuFreeQuota(
+      source,
+      options.apiKey,
+      options.signal,
+      timeoutMs,
+      started,
+    );
+    if (quotaFailure) return noUsage(quotaFailure);
+  }
+
+  return await executeZhihuSearch(source, label, url, count, options, timeoutMs, started);
 }

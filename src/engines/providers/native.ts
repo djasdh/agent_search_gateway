@@ -39,6 +39,7 @@ function makeNativeProvider(options: {
   enabled: (ctx: EngineProviderContext) => boolean;
   limit: (ctx: EngineProviderContext) => number;
   timeoutMs: (ctx: EngineProviderContext) => number;
+  freeQuotaOnly?: (ctx: EngineProviderContext) => boolean;
 }): EngineProvider {
   return {
     id: options.id,
@@ -66,6 +67,7 @@ function makeNativeProvider(options: {
         const apiKey = secretFor(ctx, options.secretKey);
         const maxLimit = options.limit(ctx);
         const request = asObject(ctx.config.request);
+        const freeQuotaOnly = options.freeQuotaOnly?.(ctx) === true && options.enabled(ctx);
         return nativeSearch(options.source, query, {
           category: searchOptions.categories[0],
           limit: clampLimit(searchOptions.recallLimit ?? maxLimit, 1, maxLimit),
@@ -74,6 +76,7 @@ function makeNativeProvider(options: {
           language: nonEmptyString(request.language),
           safeSearch: nonEmptyString(request.safeSearch),
           timeoutMs: options.timeoutMs(ctx),
+          ...(freeQuotaOnly ? { freeQuotaOnly: true } : {}),
         });
       },
     },
@@ -141,6 +144,10 @@ function zhihuConfig(ctx: EngineProviderContext): Record<string, unknown> {
   return configFor(ctx, "zhihu");
 }
 
+function zhihuFreeQuotaOnly(ctx: EngineProviderContext): boolean {
+  return typeof asObject(zhihuConfig(ctx).quota).limit !== "number";
+}
+
 export const zhihuProvider: EngineProvider = makeNativeProvider({
   source: "zhihu",
   id: "gateway.search:zhihu",
@@ -154,6 +161,7 @@ export const zhihuProvider: EngineProvider = makeNativeProvider({
   enabled: (ctx) => asObject(zhihuConfig(ctx).site).enabled === true,
   limit: (ctx) => numberOr(asObject(zhihuConfig(ctx).site).limit, 10),
   timeoutMs: (ctx) => numberOr(zhihuConfig(ctx).timeout_ms, DEFAULT_TIMEOUT_MS),
+  freeQuotaOnly: zhihuFreeQuotaOnly,
 });
 
 export const zhihuWebProvider: EngineProvider = makeNativeProvider({
@@ -169,6 +177,7 @@ export const zhihuWebProvider: EngineProvider = makeNativeProvider({
   enabled: (ctx) => asObject(zhihuConfig(ctx).web).enabled === true,
   limit: (ctx) => numberOr(asObject(zhihuConfig(ctx).web).limit, 20),
   timeoutMs: (ctx) => numberOr(zhihuConfig(ctx).timeout_ms, DEFAULT_TIMEOUT_MS),
+  freeQuotaOnly: zhihuFreeQuotaOnly,
 });
 
 /** 原生 provider 清单（注册表与测试共用唯一来源）。 */

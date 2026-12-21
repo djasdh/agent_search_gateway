@@ -12,6 +12,7 @@ export const deepseekRule: SourceRule = {
   limit: 0,
   period: "daily",
   units: () => 1,
+  defaultLimit: deepseekDefaultLimit,
 };
 
 const OFFICIAL_DEEPSEEK_HOST = "api.deepseek.com";

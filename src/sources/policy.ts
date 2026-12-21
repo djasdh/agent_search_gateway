@@ -4,7 +4,7 @@ import { asObject, dig } from "../engines/values.js";
 import type { SourceFeedback, SourcePolicy } from "./state.js";
 import { accountFor, DEFAULT_RETRY_MS, effectiveRecall, pickOverride, quotaAt, secretAt, type Override } from "./policies/config.js";
 import { nativeApiKey } from "./credentials.js";
-import { deepseekDefaultLimit, deepseekRule } from "./policies/deepseek.js";
+import { deepseekRule } from "./policies/deepseek.js";
 import { defaultRule } from "./policies/default.js";
 import { exaRule } from "./policies/exa.js";
 import { retryFields, usedFromBilling } from "./policies/feedback.js";
@@ -33,7 +33,6 @@ interface Target {
   overrides: readonly Override[];
   retryMs?: number;
   recall: number;
-  defaultLimit?: number;
 }
 
 function sourceKey(config: unknown, kind: PolicyKind, id: string): string {
@@ -59,14 +58,26 @@ function configuredTarget(
   if (!rule) return undefined;
   const search = quotaAt(config, ["search", rule.vendor, "quota"]);
   const fetch = quotaAt(config, ["fetch", rule.vendor, "quota"]);
+  const hasExplicitLimit = search.limit !== undefined || fetch.limit !== undefined;
   return {
     rule,
-    account: accountFor(rule.vendor, nativeApiKey(secrets, rule.vendor)),
+    account: accountForRule(rule, id, hasExplicitLimit, secrets),
     overrides: [search, fetch],
     retryMs: (kind === "fetch" ? fetch : search).retryMs,
     recall: effectiveRecall(config, rule.vendor, recallLimit),
-    defaultLimit: rule.vendor === "deepseek" ? deepseekDefaultLimit(config) : rule.limit,
   };
+}
+
+/** 仅当来源声明了 dynamicAccountKey 且未显式限额时追加动态账户键。 */
+function accountForRule(
+  rule: SourceRule,
+  id: string,
+  hasExplicitLimit: boolean,
+  secrets: unknown,
+): string {
+  const base = accountFor(rule.vendor, nativeApiKey(secrets, rule.vendor));
+  const dynamicKey = rule.dynamicAccountKey?.(id, hasExplicitLimit);
+  return dynamicKey === undefined ? base : `${base}:${dynamicKey}`;
 }
 
 function unknownTarget(config: unknown, kind: PolicyKind, id: string): Target {
@@ -97,11 +108,13 @@ export function sourcePolicy(
 ): SourcePolicy {
   const target = resolveTarget(config, secrets, kind, id, recallLimit);
   const quota = pickOverride(target.overrides);
+  const defaultLimit = target.rule.defaultLimit?.(config) ?? target.rule.limit;
+  const retryMs = target.retryMs ?? target.rule.retryMs ?? DEFAULT_RETRY_MS;
   return {
     account: target.account,
-    limit: quota.limit ?? target.defaultLimit ?? target.rule.limit,
+    limit: quota.limit ?? defaultLimit,
     period: quota.period ?? target.rule.period,
-    retryMs: target.retryMs ?? DEFAULT_RETRY_MS,
+    retryMs,
     units: target.rule.units(kind, target.recall),
     unit: target.rule.unit,
   };

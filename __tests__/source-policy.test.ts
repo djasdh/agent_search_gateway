@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { sourceFeedback, sourcePolicy } from "../src/sources/policy.js";
+import { createSourceState } from "../src/sources/state.js";
 
 const ENV_KEYS = [
   "EXA_API_KEY",
@@ -97,12 +98,24 @@ describe("来源默认额度声明（官方可核验事实）", () => {
     expect(sourcePolicy(config, {}, "search", "gateway.search:exa", 50).units).toBeCloseTo(0.017, 12);
   });
 
-  it("知乎：未公布固定免费次数，默认不限；站内/全网共享同一 Access Secret 账户与配置", () => {
+  it("知乎：缺省动态免费模式按 zhihu_search/global_search 隔离；显式 limit 共享账户预算", () => {
     const secrets = secretsFor("zhihu", "zhihu-secret-key");
     const site = sourcePolicy({}, secrets, "search", "gateway.search:zhihu");
     const web = sourcePolicy({}, secrets, "search", "gateway.search:zhihu_web");
     expect(site).toMatchObject({ limit: -1, period: "daily", retryMs: 86_400_000, units: 1, unit: "requests" });
-    expect(web).toEqual(site);
+    expect(web).toMatchObject({ limit: -1, period: "daily", retryMs: 86_400_000, units: 1, unit: "requests" });
+    expect(site.account).not.toBe(web.account);
+    expect(site.account).toContain("zhihu_search");
+    expect(web.account).toContain("global_search");
+    expect(site.account).not.toContain("zhihu-secret-key");
+
+    // 仅配置恢复参数但未配置 limit 仍属动态免费模式：来源账户隔离。
+    const dynamicConfig = {
+      search: { zhihu: { quota: { period: "daily", retry_interval: 60 } } },
+    };
+    expect(sourcePolicy(dynamicConfig, secrets, "search", "gateway.search:zhihu").account).not.toBe(
+      sourcePolicy(dynamicConfig, secrets, "search", "gateway.search:zhihu_web").account,
+    );
 
     const config = {
       search: { zhihu: { quota: { limit: 20, period: "once", retry_interval: 120 } } },
@@ -111,6 +124,37 @@ describe("来源默认额度声明（官方可核验事实）", () => {
     const webCfg = sourcePolicy(config, secrets, "search", "gateway.search:zhihu_web");
     expect(siteCfg).toMatchObject({ limit: 20, period: "once", retryMs: 120_000 });
     expect(webCfg).toEqual(siteCfg);
+
+    // 显式 -1 也属于显式限额模式，站内/全网继续共享账户预算。
+    const unlimited = { search: { zhihu: { quota: { limit: -1 } } } };
+    const siteUnlimited = sourcePolicy(unlimited, secrets, "search", "gateway.search:zhihu");
+    const webUnlimited = sourcePolicy(unlimited, secrets, "search", "gateway.search:zhihu_web");
+    expect(siteUnlimited.account).toBe(webUnlimited.account);
+  });
+
+  it("知乎缺省动态模式一侧明确耗尽不阻断另一侧；显式共享预算两侧共用同一账户", () => {
+    const secrets = secretsFor("zhihu", "zhihu-secret-key");
+    const site = sourcePolicy({}, secrets, "search", "gateway.search:zhihu");
+    const web = sourcePolicy({}, secrets, "search", "gateway.search:zhihu_web");
+    const state = createSourceState({ now: () => 1000 });
+    const settleSite = state.reserve(site);
+    expect(settleSite).toBeDefined();
+    settleSite?.(sourceFeedback(site, { usage: [{ unit: "requests", amount: 0 }] }, {
+      category: "quota_exhausted",
+    }));
+    expect(state.status(site).available).toBe(false);
+    expect(state.status(web).available).toBe(true);
+
+    const sharedConfig = { search: { zhihu: { quota: { limit: 5 } } } };
+    const sharedSite = sourcePolicy(sharedConfig, secrets, "search", "gateway.search:zhihu");
+    const sharedWeb = sourcePolicy(sharedConfig, secrets, "search", "gateway.search:zhihu_web");
+    const sharedState = createSourceState({ now: () => 1000 });
+    const settleShared = sharedState.reserve(sharedSite);
+    expect(settleShared).toBeDefined();
+    settleShared?.(sourceFeedback(sharedSite, { usage: [{ unit: "requests", amount: 0 }] }, {
+      category: "quota_exhausted",
+    }));
+    expect(sharedState.status(sharedWeb).available).toBe(false);
   });
 
   it("DeepSeek：官方 API 无固定免费额度默认 0，显式正额度或 -1 才可用；自建 base_url 默认不限", () => {
@@ -404,9 +448,13 @@ describe("账户复用、隔离与密钥解析", () => {
     const zhihuSecrets = secretsFor("zhihu", "zhihu-key");
     const site = sourcePolicy({}, zhihuSecrets, "search", "gateway.search:zhihu");
     const web = sourcePolicy({}, zhihuSecrets, "search", "gateway.search:zhihu_web");
-    expect(site.account).toBe(web.account);
-    const other = sourcePolicy({}, secretsFor("zhihu", "zhihu-key-2"), "search", "gateway.search:zhihu");
-    expect(site.account).not.toBe(other.account);
+    expect(site.account).not.toBe(web.account);
+    const sharedConfig = { search: { zhihu: { quota: { limit: 10 } } } };
+    const sharedSite = sourcePolicy(sharedConfig, zhihuSecrets, "search", "gateway.search:zhihu");
+    const sharedWeb = sourcePolicy(sharedConfig, zhihuSecrets, "search", "gateway.search:zhihu_web");
+    expect(sharedSite.account).toBe(sharedWeb.account);
+    const other = sourcePolicy(sharedConfig, secretsFor("zhihu", "zhihu-key-2"), "search", "gateway.search:zhihu");
+    expect(sharedSite.account).not.toBe(other.account);
   });
 
   it("复用 secrets env: 引用与标准环境变量解析，与原生 provider 行为一致", () => {
@@ -425,8 +473,9 @@ describe("账户复用、隔离与密钥解析", () => {
     expect(tavily.account).not.toContain("env-tavily-key");
 
     process.env.ZHIHU_ACCESS_SECRET = "zhihu-env";
-    const zhihuSite = sourcePolicy({}, {}, "search", "gateway.search:zhihu");
-    const zhihuWeb = sourcePolicy({}, {}, "search", "gateway.search:zhihu_web");
+    const sharedZhihu = { search: { zhihu: { quota: { limit: -1 } } } };
+    const zhihuSite = sourcePolicy(sharedZhihu, {}, "search", "gateway.search:zhihu");
+    const zhihuWeb = sourcePolicy(sharedZhihu, {}, "search", "gateway.search:zhihu_web");
     expect(zhihuSite.account).toBe(zhihuWeb.account);
     expect(zhihuSite.account).not.toContain("zhihu-env");
   });

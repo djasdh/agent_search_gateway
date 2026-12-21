@@ -55,7 +55,7 @@
 
 - 原生商业服务 API 密钥统一复用 `src/sources/credentials.ts` 的 `nativeApiKey(secrets, vendor)`（按原生 provider 同一口径解析 `secrets.search.<vendor>.api_key`，支持 `env:NAME` 引用，空则回退标准环境变量 `EXA_API_KEY` / `TAVILY_API_KEY` / `FIRECRAWL_API_KEY` / `ZHIHU_ACCESS_SECRET` / `DEEPSEEK_API_KEY`），不在策略层重复实现。
 - 反图 SauceNAO 密钥路径保持独立：读取 `secrets.search.reverse_image.saucenao.api_key`（支持 `env:NAME` 与 `SAUCENAO_API_KEY`）。
-- 已知商业厂商账户标识为 `<vendor>:<SHA-256(vendor + NUL + apiKey) 十六进制>`，稳定且不暴露原始密钥；**同一厂商的不同 API Key 各自独立计算预算**。同一 API Key 的搜索与同一厂商抓取复用账户（Tavily/Firecrawl）；知乎 `zhihu` 与 `zhihu_web` 都复用 `secrets.search.zhihu.api_key`，同一密钥的站内与全网共享配置与本地预算。
+- 已知商业厂商账户标识为 `<vendor>:<SHA-256(vendor + NUL + apiKey) 十六进制>`，稳定且不暴露原始密钥；**同一厂商的不同 API Key 各自独立计算预算**。同一 API Key 的搜索与同一厂商抓取复用账户（Tavily/Firecrawl）；知乎 `zhihu` 与 `zhihu_web` 都复用 `secrets.search.zhihu.api_key`：未显式配置 `quota.limit` 的动态免费模式下按 `zhihu_search` / `global_search` 分别隔离本地账户，避免一侧额度耗尽阻断另一侧；显式配置 `quota.limit`（含 `-1`/`0`）时继续共享同一账户与本地预算。
 - SauceNAO 账户为 `saucenao:<SHA-256(...)>`，密钥取 `secrets.search.reverse_image.saucenao.api_key`（支持 `SAUCENAO_API_KEY`），不同 Key 隔离且不暴露密钥。
 - 其他未识别来源账户为 `source:<search|fetch>:<canonical id>`（SearXNG 具名引擎共享父实例账户；反图百度/trace.moe 与第三方扩展使用规范 ID），不读取或泄露密钥。
 
@@ -79,6 +79,6 @@
 - 没有可用实际计量时只做预扣，不伪造实际用量；真实 billing 缺项时状态层保留预扣量，可能比上游按块结算略保守。
 - Firecrawl 额外 Scrape 选项（PDF 逐页、JSON、高亮、PII 等）与 Tavily 多 URL/advanced Extract 超出当前单 URL 基础路径，策略未猜测其成本；扩展选项需由调用侧或上游实际 billing 反馈修正。
 - Exa 只用官方列出的 `auto` 基础价 + 超 10 条结果 + 不含 summary 的 `highlights` 成本；如未来改用 `summary`、`deep` 等其他类型，需要同步更新策略声明。
-- 知乎未显式配置 `quota.limit` 时，每次业务搜索前会额外调用一次官方免费额度查询；该查询失败或余额无法确认时不发送业务请求。显式 `quota.limit` 可跳过该查询并完全使用本地预算。
+- 知乎未显式配置 `quota.limit` 时，每次业务搜索前会额外调用一次官方免费额度查询；该查询失败、余额为 0 或无法确认时不发送业务请求，并上报 `billing.usage: [{ unit: "requests", amount: 0 }]`；业务请求执行但未成功同样报告 `requests: 0`，成功报告 `requests: 1`。显式 `quota.limit` 可跳过该查询并完全使用本地预算。
 - DeepSeek 官方 API 默认 `limit: 0`，未显式配置额度时不会调用；Harness 模式仍消耗模型 token，但不体现在本地 requests 配额中。
 - 未增加任何第三方依赖；厂商文档链接仅作计量依据，运行时 policy 不访问网络（知乎额度校验属于业务搜索链路的前置官方检查，不访问其他厂商文档）。
