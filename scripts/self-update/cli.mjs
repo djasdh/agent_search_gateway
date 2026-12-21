@@ -22,6 +22,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { isAbortLikeError, startTimeout } from '../lib/timeout.mjs';
 import { assertNoLegacyConfig as assertNoLegacyInstallConfig } from '../install/config.mjs';
+import { supportsBuiltinSqlite } from '../install/node-sqlite.mjs';
 
 // ---------------------------------------------------------------------------
 // 常量
@@ -29,7 +30,6 @@ import { assertNoLegacyConfig as assertNoLegacyInstallConfig } from '../install/
 
 const DEFAULT_REPO = 'djasdh/agent_search_gateway';
 const GITHUB_API = 'https://api.github.com';
-const MIN_NODE_VERSION = '20.18.1';
 const RELEASES_KEEP = 3;
 const HEALTH_TIMEOUT_MS = 30000;
 const HEALTH_INTERVAL_MS = 1000;
@@ -319,13 +319,11 @@ export function resolveRepoRoot() {
 }
 
 export function checkNodeRuntime() {
-  const current = process.versions.node;
-  if (!versionGte(current, MIN_NODE_VERSION)) {
-    throw new UpdateError(
-      `当前 Node.js 版本 ${current} 过低，至少需要 ${MIN_NODE_VERSION}。` +
-        '\n请通过 scripts/self-update/ 下的包装脚本运行，它会自动准备 Node.js。',
-    );
-  }
+  if (supportsBuiltinSqlite(process)) return;
+  throw new UpdateError(
+    `当前 Node.js ${process.versions.node} 不支持内置 node:sqlite（DatabaseSync）。` +
+      '\n请升级 Node.js 或通过 scripts/self-update/ 下的包装脚本运行。',
+  );
 }
 
 /**

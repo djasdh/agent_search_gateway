@@ -4,6 +4,10 @@
 
 协议、插件契约与历史文档的入口见 [README](../README.md)。厂商默认额度的官方依据集中记录在 [来源额度策略与厂商计量依据](source-quota-providers.md)。
 
+## 运行环境
+
+需要提供内置 `node:sqlite`（`DatabaseSync`）的 Node.js：官方 Node.js 22.13+（23.x 需 23.4+）或更新且未禁用 SQLite 的构建，无需 `--experimental-sqlite`。`source_state.persistent: false` 的内存模式同样依赖该内置模块；安装脚本会探测可用运行时，缺失时自动下载受支持的官方 LTS。
+
 ## 1. 源运行状态
 
 `gateway.yaml`：

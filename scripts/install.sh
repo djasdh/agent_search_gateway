@@ -11,7 +11,6 @@ set -euo pipefail
 
 REPO_DEFAULT="djasdh/agent_search_gateway"
 ROOT_DEFAULT="$HOME/agent_search_gateway"
-MIN_NODE_MAJOR=20
 REPO="$REPO_DEFAULT"
 ROOT="$ROOT_DEFAULT"
 VERSION=""
@@ -105,21 +104,26 @@ sha256_of() {
   fi
 }
 
-node_major() {
-  "$1" -v 2>/dev/null | sed 's/^v//' | cut -d. -f1
+node_supports_sqlite() {
+  "$1" -e 'const sqlite=process.getBuiltinModule("node:sqlite");const db=new sqlite.DatabaseSync(":memory:");db.close();' >/dev/null 2>&1
 }
 
 # ---------- 准备 Node ----------
+# 优先可用的本地 toolchain，其次 PATH 上的系统 Node；候选必须实际支持内置 node:sqlite。
 NODE_BIN=""
 TOOLCHAIN="$ROOT/data/toolchain/node"
-if [ -x "$TOOLCHAIN/bin/node" ] && [ "$(node_major "$TOOLCHAIN/bin/node")" -ge "$MIN_NODE_MAJOR" ]; then
+SYSTEM_NODE=""
+if command -v node >/dev/null 2>&1; then
+  SYSTEM_NODE="$(command -v node)"
+fi
+if [ -x "$TOOLCHAIN/bin/node" ] && node_supports_sqlite "$TOOLCHAIN/bin/node"; then
   NODE_BIN="$TOOLCHAIN/bin/node"
-elif command -v node >/dev/null 2>&1 && [ "$(node_major "$(command -v node)")" -ge "$MIN_NODE_MAJOR" ]; then
-  NODE_BIN="$(command -v node)"
+elif [ -n "$SYSTEM_NODE" ] && node_supports_sqlite "$SYSTEM_NODE"; then
+  NODE_BIN="$SYSTEM_NODE"
 fi
 
 if [ -z "$NODE_BIN" ]; then
-  log "未找到 Node.js >= ${MIN_NODE_MAJOR}，下载官方 LTS ..."
+  log "未找到支持内置 node:sqlite（DatabaseSync）的 Node.js，下载官方 LTS ..."
   TMP_NODE="$(mktemp -d)"
   trap 'rm -rf "$TMP_NODE"' EXIT
   SUMS_URL="https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt"
@@ -136,6 +140,7 @@ if [ -z "$NODE_BIN" ]; then
   mkdir -p "$TOOLCHAIN"
   tar -xzf "$TMP_NODE/$NODE_FILE" -C "$TOOLCHAIN" --strip-components=1
   NODE_BIN="$TOOLCHAIN/bin/node"
+  node_supports_sqlite "$NODE_BIN" || die "下载的 Node.js 不支持内置 node:sqlite（DatabaseSync）"
   log "Node.js 已安装: $("$NODE_BIN" -v)"
 fi
 

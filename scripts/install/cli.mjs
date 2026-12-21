@@ -21,6 +21,7 @@ import { writeLaunchJson } from './launch.mjs';
 import { installSearxng } from './deps/searxng.mjs';
 import { installService } from './service.mjs';
 import { startTimeout } from '../lib/timeout.mjs';
+import { supportsBuiltinSqlite } from './node-sqlite.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CURRENT_DIR = path.resolve(HERE, '..', '..');
@@ -198,14 +199,16 @@ async function readVersion() {
   return 'unknown';
 }
 
-async function nodePath(installRoot) {
-  if (process.platform === 'win32') {
-    const local = path.join(installRoot, 'data', 'toolchain', 'node', 'node.exe');
-    if (await exists(local)) return local;
-  } else {
-    const local = path.join(installRoot, 'data', 'toolchain', 'node', 'bin', 'node');
-    if (await exists(local)) return local;
-  }
+function assertNodeRuntime() {
+  if (supportsBuiltinSqlite()) return;
+  throw new Error(
+    `当前 Node.js ${process.versions.node} 缺少可用的内置 node:sqlite（DatabaseSync）；` +
+      '请使用支持该内置模块的 Node.js。',
+  );
+}
+
+function nodePath() {
+  // 引导脚本已选定可用 Node（即当前进程），不再优先使用本地旧 toolchain。
   return process.execPath;
 }
 
@@ -674,11 +677,12 @@ async function main(argv = process.argv.slice(2)) {
     return 0;
   }
 
+  assertNodeRuntime();
   const installRoot = path.resolve(opts.installRoot);
   const platform = platformTag();
   const pins = await readPins();
   const version = await readVersion();
-  const node = await nodePath(installRoot);
+  const node = nodePath();
 
   log(`安装根: ${installRoot}`);
   log(`版本: ${version}（${platform}）`);

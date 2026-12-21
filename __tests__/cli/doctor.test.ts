@@ -82,7 +82,8 @@ function disableFlareSolverr(root: string): void {
 
 function goodDeps(): DoctorDeps {
   return {
-    nodeVersion: "20.18.1",
+    nodeVersion: "22.13.0",
+    nodeSqlite: true,
     env: {},
     platform: "linux",
     findXvfb: () => "/usr/bin/Xvfb",
@@ -205,15 +206,20 @@ describe("doctor 检查项", () => {
     expect(byName(checks, "launch")).toMatchObject({ ok: false, code: "SCHEMA_MISMATCH" });
   });
 
-  it("Node 过低 → NODE_TOO_OLD（error）", async () => {
+  it("缺少内置 node:sqlite → NODE_TOO_OLD（error）", async () => {
     const root = makeRoot();
     writeFiles(root);
 
-    const checks = await runDoctor(root, { ...goodDeps(), nodeVersion: "20.0.0" });
+    const checks = await runDoctor(root, {
+      ...goodDeps(),
+      nodeVersion: "20.18.1",
+      nodeSqlite: false,
+    });
     expect(byName(checks, "node")).toMatchObject({
       ok: false,
       level: "error",
       code: "NODE_TOO_OLD",
+      message: expect.stringContaining("node:sqlite"),
     });
   });
 

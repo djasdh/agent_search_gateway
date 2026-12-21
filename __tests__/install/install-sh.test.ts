@@ -113,6 +113,12 @@ const rootArg = argv[argv.indexOf('--install-root') + 1];
 const root = path.resolve(rootArg || process.cwd());
 fs.mkdirSync(path.join(root, 'data'), { recursive: true });
 fs.writeFileSync(path.join(root, 'data', 'cli-ran'), 'yes\\n');
+if (process.env.ASG_FAKE_NODE_MARKER) {
+  fs.writeFileSync(
+    path.join(root, 'data', 'node-marker'),
+    process.env.ASG_FAKE_NODE_MARKER + '\\n',
+  );
+}
 
 const exitCode = Number(process.env.FAKE_CLI_EXIT || '0');
 if (exitCode !== 0) process.exit(exitCode);
@@ -180,7 +186,11 @@ while [ $# -gt 0 ]; do
     *) url="$1"; shift ;;
   esac
 done
+if [ -n "\${FAKE_CURL_LOG:-}" ]; then
+  printf '%s\n' "$url" >> "$FAKE_CURL_LOG"
+fi
 case "$url" in
+  https://nodejs.org/dist/*/SHASUMS256.txt) : > "$out" ;;
   */runtime.json) cp "$FAKE_FIXTURE_DIR/runtime.json" "$out" ;;
   *.tar.gz) cp "$FAKE_FIXTURE_DIR/package.tar.gz" "$out" ;;
   *) echo "unexpected url: $url" >&2; exit 22 ;;
@@ -237,6 +247,26 @@ function buildFixture(): Fixture {
   chmodSync(curl, 0o755);
 
   return { dir: fixture, binDir };
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/** 写入会记录调用来源的 node 包装器；probe 支持与否由 supportsSqlite 控制。 */
+function writeNodeWrapper(file: string, marker: string, supportsSqlite: boolean): void {
+  mkdirSync(join(file, ".."), { recursive: true });
+  writeFileSync(
+    file,
+    `#!/usr/bin/env bash
+if printf '%s' "$*" | grep -q 'node:sqlite'; then
+  [ ${supportsSqlite ? 1 : 0} -eq 1 ] || exit 1
+fi
+export ASG_FAKE_NODE_MARKER=${shellQuote(marker)}
+exec ${shellQuote(process.execPath)} "$@"
+`,
+  );
+  chmodSync(file, 0o755);
 }
 
 interface RunInstallOptions {
@@ -383,5 +413,72 @@ shellTest("install.sh 先 cli 后切换", () => {
     const state = readJson(join(root, "data", "current.json"));
     expect(state.previousVersion).toBe("0.0.8");
     expect(state.previousDir).toBe(oldPreviousDir);
+  });
+});
+
+shellTest("install.sh 引导 Node 选择", () => {
+  function systemNodePath(fixture: Fixture): string {
+    return join(fixture.binDir, "node");
+  }
+
+  function toolchainNodePath(root: string): string {
+    return process.platform === "win32"
+      ? join(root, "data", "toolchain", "node", "node.exe")
+      : join(root, "data", "toolchain", "node", "bin", "node");
+  }
+
+  it("本地可用 toolchain 优先于系统 Node", () => {
+    const root = tmp();
+    const fixture = buildFixture();
+    writeNodeWrapper(systemNodePath(fixture), "system", true);
+    writeNodeWrapper(toolchainNodePath(root), "toolchain", true);
+
+    const result = runInstall({ root, fixture, cliExit: 0 });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(root, "data", "node-marker"), "utf8").trim()).toBe("toolchain");
+  });
+
+  it("本地 toolchain 不支持 node:sqlite 时回退到系统 Node", () => {
+    const root = tmp();
+    const fixture = buildFixture();
+    writeNodeWrapper(systemNodePath(fixture), "system", true);
+    writeNodeWrapper(toolchainNodePath(root), "toolchain", false);
+
+    const result = runInstall({ root, fixture, cliExit: 0 });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(root, "data", "node-marker"), "utf8").trim()).toBe("system");
+  });
+
+  it("旧 toolchain 与系统 Node 都不可用时走官方 LTS 下载路径", () => {
+    const root = tmp();
+    const fixture = buildFixture();
+    const curlLog = join(fixture.dir, "curl.log");
+    writeNodeWrapper(systemNodePath(fixture), "system", false);
+    writeNodeWrapper(toolchainNodePath(root), "toolchain", false);
+
+    const result = spawnSync(
+      "bash",
+      [join(ROOT, "scripts", "install.sh"), "--dir", root, "--version", VERSION],
+      {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          PATH: `${fixture.binDir}:${process.env.PATH ?? ""}`,
+          FAKE_FIXTURE_DIR: fixture.dir,
+          FAKE_CURL_LOG: curlLog,
+          FAKE_CLI_EXIT: "0",
+          FAKE_VERSION: VERSION,
+          FAKE_PLATFORM: PLATFORM as string,
+        },
+        encoding: "utf8",
+      },
+    );
+
+    expect(result.status).not.toBe(0);
+    expect(readFileSync(curlLog, "utf8")).toContain(
+      "https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt",
+    );
   });
 });

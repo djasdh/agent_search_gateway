@@ -8,7 +8,6 @@
 # 配置/依赖/浏览器/自启交给包内的 scripts/install/cli.mjs。
 
 $ErrorActionPreference = "Stop"
-$MinNodeMajor = 20
 $Platform = "win32-x64"
 
 # 不用 param 块：`irm ... | iex` 时 PowerShell 5.1 可能无法识别脚本参数块。
@@ -68,27 +67,31 @@ function Get-Sha256([string]$File) {
   return (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash.ToLower()
 }
 
-function Get-NodeMajor([string]$Node) {
-  $raw = & $Node -v 2>$null
-  if ($LASTEXITCODE -ne 0) { return 0 }
-  return [int](($raw -replace '^v', '') -split '\.')[0]
+function Test-NodeSqlite([string]$NodePath) {
+  if (-not $NodePath -or -not (Test-Path -LiteralPath $NodePath)) { return $false }
+  $probe = "const sqlite=process.getBuiltinModule('node:sqlite');const db=new sqlite.DatabaseSync(':memory:');db.close();"
+  try {
+    & $NodePath -e $probe *> $null
+    return ($LASTEXITCODE -eq 0)
+  } catch {
+    return $false
+  }
 }
 
 $Root = [System.IO.Path]::GetFullPath($Dir)
 $Toolchain = Join-Path $Root "data\toolchain\node"
 $NodeBin = $null
 
-if ((Test-Path (Join-Path $Toolchain "node.exe")) -and (Get-NodeMajor (Join-Path $Toolchain "node.exe")) -ge $MinNodeMajor) {
+# 优先可用的本地 toolchain，其次 PATH 上的系统 Node；候选必须实际支持内置 node:sqlite。
+$cmdNode = Get-Command node -ErrorAction SilentlyContinue
+if (Test-NodeSqlite (Join-Path $Toolchain "node.exe")) {
   $NodeBin = Join-Path $Toolchain "node.exe"
-} else {
-  $cmdNode = Get-Command node -ErrorAction SilentlyContinue
-  if ($cmdNode -and (Get-NodeMajor $cmdNode.Source) -ge $MinNodeMajor) {
-    $NodeBin = $cmdNode.Source
-  }
+} elseif ($cmdNode -and (Test-NodeSqlite $cmdNode.Source)) {
+  $NodeBin = $cmdNode.Source
 }
 
 if (-not $NodeBin) {
-  Write-Log "未找到 Node.js >= $MinNodeMajor，下载官方 LTS ..."
+  Write-Log "未找到支持内置 node:sqlite（DatabaseSync）的 Node.js，下载官方 LTS ..."
   $tmpNode = Join-Path $env:TEMP ("asg-node-" + [guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Force -Path $tmpNode | Out-Null
   try {
@@ -110,6 +113,7 @@ if (-not $NodeBin) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Toolchain) | Out-Null
     Move-Item -LiteralPath $inner.FullName -Destination $Toolchain
     $NodeBin = Join-Path $Toolchain "node.exe"
+    if (-not (Test-NodeSqlite $NodeBin)) { throw "下载的 Node.js 不支持内置 node:sqlite（DatabaseSync）" }
     Write-Log "Node.js 已安装: $(& $NodeBin -v)"
   } finally {
     Remove-Item -LiteralPath $tmpNode -Recurse -Force -ErrorAction SilentlyContinue

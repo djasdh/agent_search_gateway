@@ -45,6 +45,8 @@ export interface PythonProbe {
 
 export interface DoctorDeps {
   nodeVersion?: string;
+  /** 内置 node:sqlite 可用性（测试可注入）；默认探测当前进程。 */
+  nodeSqlite?: boolean;
   readCurrent?: (root: string) => CurrentState;
   python?: () => PythonProbe;
   probePort?: (root: string) => Promise<PortProbe>;
@@ -59,7 +61,6 @@ export interface DoctorDeps {
   platform?: NodeJS.Platform;
 }
 
-const MIN_NODE = "20.18.1";
 const MIN_PYTHON = [3, 10] as const;
 const SERVICE_NAMES = ["gateway", "searxng", "flaresolverr"] as const;
 
@@ -196,9 +197,21 @@ function checkInstallation(root: string, deps: DoctorDeps): DoctorCheck {
   }
 }
 
+function supportsNodeSqlite(): boolean {
+  try {
+    const sqlite = process.getBuiltinModule("node:sqlite");
+    const db = new sqlite.DatabaseSync(":memory:");
+    db.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function checkNode(deps: DoctorDeps): DoctorCheck {
   const version = deps.nodeVersion ?? process.versions.node;
-  if (versionAtLeast(version, MIN_NODE)) {
+  const sqlite = deps.nodeSqlite ?? supportsNodeSqlite();
+  if (sqlite) {
     return { name: "node", ok: true, level: "error", message: `Node ${version}` };
   }
   return {
@@ -206,7 +219,7 @@ function checkNode(deps: DoctorDeps): DoctorCheck {
     ok: false,
     level: "error",
     code: "NODE_TOO_OLD",
-    message: `Node ${version} 低于 ${MIN_NODE}`,
+    message: `Node ${version} 缺少内置 node:sqlite（DatabaseSync）`,
   };
 }
 

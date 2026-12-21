@@ -5,6 +5,8 @@ import { launchFile, readLaunchJson, writeLaunchJson } from "../../scripts/insta
 // @ts-expect-error 纯 JS 安装脚本没有类型声明
 import { parseArgs, platformTag, refreshLaunchWithGateway } from "../../scripts/install/cli.mjs";
 // @ts-expect-error 纯 JS 安装脚本没有类型声明
+import { supportsBuiltinSqlite } from "../../scripts/install/node-sqlite.mjs";
+// @ts-expect-error 纯 JS 安装脚本没有类型声明
 import { buildSettings, installSearxng, removeLegacyCommercialFiles } from "../../scripts/install/deps/searxng.mjs";
 // @ts-expect-error 纯 JS 安装脚本没有类型声明
 import { buildHeaders, formatDownloadFailure, proxyEnvName, sha256File, verifySha256 } from "../../scripts/install/http.mjs";
@@ -51,6 +53,34 @@ describe("安装器参数与平台", () => {
     expect(platformTag("darwin", "x64")).toBe("darwin-x64");
     expect(platformTag("darwin", "arm64")).toBe("darwin-arm64");
     expect(platformTag("win32", "x64")).toBe("win32-x64");
+  });
+
+  it("探测内置 node:sqlite 可创建并关闭内存库", () => {
+    let closed = false;
+    class DatabaseSync {
+      constructor(memory: string) {
+        expect(memory).toBe(":memory:");
+      }
+      close() {
+        closed = true;
+      }
+    }
+    expect(
+      supportsBuiltinSqlite({
+        getBuiltinModule: () => ({ DatabaseSync }),
+      } as never),
+    ).toBe(true);
+    expect(closed).toBe(true);
+    expect(
+      supportsBuiltinSqlite({ getBuiltinModule: () => undefined } as never),
+    ).toBe(false);
+    expect(
+      supportsBuiltinSqlite({
+        getBuiltinModule: () => {
+          throw new Error("missing");
+        },
+      } as never),
+    ).toBe(false);
   });
 
   it("解析常用参数", () => {
@@ -670,6 +700,32 @@ describe("启动清单", () => {
     expect(parsed.services[1]!.required).toBe(true);
   });
 
+  it("--launch-only 使用当前安装 Node，不优先旧本地 toolchain", () => {
+    const installRoot = tmp();
+    writeFileSync(join(installRoot, "gateway.yaml"), "gateway:\n  port: 4321\n");
+    const localNode =
+      process.platform === "win32"
+        ? join(installRoot, "data", "toolchain", "node", "node.exe")
+        : join(installRoot, "data", "toolchain", "node", "bin", "node");
+    mkdirSync(path.dirname(localNode), { recursive: true });
+    writeFileSync(localNode, "#!/bin/sh\nexit 1\n");
+
+    const result = spawnSync(
+      process.execPath,
+      [join(ROOT, "scripts/install/cli.mjs"), "--install-root", installRoot, "--launch-only"],
+      { encoding: "utf8" },
+    );
+    expect(result.status, result.stderr).toBe(0);
+
+    const written = JSON.parse(
+      readFileSync(join(installRoot, "data", "runtime", "launch.json"), "utf8"),
+    );
+    const gateway = written.services.find(
+      (service: { name: string }) => service.name === "gateway",
+    );
+    expect(gateway.command[0]).toBe(process.execPath);
+  });
+
   it("--launch-only 使用 gateway.yaml 中的端口（忽略 --port 默认值）", () => {
     const installRoot = tmp();
     writeFileSync(join(installRoot, "gateway.yaml"), "gateway:\n  port: 4321\n");
@@ -848,6 +904,20 @@ describe("引导脚本语法", () => {
     const text = buffer.toString("utf8");
     expect(text).not.toMatch(/^\s*param\s*\(/m);
     expect(text).not.toMatch(/^\s*exit\b/m);
+  });
+
+  it("引导脚本按内置 node:sqlite 选择 Node，不再以 Node 20 主版本为准", () => {
+    const sh = readFileSync(join(ROOT, "scripts/install.sh"), "utf8");
+    const ps = readFileSync(join(ROOT, "scripts/install.ps1"), "utf8");
+    for (const text of [sh, ps]) {
+      expect(text).toContain("node:sqlite");
+      expect(text).toContain("DatabaseSync");
+      expect(text).not.toMatch(/MIN_NODE_MAJOR\s*=\s*20/);
+      expect(text).not.toMatch(/MinNodeMajor\s*=\s*20/);
+    }
+    expect(ps).toContain(
+      "$probe = \"const sqlite=process.getBuiltinModule('node:sqlite')",
+    );
   });
 
   it("shell 变量不紧跟非 ASCII 字符（防中文括号吞进变量名）", () => {
