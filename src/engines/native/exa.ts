@@ -1,5 +1,6 @@
 /** Exa 原生搜索客户端：POST https://api.exa.ai/search。 */
 
+import type { GatewayBillingInfo } from "../provider.js";
 import { webSearchResult, type WebHit } from "../web.js";
 import {
   clampLimit,
@@ -144,6 +145,14 @@ function exaHit(raw: unknown): WebHit | undefined {
   return hit;
 }
 
+function exaBilling(data: unknown): GatewayBillingInfo | undefined {
+  if (!isRecord(data) || !isRecord(data.costDollars)) return undefined;
+  const total = data.costDollars.total;
+  if (typeof total !== "number" || !Number.isFinite(total) || total < 0) return undefined;
+  // 官方文档：costDollars.total 为本次请求的估算美元费用，不是发票记录。
+  return { cost: { currency: "USD", amount: total, estimated: true } };
+}
+
 function buildExaBody(
   query: string,
   options: NativeSearchOptions,
@@ -235,5 +244,7 @@ export async function searchExa(
   const parsed = exaResults(outcome.data, outcome.status, started);
   if (!parsed.ok) return parsed.failure;
   const hits = collectExaHits(parsed.results);
-  return webSearchResult(hits.slice(0, numResults), Math.max(0, Date.now() - started));
+  const result = webSearchResult(hits.slice(0, numResults), Math.max(0, Date.now() - started));
+  const billing = exaBilling(outcome.data);
+  return billing === undefined ? result : { ...result, billing };
 }

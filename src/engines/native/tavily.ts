@@ -1,5 +1,6 @@
 /** Tavily 原生搜索客户端：POST https://api.tavily.com/search。 */
 
+import type { GatewayBillingInfo } from "../provider.js";
 import { webSearchResult, type WebHit } from "../web.js";
 import {
   clampLimit,
@@ -183,12 +184,20 @@ function buildTavilyBody(
     search_depth: "basic",
     include_answer: false,
     include_raw_content: false,
+    include_usage: true,
   };
   const language = normalizeLanguage(options.language);
   if (language !== undefined) body.language = language;
   const safeSearch = normalizeSafeSearch(options.safeSearch);
   if (safeSearch !== undefined) body.safe_search = safeSearch !== "0";
   return body;
+}
+
+function tavilyBilling(data: unknown): GatewayBillingInfo | undefined {
+  if (!isRecord(data) || !isRecord(data.usage)) return undefined;
+  const credits = data.usage.credits;
+  if (typeof credits !== "number" || !Number.isFinite(credits) || credits < 0) return undefined;
+  return { usage: [{ unit: "credits", amount: credits }] };
 }
 
 function tavilyResults(data: unknown, status: number, started: number): TavilyResultsResult {
@@ -263,5 +272,7 @@ export async function searchTavily(
   const parsed = tavilyResults(outcome.data, outcome.status, started);
   if (!parsed.ok) return parsed.failure;
   const hits = collectTavilyHits(parsed.results);
-  return webSearchResult(hits.slice(0, maxResults), Math.max(0, Date.now() - started));
+  const result = webSearchResult(hits.slice(0, maxResults), Math.max(0, Date.now() - started));
+  const billing = tavilyBilling(outcome.data);
+  return billing === undefined ? result : { ...result, billing };
 }

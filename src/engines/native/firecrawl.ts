@@ -1,5 +1,6 @@
 /** Firecrawl 原生搜索客户端：POST https://api.firecrawl.dev/v2/search。 */
 
+import type { GatewayBillingInfo } from "../provider.js";
 import { webSearchResult, type WebHit } from "../web.js";
 import {
   clampLimit,
@@ -135,6 +136,13 @@ function firecrawlFailure(
     retryAfterMs,
     ...firecrawlStatusFields(status, code, suffix),
   });
+}
+
+function firecrawlBilling(payload: Record<string, unknown>): GatewayBillingInfo | undefined {
+  const credits = payload.creditsUsed;
+  // 官方响应 schema：creditsUsed 为本次搜索消耗的整数 credits。
+  if (typeof credits !== "number" || !Number.isInteger(credits) || credits < 0) return undefined;
+  return { usage: [{ unit: "credits", amount: credits }] };
 }
 
 function buildFirecrawlBody(
@@ -324,5 +332,7 @@ export async function searchFirecrawl(
   if (!parsedItems.ok) return parsedItems.failure;
 
   const hits = collectFirecrawlHits(parsedItems.items);
-  return webSearchResult(hits.slice(0, limit), Math.max(0, Date.now() - started));
+  const result = webSearchResult(hits.slice(0, limit), Math.max(0, Date.now() - started));
+  const billing = firecrawlBilling(parsedPayload.payload);
+  return billing === undefined ? result : { ...result, billing };
 }
