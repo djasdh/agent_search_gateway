@@ -6,13 +6,27 @@ import { closeGatewayRuntime, createServer, startHttpServer } from "../src/serve
 import { createSilentLogger } from "./helpers/logger.js";
 import { makeSecrets, makeSettings } from "./helpers/settings.js";
 
-const { loadExtensionsMock } = vi.hoisted(() => ({
-  loadExtensionsMock: vi.fn(),
+interface LoaderCall {
+  root: string;
+  opts: Record<string, unknown>;
+}
+
+const { scanMock, loaderCalls } = vi.hoisted(() => ({
+  scanMock: vi.fn(),
+  loaderCalls: [] as LoaderCall[],
 }));
 
-// 仅替换扩展加载边界，验证宿主失败处理；不触碰单个插件错误隔离。
+// 仅替换正式 loader 的扫描边界，验证宿主加载失败处理；不触碰单个插件错误隔离。
 vi.mock("../src/extensions/loader.js", () => ({
-  loadExtensions: loadExtensionsMock,
+  ExtensionLoader: class {
+    constructor(root: string, opts: Record<string, unknown> = {}) {
+      loaderCalls.push({ root, opts });
+    }
+
+    scan() {
+      return scanMock();
+    }
+  },
 }));
 
 const tempDirs: string[] = [];
@@ -91,7 +105,8 @@ const INITIALIZE_BODY = {
 
 afterEach(async () => {
   await closeGatewayRuntime();
-  loadExtensionsMock.mockReset();
+  scanMock.mockReset();
+  loaderCalls.length = 0;
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -100,12 +115,8 @@ describe("宿主扩展整体加载失败", () => {
     const root = tempRoot();
     const secret = "host-extension-secret-7c1f";
     const cwd = process.cwd();
-    const capturedServices: Array<{ close: () => void; shutdown?: AbortSignal }> = [];
     const failure = new Error(`loader-boom ${cwd}/data/extensions token=${secret}`);
-    loadExtensionsMock.mockImplementationOnce(async (_root, opts) => {
-      capturedServices.push(opts.services);
-      throw failure;
-    });
+    scanMock.mockRejectedValueOnce(failure);
     const { logger, lines } = recordingLogger();
 
     let resolvedServer: unknown;
@@ -121,7 +132,8 @@ describe("宿主扩展整体加载失败", () => {
     }
 
     expect(resolvedServer === undefined, "整体加载失败时不能回退到空注册表并返回 server").toBe(true);
-    expect(loadExtensionsMock).toHaveBeenCalledTimes(1);
+    expect(loaderCalls).toHaveLength(1);
+    expect(scanMock).toHaveBeenCalledTimes(1);
     expect(rejectedError).toBeInstanceOf(Error);
     const message = (rejectedError as Error).message;
     expect(message).toContain("loader-boom");
@@ -135,14 +147,18 @@ describe("宿主扩展整体加载失败", () => {
     expect(logs).not.toContain(secret);
     expect(logs).not.toContain(cwd);
 
-    expect(capturedServices).toHaveLength(1);
-    expect(capturedServices[0]!.shutdown?.aborted).toBe(true);
+    expect(loaderCalls).toHaveLength(1);
+    const services = loaderCalls[0]!.opts.services as {
+      close: () => void;
+      shutdown?: AbortSignal;
+    };
+    expect(services.shutdown?.aborted).toBe(true);
   });
 
   it("失败清理后下一次 createServer 会重新加载并正常返回", async () => {
     const root = tempRoot();
     const cwd = process.cwd();
-    loadExtensionsMock
+    scanMock
       .mockRejectedValueOnce(new Error(`loader-boom ${cwd}/data/extensions`))
       .mockResolvedValueOnce(emptyLoadedExtensions());
     const { logger } = recordingLogger();
@@ -159,14 +175,15 @@ describe("宿主扩展整体加载失败", () => {
 
     const server = await createServer(settings, secrets, logger);
     expect(server).toBeDefined();
-    expect(loadExtensionsMock).toHaveBeenCalledTimes(2);
+    expect(loaderCalls).toHaveLength(2);
+    expect(scanMock).toHaveBeenCalledTimes(2);
   });
 
   it("startHttpServer 初始化失败返回 500 且不泄露敏感信息，下次初始化可重试", async () => {
     const root = tempRoot();
     const secret = "http-init-secret-4a8e";
     const cwd = process.cwd();
-    loadExtensionsMock
+    scanMock
       .mockRejectedValueOnce(new Error(`loader-boom ${cwd}/data/extensions token=${secret}`))
       .mockResolvedValueOnce(emptyLoadedExtensions());
     const { logger, lines } = recordingLogger();
@@ -187,7 +204,8 @@ describe("宿主扩展整体加载失败", () => {
       const second = await postInitialize(http.url, INITIALIZE_BODY);
       expect(second.status).toBe(200);
       expect(second.text).toContain("agent-search-gateway");
-      expect(loadExtensionsMock).toHaveBeenCalledTimes(2);
+      expect(loaderCalls).toHaveLength(2);
+      expect(scanMock).toHaveBeenCalledTimes(2);
     } finally {
       await http.close();
     }
