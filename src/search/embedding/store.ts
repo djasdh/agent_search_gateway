@@ -1,12 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { LineRange } from "../../engines/provider.js";
+import { runRead, runTx } from "../../utils/sqlite-transaction.js";
 import { distanceToSimilarity } from "../../utils/vector.js";
 import {
   INDEX_SCHEMA,
   ensureVectorTable,
   openIndexDatabase,
-  runRead,
-  runTx,
   vectorTableExists,
   vectorTableName,
 } from "./store-runtime.js";
