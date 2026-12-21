@@ -11,20 +11,15 @@ import type {
   EngineProviderContext,
   SourceCapability,
 } from "../provider.js";
-import { asObject, dig, nonEmptyString, numberOr } from "../values.js";
-import { resolveSecretValue } from "../../settings/secret-ref.js";
-import { secretEnvNameForPath } from "../../settings/secrets.js";
+import { asObject, nonEmptyString, numberOr } from "../values.js";
+import { nativeApiKey } from "../../sources/credentials.js";
 import { TAVILY_MAX_RESULTS } from "../native/tavily.js";
 import { clampLimit } from "../native/shared.js";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
 function secretFor(ctx: EngineProviderContext, source: string): string {
-  const value = dig(ctx.secrets, ["search", source, "api_key"]);
-  const resolved = resolveSecretValue(nonEmptyString(value) ?? "").trim();
-  if (resolved.length > 0) return resolved;
-  const envName = secretEnvNameForPath(["search", source, "api_key"]);
-  return envName === undefined ? "" : (process.env[envName] ?? "").trim();
+  return nativeApiKey(ctx.secrets, source);
 }
 
 function configFor(ctx: EngineProviderContext, source: string): Record<string, unknown> {
