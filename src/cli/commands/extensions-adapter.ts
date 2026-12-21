@@ -18,6 +18,7 @@ import {
 } from "../../extensions/repository/index.js";
 import { discoverRepository } from "../../extensions/repository/discovery.js";
 import { ensurePersisted } from "../../extensions/adapter-install.js";
+import { redactString } from "../../utils/redact.js";
 
 type Repository = Awaited<ReturnType<typeof getRepository>>;
 type RepositorySnapshot = Awaited<ReturnType<typeof readRepository>>;
@@ -122,7 +123,8 @@ function requirePositionals(args: string[], count: number): string[] {
 
 function makeWarn(reporter: Reporter): (message: string) => void {
   return (message) => {
-    reporter.info(message.startsWith("警告") ? message : `警告: ${message}`);
+    const text = message.startsWith("警告") ? message : `警告: ${message}`;
+    reporter.info(redactString(text));
   };
 }
 
@@ -200,7 +202,7 @@ function adapterInstallData(installed: PersistedAdapter) {
     name: manifest.name,
     installed: true,
     loaded: false,
-    available: false,
+    available: "none",
     changed,
     dir,
     requires,
@@ -230,8 +232,14 @@ function renderAdapterInstall(installed: PersistedAdapter): string {
 }
 
 /** `asg extensions install [repo:]adapterId`：幂等持久化并报告版本与状态。 */
-export async function runAdapterInstall(root: string, target: string): Promise<CommandResult> {
-  const installed = await adapterCall(() => ensurePersisted(root, target));
+export async function runAdapterInstall(
+  root: string,
+  target: string,
+  reporter: Reporter,
+): Promise<CommandResult> {
+  const installed = await adapterCall(() =>
+    ensurePersisted(root, target, undefined, undefined, makeWarn(reporter)),
+  );
   return {
     data: adapterInstallData(installed),
     human: renderAdapterInstall(installed),

@@ -123,6 +123,18 @@ describe("python bridge", () => {
     expect(result).toEqual(outcome);
   });
 
+  it("fetch 只接受非空的来源 ID，拒绝未投影的记录与多余字段", async () => {
+    const { bridge, fetch } = createBridge();
+    const signal = new AbortController().signal;
+    const url = "https://example.org/";
+    for (const params of [{ source: null }, { source: " " }, { source: { sourceId: "x" } }, { extra: 1 }]) {
+      await expect(bridge("fetch", { url, ...params }, signal)).rejects.toMatchObject({
+        code: "PYTHON_BRIDGE_INVALID_PARAMS",
+      });
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("fetch 失败时抛出后端稳定错误码", async () => {
     const { bridge, fetch } = createBridge();
     const signal = new AbortController().signal;

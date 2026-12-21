@@ -357,17 +357,17 @@ async function fetchViaProvider(
   const aborted = (): DirectFetchResult =>
     providerAbortedResult(provider.id, originalUrl, deadline, timeoutMs);
   if (deadline.expired()) return aborted();
-  let r: FetchProviderResult;
   try {
     // 同一信号约束服务句柄和等待期限；插件忽略取消也不能阻塞网关。
-    r = await raceWithAbort(provider.fetch(url, { signal }), signal, deadline.timedOut);
+    const r = await raceWithAbort(provider.fetch(url, { signal }), signal, deadline.timedOut);
+    if (deadline.expired()) return aborted();
+    // 第三方入口返回值的解析也是本次插件尝试的一部分。
+    if (!r.ok) return providerFailureResult(provider.id, originalUrl, r);
+    return providerSuccessResult(provider.id, originalUrl, r);
   } catch (err) {
     if (deadline.expired()) return aborted();
     return providerThrownResult(provider.id, originalUrl, err);
   }
-  if (deadline.expired()) return aborted();
-  if (!r.ok) return providerFailureResult(provider.id, originalUrl, r);
-  return providerSuccessResult(provider.id, originalUrl, r);
 }
 
 function parseDirectTarget(
@@ -427,7 +427,7 @@ async function runDirectFetch(
   deadline: DeadlineHandle,
 ): Promise<DirectFetchResult> {
   const settings = deps.fetch;
-  // provider 由 FetchService 在缓存前一次性选中；未命中或禁用时直接走通用抓取。
+  // FetchService 为本次尝试指定一个 provider；未指定时走通用抓取。
   // 上下文只含插件自身信息，由加载器包装层注入。
   const provider = options?.provider;
   let result: DirectFetchResult;

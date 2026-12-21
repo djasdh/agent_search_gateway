@@ -618,7 +618,7 @@ async function runInstall(
   if (parsed.requested.length > 0) {
     throw usageError("--backend 不适用于仓库适配器安装");
   }
-  return runAdapterInstall(root, parsed.target);
+  return runAdapterInstall(root, parsed.target, reporter);
 }
 
 function runList(root: string, reporter: Reporter, args: string[]): CommandResult {

@@ -71,6 +71,7 @@ function fakeMcpServer(): McpServer {
         url: z.string(),
         max_chars: z.number().optional(),
         render: z.enum(["auto", "always", "never"]).optional(),
+        source: z.string().optional(),
       },
     },
     async (args) => {
@@ -84,6 +85,14 @@ function fakeMcpServer(): McpServer {
       if (args.url.includes("plain")) {
         // 普通正文可以以 [INFO] 开头，不应误判为数据面失败。
         return { content: [{ type: "text" as const, text: "[INFO] hello" }] };
+      }
+      if (args.url.includes("fallback")) {
+        return {
+          content: [
+            { type: "text" as const, text: "回退正文" },
+            { type: "text" as const, text: "抓取回退成功：FETCH_BLOCKED × 1" },
+          ],
+        };
       }
       return { content: [{ type: "text" as const, text: JSON.stringify(args) }] };
     },
@@ -286,6 +295,56 @@ describe("asg search / fetch 数据面命令", () => {
     expect(JSON.parse(data.text)).toEqual({
       url: "https://example.com/a",
       render: "always",
+    });
+  });
+
+  it("fetch 映射 --source 并显示回退汇总，普通成功不追加输出", async () => {
+    const root = makeRoot();
+    const sourced = await asFetch(root, ["https://example.com/a", "--source", "builtin:web"]);
+    expect(JSON.parse((sourced.data as any).text)).toEqual({
+      url: "https://example.com/a",
+      source: "builtin:web",
+    });
+    expect(lastCall).toEqual({
+      tool: "fetch",
+      args: { url: "https://example.com/a", source: "builtin:web" },
+    });
+
+    const inline = await asFetch(root, ["https://example.com/b", "--source=plugin:one"]);
+    expect(JSON.parse((inline.data as any).text)).toEqual({
+      url: "https://example.com/b",
+      source: "plugin:one",
+    });
+
+    const fallback = await asFetch(root, ["https://fallback.example", "--source", "plugin:one"]);
+    expect(fallback.human).toContain("FETCH_BLOCKED × 1");
+    expect((fallback.data as any).text).toContain("FETCH_BLOCKED × 1");
+    expect(fallback.human).toContain("回退正文");
+
+    const normal = await asFetch(root, ["https://plain.example"]);
+    expect(normal.human).toBe("[INFO] hello");
+  });
+
+  it("fetch 拒绝空 --source 且用法帮助包含 --source", async () => {
+    const root = makeRoot();
+    await expect(
+      asFetch(root, ["https://example.com/a", "--source", "   "]),
+    ).rejects.toMatchObject({
+      code: "UNEXPECTED",
+      exitCode: 2,
+      message: expect.stringContaining("--source 需要一个非空值"),
+    });
+    await expect(
+      asFetch(root, ["https://example.com/a", "--source", "--max-chars", "10"]),
+    ).rejects.toMatchObject({
+      code: "UNEXPECTED",
+      exitCode: 2,
+      message: expect.stringContaining("--source 需要一个值"),
+    });
+    await expect(asFetch(root, [])).rejects.toMatchObject({
+      code: "UNEXPECTED",
+      exitCode: 2,
+      message: expect.stringContaining("--source <id>"),
     });
   });
 

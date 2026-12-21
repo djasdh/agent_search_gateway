@@ -238,6 +238,7 @@ function getExtensions(
     );
     const loader = new ExtensionLoader(root, {
       services,
+      reverseImage: settings.search.reverse_image,
       extensionConfig: settings.extensions,
       extensionSecrets: secrets.extensions,
     });
@@ -647,8 +648,8 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     {
       description:
         "抓取一个 URL。网页（HTML）转 markdown；纯文本/JSON/CSV/XML 直接返回；PDF 抽取正文；图片等二进制文件落盘并返回本地路径与 /files/<id> 下载链接（正文不注入上下文）。网页正文为空或疑似 JS 渲染时会自动升级浏览器渲染（render=auto，默认）；render=always 强制走浏览器，render=never 关闭。\n\n" +
-        "平台能力由第三方扩展提供：安装对应扩展后，扩展会按 URL 接管抓取，并可能支持额外的 URL 参数；具体说明见扩展文档。可先调用 search_capabilities 并指定 tool=\"fetch\" 查看通用抓取能力与已安装扩展的抓取能力；fetch 按 URL 自动分发，无需手选能力名。",
-      inputSchema: {
+        "默认按 URL 自动匹配插件，可用 search_capabilities(tool=\"fetch\") 查询 sourceId。插件执行失败只尝试其他匹配插件，成功仅汇总此前错误码和次数，全部失败才逐项报告。没有插件匹配时使用内置抓取。",
+      inputSchema: z.strictObject({
         url: z.string().url().describe("要抓取的网页 URL；扩展可能支持额外的 URL 参数（见扩展文档）"),
         max_chars: z
           .number()
@@ -663,7 +664,14 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           .describe(
             "浏览器渲染策略：auto（默认，正文为空/疑似 JS 时自动升级）、always（强制渲染）、never（不渲染）",
           ),
-      },
+        source: z
+          .string()
+          .refine((value) => value.trim().length > 0, "不能为空")
+          .optional()
+          .describe(
+            "优先尝试的 sourceId；未知、禁用或不匹配时报 FETCH_SOURCE_INVALID。指定 builtin:web 则只用内置抓取。",
+          ),
+      }),
     },
     async (args, { signal }) => {
       const result = await fetchService.fetch({
@@ -671,11 +679,14 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         url: args.url,
         maxChars: args.max_chars,
         render: args.render,
+        source: args.source,
       });
-      return {
-        content: [{ type: "text" as const, text: result.text }],
-        isError: !result.ok,
-      };
+      const content = [{ type: "text" as const, text: result.text }];
+      if (result.errorCounts) {
+        const summary = Object.entries(result.errorCounts).map(([code, count]) => `${code} × ${count}`);
+        content.push({ type: "text", text: `抓取回退成功：${summary.join("、")}` });
+      }
+      return { content, isError: !result.ok };
     },
   );
 

@@ -10,7 +10,9 @@ import { createPythonSession, REQUIREMENT_PATTERN, TIMEOUT_MS, type PythonSessio
 const PYTHON_DESCRIPTION =
   "直接运行 Python，用 print 返回结果，如 print(search('量子计算'))。" +
   "可直接用 search、fetch、resolve、publish、discover、install、fuzzy_search、fuzzy_match、parse_text。" +
-  "按需用 discover 查本地来源或仓库能力（repository=True/<name>），用 install(target) 安装仓库适配器，help(search)/help(discover)/help(install) 查参数。" +
+  "按需用 discover 查本地来源或仓库能力（repository=True/<name>），用 install(target) 安装仓库适配器，help(search)/help(fetch)/help(discover)/help(install) 查参数。" +
+  "fetch 可用 source 指定优先抓取源（sourceId 或 discover(tool='fetch') 记录），省略时按 URL 自动选择。" +
+  "install 返回的 available 是 full/partial/none 字符串，须显式比较；discover 每项的 available 是布尔值。" +
   "每次使用新解释器，以运行网关或 CLI 的用户权限运行，非沙箱，仅限可信客户端。";
 
 const pythonInputSchema = z.strictObject({

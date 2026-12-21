@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterReceipt } from "../src/extensions/adapter-install.js";
+import { adapterCapabilityKey } from "../src/extensions/adapter-availability.js";
 import { AdapterError, type CatalogEntry } from "../src/extensions/repository/index.js";
 import { discoverRepository } from "../src/extensions/repository/discovery.js";
 import type { AdapterState } from "../src/extensions/runtime.js";
@@ -127,6 +128,16 @@ function writeReceipt(root: string, receipt: AdapterReceipt): void {
   writeFileSync(join(dir, ".installation.json"), JSON.stringify(receipt));
 }
 
+function loadedNotes(receipt: AdapterReceipt, available: AdapterState["available"]): AdapterState {
+  const availableCapabilities = new Set<string>();
+  if (available !== "none") availableCapabilities.add(adapterCapabilityKey("object", receipt.id, "note"));
+  if (available === "full") {
+    availableCapabilities.add(adapterCapabilityKey("search", `gateway.search:${receipt.id}`, "general"));
+    availableCapabilities.add(adapterCapabilityKey("fetch", receipt.id, "note"));
+  }
+  return { receipt, available, availableCapabilities };
+}
+
 function writeValidTeam(root: string): string {
   const team = join(root, "team");
   writeLocalRepository(team, [notesEntry()]);
@@ -141,7 +152,7 @@ describe("discoverRepository", () => {
     const receipt = receiptOf(root, resolve(root, "team"));
     writeReceipt(root, receipt);
     const loaded = new Map<string, AdapterState>([
-      ["example-notes", { receipt, available: true }],
+      ["example-notes", loadedNotes(receipt, "partial")],
     ]);
 
     const found = await discoverRepository(
@@ -176,6 +187,8 @@ describe("discoverRepository", () => {
       },
     });
     expect(Object.keys(item)).not.toContain("capabilityKey");
+    const fetch = await discoverRepository(root, { repository: "team", tool: "fetch" }, loaded);
+    expect(fetch.results[0]).toMatchObject({ installed: true, loaded: true, available: false });
     expect(team).toBe(resolve(root, "team"));
 
     const offline = await discoverRepository(
@@ -187,7 +200,7 @@ describe("discoverRepository", () => {
     const unavailable = await discoverRepository(
       root,
       { repository: "team", query: "note", match: "exact", tool: "object" },
-      new Map([["example-notes", { receipt, available: false }]]),
+      new Map([["example-notes", loadedNotes(receipt, "none")]]),
     );
     expect(unavailable.results[0]).toMatchObject({
       installed: true,
@@ -333,7 +346,7 @@ describe("discoverRepository", () => {
     const byPlatform = await discoverRepository(
       root,
       { repository: "team", query: "macos", match: "exact", tool: "search" },
-      new Map([["example-notes", { receipt: foreign, available: true }]]),
+      new Map([["example-notes", loadedNotes(foreign, "full")]]),
     );
     expect(byPlatform.total).toBe(1);
     expect(byPlatform.results[0]).toMatchObject({
@@ -345,7 +358,7 @@ describe("discoverRepository", () => {
     const byDomain = await discoverRepository(
       root,
       { repository: "team", query: "knowledge-base", match: "exact", tool: "search" },
-      new Map([["example-notes", { receipt, available: true }]]),
+      new Map([["example-notes", loadedNotes(receipt, "full")]]),
     );
     expect(byDomain.total).toBe(1);
     expect(byDomain.results[0]).toMatchObject({

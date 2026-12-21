@@ -7,6 +7,7 @@ import {
   type CapabilityMatchCandidate,
   type CapabilitySearchResult,
 } from "../../capabilities/catalog.js";
+import { adapterCapabilityKey } from "../adapter-availability.js";
 import { readAdapterReceipt, sameOrigin } from "../adapter-install.js";
 import { extensionsDir } from "../install.js";
 import type { AdapterState } from "../runtime.js";
@@ -258,17 +259,6 @@ function receiptMatches(receipt: Receipt, repository: Repository, entry: Catalog
     receipt.packageSha256 === entry.packageSha256;
 }
 
-function localFlags(
-  receipt: Receipt,
-  state: AdapterState | undefined,
-  repository: Repository,
-  entry: CatalogEntry,
-): LocalFlags {
-  const installed = receiptMatches(receipt, repository, entry);
-  const loaded = receiptMatches(state?.receipt, repository, entry);
-  return { installed, loaded, available: installed && loaded && state?.available === true };
-}
-
 function capabilityDedupKey(capability: CatalogCapability): string {
   if (capability.tool === "search") return capability.capability.category;
   if (capability.tool === "fetch") return capability.capability.name;
@@ -397,10 +387,14 @@ async function expandEntry(
 ): Promise<CapabilityMatchCandidate[]> {
   const receipt = await receiptOf(entry.adapterId);
   const state = loaded?.get(entry.adapterId);
-  const flags = localFlags(receipt, state, repository, entry);
-  return entry.capabilities.map((capability) =>
-    candidateOf(repository, entry, capability, flags),
-  );
+  const installed = receiptMatches(receipt, repository, entry);
+  const inHost = state !== undefined && receiptMatches(state.receipt, repository, entry);
+  return entry.capabilities.map((capability) => {
+    const available = installed && inHost && state.availableCapabilities.has(
+      adapterCapabilityKey(capability.tool, capability.sourceId, capabilityDedupKey(capability)),
+    );
+    return candidateOf(repository, entry, capability, { installed, loaded: inHost, available });
+  });
 }
 
 async function expandSnapshot(

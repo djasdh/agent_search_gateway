@@ -47,14 +47,15 @@ def discover(query="", *, tool=None, match="fuzzy", limit=10, repository=False, 
         limit: 整数范围 1-50，默认 10。
         repository: False（默认）只查本地能力目录；True 查所有已启用仓库；
             字符串查询指定名称的仓库。仓库记录额外含 repository、adapterId、
-            version、packageSha256、verification、requires、installed、loaded、
-            available，静态字段来自仓库索引，本地字段来自收据与宿主状态。
+            version、packageSha256、verification、requires、installed、loaded。
+            静态字段来自仓库索引，本地字段来自收据与宿主状态。
 
     其他关键字参数会被严格拒绝。
 
     返回:
         list[dict]：能力结果列表，每项含 tool、sourceId、displayName、available、
-        capability 及可选 description。tool="search" 时 capability 含 category、
+        capability 及可选 description。available 是该项能力是否可用的布尔值。
+        tool="search" 时 capability 含 category、
         requiresQuery；tool="fetch" 时 capability 含 name；tool="object" 时
         capability 含 type、searchable 及可选 description、refSyntax、examples。
         仓库发现失败时抛出 RuntimeError，带稳定错误码时为 AsgError（可用
@@ -90,7 +91,9 @@ def install(target):
         dict：安装确认，含 id、repository、version、packageSha256、installed、
         loaded、available、changed，以及可选 missing 对象
         {"commands": [...], "credentials": [...], "configuration": [...]}。
-        缺少外部条件时 available=False 但不抛错；失败时抛出 RuntimeError，
+        available 为字符串："full" 全部可用，"partial" 部分可用，"none" 均不可用。
+        请显式比较；部分可用时用 discover 查看各项能力。缺少外部条件不抛错。
+        安装或加载失败时抛出 RuntimeError，
         带稳定错误码时为 AsgError（可用 .code 读取）。
     """
     return _call("install", {"target": _install_target(target)})
@@ -224,6 +227,22 @@ def _fetch_uses_resolve(ref, kwargs):
     return "match" in kwargs or "candidates" in kwargs
 
 
+def _fetch_source(value):
+    """校验 fetch 的 source：非空 sourceId 字符串或 tool=fetch 发现记录。"""
+    if isinstance(value, str):
+        if not value.strip():
+            raise ValueError("fetch 的 source 不能为空")
+        return value
+    if not isinstance(value, Mapping):
+        raise TypeError("fetch 的 source 必须是字符串或 collections.abc.Mapping")
+    if value.get("tool") != "fetch":
+        raise ValueError("fetch 的 source 发现记录必须满足 tool 为 fetch")
+    source_id = value.get("sourceId")
+    if not isinstance(source_id, str) or not source_id.strip():
+        raise ValueError("fetch 的 source 发现记录缺少有效的 sourceId 字段")
+    return source_id
+
+
 def fetch(url, **kwargs):
     """按 URL 抓取内容，或按 resolve 语义读取对象引用。
 
@@ -231,18 +250,28 @@ def fetch(url, **kwargs):
         url: 必填非空白字符串。http/https 等带 scheme 的 URL（即使包含 @）走抓取
             路径；对象引用（如 ns@addr）、含 ref/version 的 Mapping，或传入
             match/candidates 时走 resolve 语义，参数与返回值同 resolve。
+        source: 可选，仅普通 URL 抓取有效；指定优先抓取源。必须是非空 sourceId
+            字符串，或 discover(tool="fetch") 返回的能力记录（只提取 sourceId，
+            其他字段忽略）；其他类型记录、安装回执和 None 会被明确拒绝。省略时
+            按 URL 自动选择；builtin:web 可显式指定。对象读取不接受 source。
         version、match、candidates: 仅在对象读取路径有效，规则同 resolve。
 
     普通 URL 抓取不接受其他关键字参数。
 
     返回:
-        dict：URL 抓取返回后端抓取结果对象（含 ok=True 与 text 等字段）；对象
-        读取返回 resolve 结果。失败时抛出 RuntimeError，带稳定错误码时为
-        AsgError（可用 .code 读取）。
+        dict：URL 抓取返回后端抓取结果对象（含 ok=True 与 text 等字段）；发生
+        回退且最终成功时额外含 errorCounts 映射（错误码 -> 次数），text 仍为
+        纯正文；对象读取返回 resolve 结果。失败时抛出 RuntimeError，带稳定
+        错误码时为 AsgError（可用 .code 读取，例如 FETCH_SOURCE_INVALID）。
     """
     if _fetch_uses_resolve(url, kwargs):
+        if "source" in kwargs:
+            raise ValueError("fetch 的对象读取不接受 source")
         return resolve(url, **kwargs)
-    return _call("fetch", {"url": url, **kwargs})
+    params = {"url": url, **kwargs}
+    if "source" in params:
+        params["source"] = _fetch_source(params["source"])
+    return _call("fetch", params)
 
 
 def _resolve_ref(ref, kwargs):

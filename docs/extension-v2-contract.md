@@ -546,7 +546,7 @@ interface GatewaySearchError {
 
 - `manifest.search_engines[].description`（缺省回退入口 `engine.description` / `manifest.description`）作为源说明；`displayName` 按 2.5 优先级；入口 `aliases` 进入源目录，既用于能力目录检索，也参与显式选源/路由等源标识解析（精确 `sourceId` 优先，按源名 / 源 ID / 别名唯一匹配，歧义或未知拒绝）。
 - `capabilities(ctx)` 返回项的 `category`、`requiresQuery`、`description`、`aliases`、`examples` 作为类别与能力说明/示例/发现别名；能力未提供 `description` 时回退到类别定义说明。`aliases` 仅用于本地能力目录发现，不参与类别路由；公开展示/说明文本每项或单条示例最多 500 字，`examples` 最多保留 10 条。
-- fetch provider 入口可声明 `description`、`aliases` 与可选的 `capabilities: { name, description?, aliases?, examples? }[]`（`capabilities` 可省略，省略时为 `[]`；`description`、`aliases`、`examples` 均可选；`description` 缺省回退 `manifest.description`）。loader 校验并拒绝旧的非空字符串数组；内部 `FetchChannel.capabilities` 仍为字符串数组。本地通用抓取 `sourceId` 为 `builtin:web`，提供 `html` / `text` / `pdf` / `binary` 能力（见 `src/fetch/capabilities.ts`）；抓取执行仍按 URL 自动分发（通用抓取或接管 provider），不是手选通道。
+- fetch provider 入口可声明 `description`、`aliases` 与可选的 `capabilities: { name, description?, aliases?, examples? }[]`（`capabilities` 可省略，省略时为 `[]`；`description`、`aliases`、`examples` 均可选；`description` 缺省回退 `manifest.description`）。loader 校验并拒绝旧的非空字符串数组；内部 `FetchChannel.capabilities` 仍为字符串数组。本地通用抓取 `sourceId` 为 `builtin:web`，提供 `html` / `text` / `pdf` / `binary` 能力（见 `src/fetch/capabilities.ts`）；普通 URL 默认自动分发，可通过 `source` 指定优先 provider 的 `sourceId`。
 - 输出项为 `{ tool, sourceId, displayName, description?, available, capability }`：`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`，结果中的 `sourceId` 可直接用于 `search` 的 `engines`、`capability.category` 可直接用于 `categories`；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`。loader 会在加载时与查询输出前对公开说明/示例/展示文本、能力 `aliases` 及 fetch `capability.name` 脱敏，但 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖；未提供说明或示例时对应字段省略；`query` 原文不回显在文本或结构化结果中。
 - MCP 标准 `tools/list` 是客户端发现网关自身工具定义的协议方法，`search_capabilities` 是通过 `tools/call` 调用的网关工具，只返回搜索源/类别与抓取能力目录；两者不是同一层概念。完整参数、匹配和输出契约见 [网关协议](gateway-protocol.md) 6.3。
 
@@ -635,7 +635,7 @@ type ObjectResolveFunction = (
 - 入口 `engine` 必填 `id` / `group` / `name` / `runtime.search` / `capabilities`，`id` 必须为 `${group}:${name}`。
 - 扩展根目录 `data/extensions` 不存在按无扩展正常处理；宿主加载器整体异常使首次 MCP 会话初始化失败（HTTP 500，可重试）与 CLI engines/categories 明确失败；单个坏包只记录该插件加载错误并隔离，不影响其它插件。
 - `FetchProvider` 的 provider 身份统一为 `id`（等于 `manifest.id`）；`FetchCapability.name` 仍为必填能力名。
-- 抓取服务在通用缓存前只做一次唯一选源：`enabled` 返回 false 时跳过、未匹配或 `web@` 走通用抓取；`enabled` / `match` 抛错中止本次请求；已接管失败不回退通用抓取或浏览器；`directFetch` 只接受已选中的 provider，不再有全局空注册表兜底。
+- 抓取服务在通用缓存前选源：普通 URL 可指定优先插件，插件执行失败仅回退到剩余匹配插件；`enabled` / `match` 抛错中止选源；自动未匹配、显式 `builtin:web` 或 `web@` 走通用抓取。详见[抓取插件契约](fetch-plugin-contract.md#普通-url-的选源与回退)。
 - manifest `objects` 只作对象声明；非空时 `id` 不能为 `web` / `file`、`type` 唯一，入口需导出 `resolve`；`schema` 仅随声明保留，未进入 Catalog/CLI 展示。
 - `resolve` 返回的 `type` 必须属于 `manifest.objects`；网关不按 `schema` 校验 `data`，失败不回退；插件自定义错误码透传规则见 3.4。
 - 搜索结果只认 `SearchCandidate`；`display` 仅展示、按 `results` 原始下标对齐，不参与身份或排序。

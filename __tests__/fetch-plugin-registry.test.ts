@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createFetchProviderRegistry,
+  FetchSourceInvalidError,
 } from "../src/fetch/plugins/index.js";
 import type {
   FetchProvider,
-  FetchProviderContext,
   FetchProviderResult,
 } from "../src/fetch/plugins/types.js";
 import { directFetch, type DirectFetchDeps } from "../src/fetch/direct.js";
@@ -13,9 +13,7 @@ import { directDeps, makeSettings } from "./helpers/settings.js";
 
 const SELECTION_ERROR_MESSAGE = "取件插件匹配失败";
 
-function ctx(): FetchProviderContext {
-  return {};
-}
+const target = new URL("https://example.com/");
 
 function fakeProvider(
   id: string,
@@ -45,11 +43,11 @@ function captureThrow(run: () => unknown): unknown {
 }
 
 describe("FetchProviderRegistry", () => {
-  it("按注册顺序返回第一个命中者", () => {
+  it("按注册顺序返回匹配插件", () => {
     const first = fakeProvider("first", () => true);
     const second = fakeProvider("second", () => true);
     const registry = createFetchProviderRegistry([first, second]);
-    expect(registry.find(new URL("https://example.com/"), ctx())?.id).toBe("first");
+    expect([...registry.candidates(target)]).toEqual([first, second]);
     expect(registry.list().map((p) => p.id)).toEqual(["first", "second"]);
   });
 
@@ -63,7 +61,7 @@ describe("FetchProviderRegistry", () => {
     const disabled = fakeProvider("disabled", () => true, { enabled: () => false });
     const enabled = fakeProvider("enabled", () => true);
     const registry = createFetchProviderRegistry([disabled, enabled]);
-    expect(registry.find(new URL("https://example.com/"), ctx())?.id).toBe("enabled");
+    expect([...registry.candidates(target)]).toEqual([enabled]);
   });
 
   it("match 抛错必须立即停止并报告固定错误，不尝试后续 provider", () => {
@@ -76,7 +74,7 @@ describe("FetchProviderRegistry", () => {
       return true;
     });
     const registry = createFetchProviderRegistry([broken, ok]);
-    const error = captureThrow(() => registry.find(new URL("https://example.com/"), ctx()));
+    const error = captureThrow(() => registry.candidates(target).next());
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({ message: SELECTION_ERROR_MESSAGE });
     expect(String(error)).not.toContain("match secret detail");
@@ -103,12 +101,115 @@ describe("FetchProviderRegistry", () => {
       return true;
     });
     const registry = createFetchProviderRegistry([broken, ok]);
-    const error = captureThrow(() => registry.find(new URL("https://example.com/"), ctx()));
+    const error = captureThrow(() => registry.candidates(target).next());
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({ message: SELECTION_ERROR_MESSAGE });
     expect(String(error)).not.toContain("enabled secret detail");
     expect(brokenMatchCalls).toBe(0);
     expect(okCalls).toBe(0);
+  });
+
+  it("candidates 按顺序懒匹配、忽略 available，后续钩子在被请求前不调用", () => {
+    const calls: string[] = [];
+    const providers = [
+      fakeProvider("skip", () => {
+        calls.push("skip.match");
+        return false;
+      }),
+      fakeProvider(
+        "disabled",
+        () => {
+          calls.push("disabled.match");
+          return true;
+        },
+        {
+          enabled: () => {
+            calls.push("disabled.enabled");
+            return false;
+          },
+        },
+      ),
+      fakeProvider(
+        "first",
+        () => {
+          calls.push("first.match");
+          return true;
+        },
+        {
+          available: () => {
+            calls.push("first.available");
+            return true;
+          },
+        },
+      ),
+      fakeProvider("second", () => {
+        calls.push("second.match");
+        return true;
+      }),
+    ];
+    const registry = createFetchProviderRegistry(providers);
+    const iterator = registry.candidates(target);
+
+    expect(iterator.next()).toMatchObject({ done: false, value: { id: "first" } });
+    expect(calls).toEqual(["skip.match", "disabled.enabled", "first.match"]);
+    expect(iterator.next()).toMatchObject({ done: false, value: { id: "second" } });
+    expect(iterator.next().done).toBe(true);
+    expect(calls).toEqual([
+      "skip.match",
+      "disabled.enabled",
+      "first.match",
+      "second.match",
+    ]);
+  });
+
+  it("candidates 优先产出指定来源，之后按原顺序产出其余匹配项且不重复", () => {
+    const registry = createFetchProviderRegistry([
+      fakeProvider("a", () => true),
+      fakeProvider("b", () => true),
+      fakeProvider("c", () => true),
+    ]);
+    const matched = [...registry.candidates(target, "c")];
+    expect(matched.map((provider) => provider.id)).toEqual(["c", "a", "b"]);
+  });
+
+  it("candidates 指定来源未知、禁用或不匹配时抛 FetchSourceInvalidError", () => {
+    const invalid = (
+      providers: FetchProvider[],
+      source: string,
+    ): unknown => {
+      const registry = createFetchProviderRegistry(providers);
+      return captureThrow(() => registry.candidates(target, source).next());
+    };
+
+    const unknown = invalid([], "missing");
+    expect(unknown).toBeInstanceOf(FetchSourceInvalidError);
+    expect(unknown).toMatchObject({ sourceId: "missing", reason: "unknown" });
+
+    const disabled = invalid(
+      [fakeProvider("target", () => true, { enabled: () => false })],
+      "target",
+    );
+    expect(disabled).toMatchObject({ sourceId: "target", reason: "disabled" });
+
+    const noMatch = invalid([fakeProvider("target", () => false)], "target");
+    expect(noMatch).toMatchObject({ sourceId: "target", reason: "no_match" });
+  });
+
+  it("candidates 指定来源的 enabled/match 抛错仍只报固定脱敏错误并停止", () => {
+    let otherCalls = 0;
+    const broken = fakeProvider("broken", () => {
+      throw new Error("secret hook detail");
+    });
+    const other = fakeProvider("other", () => {
+      otherCalls += 1;
+      return true;
+    });
+    const registry = createFetchProviderRegistry([other, broken]);
+    const error = captureThrow(() => registry.candidates(target, "broken").next());
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ message: SELECTION_ERROR_MESSAGE });
+    expect(String(error)).not.toContain("secret hook detail");
+    expect(otherCalls).toBe(0);
   });
 });
 
@@ -123,7 +224,7 @@ describe("createFetchProviderRegistry 外部扩展合并", () => {
 
     expect(registry.list().map((provider) => provider.id)).toEqual(["weibo"]);
     expect(registry.list()[0]).toBe(external);
-    expect(registry.find(new URL("https://example.com/"), ctx())).toBe(external);
+    expect([...registry.candidates(target)]).toEqual([external]);
   });
 
   it("多个外部 provider 保持加载顺序", () => {
@@ -132,13 +233,13 @@ describe("createFetchProviderRegistry 外部扩展合并", () => {
     const registry = createFetchProviderRegistry([first, second]);
 
     expect(registry.list().map((provider) => provider.id)).toEqual(["demo", "another"]);
-    expect(registry.find(new URL("https://example.com/"), ctx())?.id).toBe("demo");
+    expect(registry.candidates(target).next().value).toBe(first);
   });
 
   it("没有外部 provider 时注册表为空", () => {
     const registry = createFetchProviderRegistry([]);
     expect(registry.list()).toEqual([]);
-    expect(registry.find(new URL("https://example.com/"), ctx())).toBeUndefined();
+    expect([...registry.candidates(target)]).toEqual([]);
   });
 
   it("外部 provider 自身 id 重复时构造抛错", () => {

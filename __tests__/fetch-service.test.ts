@@ -591,6 +591,472 @@ describe("插件选源失败与回退边界", () => {
   });
 });
 
+describe("普通 URL 来源选择与插件回退", () => {
+  function plugin(
+    id: string,
+    fetch: FetchProvider["fetch"],
+    extra: Partial<FetchProvider> = {},
+  ): FetchProvider {
+    return {
+      id,
+      platform: id,
+      displayName: id,
+      capabilities: [{ name: "page" }],
+      match: () => true,
+      fetch,
+      ...extra,
+    };
+  }
+
+  function textSuccess(body: string) {
+    return {
+      ok: true,
+      status: 200,
+      contentType: "text/plain; charset=utf-8",
+      bytes: Buffer.from(body),
+    };
+  }
+
+  it("懒匹配：首个插件成功即停止，不调用后续钩子且不产生 errorCounts", async () => {
+    let laterHooks = 0;
+    const first = plugin("first", async () => textSuccess("first-body"));
+    const second = plugin("second", async () => textSuccess("second-body"), {
+      enabled: () => {
+        laterHooks += 1;
+        return true;
+      },
+      match: () => {
+        laterHooks += 1;
+        return true;
+      },
+    });
+    const cfg = makeConfig();
+    cfg.plugins.registry = createFetchProviderRegistry([first, second]);
+    const svc = createFetchService(cfg, silentLogger);
+    const r = await svc.fetch({ url: "https://lazy.example/page" });
+    expect(r).toEqual({ ok: true, text: "first-body" });
+    expect(laterHooks).toBe(0);
+  });
+
+  it("自动模式失败后在其余匹配插件间回退，成功返回纯正文与 errorCounts", async () => {
+    const order: string[] = [];
+    const genericSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const first = plugin("first", async () => {
+        order.push("first");
+        return { ok: false, errorCode: "E_AUTH", errorMessage: "需要登录" };
+      });
+      const second = plugin("second", async () => {
+        order.push("second");
+        return textSuccess("第二插件正文");
+      });
+      const cfg = makeConfig();
+      cfg.plugins.registry = createFetchProviderRegistry([first, second]);
+      const svc = createFetchService(cfg, silentLogger);
+      const r = await svc.fetch({ url: "https://fallback.example/page" });
+      expect(r).toMatchObject({ ok: true, errorCounts: { E_AUTH: 1 } });
+      expect(r.text).toBe("第二插件正文");
+      expect(order).toEqual(["first", "second"]);
+      expect(genericSpy).not.toHaveBeenCalled();
+    } finally {
+      genericSpy.mockRestore();
+    }
+  });
+
+  it("自动模式插件全失败时不落回通用，按顺序报告每个尝试与首个 code", async () => {
+    const genericSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(
+      new Error("不应出站"),
+    );
+    try {
+      const first = plugin("first", async () => ({
+        ok: false,
+        status: 403,
+        errorMessage: "A 拒绝",
+      }));
+      const second = plugin("second", async () => ({
+        ok: false,
+        errorCode: "CUSTOM_B",
+        errorMessage: "B 拒绝",
+      }));
+      const cfg = makeConfig();
+      cfg.plugins.registry = createFetchProviderRegistry([first, second]);
+      const svc = createFetchService(cfg, silentLogger);
+      const r = await svc.fetch({ url: "https://allfail.example/page" });
+      expect(r.ok).toBe(false);
+      expect(r.code).toBe("FETCH_HTTP_STATUS");
+      expect(r).not.toHaveProperty("errorCounts");
+      expect(r.text).toContain("[FETCH_HTTP_STATUS]");
+      const firstAt = r.text.indexOf("插件 first（FETCH_HTTP_STATUS）");
+      const secondAt = r.text.indexOf("插件 second（CUSTOM_B）");
+      expect(firstAt).toBeGreaterThanOrEqual(0);
+      expect(secondAt).toBeGreaterThan(firstAt);
+      expect(r.text).toContain("HTTP 403");
+      expect(r.text).toContain("B 拒绝");
+      expect(r.text).not.toContain("A 拒绝");
+      expect(genericSpy).not.toHaveBeenCalled();
+    } finally {
+      genericSpy.mockRestore();
+    }
+  });
+
+  it("单插件失败保留 code 与原因并标明插件身份", async () => {
+    const genericSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const provider = plugin("only-plugin", async () => ({
+        ok: false,
+        errorCode: "CUSTOM_ONLY",
+        errorMessage: "明确原因",
+      }));
+      const cfg = makeConfig();
+      cfg.plugins.registry = createFetchProviderRegistry([provider]);
+      const svc = createFetchService(cfg, silentLogger);
+      const r = await svc.fetch({ url: "https://single.example/page" });
+      expect(r).toMatchObject({ ok: false, code: "CUSTOM_ONLY" });
+      expect(r.text).toContain("[CUSTOM_ONLY]");
+      expect(r.text).toContain("only-plugin");
+      expect(r.text).toContain("明确原因");
+      expect(genericSpy).not.toHaveBeenCalled();
+    } finally {
+      genericSpy.mockRestore();
+    }
+  });
+
+  it("自动模式仅无匹配时走通用抓取，available 不参与匹配", async () => {
+    let pluginCalls = 0;
+    let availableCalls = 0;
+    const provider = plugin(
+      "no-match",
+      async () => {
+        pluginCalls += 1;
+        return textSuccess("插件");
+      },
+      {
+        match: () => false,
+        available: () => {
+          availableCalls += 1;
+          throw new Error("available 不应被调用");
+        },
+      },
+    );
+    const cfg = makeConfig();
+    cfg.plugins.registry = createFetchProviderRegistry([provider]);
+    const svc = createFetchService(cfg, silentLogger);
+    const r = await svc.fetch({ url: `${targetBase}/normal` });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.text).toContain("正常内容");
+    expect(r).not.toHaveProperty("errorCounts");
+    expect(pluginCalls).toBe(0);
+    expect(availableCalls).toBe(0);
+  });
+
+  it("显式 source 优先指定插件，失败后按原顺序尝试其余匹配项并汇总 errorCounts", async () => {
+    const order: string[] = [];
+    const genericSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const first = plugin("a", async () => {
+        order.push("a");
+        return { ok: false, errorCode: "SAME_ERR", errorMessage: "a 失败" };
+      });
+      const second = plugin("b", async () => {
+        order.push("b");
+        return textSuccess("b 正文");
+      });
+      const preferred = plugin("c", async () => {
+        order.push("c");
+        return { ok: false, errorCode: "SAME_ERR", errorMessage: "c 失败" };
+      });
+      const cfg = makeConfig();
+      cfg.plugins.registry = createFetchProviderRegistry([first, second, preferred]);
+      const svc = createFetchService(cfg, silentLogger);
+      const r = await svc.fetch({
+        url: "https://prefer.example/page",
+        source: "c",
+      });
+      expect(r).toMatchObject({ ok: true, errorCounts: { SAME_ERR: 2 } });
+      expect(r.text).toBe("b 正文");
+      expect(order).toEqual(["c", "a", "b"]);
+      expect(genericSpy).not.toHaveBeenCalled();
+    } finally {
+      genericSpy.mockRestore();
+    }
+  });
+
+  it("显式 source 成功即停止，不执行后续插件匹配钩子", async () => {
+    let laterHooks = 0;
+    const preferred = plugin("target", async () => textSuccess("target"));
+    const later = plugin("later", async () => textSuccess("later"), {
+      enabled: () => {
+        laterHooks += 1;
+        return true;
+      },
+      match: () => {
+        laterHooks += 1;
+        return true;
+      },
+    });
+    const cfg = makeConfig();
+    cfg.plugins.registry = createFetchProviderRegistry([preferred, later]);
+    const svc = createFetchService(cfg, silentLogger);
+    const r = await svc.fetch({
+      url: "https://prefer-stop.example/page",
+      source: "target",
+    });
+    expect(r).toEqual({ ok: true, text: "target" });
+    expect(laterHooks).toBe(0);
+  });
+
+  it("显式 source 与其余匹配项全失败时绝不落回通用，按尝试顺序报告", async () => {
+    const order: string[] = [];
+    const genericSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(
+      new Error("不应出站"),
+    );
+    try {
+      const first = plugin("a", async () => {
+        order.push("a");
+        return { ok: false, errorCode: "ERR_A", errorMessage: "a 原因" };
+      });
+      const preferred = plugin("b", async () => {
+        order.push("b");
+        return { ok: false, errorCode: "ERR_B", errorMessage: "b 原因" };
+      });
+      const cfg = makeConfig();
+      cfg.plugins.registry = createFetchProviderRegistry([first, preferred]);
+      const svc = createFetchService(cfg, silentLogger);
+      const r = await svc.fetch({
+        url: "https://allfail-source.example/page",
+        source: "b",
+      });
+      expect(r).toMatchObject({ ok: false, code: "ERR_B" });
+      expect(r).not.toHaveProperty("errorCounts");
+      expect(order).toEqual(["b", "a"]);
+      const bAt = r.text.indexOf("插件 b（ERR_B）");
+      const aAt = r.text.indexOf("插件 a（ERR_A）");
+      expect(bAt).toBeGreaterThanOrEqual(0);
+      expect(aAt).toBeGreaterThan(bAt);
+      expect(r.text).toContain("a 原因");
+      expect(r.text).toContain("b 原因");
+      expect(genericSpy).not.toHaveBeenCalled();
+    } finally {
+      genericSpy.mockRestore();
+    }
+  });
+
+  it("显式 builtin:web 只走内置通用抓取，不调用插件钩子或 fetch", async () => {
+    let hookCalls = 0;
+    const provider = plugin(
+      "intercept",
+      async () => {
+        hookCalls += 1;
+        return textSuccess("插件正文");
+      },
+      {
+        enabled: () => {
+          hookCalls += 1;
+          return true;
+        },
+        match: () => {
+          hookCalls += 1;
+          return true;
+        },
+      },
+    );
+    const cfg = makeConfig();
+    cfg.plugins.registry = createFetchProviderRegistry([provider]);
+    const svc = createFetchService(cfg, silentLogger);
+    const r = await svc.fetch({
+      url: `${targetBase}/normal`,
+      source: "builtin:web",
+    });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.text).toContain("正常内容");
+    expect(hookCalls).toBe(0);
+  });
+
+  it("显式来源未知、禁用或不匹配返回 FETCH_SOURCE_INVALID 且不出站", async () => {
+    const genericSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(
+      new Error("不应出站"),
+    );
+    try {
+      let pluginCalls = 0;
+      const other = plugin("other", async () => {
+        pluginCalls += 1;
+        return textSuccess("other");
+      });
+      const makeService = (providers: FetchProvider[]) => {
+        const cfg = makeConfig();
+        cfg.plugins.registry = createFetchProviderRegistry(providers);
+        return createFetchService(cfg, silentLogger);
+      };
+
+      const unknown = await makeService([other]).fetch({
+        url: "https://invalid-source.example/page",
+        source: "missing",
+      });
+      const disabledProvider = plugin(
+        "disabled-plugin",
+        async () => {
+          pluginCalls += 1;
+          return textSuccess("disabled");
+        },
+        { enabled: () => false },
+      );
+      const disabled = await makeService([other, disabledProvider]).fetch({
+        url: "https://invalid-source.example/page",
+        source: "disabled-plugin",
+      });
+      const noMatchProvider = plugin(
+        "no-match-plugin",
+        async () => {
+          pluginCalls += 1;
+          return textSuccess("no-match");
+        },
+        { match: () => false },
+      );
+      const noMatch = await makeService([other, noMatchProvider]).fetch({
+        url: "https://invalid-source.example/page",
+        source: "no-match-plugin",
+      });
+
+      expect(unknown).toMatchObject({ ok: false, code: "FETCH_SOURCE_INVALID" });
+      expect(unknown.text).toContain("[FETCH_SOURCE_INVALID]");
+      expect(unknown.text).toContain("missing");
+      expect(disabled).toMatchObject({ ok: false, code: "FETCH_SOURCE_INVALID" });
+      expect(disabled.text).toContain("禁用");
+      expect(disabled.text).toContain("disabled-plugin");
+      expect(noMatch).toMatchObject({ ok: false, code: "FETCH_SOURCE_INVALID" });
+      expect(noMatch.text).toContain("不匹配");
+      expect(noMatch.text).toContain("no-match-plugin");
+      expect(pluginCalls).toBe(0);
+      expect(genericSpy).not.toHaveBeenCalled();
+    } finally {
+      genericSpy.mockRestore();
+    }
+  });
+
+  it("回退中后续匹配钩子抛错只作选源失败，保留脱敏与前面失败报告且不出站", async () => {
+    const genericSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(
+      new Error("不应出站"),
+    );
+    try {
+      let brokenFetch = 0;
+      let laterFetch = 0;
+      const first = plugin("first", async () => ({
+        ok: false,
+        errorCode: "FIRST_CODE",
+        errorMessage: "首个原因",
+      }));
+      const broken = plugin(
+        "broken",
+        async () => {
+          brokenFetch += 1;
+          return textSuccess("broken");
+        },
+        {
+          match: () => {
+            throw new Error("raw hook secret");
+          },
+        },
+      );
+      const later = plugin("later", async () => {
+        laterFetch += 1;
+        return textSuccess("later");
+      });
+      const cfg = makeConfig();
+      cfg.plugins.registry = createFetchProviderRegistry([first, broken, later]);
+      const svc = createFetchService(cfg, silentLogger);
+      const r = await svc.fetch({ url: "https://hook.example/page" });
+      expect(r).toMatchObject({ ok: false, code: "FETCH_NETWORK" });
+      expect(r.text).toContain("[FETCH_NETWORK] 取件插件匹配失败");
+      expect(r.text).toContain("插件 first（FIRST_CODE）：首个原因");
+      expect(r.text).not.toContain("raw hook secret");
+      expect(brokenFetch).toBe(0);
+      expect(laterFetch).toBe(0);
+      expect(genericSpy).not.toHaveBeenCalled();
+    } finally {
+      genericSpy.mockRestore();
+    }
+  });
+
+  it("回退共享一次总期限：剩余期限耗尽即超时且不再尝试后续插件", async () => {
+    vi.useFakeTimers();
+    try {
+      const order: string[] = [];
+      let secondSignal: AbortSignal | undefined;
+      const first = plugin("first", async () => {
+        order.push("first");
+        await new Promise<void>((resolve) => setTimeout(resolve, 60));
+        return { ok: false, errorCode: "FIRST", errorMessage: "失败" };
+      });
+      const second = plugin("second", async (_url, ctx) => {
+        order.push("second");
+        secondSignal = ctx.signal;
+        return await new Promise<never>(() => {});
+      });
+      const third = plugin("third", async () => {
+        order.push("third");
+        return textSuccess("third");
+      });
+      const cfg = makeConfig({ fetch: { timeout_ms: 100 } });
+      cfg.plugins.registry = createFetchProviderRegistry([first, second, third]);
+      const svc = createFetchService(cfg, silentLogger);
+      const pending = svc.fetch({ url: "https://deadline.example/page" });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(order).toEqual(["first", "second"]);
+      expect(secondSignal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(40);
+      const r = await pending;
+      expect(r).toMatchObject({ ok: false, code: "FETCH_TIMEOUT" });
+      expect(r.text).toContain("100ms");
+      expect(secondSignal?.aborted).toBe(true);
+      expect(order).toEqual(["first", "second"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("回退期间取消立即终止且不再尝试后续插件", async () => {
+    const order: string[] = [];
+    let markStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first = plugin("first", async () => {
+      order.push("first");
+      markStarted();
+      await gate;
+      return { ok: false, errorCode: "FIRST", errorMessage: "失败" };
+    });
+    const second = plugin("second", async () => {
+      order.push("second");
+      return textSuccess("second");
+    });
+    const cfg = makeConfig();
+    cfg.plugins.registry = createFetchProviderRegistry([first, second]);
+    const svc = createFetchService(cfg, silentLogger);
+    const controller = new AbortController();
+    const pending = svc.fetch({
+      url: "https://cancel-fallback.example/page",
+      signal: controller.signal,
+    });
+    await started;
+    controller.abort();
+    const r = await pending;
+    expect(r).toMatchObject({
+      ok: false,
+      code: "FETCH_TIMEOUT",
+      text: expect.stringContaining("取消"),
+    });
+    expect(order).toEqual(["first"]);
+    release();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(order).toEqual(["first"]);
+  });
+});
+
 describe("fetch JS 渲染判定（render 参数）", () => {
   const renderedLong =
     "<html><head><title>渲染页</title></head><body><article><h1>渲染正文</h1><p>" +

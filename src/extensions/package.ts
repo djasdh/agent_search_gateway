@@ -13,14 +13,11 @@ import {
   type ExtensionManifest,
 } from "./manifest.js";
 import { isValidAdapterId } from "./repository/origin.js";
-import { AdapterError } from "./repository/index.js";
+import { AdapterError, type CatalogEntry } from "./repository/index.js";
 
 export const ADAPTER_META_FILE = "adapter.json";
-export const INSTALL_FILES = ["asg-extension.json", "index.mjs", "gateway.yaml"] as const;
-export type InstallFileName = (typeof INSTALL_FILES)[number];
-
 export const RECEIPT_FILE = ".installation.json";
-export const SHA256_RE = /^[0-9a-f]{64}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
 
 export const sha256Schema = z
   .string()
@@ -47,7 +44,7 @@ export type AdapterRequires = z.infer<typeof adapterRequiresSchema>;
 const adapterFilesSchema = z.strictObject({
   "asg-extension.json": sha256Schema,
   "index.mjs": sha256Schema,
-  "gateway.yaml": sha256Schema,
+  "gateway.yaml": sha256Schema.optional(),
 });
 
 const adapterMetadataSchema = z.strictObject({
@@ -61,18 +58,11 @@ const adapterMetadataSchema = z.strictObject({
 });
 
 export type AdapterMetadata = z.infer<typeof adapterMetadataSchema>;
+type FileDigests = AdapterMetadata["files"];
+export type InstallFileName = keyof FileDigests;
+export type InstallFileContents = { [Name in keyof FileDigests]: Uint8Array };
 
-export interface CatalogIdentity {
-  adapterId: string;
-  version: string;
-  name: string;
-  gatewayMin: string;
-  packageSha256: string;
-  requires: AdapterRequires;
-  objects: readonly string[];
-}
-
-export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -92,10 +82,6 @@ function schemaError(label: string, error: z.ZodError): AdapterError {
   );
 }
 
-export function sha256Hex(data: Uint8Array | string): string {
-  return createHash("sha256").update(data).digest("hex");
-}
-
 function decodeUtf8(raw: Uint8Array, label: string, code: string): string {
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(raw);
@@ -112,14 +98,6 @@ function parseJson(raw: Uint8Array, label: string, code: string): unknown {
     const reason = error instanceof Error ? error.message : String(error);
     throw new AdapterError(code, `${label} 不是合法 JSON：${reason}`);
   }
-}
-
-function parseJsonRecord(raw: Uint8Array, label: string, code: string): unknown {
-  const value = parseJson(raw, label, code);
-  if (!isPlainRecord(value)) {
-    throw new AdapterError(code, `${label} 顶层必须是对象`);
-  }
-  return value;
 }
 
 function parseSemVer(value: string): { core: number[]; pre: string[] } | null {
@@ -153,7 +131,7 @@ function comparePrerelease(left: string[], right: string[]): number {
 }
 
 /** SemVer 2.0.0 优先级比较：a > b 返回正数。 */
-export function compareSemVer(left: string, right: string): number {
+function compareSemVer(left: string, right: string): number {
   const a = parseSemVer(left);
   const b = parseSemVer(right);
   if (!a || !b) return 0;
@@ -164,7 +142,7 @@ export function compareSemVer(left: string, right: string): number {
   return comparePrerelease(a.pre, b.pre);
 }
 
-export function assertGatewayCompatible(gatewayMin: string): void {
+function assertGatewayCompatible(gatewayMin: string): void {
   if (!parseSemVer(gatewayMin)) {
     throw new AdapterError(
       "ADAPTER_INCOMPATIBLE",
@@ -177,12 +155,6 @@ export function assertGatewayCompatible(gatewayMin: string): void {
       `适配器要求网关版本 >= ${gatewayMin}，当前为 ${GATEWAY_VERSION}`,
     );
   }
-}
-
-export function parseRequires(value: unknown, label = "requires"): AdapterRequires {
-  const parsed = adapterRequiresSchema.safeParse(value);
-  if (!parsed.success) throw schemaError(label, parsed.error);
-  return parsed.data;
 }
 
 function assertCompatibleMeta(record: Record<string, unknown>): void {
@@ -201,8 +173,8 @@ function assertCompatibleMeta(record: Record<string, unknown>): void {
 }
 
 /** 解析 adapter.json 原始字节；检查 schema/kind/gateway_min 兼容性与字段契约。 */
-export function parseAdapterMetadata(raw: Uint8Array): AdapterMetadata {
-  const record = parseJsonRecord(raw, ADAPTER_META_FILE, "ADAPTER_INTEGRITY_FAILED");
+function parseAdapterMetadata(raw: Uint8Array): AdapterMetadata {
+  const record = parseJson(raw, ADAPTER_META_FILE, "ADAPTER_INTEGRITY_FAILED");
   if (!isPlainRecord(record)) {
     throw new AdapterError("ADAPTER_INTEGRITY_FAILED", `${ADAPTER_META_FILE} 顶层必须是对象`);
   }
@@ -213,12 +185,12 @@ export function parseAdapterMetadata(raw: Uint8Array): AdapterMetadata {
   return parsed.data;
 }
 
-export function verifyFileDigest(
+function verifyFileDigest(
   name: string,
   bytes: Uint8Array,
   expected: string,
 ): void {
-  const actual = sha256Hex(bytes);
+  const actual = createHash("sha256").update(bytes).digest("hex");
   if (actual !== expected) {
     throw new AdapterError(
       "ADAPTER_INTEGRITY_FAILED",
@@ -227,17 +199,12 @@ export function verifyFileDigest(
   }
 }
 
-export function verifyInstallFileHashes(
-  meta: AdapterMetadata,
-  files: Record<InstallFileName, Uint8Array>,
-): void {
-  for (const name of INSTALL_FILES) {
-    verifyFileDigest(name, files[name], meta.files[name]);
-  }
+export function manifestUsesMcp(manifest: ExtensionManifest): boolean {
+  return manifest.services?.includes("mcp") === true;
 }
 
 /** 解析安装文件 asg-extension.json 并校验其身份、入口与 V1 约束。 */
-export function parsePackageManifest(
+function parsePackageManifest(
   raw: Uint8Array,
   expectedId: string,
   expectedVersion: string,
@@ -294,13 +261,10 @@ function requireIntegrity(condition: boolean, message: string): void {
 
 /** 目录索引与包内元数据/manifest 的一致性校验；不一致按完整性失败。 */
 export function validateCatalogIdentity(
-  entry: CatalogIdentity,
+  entry: CatalogEntry,
   meta: AdapterMetadata,
   manifest: ExtensionManifest,
 ): void {
-  requireIntegrity(entry.adapterId === meta.id, "目录索引 adapterId 与包不一致");
-  requireIntegrity(entry.version === meta.version, "目录索引 version 与 adapter.json 不一致");
-  requireIntegrity(entry.version === manifest.version, "目录索引 version 与 manifest 不一致");
   requireIntegrity(entry.name === manifest.name, "目录索引 name 与 manifest 不一致");
   requireIntegrity(
     entry.gatewayMin === meta.gateway_min,
@@ -317,13 +281,7 @@ export function validateCatalogIdentity(
 }
 
 /** 校验私有 gateway.yaml 的文本形态；绑定解析由 bindings 模块完成具体约束。 */
-export function validatePrivateConfig(raw: Uint8Array, manifest: ExtensionManifest): void {
-  if (!manifest.services?.includes("mcp")) {
-    throw new AdapterError(
-      "ADAPTER_CONFIG_INVALID",
-      "V1 适配器包 manifest.services 必须包含 mcp",
-    );
-  }
+function validatePrivateConfig(raw: Uint8Array, manifest: ExtensionManifest): void {
   const text = decodeUtf8(raw, "gateway.yaml", "ADAPTER_CONFIG_INVALID");
   try {
     parseAdapterBindings(text, manifest);
@@ -332,4 +290,52 @@ export function validatePrivateConfig(raw: Uint8Array, manifest: ExtensionManife
     const reason = error instanceof Error ? error.message : String(error);
     throw new AdapterError("ADAPTER_CONFIG_INVALID", `gateway.yaml 校验失败：${reason}`);
   }
+}
+
+/** 校验 adapter.json 原始字节摘要、schema 身份与版本；不含安装文件读取。 */
+export function validateAdapterMetadata(
+  raw: Uint8Array,
+  expectedPackageSha256: string,
+  expectedId: string,
+  expectedVersion: string,
+): AdapterMetadata {
+  verifyFileDigest(ADAPTER_META_FILE, raw, expectedPackageSha256);
+  const meta = parseAdapterMetadata(raw);
+  requireIntegrity(
+    meta.id === expectedId,
+    `adapter.json id ${meta.id} 与期望 ${expectedId} 不一致`,
+  );
+  requireIntegrity(
+    meta.version === expectedVersion,
+    `adapter.json version ${meta.version} 与期望 ${expectedVersion} 不一致`,
+  );
+  return meta;
+}
+
+/**
+ * 按 adapter.json 声明读取并校验安装文件，预检与安装重读共用。
+ * 非 MCP 只读取 asg-extension.json 与 index.mjs，不请求 gateway.yaml。
+ */
+export async function readValidatedInstallFiles(
+  meta: AdapterMetadata,
+  readFile: (name: InstallFileName) => Promise<Uint8Array>,
+): Promise<{ manifest: ExtensionManifest; files: InstallFileContents }> {
+  const manifestRaw = await readFile("asg-extension.json");
+  verifyFileDigest("asg-extension.json", manifestRaw, meta.files["asg-extension.json"]);
+  const manifest = parsePackageManifest(manifestRaw, meta.id, meta.version);
+  const gatewayHash = meta.files["gateway.yaml"];
+  requireIntegrity(
+    manifestUsesMcp(manifest) === (gatewayHash !== undefined),
+    "仅当 manifest.services 包含 mcp 时，adapter.json 的 files 必须声明 gateway.yaml",
+  );
+  const entryRaw = await readFile("index.mjs");
+  verifyFileDigest("index.mjs", entryRaw, meta.files["index.mjs"]);
+  const files: InstallFileContents = { "asg-extension.json": manifestRaw, "index.mjs": entryRaw };
+  if (gatewayHash !== undefined) {
+    const gatewayRaw = await readFile("gateway.yaml");
+    verifyFileDigest("gateway.yaml", gatewayRaw, gatewayHash);
+    validatePrivateConfig(gatewayRaw, manifest);
+    files["gateway.yaml"] = gatewayRaw;
+  }
+  return { manifest, files };
 }

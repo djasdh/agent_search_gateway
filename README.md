@@ -17,6 +17,10 @@
 
 ## 扩展与适配器仓库
 
+ASG 负责发现、加载和调用插件。插件用 Extension V2 的 `provides` / `objects` 声明对外能力，用 `services` 声明自己需要的宿主服务。比如同一个 `fetch(url)`，可以由插件调用抓取 MCP、HTTP 接口或本机 CLI 来实现。官方 `asg-adapters` 工厂目前只生成 MCP 适配器，第三方仓库可发布其他实现。
+
+普通 URL 默认自动匹配插件，也可用 `fetch(url, source=抓取发现记录或来源ID)` 指定优先实现。执行失败只尝试其他匹配插件，回退成功返回正文和 `errorCounts`，全部失败才逐项报告。`web@` 引用仍走内置抓取。详见[选源与回退](docs/fetch-plugin-contract.md#普通-url-的选源与回退)。
+
 扩展可从静态适配器仓库安装。仓库列表在独立的 `<root>/repositories.yaml`，不写入 `gateway.yaml`；`official` 默认指向 `github:djasdh/asg-adapters` 的 `main`。生产端 `asg-adapters` 或网关项目发布到 GitHub 之前，可先用本地仓库验证：
 
 ```sh
@@ -25,7 +29,7 @@ asg --root /path/to/asg-root extensions search --repo local "天气"
 asg --root /path/to/asg-root extensions install local:open-meteo-cmer81
 ```
 
-`extensions repo list/add/remove/enable/disable/update` 管理仓库配置与索引缓存；`extensions install [repo:]adapterId` 精确安装并支持同源有效安装的离线复用（旧 GitHub Release 安装和 `extensions search` 保留，`extensions search --repo <name>` 查询仓库索引）。随包安装的私有 `gateway.yaml` 定义包内 MCP 来源，可在主配置用 `extensions.<id>.bindings.<source>.transport` 完整替换传输；覆盖只在当前 Node 宿主装配进程内合成，不写回磁盘、不隐式同步，也不热替换已加载版本。详见 [扩展开发与适配器仓库](docs/extensions.md)。
+`extensions repo list/add/remove/enable/disable/update` 管理仓库配置与索引缓存；`extensions install [repo:]adapterId` 精确安装并支持同源有效安装的离线复用（旧 GitHub Release 安装和 `extensions search` 保留，`extensions search --repo <name>` 查询仓库索引）。仅声明 `mcp` 服务的包随附私有 `gateway.yaml` 定义包内 MCP 来源，可在主配置用 `extensions.<id>.bindings.<source>.transport` 完整替换传输；覆盖只在当前 Node 宿主装配进程内合成，不写回磁盘、不隐式同步，也不热替换已加载版本。详见 [扩展开发与适配器仓库](docs/extensions.md)。
 
 ## Agent 接入：直接调用 `python`
 

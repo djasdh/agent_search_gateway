@@ -11,5 +11,5 @@ export type {
   FetchProviderRequirement,
   FetchProviderResult,
 } from "./types.js";
-export { createFetchProviderRegistry } from "./registry.js";
+export { createFetchProviderRegistry, FetchSourceInvalidError } from "./registry.js";
 export type { FetchProviderRegistry } from "./registry.js";

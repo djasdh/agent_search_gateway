@@ -19,6 +19,7 @@ import {
 import { parseManifest, type ExtensionManifest } from "../../src/extensions/manifest.js";
 import type { ObjectPlugin } from "../../src/extensions/objects.js";
 import { AdapterError } from "../../src/extensions/repository/index.js";
+import { discoverRepository } from "../../src/extensions/repository/discovery.js";
 import {
   createAdapterRuntime,
   ensureAdapterLoaded,
@@ -57,6 +58,8 @@ interface TestPackage {
   objects?: string[];
   entry: string;
   privateYaml?: string;
+  /** 缺省为 ["mcp"]；null 表示省略 services 字段；数组可为任意声明。 */
+  services?: string[] | null;
   requires?: { commands?: string[]; credentials?: string[] };
   configSchema?: Record<string, unknown>;
 }
@@ -109,6 +112,7 @@ function capabilitiesFor(pkg: TestPackage): unknown[] {
 
 function manifestObject(pkg: TestPackage): Record<string, unknown> {
   const provides = pkg.provides ?? ["fetch"];
+  const services = pkg.services === undefined ? ["mcp"] : pkg.services;
   return {
     id: pkg.id,
     name: `Demo ${pkg.id}`,
@@ -116,7 +120,7 @@ function manifestObject(pkg: TestPackage): Record<string, unknown> {
     api_version: 2,
     provides,
     entry: "index.mjs",
-    services: ["mcp"],
+    ...(services === null ? {} : { services }),
     ...(pkg.configSchema !== undefined ? { config_schema: pkg.configSchema } : {}),
     ...(pkg.objects !== undefined
       ? {
@@ -129,11 +133,41 @@ function manifestObject(pkg: TestPackage): Record<string, unknown> {
   };
 }
 
+function gatewayTextFor(pkg: TestPackage, manifest: Record<string, unknown>): string | undefined {
+  const usesMcp = Array.isArray(manifest.services) && manifest.services.includes("mcp");
+  if (!usesMcp && pkg.privateYaml === undefined) return undefined;
+  return pkg.privateYaml ?? privateYamlFor(pkg);
+}
+
+function installFilesFor(
+  manifestText: string,
+  entry: string,
+  gatewayText: string | undefined,
+): Record<string, string> {
+  const files: Record<string, string> = {
+    "asg-extension.json": manifestText,
+    "index.mjs": entry,
+  };
+  if (gatewayText !== undefined) files["gateway.yaml"] = gatewayText;
+  return files;
+}
+
+function sha256FileMap(files: Record<string, string>): Record<string, string> {
+  const digests: Record<string, string> = {};
+  for (const [name, content] of Object.entries(files)) digests[name] = sha256(content);
+  return digests;
+}
+
 function writePackage(repoDir: string, pkg: TestPackage): Record<string, unknown> {
   const dir = path.join(repoDir, "adapters", pkg.id);
   fs.mkdirSync(dir, { recursive: true });
-  const manifestText = JSON.stringify(manifestObject(pkg));
-  const gatewayText = pkg.privateYaml ?? privateYamlFor(pkg);
+  const manifest = manifestObject(pkg);
+  const manifestText = JSON.stringify(manifest);
+  const files = installFilesFor(
+    manifestText,
+    pkg.entry,
+    gatewayTextFor(pkg, manifest),
+  );
   const requires = {
     commands: pkg.requires?.commands ?? [],
     credentials: pkg.requires?.credentials ?? [],
@@ -145,15 +179,11 @@ function writePackage(repoDir: string, pkg: TestPackage): Record<string, unknown
     kind: "extension",
     gateway_min: "0.6.2",
     requires,
-    files: {
-      "asg-extension.json": sha256(manifestText),
-      "index.mjs": sha256(pkg.entry),
-      "gateway.yaml": sha256(gatewayText),
-    },
+    files: sha256FileMap(files),
   });
-  fs.writeFileSync(path.join(dir, "asg-extension.json"), manifestText, "utf8");
-  fs.writeFileSync(path.join(dir, "index.mjs"), pkg.entry, "utf8");
-  fs.writeFileSync(path.join(dir, "gateway.yaml"), gatewayText, "utf8");
+  for (const [name, content] of Object.entries(files)) {
+    fs.writeFileSync(path.join(dir, name), content, "utf8");
+  }
   fs.writeFileSync(path.join(dir, "adapter.json"), adapterText, "utf8");
   return {
     adapterId: pkg.id,
@@ -201,6 +231,7 @@ function setupRepo(root: string, packages: TestPackage[]): string {
 
 interface RuntimeTestOptions {
   extensionConfig?: Record<string, unknown>;
+  extensionSecrets?: Record<string, unknown>;
   env?: NodeJS.ProcessEnv;
   importModule?: LoadExtensionsOptions["importModule"];
 }
@@ -208,6 +239,9 @@ interface RuntimeTestOptions {
 function loaderOptions(options: RuntimeTestOptions): LoadExtensionsOptions {
   return {
     ...(options.extensionConfig !== undefined ? { extensionConfig: options.extensionConfig } : {}),
+    ...(options.extensionSecrets !== undefined
+      ? { extensionSecrets: options.extensionSecrets }
+      : {}),
     ...(options.env !== undefined ? { env: options.env } : {}),
     ...(options.importModule !== undefined ? { importModule: options.importModule } : {}),
   };
@@ -417,7 +451,7 @@ async function expectInMemorySearchAndResolve(
   expect(outcome.results?.[0]?.text).toContain("dyn hit");
   const resolved = await objectPlugin.resolve("note=1");
   expect(resolved.type).toBe("note");
-  expect(registry.find(new URL("https://dyn.example/after"), {})?.id).toBe("dyn-adapter");
+  expect(registry.candidates(new URL("https://dyn.example/after")).next().value).toMatchObject({ id: "dyn-adapter" });
 }
 
 function fetchEntry(id: string, hostname: string): string {
@@ -481,6 +515,7 @@ afterEach(async () => {
   delete process.env.ASG_ADAPTER_MISSING_CREDENTIAL;
   for (const name of TEST_ENV_NAMES) delete process.env[name];
   delete (globalThis as Record<string, unknown>).__asgUnavailableEngineCalls;
+  delete (globalThis as Record<string, unknown>).__asgDynamicFetchAvailable;
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -509,14 +544,14 @@ describe("AdapterRuntime 动态安装与可见性", () => {
       version: "1.0.0",
       installed: true,
       loaded: true,
-      available: true,
+      available: "full",
       changed: true,
     });
     expect(typeof ack.packageSha256).toBe("string");
-    expect(runtime.loaded.get("dyn-adapter")).toMatchObject({ available: true });
+    expect(runtime.loaded.get("dyn-adapter")).toMatchObject({ available: "full" });
     expect(objectsRef.has("dyn-adapter")).toBe(true);
     expect(loader.result.objects.get("dyn-adapter")?.objects[0]?.type).toBe("note");
-    expect(registry.find(new URL("https://dyn.example/a"), {})?.id).toBe("dyn-adapter");
+    expect(registry.candidates(new URL("https://dyn.example/a")).next().value).toMatchObject({ id: "dyn-adapter" });
     expect(allProviders().some((provider) => provider.id === "gateway.search:dyn-adapter")).toBe(true);
 
     const outcome = await searchService.search({
@@ -539,7 +574,7 @@ describe("AdapterRuntime 动态安装与可见性", () => {
     await expectInMemorySearchAndResolve(searchService, objectPlugin!, registry);
   });
 
-  it("缺少命令/凭据/必要配置仍加载，返回 available=false 与三数组 missing", async () => {
+  it("缺少命令/凭据/必要配置仍加载，返回 available=none 与三数组 missing", async () => {
     const root = tempRoot();
     setupRepo(root, [
       {
@@ -564,16 +599,16 @@ describe("AdapterRuntime 动态安装与可见性", () => {
     const { runtime } = await loadBeforeInstall(root);
 
     const depsAck = await runtime.install("local:needs-deps");
-    expect(depsAck.available).toBe(false);
+    expect(depsAck.available).toBe("none");
     expect(depsAck.missing).toEqual({
       commands: ["asg-definitely-missing-command"],
       credentials: ["ASG_ADAPTER_MISSING_CREDENTIAL"],
       configuration: [],
     });
-    expect(runtime.loaded.get("needs-deps")?.available).toBe(false);
+    expect(runtime.loaded.get("needs-deps")?.available).toBe("none");
 
     const configAck = await runtime.install("local:needs-config");
-    expect(configAck.available).toBe(false);
+    expect(configAck.available).toBe("none");
     expect(configAck.missing).toMatchObject({
       commands: [],
       credentials: [],
@@ -739,7 +774,7 @@ describe("正式 loader 启动校验收据与 single-flight", () => {
     expect(second.fetch.map((item) => item.id)).toEqual(["persisted-one"]);
     const secondRuntime = createAdapterRuntime({ root, loader: secondLoader });
     expect(secondRuntime.loaded.get("persisted-one")).toMatchObject({
-      available: true,
+      available: "full",
       receipt: { id: "persisted-one", version: "1.0.0" },
     });
 
@@ -914,11 +949,11 @@ describe("生效 transport 的依赖检测与覆盖", () => {
       },
     });
     const okAck = await runtime.install("local:cmd-override");
-    expect(okAck).toMatchObject({ available: true, loaded: true });
+    expect(okAck).toMatchObject({ available: "full", loaded: true });
     expect(okAck).not.toHaveProperty("missing");
 
     const badAck = await runtime.install("local:cmd-missing");
-    expect(badAck.available).toBe(false);
+    expect(badAck.available).toBe("none");
     expect(badAck.missing).toEqual({
       commands: ["/path/to/missing-python"],
       credentials: [],
@@ -958,7 +993,7 @@ describe("生效 transport 的依赖检测与覆盖", () => {
       },
     });
     const envAck = await runtime.install("local:env-placeholder");
-    expect(envAck.available).toBe(false);
+    expect(envAck.available).toBe("none");
     expect(envAck.missing).toEqual({
       commands: [],
       credentials: ["ASG_ADAPTER_MISSING_TRANSPORT_ENV"],
@@ -966,7 +1001,7 @@ describe("生效 transport 的依赖检测与覆盖", () => {
     });
 
     const configAck = await runtime.install("local:config-placeholder");
-    expect(configAck.available).toBe(false);
+    expect(configAck.available).toBe("none");
     expect(configAck.missing).toMatchObject({
       commands: [],
       credentials: [],
@@ -1004,7 +1039,7 @@ describe("生效 transport 的依赖检测与覆盖", () => {
       },
     });
     const ack = await runtime.install("local:engine-config-placeholder");
-    expect(ack.available).toBe(false);
+    expect(ack.available).toBe("none");
     expect(ack.missing).toMatchObject({
       commands: [],
       credentials: [],
@@ -1027,7 +1062,7 @@ describe("生效 transport 的依赖检测与覆盖", () => {
     ]);
     const { runtime } = await loadBeforeInstall(root);
     const ack = await runtime.install("local:args-placeholder");
-    expect(ack.available).toBe(false);
+    expect(ack.available).toBe("none");
     expect(ack.missing).toEqual({
       commands: [],
       credentials: [],
@@ -1059,7 +1094,88 @@ describe("生效 transport 的依赖检测与覆盖", () => {
       env: { ...process.env, PATH: binDir, PATHEXT: ".CMD" },
     });
     const ack = await runtime.install("local:win-command");
-    expect(ack).toMatchObject({ available: true, loaded: true });
+    expect(ack).toMatchObject({ available: "full", loaded: true });
+  });
+});
+
+describe("非 MCP 仓库包与混合服务", () => {
+  it("非 MCP 包跳过 gateway.yaml 与私有绑定解析，不绑定主配置 MCP", async () => {
+    const root = tempRoot();
+    const repoDir = setupRepo(root, [
+      {
+        id: "plain-http",
+        services: ["http"],
+        entry: fetchEntry("plain-http", "plain.example"),
+      },
+      {
+        id: "plain-missing",
+        services: null,
+        entry: fetchEntry("plain-missing", "plain-missing.example"),
+      },
+    ]);
+    // 仓库中的同名附加路径不得被非 MCP 预检请求或写入安装目录。
+    fs.mkdirSync(path.join(repoDir, "adapters", "plain-http", "gateway.yaml"));
+    const { loader, registry, runtime } = await loadBeforeInstall(root, {
+      extensionConfig: {
+        "plain-http": {
+          mcp_sources: ["main_source"],
+          bindings: {
+            not_declared: { transport: { type: "stdio", command: "/bin/true" } },
+          },
+        },
+      },
+    });
+    const ack = await runtime.install("local:plain-http");
+    expect(ack).toMatchObject({
+      available: "full",
+      installed: true,
+      loaded: true,
+      changed: true,
+    });
+    expect(ack).not.toHaveProperty("missing");
+    expect(fs.readdirSync(path.join(root, "data", "extensions", "plain-http")).sort()).toEqual([
+      ".installation.json",
+      "adapter.json",
+      "asg-extension.json",
+      "index.mjs",
+    ]);
+    expect(registry.candidates(new URL("https://plain.example/a")).next().value).toMatchObject({ id: "plain-http" });
+    const reused = await runtime.install("local:plain-http");
+    expect(reused).toMatchObject({ changed: false, available: "full" });
+
+    const missingServices = await runtime.install("local:plain-missing");
+    expect(missingServices).toMatchObject({ available: "full", installed: true, loaded: true });
+    expect(
+      fs.existsSync(path.join(root, "data", "extensions", "plain-missing", "gateway.yaml")),
+    ).toBe(false);
+
+    const scanLoader = new ExtensionLoader(root);
+    const scanned = await scanLoader.scan();
+    expect(scanned.errors).toEqual([]);
+    expect(scanLoader.loadedAdapters.has("plain-http")).toBe(true);
+    expect(scanLoader.loadedAdapters.has("plain-missing")).toBe(true);
+    expect(loader.result.fetch.map((item) => item.id).sort()).toEqual([
+      "plain-http",
+      "plain-missing",
+    ]);
+  });
+
+  it("混合服务含 mcp 的包仍须携带并校验 gateway.yaml", async () => {
+    const root = tempRoot();
+    setupRepo(root, [
+      {
+        id: "mixed-mcp",
+        provides: ["search"],
+        services: ["http", "mcp"],
+        entry: mcpSearchEntry("mixed-mcp"),
+      },
+    ]);
+    const { runtime } = await loadBeforeInstall(root);
+    const ack = await runtime.install("local:mixed-mcp");
+    expect(ack).toMatchObject({ available: "full", installed: true, loaded: true });
+    expect(
+      fs.readdirSync(path.join(root, "data", "extensions", "mixed-mcp")),
+    ).toContain("gateway.yaml");
   });
 });
 
@@ -1197,7 +1313,7 @@ describe("私有 MCP 实际回环", () => {
       { objectPlugins: loader.result.objects },
     );
     const directAck = await runtime.install("local:mcp-direct");
-    expect(directAck).toMatchObject({ available: true, loaded: true });
+    expect(directAck).toMatchObject({ available: "full", loaded: true });
     const directOutcome = await searchService.search({
       query: "direct-q",
       engines: "gateway.search:mcp-direct",
@@ -1210,7 +1326,7 @@ describe("私有 MCP 实际回环", () => {
 
     proxy.headers.length = 0;
     const overrideAck = await runtime.install("local:mcp-override");
-    expect(overrideAck).toMatchObject({ available: true, loaded: true });
+    expect(overrideAck).toMatchObject({ available: "full", loaded: true });
     expect(overrideAck).not.toHaveProperty("missing");
     const overrideOutcome = await searchService.search({
       query: "override-q",
@@ -1247,8 +1363,8 @@ describe("V1 可用性透传到本地发现与默认调度", () => {
     const { loader, registry, runtime } = await loadBeforeInstall(root);
     const falseAck = await runtime.install("local:avail-false");
     const trueAck = await runtime.install("local:avail-true");
-    expect(falseAck.available).toBe(false);
-    expect(trueAck.available).toBe(true);
+    expect(falseAck.available).toBe("none");
+    expect(trueAck.available).toBe("full");
 
     const common = {
       settings: defaultSettings(),
@@ -1288,5 +1404,462 @@ describe("V1 可用性透传到本地发现与默认调度", () => {
     });
     expect(outcome.ok).toBe(false);
     expect((globalThis as Record<string, unknown>)[counterKey]).toBe(0);
+  });
+});
+
+describe("包级三态与逐能力可用性", () => {
+  const dynamicFetchEntry = [
+    "export const fetch = {",
+    "  platform: 'demo',",
+    "  capabilities: [{ name: 'page' }],",
+    "  match: () => true,",
+    "  available: () => globalThis.__asgDynamicFetchAvailable === true,",
+    "  async fetch() { return { ok: true, status: 200, contentType: 'text/plain', bytes: Buffer.from('ok') }; },",
+    "};",
+    "",
+  ].join("\n");
+
+  const secretEngineEntry = [
+    "export const engine = {",
+    "  id: 'gateway.search:secret-search',",
+    "  group: 'gateway.search',",
+    "  name: 'secret-search',",
+    "  kind: 'gateway',",
+    "  requiresV2: ['secret:token'],",
+    "  capabilities: () => [{ category: 'dynnews', own: true, requiresQuery: true }],",
+    "  available: () => true,",
+    "  runtime: { kind: 'search', async search() { return { ok: true, results: [], latencyMs: 0 }; } },",
+    "};",
+    "",
+  ].join("\n");
+
+  const unavailableMixedEntry = [
+    "export const fetch = {",
+    "  platform: 'demo',",
+    "  capabilities: [{ name: 'page' }],",
+    "  match: () => true,",
+    "  available: () => false,",
+    "  async fetch() { return { ok: true, status: 200, contentType: 'text/plain', bytes: Buffer.from('ok') }; },",
+    "};",
+    "export const engine = {",
+    "  id: 'gateway.search:all-unavailable',",
+    "  group: 'gateway.search',",
+    "  name: 'all-unavailable',",
+    "  kind: 'gateway',",
+    "  capabilities: () => [{ category: 'dynnews', own: true, requiresQuery: true }],",
+    "  available: () => false,",
+    "  runtime: { kind: 'search', async search() { return { ok: true, results: [], latencyMs: 0 }; } },",
+    "};",
+    "",
+  ].join("\n");
+
+  const partialFetchObjectEntry = [
+    "export const fetch = {",
+    "  platform: 'demo',",
+    "  capabilities: [{ name: 'page' }],",
+    "  match: () => true,",
+    "  available: () => false,",
+    "  async fetch() { return { ok: true, status: 200, contentType: 'text/plain', bytes: Buffer.from('ok') }; },",
+    "};",
+    "export const resolve = async (address) => ({ type: 'note', data: { value: address } });",
+    "",
+  ].join("\n");
+
+  const partialSecretFetchEntry = [
+    "export const fetch = {",
+    "  platform: 'demo',",
+    "  capabilities: [{ name: 'page' }],",
+    "  match: () => true,",
+    "  async fetch() { return { ok: true, status: 200, contentType: 'text/plain', bytes: Buffer.from('ok') }; },",
+    "};",
+    "export const engine = {",
+    "  id: 'gateway.search:partial-secret',",
+    "  group: 'gateway.search',",
+    "  name: 'partial-secret',",
+    "  kind: 'gateway',",
+    "  requiresV2: ['secret:token'],",
+    "  capabilities: () => [{ category: 'dynnews', own: true, requiresQuery: true }],",
+    "  available: () => true,",
+    "  runtime: { kind: 'search', async search() { return { ok: true, results: [], latencyMs: 0 }; } },",
+    "};",
+    "",
+  ].join("\n");
+
+  const emptyCapabilitiesEntry = [
+    "export const engine = {",
+    "  id: 'gateway.search:no-capability',",
+    "  group: 'gateway.search',",
+    "  name: 'no-capability',",
+    "  kind: 'gateway',",
+    "  capabilities: () => [],",
+    "  available: () => true,",
+    "  runtime: { kind: 'search', async search() { return { ok: true, results: [], latencyMs: 0 }; } },",
+    "};",
+    "",
+  ].join("\n");
+
+  function localCommon(loader: ExtensionLoader, registry: FetchProviderRegistry) {
+    return {
+      settings: defaultSettings(),
+      secrets: defaultSecrets(),
+      logger: createSilentLogger(),
+      fetchProviders: registry.list(),
+      objectPlugins: loader.result.objects,
+      limit: 20,
+    };
+  }
+
+  it("唯一 fetch provider 自身 available=false 时包级为 none、逐能力为 false，且不冻结动态钩子", async () => {
+    const root = tempRoot();
+    setupRepo(root, [{ id: "false-fetch", entry: dynamicFetchEntry }]);
+    const { loader, registry, runtime } = await loadBeforeInstall(root);
+    (globalThis as Record<string, unknown>).__asgDynamicFetchAvailable = false;
+
+    const ack = await runtime.install("local:false-fetch");
+    expect(ack).toMatchObject({
+      available: "none",
+      installed: true,
+      loaded: true,
+    });
+    expect(ack).not.toHaveProperty("missing");
+
+    const repo = await discoverRepository(
+      root,
+      { repository: "local", query: "false-fetch", tool: "fetch", match: "exact" },
+      runtime.loaded,
+    );
+    expect(repo.results[0]).toMatchObject({
+      adapterId: "false-fetch",
+      tool: "fetch",
+      installed: true,
+      loaded: true,
+      available: false,
+    });
+
+    const common = localCommon(loader, registry);
+    const local = await searchCapabilityCatalog({
+      ...common,
+      query: "false-fetch",
+      tool: "fetch",
+      match: "exact",
+    });
+    expect(localDiscoverRow(local, "fetch", "false-fetch").available).toBe(false);
+
+    (globalThis as Record<string, unknown>).__asgDynamicFetchAvailable = true;
+    const recovered = await searchCapabilityCatalog({
+      ...common,
+      query: "false-fetch",
+      tool: "fetch",
+      match: "exact",
+    });
+    expect(localDiscoverRow(recovered, "fetch", "false-fetch").available).toBe(true);
+    const reused = await runtime.install("local:false-fetch");
+    expect(reused).toMatchObject({ changed: false, available: "full" });
+    const refreshed = await discoverRepository(root, { repository: "local", tool: "fetch" }, runtime.loaded);
+    expect(refreshed.results[0]).toMatchObject({ adapterId: "false-fetch", available: true });
+  });
+
+  it("唯一搜索引擎 requiresV2 secret 缺失时包级为 none，并报告凭据缺失", async () => {
+    const root = tempRoot();
+    setupRepo(root, [
+      { id: "secret-search", provides: ["search"], entry: secretEngineEntry },
+    ]);
+    const { loader, runtime } = await loadBeforeInstall(root);
+
+    const ack = await runtime.install("local:secret-search");
+    expect(ack).toMatchObject({
+      available: "none",
+      installed: true,
+      loaded: true,
+      missing: {
+        commands: [],
+        credentials: ["extensions.secret-search.token"],
+        configuration: [],
+      },
+    });
+
+    const repo = await discoverRepository(
+      root,
+      { repository: "local", query: "gateway.search:secret-search", tool: "search", match: "exact" },
+      runtime.loaded,
+    );
+    expect(repo.results[0]).toMatchObject({
+      adapterId: "secret-search",
+      sourceId: "gateway.search:secret-search",
+      installed: true,
+      loaded: true,
+      available: false,
+    });
+
+    const local = await searchCapabilityCatalog({
+      settings: defaultSettings(),
+      secrets: defaultSecrets(),
+      logger: createSilentLogger(),
+      fetchProviders: [],
+      objectPlugins: loader.result.objects,
+      query: "gateway.search:secret-search",
+      tool: "search",
+      match: "exact",
+      limit: 20,
+    });
+    expect(localDiscoverRow(local, "search", "gateway.search:secret-search").available).toBe(false);
+  });
+
+  it("唯一搜索引擎 requiresV2 secret 齐全时包级为 full，且逐能力为 true", async () => {
+    const root = tempRoot();
+    setupRepo(root, [
+      { id: "secret-search", provides: ["search"], entry: secretEngineEntry },
+    ]);
+    const { loader, runtime } = await loadBeforeInstall(root, {
+      extensionSecrets: { "secret-search": { token: "secret-value" } },
+    });
+
+    const ack = await runtime.install("local:secret-search");
+    expect(ack).toMatchObject({ available: "full", installed: true, loaded: true });
+    expect(ack).not.toHaveProperty("missing");
+
+    const repo = await discoverRepository(
+      root,
+      { repository: "local", query: "gateway.search:secret-search", tool: "search", match: "exact" },
+      runtime.loaded,
+    );
+    expect(repo.results[0]).toMatchObject({
+      adapterId: "secret-search",
+      installed: true,
+      loaded: true,
+      available: true,
+    });
+
+    const local = await searchCapabilityCatalog({
+      settings: defaultSettings(),
+      secrets: defaultSecrets(),
+      logger: createSilentLogger(),
+      fetchProviders: [],
+      objectPlugins: loader.result.objects,
+      query: "gateway.search:secret-search",
+      tool: "search",
+      match: "exact",
+      limit: 20,
+    });
+    expect(localDiscoverRow(local, "search", "gateway.search:secret-search").available).toBe(true);
+  });
+
+  it("全部能力 provider 自身不可用时包级为 none，逐能力均为 false", async () => {
+    const root = tempRoot();
+    setupRepo(root, [
+      {
+        id: "all-unavailable",
+        provides: ["search", "fetch"],
+        entry: unavailableMixedEntry,
+      },
+    ]);
+    const { loader, registry, runtime } = await loadBeforeInstall(root);
+
+    const ack = await runtime.install("local:all-unavailable");
+    expect(ack).toMatchObject({ available: "none", installed: true, loaded: true });
+    expect(ack).not.toHaveProperty("missing");
+
+    const [fetchRepo, searchRepo] = await Promise.all([
+      discoverRepository(
+        root,
+        { repository: "local", query: "all-unavailable", tool: "fetch", match: "exact" },
+        runtime.loaded,
+      ),
+      discoverRepository(
+        root,
+        { repository: "local", query: "gateway.search:all-unavailable", tool: "search", match: "exact" },
+        runtime.loaded,
+      ),
+    ]);
+    expect(fetchRepo.results[0]).toMatchObject({
+      adapterId: "all-unavailable",
+      installed: true,
+      loaded: true,
+      available: false,
+    });
+    expect(searchRepo.results[0]).toMatchObject({
+      adapterId: "all-unavailable",
+      installed: true,
+      loaded: true,
+      available: false,
+    });
+
+    const common = localCommon(loader, registry);
+    const [fetchLocal, searchLocal] = await Promise.all([
+      searchCapabilityCatalog({ ...common, query: "all-unavailable", tool: "fetch", match: "exact" }),
+      searchCapabilityCatalog({
+        ...common,
+        query: "gateway.search:all-unavailable",
+        tool: "search",
+        match: "exact",
+      }),
+    ]);
+    expect(localDiscoverRow(fetchLocal, "fetch", "all-unavailable").available).toBe(false);
+    expect(
+      localDiscoverRow(searchLocal, "search", "gateway.search:all-unavailable").available,
+    ).toBe(false);
+  });
+
+  it("唯一 fetch provider 不可用但 object 可用时包级为 partial，逐能力布尔互不影响", async () => {
+    const root = tempRoot();
+    setupRepo(root, [
+      {
+        id: "partial-fetch-object",
+        provides: ["fetch"],
+        objects: ["note"],
+        entry: partialFetchObjectEntry,
+      },
+    ]);
+    const { loader, registry, runtime } = await loadBeforeInstall(root);
+
+    const ack = await runtime.install("local:partial-fetch-object");
+    expect(ack).toMatchObject({ available: "partial", installed: true, loaded: true });
+    expect(ack).not.toHaveProperty("missing");
+
+    const [fetchRepo, objectRepo] = await Promise.all([
+      discoverRepository(
+        root,
+        { repository: "local", query: "partial-fetch-object", tool: "fetch", match: "exact" },
+        runtime.loaded,
+      ),
+      discoverRepository(
+        root,
+        { repository: "local", query: "note", tool: "object", match: "exact" },
+        runtime.loaded,
+      ),
+    ]);
+    expect(fetchRepo.results[0]).toMatchObject({
+      adapterId: "partial-fetch-object",
+      tool: "fetch",
+      installed: true,
+      loaded: true,
+      available: false,
+    });
+    expect(objectRepo.results[0]).toMatchObject({
+      adapterId: "partial-fetch-object",
+      tool: "object",
+      installed: true,
+      loaded: true,
+      available: true,
+    });
+
+    const common = localCommon(loader, registry);
+    const [fetchLocal, objectLocal] = await Promise.all([
+      searchCapabilityCatalog({
+        ...common,
+        query: "partial-fetch-object",
+        tool: "fetch",
+        match: "exact",
+      }),
+      searchCapabilityCatalog({
+        ...common,
+        query: "note",
+        tool: "object",
+        match: "exact",
+      }),
+    ]);
+    expect(
+      localDiscoverRow(fetchLocal, "fetch", "partial-fetch-object").available,
+    ).toBe(false);
+    expect(
+      localDiscoverRow(objectLocal, "object", "partial-fetch-object").available,
+    ).toBe(true);
+  });
+
+  it("引擎局部缺 secret 只影响搜索能力，fetch 仍可用时包级为 partial", async () => {
+    const root = tempRoot();
+    setupRepo(root, [
+      {
+        id: "partial-secret",
+        provides: ["search", "fetch"],
+        entry: partialSecretFetchEntry,
+      },
+    ]);
+    const { loader, registry, runtime } = await loadBeforeInstall(root);
+
+    const ack = await runtime.install("local:partial-secret");
+    expect(ack).toMatchObject({
+      available: "partial",
+      installed: true,
+      loaded: true,
+      missing: {
+        commands: [],
+        credentials: ["extensions.partial-secret.token"],
+        configuration: [],
+      },
+    });
+
+    const [searchRepo, fetchRepo] = await Promise.all([
+      discoverRepository(
+        root,
+        { repository: "local", query: "gateway.search:partial-secret", tool: "search", match: "exact" },
+        runtime.loaded,
+      ),
+      discoverRepository(
+        root,
+        { repository: "local", query: "partial-secret", tool: "fetch", match: "exact" },
+        runtime.loaded,
+      ),
+    ]);
+    expect(searchRepo.results[0]).toMatchObject({
+      adapterId: "partial-secret",
+      tool: "search",
+      available: false,
+    });
+    expect(fetchRepo.results[0]).toMatchObject({
+      adapterId: "partial-secret",
+      tool: "fetch",
+      available: true,
+    });
+
+    const common = localCommon(loader, registry);
+    const [searchLocal, fetchLocal] = await Promise.all([
+      searchCapabilityCatalog({
+        ...common,
+        query: "gateway.search:partial-secret",
+        tool: "search",
+        match: "exact",
+      }),
+      searchCapabilityCatalog({
+        ...common,
+        query: "partial-secret",
+        tool: "fetch",
+        match: "exact",
+      }),
+    ]);
+    expect(
+      localDiscoverRow(searchLocal, "search", "gateway.search:partial-secret").available,
+    ).toBe(false);
+    expect(localDiscoverRow(fetchLocal, "fetch", "partial-secret").available).toBe(true);
+  });
+
+  it("未声明任何能力时包级为 none，仓库中未声明的能力显示为 false", async () => {
+    const root = tempRoot();
+    setupRepo(root, [
+      {
+        id: "no-capability",
+        provides: ["search"],
+        entry: emptyCapabilitiesEntry,
+      },
+    ]);
+    const { runtime } = await loadBeforeInstall(root);
+
+    const ack = await runtime.install("local:no-capability");
+    expect(ack).toMatchObject({ available: "none", installed: true, loaded: true });
+    expect(ack).not.toHaveProperty("missing");
+    expect(runtime.loaded.get("no-capability")?.availableCapabilities.size).toBe(0);
+
+    const repo = await discoverRepository(
+      root,
+      { repository: "local", query: "gateway.search:no-capability", tool: "search", match: "exact" },
+      runtime.loaded,
+    );
+    expect(repo.results[0]).toMatchObject({
+      adapterId: "no-capability",
+      tool: "search",
+      installed: true,
+      loaded: true,
+      available: false,
+    });
   });
 });

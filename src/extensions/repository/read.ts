@@ -1,4 +1,4 @@
-/** 仓库快照读取与四文件包原始字节读取。 */
+/** 仓库快照与包文件原始字节读取。 */
 
 import {
   saveRepositoryCache,
@@ -179,7 +179,7 @@ async function readPackageBytes(
   return fetchHttpsPackageBytes(url, file, signal);
 }
 
-/** 读取四个包内文件的原始字节；只允许精确路径，校验 URL/重定向/大小/符号链接。 */
+/** 按白名单读取单个包文件的原始字节；只允许精确路径，校验 URL/重定向/大小/符号链接。 */
 export async function readPackageFile(
   snapshot: RepositorySnapshot,
   id: string,

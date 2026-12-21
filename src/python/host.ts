@@ -71,6 +71,7 @@ export function createPythonHost(options: PythonHostOptions): PythonHost {
         services,
         cwd: options.cwd,
         root: options.root,
+        warn: writeSafeWarning,
       });
       return { logger, bridge };
     } catch (error) {

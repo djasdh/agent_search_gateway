@@ -465,7 +465,13 @@ describe("asg extensions install 仓库适配器", () => {
       rest: ["install", "team:demo-adapter"],
     });
 
-    expect(mocks.ensurePersisted).toHaveBeenCalledWith("/root", "team:demo-adapter");
+    expect(mocks.ensurePersisted).toHaveBeenCalledWith(
+      "/root",
+      "team:demo-adapter",
+      undefined,
+      undefined,
+      expect.any(Function),
+    );
     expect(result.data).toMatchObject({
       id: "demo-adapter",
       repository: "team",
@@ -473,7 +479,7 @@ describe("asg extensions install 仓库适配器", () => {
       packageSha256: "b".repeat(64),
       installed: true,
       loaded: false,
-      available: false,
+      available: "none",
       changed: true,
       requires: { commands: ["npx"], credentials: ["API_KEY"] },
       restarted: false,
@@ -502,7 +508,13 @@ describe("asg extensions install 仓库适配器", () => {
       rest: ["install", "demo-adapter"],
     });
 
-    expect(mocks.ensurePersisted).toHaveBeenCalledWith("/root", "demo-adapter");
+    expect(mocks.ensurePersisted).toHaveBeenCalledWith(
+      "/root",
+      "demo-adapter",
+      undefined,
+      undefined,
+      expect.any(Function),
+    );
     expect(result.data).toMatchObject({ changed: false, repository: "official" });
     expect(result.human).toContain("已复用适配器");
     expect(result.human).toContain("未重复写入");
@@ -525,7 +537,13 @@ describe("asg extensions install 仓库适配器", () => {
       rest: ["install", "owner"],
     });
 
-    expect(mocks.ensurePersisted).toHaveBeenCalledWith("/root", "owner");
+    expect(mocks.ensurePersisted).toHaveBeenCalledWith(
+      "/root",
+      "owner",
+      undefined,
+      undefined,
+      expect.any(Function),
+    );
     expect(legacyInstall).not.toHaveBeenCalled();
     expect(result.data).toMatchObject({
       id: "owner",

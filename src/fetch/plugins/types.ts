@@ -6,9 +6,9 @@
  * 产物为 HTML 或 bytes + contentType，由 service 层决定落盘还是转文本。
  *
  * 契约要点：
- * - `match(url)` 只看 URL，不读配置；抛错时注册表停止选择并向上报告固定脱敏错误；
- * - `enabled(ctx)` 是统一的开关，返回 false 时注册表跳过并走通用抓取；抛错时同样停止；
- * - `available(ctx)` 只用于维护面（健康检查 / 列表），**不参与** `find`；
+ * - `match(url)` 只看 URL，不读配置；抛错时注册表停止选源并向上报告固定脱敏错误；
+ * - `enabled(ctx)` 是统一的开关，返回 false 时跳过该 provider 并继续匹配后续 provider；抛错时同样停止；
+ * - `available(ctx)` 只用于维护面（健康检查 / 列表），**不参与** URL 匹配；
  * - 实际 `fetch` 调用获得只读请求级 `ctx.signal`，元数据钩子不注入信号或基础设施服务。
  */
 import type { PluginContext, PluginPrivateContext } from "../../extensions/services.js";
@@ -40,7 +40,7 @@ export interface FetchProviderResult {
   errorCode?: string;
 }
 
-/** Provider 的能力声明（用于维护面 / 后续通道层；不影响 find）。 */
+/** Provider 的能力声明（用于维护面 / 后续通道层；不影响 URL 匹配）。 */
 export type FetchProviderRequirement =
   | { type: "config"; path: string; optional?: boolean }
   | { type: "secret"; path: string; optional?: boolean }
@@ -68,11 +68,11 @@ export interface FetchProvider {
   /** 该平台可用的通道（静态元数据；运行时执行仍由 provider 内部实现）。 */
   channels?: readonly FetchChannel[];
 
-  /** 是否接管该 URL：纯 URL 判断，不读配置、不抛错。 */
+  /** 是否接管该 URL：纯 URL 判断，不读配置；抛错时中止选源。 */
   match(url: URL): boolean;
-  /** 统一开关；返回 false 时注册表跳过该 provider 并走通用抓取。只拿私有上下文。 */
+  /** 统一开关；返回 false 时跳过该 provider 并继续匹配后续 provider。只拿私有上下文。 */
   enabled?(ctx: PluginPrivateContext): boolean;
-  /** 维护面可用性（健康检查 / 列表），不参与 find。只拿私有上下文。 */
+  /** 维护面可用性（健康检查 / 列表），不参与 URL 匹配。只拿私有上下文。 */
   available?(ctx: PluginPrivateContext): boolean;
   fetch(url: URL, ctx: FetchProviderContext): Promise<FetchProviderResult>;
 }

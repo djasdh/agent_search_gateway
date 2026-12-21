@@ -399,6 +399,7 @@ function activeProviders(ctx: EngineProviderContext): EngineProvider[] {
 }
 
 function collectProviderEntries(
+  providers: readonly EngineProvider[],
   ctx: EngineProviderContext,
   reverse: ReverseRouteConfig,
   warnings: string[],
@@ -406,7 +407,7 @@ function collectProviderEntries(
   ownedBy: Map<string, string>,
 ): CatalogProviderEntry[] {
   const entries: CatalogProviderEntry[] = [];
-  for (const provider of activeProviders(ctx)) {
+  for (const provider of providers) {
     const capsResult = resolveProviderCapabilities(provider, ctx, reverse.reverseCategory);
     warnings.push(...capsResult.warnings);
     const state = providerState(provider, ctx);
@@ -672,6 +673,21 @@ export function addNamedSource(catalog: SourceCatalog, id: string): void {
   mergeNamedCategories(catalog, descriptor);
 }
 
+/** 加载期只读取该插件的元数据，使用与本地能力目录相同的判定，不扫描其他提供方。 */
+export function describeExtensionEngine(
+  provider: EngineProvider,
+  ctx: EngineProviderContext,
+): SourceDescriptor {
+  const reverse = readReverseRouteConfig(ctx, {});
+  const ownedBy = new Map<string, string>();
+  const warnings: string[] = [];
+  const entries = collectProviderEntries([provider], ctx, reverse, warnings, [], ownedBy);
+  for (const message of warnings) ctx.logger?.warn(message);
+  const sources: SourceDescriptor[] = [];
+  appendProviderDescriptors(entries, reverse.reverseCategory, ownedBy, sources);
+  return sources[0]!;
+}
+
 /** 生成生效类别/源目录；纯函数、不缓存，调用方决定刷新边界。 */
 export function buildSourceCatalog(
   ctx: EngineProviderContext,
@@ -682,7 +698,7 @@ export function buildSourceCatalog(
   const sources: SourceDescriptor[] = [];
   const ownedBy = new Map<string, string>();
   const reverse = readReverseRouteConfig(ctx, options);
-  const entries = collectProviderEntries(ctx, reverse, warnings, conflicts, ownedBy);
+  const entries = collectProviderEntries(activeProviders(ctx), ctx, reverse, warnings, conflicts, ownedBy);
   appendProviderDescriptors(entries, reverse.reverseCategory, ownedBy, sources);
   const categoryMap = buildCategoryDefinitions(sources, reverse.reverseCategory);
   const byId = new Map(sources.map((source) => [source.id, source]));

@@ -209,11 +209,17 @@ function stubFetch(routes: Record<string, Route>): FetchCall[] {
   return calls;
 }
 
-async function waitForCalls(calls: readonly FetchCall[], expected: number): Promise<void> {
-  for (let attempt = 0; attempt < 100 && calls.length < expected; attempt += 1) {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-  if (calls.length < expected) throw new Error(`等待 fetch 调用超时：期望 ${expected}，实际 ${calls.length}`);
+/** 只在请求实际到达后推进模拟时钟，避免磁盘读取与测试调度竞争。 */
+function observeRoute(route: Route) {
+  let notify!: () => void;
+  const started = new Promise<void>((resolve) => { notify = resolve; });
+  return {
+    started,
+    handle(call: FetchCall) {
+      notify();
+      return route(call);
+    },
+  };
 }
 
 function cacheFilesOf(root: string): string[] {
@@ -598,11 +604,10 @@ describe("HTTPS 静态仓库与安全约束", () => {
 
     const controller = new AbortController();
     const pendingUrl = `${base}/repository.json`;
-    const calls = stubFetch({
-      [pendingUrl]: () => new Promise<Response>(() => {}),
-    });
+    const request = observeRoute(() => new Promise<Response>(() => {}));
+    stubFetch({ [pendingUrl]: request.handle });
     const pending = readRepository(root, repo, { signal: controller.signal });
-    await waitForCalls(calls, 1);
+    await request.started;
     controller.abort();
     await expectAbort(pending);
   });
@@ -610,13 +615,12 @@ describe("HTTPS 静态仓库与安全约束", () => {
   it("HTTPS fetch 挂起在 30s 总期限后归为 REPOSITORY_UNAVAILABLE", async () => {
     const root = tempRoot();
     const repo = repoOfOrigin({ type: "https", url: base });
-    const calls = stubFetch({
-      [`${base}/repository.json`]: () => new Promise<Response>(() => {}),
-    });
+    const request = observeRoute(() => new Promise<Response>(() => {}));
+    stubFetch({ [`${base}/repository.json`]: request.handle });
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     const pending = readRepository(root, repo);
     const failure = errorOf(pending);
-    await waitForCalls(calls, 1);
+    await request.started;
     await vi.advanceTimersByTimeAsync(HTTPS_REQUEST_TIMEOUT_MS);
     expect((await failure).code).toBe("REPOSITORY_UNAVAILABLE");
   });
@@ -625,29 +629,27 @@ describe("HTTPS 静态仓库与安全约束", () => {
     const root = tempRoot();
     const repo = repoOfOrigin({ type: "https", url: base });
     const routes = baseRoutes();
-    const calls = stubFetch(routes);
+    stubFetch(routes);
     const cached = await readRepository(root, repo);
     const warn = vi.fn();
 
-    routes[`${base}/repository.json`] = () => new Promise<Response>((resolve) => {
+    const redirect = observeRoute(() => new Promise<Response>((resolve) => {
       setTimeout(() => {
         resolve(new Response(null, {
           status: 302,
           headers: { location: `${base}/catalog/index.json` },
         }));
       }, 20_000);
-    });
-    routes[`${base}/catalog/index.json`] = () => new Response(
-      new ReadableStream({ start() {} }),
-      { status: 200 },
-    );
+    }));
+    const body = observeRoute(() => new Response(new ReadableStream()));
+    routes[`${base}/repository.json`] = redirect.handle;
+    routes[`${base}/catalog/index.json`] = body.handle;
 
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
-    const before = calls.length;
     const pending = readRepository(root, repo, { refresh: true, warn });
-    await waitForCalls(calls, before + 1);
+    await redirect.started;
     await vi.advanceTimersByTimeAsync(20_000);
-    await waitForCalls(calls, before + 2);
+    await body.started;
     await vi.advanceTimersByTimeAsync(HTTPS_REQUEST_TIMEOUT_MS - 20_000 - 1);
     await vi.advanceTimersByTimeAsync(1);
     const fallback = await pending;
@@ -655,14 +657,11 @@ describe("HTTPS 静态仓库与安全约束", () => {
     expect(fallback.fallback).toBe(true);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("刷新失败"));
 
-    routes[packageUrl("index.mjs")] = () => new Response(
-      new ReadableStream({ start() {} }),
-      { status: 200 },
-    );
-    const packageCallsBefore = calls.length;
+    const entry = observeRoute(() => new Response(new ReadableStream()));
+    routes[packageUrl("index.mjs")] = entry.handle;
     const packagePending = readPackageFile(cached, ADAPTER_ID, "index.mjs");
     const packageFailure = errorOf(packagePending);
-    await waitForCalls(calls, packageCallsBefore + 1);
+    await entry.started;
     await vi.advanceTimersByTimeAsync(HTTPS_REQUEST_TIMEOUT_MS);
     expect((await packageFailure).code).toBe("REPOSITORY_UNAVAILABLE");
   });

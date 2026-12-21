@@ -23,7 +23,7 @@
 
 | 路径 | 用途 | 插件可写 |
 | --- | --- | --- |
-| `<root>/data/extensions/<id>/` | 已安装插件目录：`asg-extension.json`（V2）、入口、私有 `gateway.yaml` 与自带只读资源；V1 仓库安装另含 `adapter.json` 与 `.installation.json` 收据 | 否 |
+| `<root>/data/extensions/<id>/` | 已安装插件目录：`asg-extension.json`（V2）与入口；V1 仓库安装另含 `adapter.json` 与 `.installation.json` 收据，使用 MCP 时还含私有 `gateway.yaml` | 否 |
 | `<root>/data/extension-data/<id>/` | 插件数据目录：`state.json`、`backends.json`、`backends/<backend-id>/`、`tmp/` | 是 |
 | `<root>/repositories.yaml` | 静态适配器仓库实例配置（独立于 `gateway.yaml`，不入库） | 否（由 CLI 或手工维护） |
 | `<root>/gateway.yaml` | 网关配置；`extensions.<id>.config` 由 CLI 或 setup 配置 API 写入，`extensions.<id>.storage_account`、`extensions.<id>.bindings.<source>.transport` 与顶层 `plugin_cache` / `plugin_index` 由宿主显式配置 | 仅 config API |
@@ -66,7 +66,7 @@ asg-extension.json（api_version: 2）
 | `fetch_channels` | V2 | 否 | 抓取通道声明，见 2.2 |
 | `search_engines` | V2 | 否 | 搜索源声明；可选、仅用于展示，见 2.3 |
 | `objects` | V2 | 否 | 业务对象声明，见 2.4；非空时入口需导出 `resolve` |
-| `services` | V2 | 否 | 基础设施服务声明；可省略或 `[]`，元素限 `"cache"` / `"index"` / `"http"` / `"fetch"` / `"browser"` / `"files"`，拒绝重复与未知项；不改变 `provides` |
+| `services` | V2 | 否 | 基础设施服务声明；可省略或 `[]`，元素限 `"cache"` / `"index"` / `"http"` / `"fetch"` / `"browser"` / `"files"` / `"mcp"`，拒绝重复与未知项；不改变 `provides` |
 
 platform 从 `fetch_channels[].id` 前缀派生。
 
@@ -329,6 +329,7 @@ ctx.http?: PluginHttp;
 ctx.fetch?: PluginFetch;
 ctx.browser?: PluginBrowser;
 ctx.files?: PluginFiles;
+ctx.mcp?: PluginMcp;
 ```
 
 第三方 `fetch` 实际调用还会收到只读的 `ctx.signal`（调用方取消与顶层 `fetch.timeout_ms` 整次总期限合并）；`enabled` / `available` 等元数据钩子与 `setup` 没有 `signal` 或任何服务；`resolve` 的 `signal` 通过 `options` 传入，不在 `ctx` 上。services 句柄仅当次调用有效、不得跨调用保存；`cache.remember` 共享 loader 内各服务默认跟随共享任务生命周期，普通调用受请求生命周期与关闭约束（契约 3.8 末节）。
@@ -361,7 +362,7 @@ interface PluginBackendState {
 - 服务句柄仅在实际调用（`runtime.search` / `fetch` / `resolve`）且 manifest 声明对应 `services`、可用性满足时注入；元数据钩子与 `setup` 不注入，未满足时字段缺省。缓存、索引、HTTP/抓取/浏览器与文件的完整 API、可用性、超时/取消及安全边界只以 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8 为准。
 - 持久缓存、向量索引（默认关闭，需 `plugin_index.enabled`、embedding 探针成功与 `sqlite-vec`）与文件授权/元数据共用宿主作用域，可用 `gateway.yaml → extensions.<manifest id>.storage_account` 作为稳定非敏感账户别名（独立于 `.config` / secret 与 `engine.account`；多账户插件仍须把业务用户维度纳入 key/索引身份）。
 - `ctx.files` 的持久读写授权按自身插件 + 账户隔离；开启 `fetch.files_route` 时返回的 `url` 属于公开的 `/files/<sha256>` 下载链接，不按账号鉴权，持有 URL 即可访问到 TTL/GC。
-- 第三方 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消与顶层 `fetch.timeout_ms` 整次总期限合并）；插件自有 HTTP / CLI 请求等应协作响应它。`fetch.timeout_ms`（默认 15000 ms）是 `fetch`、`web@` 与第三方对象读取共用的整次总期限，DNS、重定向、浏览器回退、插件请求与正文处理都不重置期限；宿主超时或调用方取消返回 `FETCH_TIMEOUT`。插件自身抛错、自设超时或主动中止仍走原契约（错误码透传或不回退的失败结果），不会伪装成宿主超时或调用方取消。
+- 第三方 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消与顶层 `fetch.timeout_ms` 整次总期限合并）；插件自有 HTTP / CLI 请求等应协作响应它。`fetch.timeout_ms`（默认 15000 ms）是 `fetch`、`web@` 与第三方对象读取共用的整次总期限，DNS、重定向、浏览器回退、插件切换与正文处理都不重置期限；宿主超时或调用方取消返回 `FETCH_TIMEOUT`。插件自身抛错、自设超时或主动中止视为该插件失败，仍可尝试其他匹配插件。
 - 第三方扩展的配置、密钥与后端只通过 `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends` 获取；基础设施只通过显式声明且可用的 `ctx.cache` / `ctx.index` / `ctx.http` / `ctx.fetch` / `ctx.browser` / `ctx.files` / `ctx.mcp`；
   `ctx.config` / `ctx.secrets` 仅供内置源使用，第三方搜索插件收到的是空对象。
   `ctx.logger` 可选，仅搜索端提供；fetch 与对象 `resolve` 不提供 `logger`。
@@ -717,7 +718,19 @@ repositories:
 - 未配置 `official` 时使用内置定义（`github:djasdh/asg-adapters` 的 `main`）；`official` 不允许改为其他仓库。未启用仓库不参与 `discover(repository=True)`；显式指定未配置或已禁用仓库报 `REPOSITORY_NOT_FOUND`，声明不符合 schema 报 `REPOSITORY_INVALID`。
 - **生产端 `asg-adapters` 或网关项目尚未发布到 GitHub 时，可先使用本地仓库**：把 `local.path` 指向本地 `asg-adapters` 检出目录（或在 CLI 添加该目录），用 `local:adapterId` 安装与 `discover(..., repository="local")` 发现，不需要先发布 GitHub Release/静态站点。发布后再改用 GitHub/HTTPS 来源或 `official`。
 
-生产端 `asg-adapters` 发布时仓库根须按协议提供 `repository.json`、`catalog/index.json` 与 `adapters/<adapterId>/`；每个适配器目录含必选的 `adapter.json`、`asg-extension.json`、单文件 `index.mjs`、私有 `gateway.yaml`，可选 `README.md`、`verification.json`、`generation.json`（可选文件不进入安装目录）。发布前必须通过正式 ASG 校验（真实 manifest、加载/运行验证，并从正式能力目录提取 `capabilities`）；`status` 是业务实测状态（`passed`/`partial`/`failed`/`untested`），不是完整性或安全性保证。包内容变化必须提高 `version`；发布顺序见协议 3.3。
+仓库根须按协议提供 `repository.json`、`catalog/index.json` 与 `adapters/<adapterId>/`。每个包都要提供 `adapter.json`、`asg-extension.json` 和单文件 `index.mjs`。仅当 manifest 的 `services` 含 `mcp` 时，还要提供私有 `gateway.yaml` 并在 `adapter.json.files` 列出其摘要。可选的 `README.md`、`verification.json`、`generation.json` 不进入安装目录。
+
+**同一能力可以有不同实现。** 例如下面三种插件都通过 `provides: ["fetch"]` 声明抓取能力，在 `index.mjs` 导出带 `match` 和 `fetch` 的 `fetch` 对象。调用者统一使用 `fetch(url)`，由[抓取插件匹配规则](fetch-plugin-contract.md#provider-契约)选出实现。
+
+| 插件如何抓取 | manifest 的 `services` | 实现与依赖 |
+| --- | --- | --- |
+| 调用抓取 MCP | `["mcp"]` | 用 `ctx.mcp.call` 调用私有 `gateway.yaml` 绑定的工具 |
+| 调用 HTTP 接口 | `["http"]` | 用 `ctx.http.request` 请求接口，按接口约定解析结果 |
+| 调用本机 CLI | 无需宿主服务时省略 | 插件自行调用命令，所需命令名写入 `adapter.json.requires.commands` |
+
+`services: ["fetch"]` 表示插件要**使用**宿主的网页抓取与提取服务，与插件是否**提供**抓取能力相互独立。官方 `asg-adapters` 工厂目前只生成 MCP 实现。
+
+发布前必须通过正式 ASG 校验（真实 manifest、加载/运行验证，并从正式能力目录提取 `capabilities`）；`status` 是业务实测状态（`passed`/`partial`/`failed`/`untested`），不是完整性或安全性保证。包内容变化必须提高 `version`；发布顺序见协议 3.3。
 
 网关端配置与安装示例（CLI 全局选项 `--root` 指向安装根）：
 
@@ -738,15 +751,16 @@ asg --root /path/to/asg-root extensions install local:open-meteo-cmer81
 ```python
 ack = install("local:open-meteo-cmer81")
 print(ack["id"], ack["version"], ack["changed"], ack["available"])
-place = fetch("open-meteo-cmer81@geocoding=Berlin")
-print(resolve(place["links"]["forecast"])["data"]["daily"])
+if ack["available"] == "full":
+    place = fetch("open-meteo-cmer81@geocoding=Berlin")
+    print(resolve(place["links"]["forecast"])["data"]["daily"])
 ```
 
-缺少 `requires.commands` / `credentials` 或必要配置不会阻止安装落盘和加载：Python `install` 返回 `available=False` 与 `missing` 对象（`commands` / `credentials` / `configuration` 三个数组），网关不会自动安装外部条件或探测上游；CLI 安装只报告依赖与磁盘状态。Python `install` 成功返回即对当前脚本与同一 Node 宿主的后续脚本可见；`install` 返回值不能传给 `search`。完整 Python 说明见 [Python MCP 与脚本](python.md)。
+Python `install` 的 `available` 为 `"full"`（全部可用）、`"partial"`（部分可用）或 `"none"`（均不可用）。安装后用 `discover` 查看各项能力的布尔值。`asg extensions install` 只持久化，不装配运行时，JSON 中为 `loaded: false`、`available: "none"`。Python `install` 成功返回即对当前脚本与同一 Node 宿主的后续脚本可见；`install` 返回值不能传给 `search`。完整 Python 说明见 [Python MCP 与脚本](python.md)。
 
 ### 6.2 私有 `gateway.yaml` 与用户绑定
 
-V1 安装包自带私有 `gateway.yaml`，随包安装到 `data/extensions/<id>/gateway.yaml`，不会合并进主配置。它必须是**非空映射**，只允许：
+使用 MCP 的 V1 包自带私有 `gateway.yaml`，随包安装到 `data/extensions/<id>/gateway.yaml`，不会合并进主配置。它必须是**非空映射**，只允许：
 
 ```yaml
 search:
@@ -950,7 +964,7 @@ export GITHUB_TOKEN=ghp_xxx
 
 - manifest 的 `id`、`backends[].id` 与 `entry` 都做了路径约束，安装目录不会逃出
   `data/extensions/`；setup 的写操作被限制在插件自己的 `data/extension-data/<id>`。
-- 静态仓库 V1 对所有来源都以原始字节核对索引 `packageSha256` 与 `adapter.json.files` 三个安装文件摘要，并校验路径/符号链接与单文件入口独立；不以提交锁定、HTTP 200 或文件存在代替摘要。安装/更新使用 staging 与原子替换，仓库缓存损坏或刷新失败保留上一份有效数据；`status` 不是完整性或安全性保证。旧式安装只接受 https 资产地址，并用 `SHA256SUMS` 校验 manifest 与 entry；setup 下载同样只允许 https，推荐始终提供 `sha256`。
+- 静态仓库 V1 对所有来源都以原始字节核对索引 `packageSha256` 与 `adapter.json.files` 声明的每个安装文件摘要，并校验路径/符号链接与单文件入口独立；不以提交锁定、HTTP 200 或文件存在代替摘要。安装/更新使用 staging 与原子替换，仓库缓存损坏或刷新失败保留上一份有效数据；`status` 不是完整性或安全性保证。旧式安装只接受 https 资产地址，并用 `SHA256SUMS` 校验 manifest 与 entry；setup 下载同样只允许 https，推荐始终提供 `sha256`。
 - 官方 id（`bilibili` / `weibo` / `cnki`）与普通第三方 id 一样安装/卸载。
 - 插件代码在网关进程内 import，**没有沙箱**；第三方插件只通过宿主注入的
   `ctx.pluginConfig` / `ctx.pluginSecrets` / `ctx.pluginBackends` 与 manifest 显式声明且可用的服务句柄
@@ -1000,10 +1014,8 @@ export GITHUB_TOKEN=ghp_xxx
      旧的非空字符串数组会被拒绝。platform 优先级为入口 `platform` > `fetch_channels[0].id` 前缀 > `manifest.id`；
      实际 `fetch` 调用注入只读 `ctx.signal`（调用方取消 + `fetch.timeout_ms` 整次总期限）与按声明可用的服务句柄；
      `enabled` / `available` 只拿私有上下文，不注入 `signal` 或任何服务；`match(url)` 保持原函数；
-     `enabled(ctx)` 返回 false 时跳过该 provider 并继续后续匹配/通用抓取；`enabled` 或 `match` 抛错会中止本次抓取请求，
-     不再视为未接管；`FetchService` 在通用缓存前唯一选源，`directFetch` 只接受已选中的 provider，
-     正常未匹配、显式禁用与 `web@` 通用路径保留通用抓取；
-     插件已接管后的自身失败结果直接返回，不再回退通用抓取或升级浏览器渲染；插件结果不写通用抓取缓存；
+      普通 URL 支持 `source` 指定优先来源，默认顺序匹配。插件执行失败仅尝试其他匹配插件，不转交内置抓取或浏览器；
+      自动未匹配、显式 `builtin:web` 与 `web@` 走通用抓取；插件结果不写通用抓取缓存。详见[选源与回退](fetch-plugin-contract.md#普通-url-的选源与回退)；
      宿主超时/取消返回 `FETCH_TIMEOUT`，插件自身异常仍走原契约；
    - `engine`：搜索源对象（必填 `id` / `group` / `name` / `runtime.search` / `capabilities`，
      `id` 必须为 `${group}:${name}`，`runtime.kind` 只允许 `search` / `reverse_image`）；
@@ -1025,7 +1037,7 @@ export GITHUB_TOKEN=ghp_xxx
    [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8。
 9. 同一批外部插件内 id 重复视为扩展自身错误；重复插件会被跳过并记录错误。
 10. 单个插件包加载失败只隔离该插件并记录错误，不影响其它插件与 MCP/CLI 装配；宿主级整体异常按上文导致首次 MCP 会话初始化失败（HTTP 500，可重试）或 CLI 明确失败。
-11. V1 仓库安装包在加载前校验收据与磁盘文件摘要；入口必须为单文件且不依赖包外文件。缺少 `requires.commands` / `credentials` 或必要配置时仍可加载，但 `available=False` 并报告 `missing`（三个数组：`commands` / `credentials` / `configuration`），网关不自动安装外部条件、不探测上游。注册冲突或导入失败保留已落盘安装但当前宿主注册表不变；已加载版本不允许热替换。
+11. V1 仓库安装包在加载前校验收据与磁盘文件摘要；入口必须为单文件且不依赖包外文件。缺少 `requires.commands` / `credentials` 或必要配置时仍可加载，受影响的能力不可用，`missing` 报告三个数组（`commands` / `credentials` / `configuration`），网关不自动安装外部条件、不探测上游。注册冲突或导入失败保留已落盘安装但当前宿主注册表不变；已加载版本不允许热替换。
 
 加载器为每个插件单独构造上下文，没有私有配置或凭据时也不会透传宿主配置或密钥树；对象 `resolve` 也
 只收到自身私有信息，不提供宿主 `logger` / 配置 / 密钥；`signal` 仅在 `resolve` 的 `options` 中传入。

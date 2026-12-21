@@ -21,7 +21,7 @@
 - 入口可以导出 `channels`；不导出时 manifest 的 `fetch_channels` 只用于展示；
 - 通道对象是静态元数据，不参与 URL 选源；
 - 入口 `capabilities` 是可选的本地能力目录说明对象数组 `{ name, description?, aliases?, examples? }[]`；内部 `FetchChannel.capabilities` 仍为字符串数组；
-- 本地通用抓取的 `sourceId` 为 `builtin:web`，提供 `html` / `text` / `pdf` / `binary` 能力（见 `src/fetch/capabilities.ts`）；抓取执行仍按 URL 自动分发（通用抓取或接管插件），不是手选通道；`search_capabilities(tool="fetch")` 仅用于发现通用抓取能力与扩展声明。
+- 本地通用抓取的 `sourceId` 为 `builtin:web`，提供 `html` / `text` / `pdf` / `binary` 能力（见 `src/fetch/capabilities.ts`）。`search_capabilities(tool="fetch")` 返回的 `sourceId` 可用作普通 URL 的 `source`；不传则按 URL 自动分发。`source` 选择提供方，不选择插件内部的通道或能力名。
 
 ### 通道契约
 
@@ -117,13 +117,14 @@ Loader 统一从 V2 manifest 派生外部 provider 的身份：`id` 取 `manifes
 | `enabled(ctx)` | 统一开关（如 `ctx.pluginConfig?.enabled`）；返回 false 时跳过该 provider，继续后续匹配/最终通用抓取；抛错时中止本次抓取请求 | 是 |
 | `available(ctx)` | 维护面可用性（健康检查 / 列表） | **否** |
 
-抓取服务在读取通用抓取缓存前只完成一次唯一选源：按已加载顺序依次执行 `enabled(ctx)` → `match(url)`。
-正常未匹配、`enabled(ctx)` 返回 false 或 `web@` 对象读取保留通用抓取路径；`enabled` / `match` 抛错直接中止本次请求，
-不再视为“不接管”而继续回退。`directFetch` 只接受本次已选中的 provider，不查全局注册表或重复选择。
+### 普通 URL 的选源与回退
 
-插件**已接管**后，其自身失败结果（包括 `fetch` 抛错、返回 `ok: false`，或 HTTP 403 / 429 等）直接返回，
-不再回退通用抓取，也不会升级 FlareSolverr / 浏览器渲染；只有正常未匹配、`enabled(ctx)` 返回 false 或 `web@`
-通用路径才走通用抓取链路。选源发生在通用缓存之前；已接管插件的请求与失败都不经过通用抓取缓存，也不写入通用缓存。
+1. 默认按注册顺序检查 `enabled(ctx)`、`match(url)`。禁用或不匹配的插件跳过，不计失败。匹配钩子抛错时中止选源并报告脱敏错误。仅在没有插件接管时，才走内置通用抓取。
+2. `source` 可以指定一个插件的精确 `sourceId` 优先尝试。指定的插件必须已注册、启用且匹配 URL，否则返回 `FETCH_SOURCE_INVALID`，不发起抓取。显式指定 `builtin:web` 则直接使用内置抓取。
+3. 插件执行失败（抛错、`ok: false` 等）时，按原注册顺序继续尝试其余匹配插件，每个插件最多一次，首次成功即停止。全部插件失败也不转交内置抓取、FlareSolverr 或浏览器。插件请求不读写通用抓取缓存。所有尝试共用原始请求的总期限和取消信号。
+4. 首次成功只返回正常结果。回退成功时，正文之外只报告先前的错误码与次数，例如 `FETCH_HTTP_STATUS × 2`，不列来源与失败详情。Python 通过 `errorCounts` 返回，MCP 通过第二个文本块返回，CLI 将两个文本块分行显示。全部失败时按尝试顺序列出各插件的 ID、错误码与原因，顶层错误码沿用首次失败的错误码。
+
+Python 用 `fetch(url, source=记录或来源ID)`，MCP `fetch` 用 `source` 字符串，CLI 用 `asg fetch <url> --source <来源ID>`。`web@`、`file@`、其他对象引用和插件内的 `ctx.fetch.page` 不参与该选择。
 
 顶层 `fetch.timeout_ms` 限制一次抓取的总耗时（默认 15000 ms）。DNS、重定向、浏览器回退、插件请求与正文处理都不重置期限。
 调用方取消或总期限到达时，网关中止 `ctx.signal` 并结束等待，沿用 `FETCH_TIMEOUT`，文本区分取消与超时。
@@ -150,6 +151,7 @@ interface FetchProviderContext {
   fetch?: PluginFetch;                              // 通用 page / extract，不递归分发插件
   browser?: PluginBrowser;
   files?: PluginFiles;
+  mcp?: PluginMcp;                                 // 调用该插件获授权的 MCP 来源
 }
 ```
 
@@ -271,7 +273,7 @@ const apiKey = ctx.pluginSecrets?.api_key; // 已解析 env:，未配置时 unde
 6. 补测试：URL 匹配、`enabled` 返回 false 时跳过并回退、`enabled` / `match` 抛错中止请求、配置默认值、协作取消/超时、结果字段与错误码。
 
 运行期按已加载扩展构造 provider 集合，构造时检查重复 `id`，重复直接 `throw`，避免静默覆盖。
-`FetchService` 在缓存前唯一选源后，把选中的 provider（或通用路径）交给只接受已选项的 `directFetch`。
+`FetchService` 负责选源和回退，每次把一个已选 provider（或通用路径）交给 `directFetch`，后者不再查注册表。
 
 ## 外部插件
 

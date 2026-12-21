@@ -14,12 +14,13 @@ import type { Logger } from "../logger.js";
 import process from "node:process";
 import type { InstallTarget } from "../extensions/adapter-install.js";
 import { discoverRepository } from "../extensions/repository/discovery.js";
-import type { AdapterRuntime } from "../extensions/runtime.js";
+import type { AdapterInstallAck, AdapterRuntime } from "../extensions/runtime.js";
 import type { SearchUnit } from "../search/candidate.js";
 import type { CleanedResult } from "../search/clean.js";
 import type { SearchService } from "../search/service-types.js";
 import type { Secrets, Settings } from "../settings/index.js";
 import { ErrorCodes } from "../utils/errors.js";
+import { collectSecretStrings, redactString } from "../utils/redact.js";
 import { raceWithAbort } from "../utils/timeout.js";
 import { publishFile } from "./publish.js";
 
@@ -58,7 +59,7 @@ const searchSchema = z.strictObject({
   variants: z.array(searchVariant, "必须是字符串数组").max(3, "最多包含 3 项").optional(),
   scope: resolveSchema.optional(),
 });
-const fetchSchema = z.strictObject({ url: nonBlank });
+const fetchSchema = z.strictObject({ url: nonBlank, source: nonBlank.optional() });
 const discoverSchema = z.strictObject({
   query: z.string("必须是字符串").max(256, "不能超过 256 个字符").optional(),
   tool: z.enum(["search", "fetch", "object"]).optional(),
@@ -142,6 +143,8 @@ export interface GatewayPythonBridgeOptions {
   services: GatewayPythonServices;
   cwd: string;
   root?: string;
+  /** 安装/仓库告警出口；缺省写入 logger.warn 并脱敏。 */
+  warn?: (message: string) => void;
 }
 
 function projectInstallTarget(
@@ -155,11 +158,19 @@ function projectInstallTarget(
   };
 }
 
+function loggerWarn(logger: Logger, secrets: Secrets): (message: string) => void {
+  const secretValues = collectSecretStrings(secrets);
+  return (message) => {
+    logger.warn(redactString(message, secretValues));
+  };
+}
+
 /** 基于已装配的网关服务创建 Python 桥接，HTTP 与本地宿主共用。 */
 export function createGatewayPythonBridge(options: GatewayPythonBridgeOptions) {
   const { settings, secrets, logger, services, cwd } = options;
   const root = options.root ?? process.cwd();
   const adapters = services.extensions.adapters;
+  const warn = options.warn ?? loggerWarn(logger, secrets);
   return createPythonBridge({
     search: (params) => services.searchService.search(params),
     fetch: (params) => services.fetchService.fetch(params),
@@ -183,10 +194,10 @@ export function createGatewayPythonBridge(options: GatewayPythonBridgeOptions) {
         { repository, ...local },
         adapters.loaded,
         signal,
-        (message) => logger.warn(message),
+        warn,
       );
     },
-    install: (target, signal) => adapters.install(target, signal),
+    install: (target, signal) => adapters.install(target, signal, warn),
     publish: (path, signal) =>
       publishFile(services.fetchStore, cwd, path, settings.fetch.max_bytes, signal),
   });
@@ -265,7 +276,7 @@ export function createPythonBridge(deps: {
     params: z.infer<typeof discoverSchema>,
     signal?: AbortSignal,
   ): Promise<CapabilitySearchResult>;
-  install?: (target: InstallTarget, signal: AbortSignal) => Promise<Record<string, unknown>>;
+  install?: (target: InstallTarget, signal: AbortSignal) => Promise<AdapterInstallAck>;
   publish: (path: string, signal: AbortSignal) => Promise<unknown>;
 }): PythonBridgeCall {
   const handlers = new Map<string, Handler>([
@@ -277,8 +288,8 @@ export function createPythonBridge(deps: {
       return (outcome.results ?? []).map(toPublicCandidate);
     }],
     ["fetch", async (raw, signal) => {
-      const { url } = parseParams(fetchSchema, raw);
-      return checkOutcome(await deps.fetch({ url, signal }), ErrorCodes.FETCH_NETWORK);
+      const params = parseParams(fetchSchema, raw);
+      return checkOutcome(await deps.fetch({ ...params, signal }), ErrorCodes.FETCH_NETWORK);
     }],
     ["resolve", async (raw, signal): Promise<FetchResolveOutcome> => {
       const { ref, version } = parseParams(resolveSchema, raw);

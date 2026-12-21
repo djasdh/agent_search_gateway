@@ -193,7 +193,7 @@ function packageLocalFailure(kind: string, file: string): never {
   return failIntegrity(`包文件路径不安全（禁止符号链接）：${file}`);
 }
 
-/** 本地包文件严格读取：四个固定文件由调用方约束，拒绝符号链接与超长文件。 */
+/** 本地包文件严格读取：调用方限定文件名，拒绝符号链接与超长文件。 */
 export async function readLocalPackageBytes(
   originPath: string,
   id: string,

@@ -549,11 +549,11 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 - 配置的 MCP / SearXNG 源：`search.sources.<id>` 的 `display_name`、`description`、`aliases`（见 1.1）。
 - V2 扩展源：`asg-extension.json` 的 `manifest.search_engines[].description`，入口导出的 `displayName` / `description` / `aliases`（缺省按 [Extension V2 接口契约](extension-v2-contract.md) 回退），以及 `capabilities(ctx)` 中各类别的 `description` / `aliases` / `examples`（`aliases` 仅用于目录发现，不参与类别路由）。
 - 内置搜索 provider 的 `displayName` / `description` / `aliases` 与 `capabilities(ctx)` 声明，以及原生类别定义的名称、别名与说明。
-- 抓取 provider：本地通用抓取 `sourceId: "builtin:web"` 的能力（`html` / `text` / `pdf` / `binary`，见 `src/fetch/capabilities.ts`），以及已加载 V2 fetch 扩展的可选 `capabilities`。扩展入口 `capabilities` 可省略，元素为 `{ name, description?, aliases?, examples? }`；`description`、`aliases`、`examples` 均可选，内部 `FetchChannel.capabilities` 仍为字符串数组。通用抓取能力来自本地 `builtin:web`，`fetch` 工具仍按 URL 自动分发（通用抓取或接管 provider），**不是手选通道**。
+- 抓取 provider：本地通用抓取 `sourceId: "builtin:web"` 的能力（`html` / `text` / `pdf` / `binary`，见 `src/fetch/capabilities.ts`），以及已加载 V2 fetch 扩展的可选 `capabilities`。扩展入口 `capabilities` 可省略，元素为 `{ name, description?, aliases?, examples? }`；`description`、`aliases`、`examples` 均可选，内部 `FetchChannel.capabilities` 仍为字符串数组。`fetch` 工具默认按 URL 自动分发，可用 `source` 指定一个优先来源的精确 `sourceId`。
 
 **返回：**
 
-结果同时提供 `structuredContent`（`outputSchema` 为 `{ total, results }`）和 `content` 中单个 `text` 块（面向 Agent 的精简文本摘要；列出总数与当前显示条数、各命中项的工具/源/类别或能力/用途/可用性，以及 `search：sourceId→engines、capability.category→categories；fetch 按 URL 自动分发` 提示，**不回显 `query` 原文**；超出文本预算时省略其余条目并提示查看 `structuredContent`）。每个结果项为：
+结果同时提供 `structuredContent`（`outputSchema` 为 `{ total, results }`）和 `content` 中单个 `text` 块（面向 Agent 的精简文本摘要；列出总数与当前显示条数、各命中项的工具/源/类别或能力/用途/可用性，以及 `search` 与 `fetch` 的选源提示，**不回显 `query` 原文**；超出文本预算时省略其余条目并提示查看 `structuredContent`）。每个结果项为：
 
 | 字段 | 类型 | 必填 | 含义 |
 | --- | --- | --- | --- |
@@ -573,7 +573,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 | `fetch` | `{ name, description?, aliases?, examples? }` |
 
 - `search` 的 `capability.category` 可直接填入 `search` 的 `categories` 参数，或按现有规则配合 `sourceId` 限定；`capability.description` 为该能力声明的说明（能力未提供说明时可回退到类别定义说明）。
-- `fetch` 的 `capability.name` 是能力名称（仅用于发现）；抓取执行仍由 `fetch` 按 URL 自动分发（通用抓取或接管插件）。
+- `fetch` 的 `capability.name` 仅用于发现。`fetch({url, source})` 优先使用指定的匹配插件；插件执行失败时仅尝试其他匹配插件。回退成功只附错误码与次数，全部失败才报告各来源详情。自动未匹配或显式 `source: "builtin:web"` 走通用抓取。详见[普通 URL 的选源与回退](fetch-plugin-contract.md#普通-url-的选源与回退)。
 - `search` 的 `capability.aliases` 仅用于本地能力目录发现，不参与类别路由；`fetch` 的 `aliases` 同属能力元数据。
 
 只输出上述白名单字段。公开展示/说明文本及 fetch 能力名（`displayName`、`description`、`capability.name`、`capability.description`、`capability.aliases`、`capability.examples`）会清洗敏感信息并受长度/条数限制（单字段或单条示例最多 500 字，`examples` 最多 10 条）；但 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖，确保结果可直接传回 `search`。`query` 原文不回显在文本或结构化结果中；不返回 `provider` / `account` / `authHint` / `requires` / `skipReason` / `recall` 或密钥配置。查询失败时返回 `isError: true` 和固定提示 `能力目录查询失败，请检查配置或稍后重试。` 文本，不返回 `structuredContent`。
@@ -604,7 +604,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
   "content": [
     {
       "type": "text",
-      "text": "共 1 条能力，显示 1 条；search：sourceId→engines、capability.category→categories；fetch 按 URL 自动分发。\n- [搜索] gateway.search:example（示例搜索）｜类别 example_hot｜需关键词 否｜可用 是｜用途：示例源本地说明；获取当前热榜"
+      "text": "共 1 条能力，显示 1 条；search：sourceId→engines、capability.category→categories；fetch 按 URL 自动分发，可用 sourceId→source 指定优先来源。\n- [搜索] gateway.search:example（示例搜索）｜类别 example_hot｜需关键词 否｜可用 是｜用途：示例源本地说明；获取当前热榜"
     }
   ]
 }

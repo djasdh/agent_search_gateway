@@ -34,6 +34,7 @@ import {
   type AdapterReceipt,
   type PersistedAdapter,
 } from "./adapter-install.js";
+import { adapterAvailability, type AdapterAvailability } from "./adapter-availability.js";
 import { parseAdapterBindings, type AdapterBindings } from "./bindings.js";
 import { deepFreeze, resolvePluginConfig } from "./config.js";
 import {
@@ -45,6 +46,7 @@ import {
 } from "./diagnostics.js";
 import { extensionsDir } from "./install.js";
 import { V2_MANIFEST_FILE, parseManifest, type ExtensionManifest } from "./manifest.js";
+import { manifestUsesMcp } from "./package.js";
 import { createMcpSourceService, type McpServiceHost } from "./mcp.js";
 import {
   createObjectPlugin,
@@ -75,6 +77,8 @@ export type ExtensionModuleImporter = (url: string) => Promise<unknown>;
 
 export interface LoadExtensionsOptions {
   logger?: Logger;
+  /** 安装时按本地搜索目录的反图配置判定能力。 */
+  reverseImage?: { enabled: boolean; category: string; sources: string[] };
   importModule?: ExtensionModuleImporter;
   /** gateway.yaml 的 `extensions` 段：routing 按完整 engineId 索引，config 按 manifest id 索引。
    *  CLI 可能传未经 schema 校验的原始值。 */
@@ -618,10 +622,9 @@ function withExtensionOptions(
     }, secretValues),
     available: withSyncErrorRedaction((ctx: EngineProviderContext) => {
       if (!provider.available(augment(ctx))) return false;
-      return requiredSecrets.every((item) => {
-        const name = item.slice("secret:".length);
-        return (privateContext.pluginSecrets?.[name] ?? "").trim().length > 0;
-      });
+      return requiredSecrets.every((item) =>
+        pluginSecretPresent(privateContext.pluginSecrets, item.slice("secret:".length)),
+      );
     }, secretValues),
     ...(provider.enabled
       ? {
@@ -745,9 +748,8 @@ export interface AdapterMissingState {
   configuration: string[];
 }
 
-export type AdapterState = {
+export type AdapterState = AdapterAvailability & {
   receipt: AdapterReceipt;
-  available: boolean;
   missing?: AdapterMissingState;
 };
 
@@ -777,7 +779,7 @@ interface ResolvedExtensionConfig {
   missingConfig: string[];
 }
 
-interface StagedExports {
+export interface StagedExports {
   object?: ObjectPlugin;
   fetch?: FetchProvider;
   engine?: EngineProvider;
@@ -1000,7 +1002,7 @@ async function resolveBindingsForLoad(
   persisted?: PersistedAdapter,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<AdapterBindings | undefined> {
-  if (!persisted) return undefined;
+  if (!persisted || !manifestUsesMcp(manifest)) return undefined;
   return readPrivateBindings(dir, manifest, overrides, env);
 }
 
@@ -1009,6 +1011,7 @@ function resolveMcpBinding(
   manifest: ExtensionManifest,
   bindings: AdapterBindings | undefined,
 ): { sources: readonly string[]; host?: McpServiceHost } {
+  if (!manifestUsesMcp(manifest)) return { sources: [] };
   if (!bindings) return { sources: mcpSourcesOf(load.opts.extensionConfig, manifest.id) };
   return {
     sources: bindings.mcpSources,
@@ -1227,15 +1230,23 @@ function withFetchAdapterAvailability(
 
 function decorateStagedAvailability(
   staged: StagedExports,
-  available: boolean,
+  commonAvailable: boolean,
+  engineDependenciesAvailable: boolean,
 ): StagedExports {
   return {
-    ...(staged.object ? { object: { ...staged.object, available } } : {}),
+    ...(staged.object
+      ? {
+          object: {
+            ...staged.object,
+            available: commonAvailable && staged.object.available !== false,
+          },
+        }
+      : {}),
     ...(staged.fetch
-      ? { fetch: withFetchAdapterAvailability(staged.fetch, available) }
+      ? { fetch: withFetchAdapterAvailability(staged.fetch, commonAvailable) }
       : {}),
     ...(staged.engine
-      ? { engine: withEngineAdapterAvailability(staged.engine, available) }
+      ? { engine: withEngineAdapterAvailability(staged.engine, engineDependenciesAvailable) }
       : {}),
   };
 }
@@ -1382,35 +1393,69 @@ function missingEngineConfig(
   return missing;
 }
 
-function buildAdapterResult(
+function pluginSecretPresent(
+  pluginSecrets: Readonly<Record<string, string>> | undefined,
+  name: string,
+): boolean {
+  return (pluginSecrets?.[name] ?? "").trim().length > 0;
+}
+
+function missingEngineSecrets(
+  manifestId: string,
+  engine: EngineProvider | undefined,
+  pluginSecrets: Readonly<Record<string, string>> | undefined,
+): string[] {
+  return (engine?.requires ?? [])
+    .filter((requirement) => requirement.startsWith("secret:"))
+    .map((requirement) => requirement.slice("secret:".length))
+    .filter((name) => !pluginSecretPresent(pluginSecrets, name))
+    .map((name) => `extensions.${manifestId}.${name}`);
+}
+
+interface AdapterDependenciesEvaluation {
+  missing: AdapterMissingState;
+  commonAvailable: boolean;
+  engineDependenciesAvailable: boolean;
+}
+
+function evaluateAdapterDependencies(
   load: ExtensionLoadContext,
   persisted: PersistedAdapter,
   prepared: PreparedExtension,
   staged: StagedExports,
-): AdapterState {
+): AdapterDependenciesEvaluation {
   const env = loadEnv(load);
-  const commands = requiredCommands(persisted, prepared.bindings)
+  const sharedCommands = requiredCommands(persisted, prepared.bindings)
     .filter((command) => !commandExists(command, env));
-  const credentials = requiredCredentials(persisted, prepared.bindings)
+  const sharedCredentials = requiredCredentials(persisted, prepared.bindings)
     .filter((name) => !credentialExists(name, env));
-  const configuration = uniqueStrings([
+  const sharedConfiguration = uniqueStrings([
     ...prepared.resolvedConfig.missingConfig,
-    ...missingEngineConfig(
-      prepared.manifest.id,
-      staged.engine,
-      prepared.resolvedConfig.pluginConfig,
-    ),
     ...(prepared.bindings?.requirements.configuration ?? []),
   ]);
-  const missing = { commands, credentials, configuration };
-  const available =
-    missing.commands.length === 0 &&
-    missing.credentials.length === 0 &&
-    missing.configuration.length === 0;
+  const engineCredentials = missingEngineSecrets(
+    prepared.manifest.id,
+    staged.engine,
+    prepared.privateContext.pluginSecrets,
+  );
+  const engineConfiguration = missingEngineConfig(
+    prepared.manifest.id,
+    staged.engine,
+    prepared.resolvedConfig.pluginConfig,
+  );
+  const commonAvailable =
+    sharedCommands.length === 0 &&
+    sharedCredentials.length === 0 &&
+    sharedConfiguration.length === 0;
   return {
-    receipt: persisted.receipt,
-    available,
-    ...(available ? {} : { missing }),
+    missing: {
+      commands: sharedCommands,
+      credentials: uniqueStrings([...sharedCredentials, ...engineCredentials]),
+      configuration: uniqueStrings([...sharedConfiguration, ...engineConfiguration]),
+    },
+    commonAvailable,
+    engineDependenciesAvailable:
+      commonAvailable && engineCredentials.length === 0 && engineConfiguration.length === 0,
   };
 }
 
@@ -1423,14 +1468,21 @@ async function loadDirectory(
   const prepared = await prepareExtension(load, dirName, dir, persisted);
   const staged = buildStagedExports(load, prepared);
   assertNoRegistrationConflicts(load, prepared.manifest, staged, persisted !== undefined);
-  const result = persisted
-    ? buildAdapterResult(load, persisted, prepared, staged)
-    : undefined;
-  const committed = result ? decorateStagedAvailability(staged, result.available) : staged;
+  if (!persisted) {
+    commitStaged(load, prepared, staged);
+    return undefined;
+  }
+  const { commonAvailable, engineDependenciesAvailable, missing } =
+    evaluateAdapterDependencies(load, persisted, prepared, staged);
+  const committed = decorateStagedAvailability(staged, commonAvailable, engineDependenciesAvailable);
+  const state: AdapterState = {
+    receipt: persisted.receipt,
+    ...adapterAvailability(committed, load.opts),
+    ...(engineDependenciesAvailable ? {} : { missing }),
+  };
   commitStaged(load, prepared, committed);
-  if (!result) return undefined;
-  load.loadedAdapters.set(prepared.manifest.id, result);
-  return result;
+  load.loadedAdapters.set(prepared.manifest.id, state);
+  return state;
 }
 
 function createLoadContext(
@@ -1485,6 +1537,17 @@ export class ExtensionLoader {
 
   scan(): Promise<LoadedExtensions> {
     return scanExtensions(this);
+  }
+
+  /** 显式复用安装时重读本包的运行时元数据，不重新导入模块或检查磁盘。 */
+  refreshAvailability(state: AdapterState): AdapterState {
+    const { id } = state.receipt;
+    const availability = adapterAvailability({
+      engine: this.result.engines.find((provider) => provider.pluginId === id),
+      fetch: this.result.fetch.find((provider) => provider.id === id),
+      object: this.result.objects.get(id),
+    }, this.opts);
+    return Object.assign(state, availability);
   }
 
   /** 动态加载一个已持久化 V1 适配器；失败时保持注册表不变并抛出稳定错误码。 */

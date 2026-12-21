@@ -22,6 +22,7 @@ interface PackageSpec {
   schemaVersion?: number;
   kind?: string;
   services?: string[];
+  omitServices?: boolean;
   manifest?: Record<string, unknown>;
   catalog?: Record<string, unknown>;
   requires?: { commands: string[]; credentials: string[] };
@@ -80,10 +81,14 @@ function buildManifest(spec: PackageSpec, id: string, version: string): Record<s
     api_version: 2,
     provides: ["fetch"],
     entry: "index.mjs",
-    services: spec.services ?? ["mcp"],
+    ...(spec.omitServices ? {} : { services: spec.services ?? ["mcp"] }),
     objects: [{ type: "note", description: "note", schema: { type: "object" } }],
   };
   return { ...base, ...(spec.manifest ?? {}) };
+}
+
+function manifestIncludesMcp(manifest: Record<string, unknown>): boolean {
+  return Array.isArray(manifest.services) && manifest.services.includes("mcp");
 }
 
 function buildCatalogEntry(
@@ -141,6 +146,11 @@ function resolveIdentity(spec: PackageSpec): ResolvedIdentity {
 }
 
 function buildAdapterText(spec: PackageSpec, files: Record<string, string>, identity: ResolvedIdentity): string {
+  const manifestText = files["asg-extension.json"];
+  const entryText = files["index.mjs"];
+  if (manifestText === undefined || entryText === undefined) {
+    throw new Error("测试包缺少必需安装文件");
+  }
   const adapterMeta = {
     schema_version: spec.schemaVersion ?? 1,
     id: identity.id,
@@ -149,9 +159,11 @@ function buildAdapterText(spec: PackageSpec, files: Record<string, string>, iden
     gateway_min: identity.gatewayMin,
     requires: identity.requires,
     files: {
-      "asg-extension.json": sha256(files["asg-extension.json"]!),
-      "index.mjs": sha256(files["index.mjs"]!),
-      "gateway.yaml": sha256(files["gateway.yaml"]!),
+      "asg-extension.json": sha256(manifestText),
+      "index.mjs": sha256(entryText),
+      ...(files["gateway.yaml"] !== undefined
+        ? { "gateway.yaml": sha256(files["gateway.yaml"]) }
+        : {}),
     },
   };
   return `${JSON.stringify(adapterMeta, null, 2)}\n`;
@@ -159,14 +171,17 @@ function buildAdapterText(spec: PackageSpec, files: Record<string, string>, iden
 
 function buildPackage(spec: PackageSpec = {}): PackageFixture {
   const identity = resolveIdentity(spec);
-  const manifestText = `${JSON.stringify(buildManifest(spec, identity.id, identity.version), null, 2)}\n`;
+  const manifest = buildManifest(spec, identity.id, identity.version);
+  const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
   const entryText = spec.entryText ?? "export const fetch = {};\n";
-  const gatewayYaml = spec.gatewayYaml ?? defaultGatewayYaml(identity.id);
-  const files = {
+  const includeGateway = manifestIncludesMcp(manifest) || spec.gatewayYaml !== undefined;
+  const files: Record<string, string> = {
     "asg-extension.json": manifestText,
     "index.mjs": entryText,
-    "gateway.yaml": gatewayYaml,
   };
+  if (includeGateway) {
+    files["gateway.yaml"] = spec.gatewayYaml ?? defaultGatewayYaml(identity.id);
+  }
   const adapterText = buildAdapterText(spec, files, identity);
   const packageSha256 = sha256(adapterText);
   return {
@@ -287,6 +302,17 @@ function rewriteAdapterMeta(
   return sha256(text);
 }
 
+function rewritePackageAdapterMeta(
+  repoDir: string,
+  id: string,
+  mutate: (meta: Record<string, unknown>) => void,
+): void {
+  const packageSha256 = rewriteAdapterMeta(repoDir, id, mutate);
+  rewriteCatalog(repoDir, (entry) => {
+    if (entry.adapterId === id) entry.packageSha256 = packageSha256;
+  });
+}
+
 afterEach(() => {
   vi.unstubAllEnvs();
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
@@ -358,6 +384,33 @@ describe("V1 适配器持久化", () => {
       adapterId: "demo-adapter",
       packageSha256: pkg.packageSha256,
     }), "REPOSITORY_UNAVAILABLE");
+  });
+
+  it("非 MCP 包仅安装两个文件，services 缺省/空/http 且不请求或写入 gateway.yaml", async () => {
+    const variants: PackageSpec[] = [
+      { omitServices: true },
+      { services: [] },
+      { services: ["http"] },
+    ];
+    for (const spec of variants) {
+      const { root, repoDir, pkg } = createLocalFixture(spec);
+      // 若预检尝试读取 gateway.yaml，目录类型会立即触发读取失败。
+      fs.mkdirSync(path.join(repoDir, "adapters", "demo-adapter", "gateway.yaml"));
+      const first = await ensurePersisted(root, "local:demo-adapter");
+      expect(first.changed).toBe(true);
+      expect(first.receipt.packageSha256).toBe(pkg.packageSha256);
+      expect(installedNames(root, "demo-adapter")).toEqual([
+        ".installation.json",
+        "adapter.json",
+        "asg-extension.json",
+        "index.mjs",
+      ]);
+      const reread = await readInstalledAdapter(root, "demo-adapter");
+      expect(reread).toMatchObject({ changed: false, manifest: { id: "demo-adapter" } });
+      const second = await ensurePersisted(root, "local:demo-adapter");
+      expect(second.changed).toBe(false);
+      expect(second.receipt).toEqual(first.receipt);
+    }
   });
 
   it("发现记录目标重新校验包摘要并支持首次安装与复用", async () => {
@@ -596,15 +649,10 @@ describe("V1 适配器完整性与配置校验", () => {
     );
   });
 
-  it("私有 gateway.yaml 非法或 manifest 缺少 mcp 服务报 ADAPTER_CONFIG_INVALID", async () => {
+  it("私有 gateway.yaml 为空或有非法顶层字段时报 ADAPTER_CONFIG_INVALID", async () => {
     const badYaml = createLocalFixture({ gatewayYaml: "{}\n" });
     await expectAdapterError(
       ensurePersisted(badYaml.root, "local:demo-adapter"),
-      "ADAPTER_CONFIG_INVALID",
-    );
-    const noMcp = createLocalFixture({ services: [] });
-    await expectAdapterError(
-      ensurePersisted(noMcp.root, "local:demo-adapter"),
       "ADAPTER_CONFIG_INVALID",
     );
     const extraTop = createLocalFixture({
@@ -614,6 +662,82 @@ describe("V1 适配器完整性与配置校验", () => {
       ensurePersisted(extraTop.root, "local:demo-adapter"),
       "ADAPTER_CONFIG_INVALID",
     );
+  });
+
+  it("manifest.services 与 adapter.json files 的 gateway.yaml 声明错配均报完整性失败", async () => {
+    const extraDeclared = createLocalFixture({
+      services: ["http"],
+      gatewayYaml: defaultGatewayYaml("demo-adapter"),
+    });
+    await expectAdapterError(
+      ensurePersisted(extraDeclared.root, "local:demo-adapter"),
+      "ADAPTER_INTEGRITY_FAILED",
+    );
+    expect(fs.existsSync(extensionDir(extraDeclared.root, "demo-adapter"))).toBe(false);
+
+    const missingDeclared = createLocalFixture();
+    rewritePackageAdapterMeta(missingDeclared.repoDir, "demo-adapter", (meta) => {
+      const files = meta.files;
+      if (typeof files === "object" && files !== null && !Array.isArray(files)) {
+        delete (files as Record<string, unknown>)["gateway.yaml"];
+      }
+    });
+    await expectAdapterError(
+      ensurePersisted(missingDeclared.root, "local:demo-adapter"),
+      "ADAPTER_INTEGRITY_FAILED",
+    );
+    expect(fs.existsSync(extensionDir(missingDeclared.root, "demo-adapter"))).toBe(false);
+  });
+
+  it("含 mcp 的混合服务包必须带 gateway.yaml 并继续严格校验私有 MCP", async () => {
+    const mixed = createLocalFixture({ services: ["http", "mcp"] });
+    const installed = await ensurePersisted(mixed.root, "local:demo-adapter");
+    expect(installed.changed).toBe(true);
+    expect(installedNames(mixed.root, "demo-adapter")).toEqual([
+      ".installation.json",
+      "adapter.json",
+      "asg-extension.json",
+      "gateway.yaml",
+      "index.mjs",
+    ]);
+    const reread = await readInstalledAdapter(mixed.root, "demo-adapter");
+    expect(reread?.manifest.services).toEqual(["http", "mcp"]);
+
+    const badYaml = createLocalFixture({
+      services: ["http", "mcp"],
+      gatewayYaml: "{}\n",
+    });
+    await expectAdapterError(
+      ensurePersisted(badYaml.root, "local:demo-adapter"),
+      "ADAPTER_CONFIG_INVALID",
+    );
+
+    const missingFile = createLocalFixture({ services: ["http", "mcp"] });
+    fs.rmSync(path.join(missingFile.repoDir, "adapters", "demo-adapter", "gateway.yaml"));
+    await expectAdapterError(
+      ensurePersisted(missingFile.root, "local:demo-adapter"),
+      "ADAPTER_INTEGRITY_FAILED",
+    );
+  });
+
+  it("安装重读严格核对实际文件集合：非 MCP 多出 gateway.yaml 被拒绝", async () => {
+    const nonMcp = createLocalFixture({ services: ["http"] });
+    const installed = await ensurePersisted(nonMcp.root, "local:demo-adapter");
+    writeText(
+      path.join(installed.dir, "gateway.yaml"),
+      defaultGatewayYaml("demo-adapter"),
+    );
+    await expectAdapterError(
+      readInstalledAdapter(nonMcp.root, "demo-adapter"),
+      "ADAPTER_INTEGRITY_FAILED",
+    );
+    await expectAdapterError(
+      ensurePersisted(nonMcp.root, "local:demo-adapter"),
+      "ADAPTER_INTEGRITY_FAILED",
+    );
+    fs.rmSync(path.join(installed.dir, "gateway.yaml"));
+    const reread = await readInstalledAdapter(nonMcp.root, "demo-adapter");
+    expect(reread?.manifest.id).toBe("demo-adapter");
   });
 
   it("仓库禁用或不存在报 REPOSITORY_NOT_FOUND，非法 declaration 报 REPOSITORY_INVALID", async () => {

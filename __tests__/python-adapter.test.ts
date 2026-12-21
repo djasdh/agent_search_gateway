@@ -39,7 +39,7 @@ function createBridge() {
     { total: 0, results: [] }
   ));
   const install = vi.fn(async (_target: unknown, _signal: AbortSignal) => (
-    { id: "demo", repository: "official", version: "1.0.0", packageSha256: "a".repeat(64), installed: true, loaded: true, available: true, changed: true }
+    { id: "demo", repository: "official", version: "1.0.0", packageSha256: "a".repeat(64), installed: true, loaded: true, available: "partial", changed: true } as const
   ));
   const publish = vi.fn(async () => ({ ref: "file@x" }));
   const bridge = createPythonBridge({ search, fetch, resolve, discover, install, publish });
@@ -99,6 +99,7 @@ describe("Python discover/install 参数契约", () => {
         "    help(install)",
         "text = buf.getvalue()",
         "assert 'repository' in text and 'packageSha256' in text, text",
+        "assert all(s in text for s in ('full', 'partial', 'none')), text",
       ].join("\n"),
       timeoutMs: 10_000,
       call: async (method, params) => {
@@ -153,7 +154,7 @@ describe("Python 桥接 discover/install", () => {
     const { bridge, install } = createBridge();
     const signal = new AbortController().signal;
     const ack = await bridge("install", { target: "official:demo" }, signal);
-    expect(ack).toMatchObject({ id: "demo", changed: true });
+    expect(ack).toMatchObject({ id: "demo", available: "partial", changed: true });
     expect(install).toHaveBeenCalledWith("official:demo", signal);
 
     await bridge(

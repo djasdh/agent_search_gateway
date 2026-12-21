@@ -1,5 +1,7 @@
 import type { FetchCapability } from "./plugins/types.js";
 
+export const BUILTIN_FETCH_SOURCE_ID = "builtin:web";
+
 /** 通用 URL 抓取按响应内容分派，能力名不是 fetch 的调用参数。 */
 export const builtinFetchCapabilities: readonly FetchCapability[] = [
   {

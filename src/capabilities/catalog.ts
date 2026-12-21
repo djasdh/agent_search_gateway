@@ -8,6 +8,7 @@ import type {
   SourceCatalog,
   SourceDescriptor,
 } from "../engines/source-catalog.js";
+import { BUILTIN_FETCH_SOURCE_ID } from "../fetch/capabilities.js";
 import type { FetchCapability, FetchProvider } from "../fetch/plugins/types.js";
 import type { ObjectPlugin } from "../extensions/objects.js";
 import type { ExtensionObjectDefinition } from "../extensions/manifest.js";
@@ -77,7 +78,7 @@ export interface CapabilityMatchOptions {
 
 const DEFAULT_LIMIT = 10, MAX_LIMIT = 50, MAX_FIELD_CHARS = 2048, MAX_OUTPUT_TEXT_CHARS = 500;
 const MAX_OUTPUT_ITEMS = 10, MAX_REGEX_CHARS = 256, REGEX_TIMEOUT_MS = 50;
-const BUILTIN_FETCH_SOURCE_ID = "builtin:web", BUILTIN_FETCH_DISPLAY_NAME = "通用网页抓取";
+const BUILTIN_FETCH_DISPLAY_NAME = "通用网页抓取";
 const REGEX_SCRIPT = `
 const regexp = new RegExp(pattern, "iu");
 fields.map((row) => row.some((value) => regexp.test(value)));
@@ -188,10 +189,13 @@ function addCandidate(seen: Map<string, Candidate>, candidate: Candidate): void 
   const key = `${item.tool}\u0000${item.sourceId}\u0000${capKey}`;
   if (!seen.has(key)) seen.set(key, candidate);
 }
+export function isSearchSourceAvailable(source: SourceDescriptor): boolean {
+  return source.enabled !== false && source.available === true && !source.skipReason;
+}
 function addSearchSource(source: SourceDescriptor, catalog: SourceCatalog, seen: Map<string, Candidate>): void {
   const description = boundedText(source.description);
   const displayName = clipText(source.displayName || source.id);
-  const available = source.enabled !== false && source.available === true && !source.skipReason;
+  const available = isSearchSourceAvailable(source);
   for (const capability of source.capabilities) {
     const definition = categoryDefinition(catalog, capability.category);
     const item = {
@@ -232,12 +236,15 @@ function addFetchCapabilities(
   }
 }
 
-function addFetchProvider(provider: FetchProvider, seen: Map<string, Candidate>): void {
+export function isFetchProviderAvailable(provider: FetchProvider): boolean {
   const enabled = checkHook(provider.enabled, provider);
   const available = checkHook(provider.available, provider);
+  return enabled && available;
+}
+function addFetchProvider(provider: FetchProvider, seen: Map<string, Candidate>): void {
   addFetchCapabilities(
     provider.id, clipText(provider.displayName || provider.id), boundedText(provider.description),
-    enabled && available,
+    isFetchProviderAvailable(provider),
     [provider.id, provider.displayName, provider.description, ...(provider.aliases ?? [])],
     provider.capabilities ?? [], seen,
   );

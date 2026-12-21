@@ -11,6 +11,7 @@ import {
   type DeadlineHandle,
 } from "../utils/timeout.js";
 import { FetchCache, type RenderMode } from "./cache.js";
+import { BUILTIN_FETCH_SOURCE_ID } from "./capabilities.js";
 import { formatBytes } from "./convert.js";
 import { analyzeJsShell, countVisibleChars, type JsShellAnalysis } from "./content.js";
 import { parseDataImage } from "./data-uri.js";
@@ -37,8 +38,10 @@ import {
 import type { FetchProvider } from "./plugins/types.js";
 import type { FetchStore } from "./store.js";
 import {
-  FETCH_PROVIDER_SELECTION_ERROR_MESSAGE,
+  FetchProviderSelectionError,
+  FetchSourceInvalidError,
   type FetchProviderRegistry,
+  type FetchSourceInvalidReason,
 } from "./plugins/registry.js";
 import {
   ssrfOf,
@@ -56,6 +59,8 @@ export interface FetchParams {
   url: string;
   maxChars?: number;
   render?: FetchRenderMode;
+  /** 普通 URL 的抓取来源：精确插件 id，或 builtin:web 只走内置通用抓取；缺省自动匹配。 */
+  source?: string;
   /** 调用方取消信号（MCP handler signal 等）；中止时立即结束等待并返回取消错误。 */
   signal?: AbortSignal;
 }
@@ -65,6 +70,8 @@ export interface FetchOutcome {
   /** 内置错误码或插件自定义错误码。 */
   code?: string;
   text: string;
+  /** 仅回退到后续插件成功后存在：按前面失败的错误码汇总次数。 */
+  errorCounts?: Record<string, number>;
 }
 
 export interface FetchService {
@@ -144,14 +151,81 @@ function renderFailOutcome(message: string): FetchOutcome {
   return { ok: false, code, text: withCode(code, message) };
 }
 
-/** 插件选择失败：固定脱敏错误，不携带底层异常或 URL。 */
-function providerSelectionFailOutcome(): FetchOutcome {
-  const code = ErrorCodes.FETCH_NETWORK;
+interface ProviderAttemptFailure {
+  id: string;
+  code: string;
+  reason: string;
+}
+
+const SOURCE_INVALID_REASONS: Readonly<Record<FetchSourceInvalidReason, string>> = {
+  unknown: "未知的抓取来源",
+  disabled: "抓取来源已禁用",
+  no_match: "抓取来源不匹配该 URL",
+};
+
+/** 显式来源无效：不出站，区别于执行失败。 */
+function sourceInvalidOutcome(
+  sourceId: string,
+  reason: FetchSourceInvalidReason,
+): FetchOutcome {
+  const code = ErrorCodes.FETCH_SOURCE_INVALID;
   return {
     ok: false,
     code,
-    text: withCode(code, FETCH_PROVIDER_SELECTION_ERROR_MESSAGE),
+    text: withCode(code, `${SOURCE_INVALID_REASONS[reason]}：${sourceId}`),
   };
+}
+
+function failureLines(attempts: readonly ProviderAttemptFailure[]): string {
+  return attempts
+    .map((item) => `- 插件 ${item.id}（${item.code}）：${item.reason}`)
+    .join("\n");
+}
+
+function outcomeFailure(id: string, outcome: FetchOutcome): ProviderAttemptFailure {
+  const code = outcome.code ?? ErrorCodes.FETCH_NETWORK;
+  const prefix = `[${code}] `;
+  const reason = outcome.text.startsWith(prefix)
+    ? outcome.text.slice(prefix.length)
+    : outcome.text;
+  return { id, code, reason };
+}
+
+function fallbackSuccessOutcome(
+  outcome: FetchOutcome,
+  attempts: readonly ProviderAttemptFailure[],
+): FetchOutcome {
+  if (attempts.length === 0) return outcome;
+  const counts = new Map<string, number>();
+  for (const { code } of attempts) counts.set(code, (counts.get(code) ?? 0) + 1);
+  return { ...outcome, errorCounts: Object.fromEntries(counts) };
+}
+
+function allPluginsFailedOutcome(attempts: readonly ProviderAttemptFailure[]): FetchOutcome | undefined {
+  const first = attempts[0];
+  if (!first) return undefined;
+  return {
+    ok: false,
+    code: first.code,
+    text: withCode(first.code, `抓取失败：\n${failureLines(attempts)}`),
+  };
+}
+
+function selectionFailureOutcome(error: unknown, attempts: readonly ProviderAttemptFailure[]): FetchOutcome {
+  if (error instanceof FetchSourceInvalidError) return sourceInvalidOutcome(error.sourceId, error.reason);
+  if (!(error instanceof FetchProviderSelectionError)) throw error;
+  const code = ErrorCodes.FETCH_NETWORK;
+  const detail = attempts.length ? `\n已尝试插件：\n${failureLines(attempts)}` : "";
+  return { ok: false, code, text: withCode(code, error.message + detail) };
+}
+
+function parseSelectableUrl(rawUrl: string): URL | undefined {
+  try {
+    const url = new URL(rawUrl);
+    return credentialRejectMessage(url) ? undefined : url;
+  } catch {
+    return undefined;
+  }
 }
 
 function renderFailureDetail(errors: string[]): string {
@@ -330,6 +404,22 @@ interface FetchRunContext {
   logUrl: string;
   provider: FetchProvider | undefined;
   hideLocalPath: boolean;
+}
+
+function buildRunContext(
+  params: FetchParams,
+  deadline: DeadlineHandle,
+  hideLocalPath: boolean,
+): FetchRunContext {
+  return {
+    deadline,
+    url: params.url,
+    maxChars: clampMaxChars(params.maxChars),
+    mode: params.render ?? "auto",
+    logUrl: safeLogUrl(params.url),
+    provider: undefined,
+    hideLocalPath,
+  };
 }
 
 export function createFetchService(
@@ -866,18 +956,53 @@ export function createFetchService(
     );
   }
 
-  /** 按 URL 一次性选择取件 provider；非法或带凭据的 URL 视为未命中。 */
-  function selectProvider(rawUrl: string): FetchProvider | undefined {
-    const registry = deps.plugins.registry;
-    if (!registry) return undefined;
-    let url: URL;
+  /** 单次执行（通用或已选中 provider）；缓存与期限语义一致。 */
+  async function runDirectAttempt(ctx: FetchRunContext): Promise<FetchOutcome> {
+    const cached = cachedFetchOutcome(ctx);
+    if (cached) return cached;
+    const direct = await requestDirect(ctx);
+    checkDeadline(ctx.deadline);
+    return handleDirectResult(ctx, direct);
+  }
+
+  /**
+   * 懒匹配并顺序尝试匹配插件：成功即停；失败只在其余匹配项间回退，绝不落回通用。
+   * 返回 undefined 仅表示自动模式没有任何匹配项（调用方走通用抓取）。
+   */
+  async function fetchWithPlugins(
+    registry: FetchProviderRegistry,
+    url: URL,
+    baseCtx: FetchRunContext,
+    source: string | undefined,
+  ): Promise<FetchOutcome | undefined> {
+    const attempts: ProviderAttemptFailure[] = [];
     try {
-      url = new URL(rawUrl);
-    } catch {
-      return undefined;
+      for (const provider of registry.candidates(url, source)) {
+        checkDeadline(baseCtx.deadline);
+        const outcome = await runDirectAttempt({ ...baseCtx, provider });
+        checkDeadline(baseCtx.deadline);
+        if (outcome.ok) return fallbackSuccessOutcome(outcome, attempts);
+        attempts.push(outcomeFailure(provider.id, outcome));
+      }
+    } catch (error) {
+      return selectionFailureOutcome(error, attempts);
     }
-    if (credentialRejectMessage(url)) return undefined;
-    return registry.find(url, {});
+    return allPluginsFailedOutcome(attempts);
+  }
+
+  async function runUrlFetch(
+    params: FetchParams,
+    baseCtx: FetchRunContext,
+  ): Promise<FetchOutcome> {
+    const url = parseSelectableUrl(params.url);
+    if (!url) return runDirectAttempt(baseCtx);
+    const registry = deps.plugins.registry;
+    if (!registry) {
+      if (params.source !== undefined) return sourceInvalidOutcome(params.source, "unknown");
+      return runDirectAttempt(baseCtx);
+    }
+    const pluginOutcome = await fetchWithPlugins(registry, url, baseCtx, params.source);
+    return pluginOutcome ?? runDirectAttempt(baseCtx);
   }
 
   async function runFetch(
@@ -886,30 +1011,12 @@ export function createFetchService(
     runOptions: { bypassPlugins?: boolean; hideLocalPath?: boolean } = {},
   ): Promise<FetchOutcome> {
     checkDeadline(deadline);
-    // 插件选择在缓存之前一次性完成；抛错立即停止，不进入缓存、通用抓取或浏览器。
-    let provider: FetchProvider | undefined;
-    if (!runOptions.bypassPlugins) {
-      try {
-        provider = selectProvider(params.url);
-      } catch {
-        return providerSelectionFailOutcome();
-      }
-    }
     // 入口统一脱敏一次；后续各路径的 URL 都经过 directFetch 的凭据检查，不会带 userinfo。
-    const ctx: FetchRunContext = {
-      deadline,
-      url: params.url,
-      maxChars: clampMaxChars(params.maxChars),
-      mode: params.render ?? "auto",
-      logUrl: safeLogUrl(params.url),
-      provider,
-      hideLocalPath: runOptions.hideLocalPath === true,
-    };
-    const cached = cachedFetchOutcome(ctx);
-    if (cached) return cached;
-    const direct = await requestDirect(ctx);
-    checkDeadline(deadline);
-    return handleDirectResult(ctx, direct);
+    const baseCtx = buildRunContext(params, deadline, runOptions.hideLocalPath === true);
+    if (runOptions.bypassPlugins || params.source === BUILTIN_FETCH_SOURCE_ID) {
+      return runDirectAttempt(baseCtx);
+    }
+    return runUrlFetch(params, baseCtx);
   }
 
   /**

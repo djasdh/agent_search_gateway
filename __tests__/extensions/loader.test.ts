@@ -560,7 +560,7 @@ describe("外部插件注册", () => {
 
     const registry = createFetchProviderRegistry(loaded.fetch);
     expect(registry.list().map((plugin) => plugin.id)).toEqual(["bilibili"]);
-    const matched = registry.find(new URL("https://example.com/a"), {} as never);
+    const [matched] = registry.candidates(new URL("https://example.com/a"));
     expect(matched?.id).toBe("bilibili");
     expect(matched?.displayName).toBe("外部 B 站");
   });

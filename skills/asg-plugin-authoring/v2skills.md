@@ -331,19 +331,16 @@ V2 manifest 不写 `platform` 字段。provider 身份统一使用 `id`（由 `m
 
 入口 `capabilities` 可省略，元素为 `{ name, description?, aliases?, examples? }`（`description` / `aliases` / `examples` 可选），
 用于本地能力目录 `search_capabilities` 的检索与展示；旧的非空字符串数组会被拒绝。通道 `channels[].capabilities`
-仍为字符串数组。通用抓取能力来自本地 `builtin:web`（能力名 `html` / `text` / `pdf` / `binary`，见 `src/fetch/capabilities.ts`），`fetch` 工具按 URL 自动分发（通用抓取或接管 provider），不是手选通道。
+仍为字符串数组。通用抓取能力来自本地 `builtin:web`（能力名 `html` / `text` / `pdf` / `binary`，见 `src/fetch/capabilities.ts`）。普通 URL 默认按注册顺序匹配，`source` 可指定优先尝试的 provider ID。
 
-抓取服务在读取通用抓取缓存前只完成一次唯一选源：按加载顺序执行 `enabled(ctx)` → `match(url)`；`directFetch` 只接受
-本次已选中的 provider，不再查询全局注册表或重复选择。
-`enabled(ctx)` 返回 false 时跳过该 provider 并继续后续匹配/最终通用抓取；正常未匹配、显式禁用与 `web@` 保留通用抓取路径。
+抓取服务在通用抓取缓存前按 `enabled(ctx)` → `match(url)` 检查各插件。自动模式下跳过禁用或不匹配的插件；显式指定未知、禁用或不匹配的插件报 `FETCH_SOURCE_INVALID`。自动未匹配、显式 `builtin:web` 与 `web@` 走通用抓取。
 `enabled` 或 `match` 抛错会**中止本次请求**，不再视为未接管而回退；`available(ctx)` 只用于维护面，不参与选源。
 
-插件已接管该 URL 后，自身失败结果（`fetch` 抛错、返回 `ok: false`、HTTP 403 / 429 等）直接返回，
-不再回退通用抓取、FlareSolverr 或浏览器渲染；插件结果也不写入通用抓取缓存。
+插件执行失败只尝试其他匹配插件，每个插件最多一次，成功即停。回退成功仅汇总错误码和次数，全部失败才逐个报告。插件接管后不回退到通用抓取、FlareSolverr 或浏览器渲染，也不读写通用抓取缓存。
 `enabled(ctx)` / `available(ctx)` 只收到私有上下文（不注入 `signal` 或任何服务），`match(url)` 只读 URL。
 `fetch.timeout_ms`（默认 15000 ms）是 `fetch` / `web@` / 第三方对象读取共用的整次总期限；接管后的
 `fetch` 实际调用总能获得只读 `ctx.signal`（调用方取消 + 总期限），插件应协作取消自有 HTTP / CLI 请求。
-宿主超时或调用方取消返回 `FETCH_TIMEOUT`，插件自身异常仍走原契约（错误码透传或不回退的失败结果）。
+宿主超时或调用方取消返回 `FETCH_TIMEOUT`，插件自身异常视为该插件执行失败。
 
 ---
 
@@ -524,7 +521,7 @@ export async function resolve(address, { version, signal }, ctx) {
 - 结果项字段：`{ tool, sourceId, displayName, description?, available, capability }`。`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`（`sourceId` 可直接填入 `search` 的 `engines`，`category` 可直接填入 `categories`）；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`。能力未提供 `description` 时回退到类别说明；公开展示/说明文本每项或单条示例最多 500 字，`examples` 最多 10 条；仅输出公开元数据，敏感文本、能力 `aliases` 与 fetch `capability.name` 会脱敏但不覆盖 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段。
 - 匹配范围：`search` 匹配源名、源 ID、别名、类别与类别别名/说明、源说明、能力说明、能力别名与示例；`fetch` 匹配 provider ID、展示名、别名、说明与能力对象的 `name` / `description` / `aliases` / `examples`。默认 `fuzzy` 使用 Fuse.js，多词要求全部命中；`exact` 忽略大小写并按 NFKC 归一化后匹配完整字段；`regex` 使用 `iu` 标志且单次限时 50ms；`query` 在所有模式下统一最长 256 字符。**不访问上游**，不调用 SearXNG / MCP / 搜索 runtime，不执行源预检；本地匹配**不依赖或承诺语义模型**。
 - 让 search 插件可被发现：填好 `manifest.search_engines[].description`、入口 `displayName` / `description` / `aliases`、`capabilities` 返回项的 `description` / `aliases` / `examples`（能力 `aliases` 仅用于本地发现，不参与类别路由）。让 fetch 插件可被发现：填好入口 `description` / `aliases` 与可选的 `capabilities: { name, description?, aliases?, examples? }[]`（可省略；`channels[].capabilities` 仍为字符串数组）。
-- 通用抓取能力来自本地 `builtin:web`（`tool: "fetch"` 可查到，能力名 `html` / `text` / `pdf` / `binary`），`fetch` 工具仍按 URL 自动分发（通用抓取或接管 provider），不是手选通道。
+- 通用抓取能力来自本地 `builtin:web`（`tool: "fetch"` 可查到，能力名 `html` / `text` / `pdf` / `binary`），抓取来源的 `sourceId` 可传给 `fetch` 的 `source`。
 - **与 MCP 标准 `tools/list` 区分**：`tools/list` 是 MCP 客户端发现网关工具 schema 的协议方法；`search_capabilities` 是通过 `tools/call` 调用的网关只读能力目录工具，不自动调用或枚举上游 MCP 的 `tools/list`。
 
 示例结果（`structuredContent`）：
@@ -753,7 +750,7 @@ gh release create v0.2.0 index.mjs asg-extension.json SHA256SUMS
 - [ ] `provides` 与入口导出一致
 - [ ] `fetch_channels[].id` 是 `platform:channel`，platform 前缀一致
 - [ ] fetch provider 身份统一为 `id` / `manifest.id`；能力 `capabilities[].name` 保留；可选 `capabilities` 为 `{ name, description?, aliases?, examples? }[]`（可省略，`description` / `aliases` / `examples` 可选）；`channels[].capabilities` 仍为字符串数组
-- [ ] 抓取选源只发生一次且在通用缓存之前：`enabled` 返回 false 跳过、未匹配或 `web@` 走通用抓取；`enabled` / `match` 抛错中止本次请求；已接管失败不回退通用抓取或浏览器；`directFetch` 只使用已选项
+- [ ] 普通 URL 可指定优先来源，每个插件最多尝试一次，已接管后仅在匹配插件间回退；自动未匹配、显式 `builtin:web` 或 `web@` 走通用抓取；`enabled` / `match` 抛错中止选源
 - [ ] `search_engines` 可选；声明时 `id` 是 `gateway.search:*` / `gateway.reverse_image:*`，并填 `description`（仅本地展示与能力目录元数据）
 - [ ] `engine` 的 `displayName` / `description` / `aliases` 与 `capabilities` 的 `description` / `aliases` / `examples` 完整准确，便于 `search_capabilities` 发现（能力 `aliases` 仅发现，不参与类别路由）；不依赖上游 `tools/list` 或语义模型
 - [ ] 声明 `backends` 时导出了 `setup(ctx)`

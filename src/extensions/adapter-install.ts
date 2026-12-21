@@ -18,20 +18,16 @@ import {
 } from "./manifest.js";
 import {
   ADAPTER_META_FILE,
-  INSTALL_FILES,
   RECEIPT_FILE,
   formatZodIssues,
   isValidSha256,
-  parseAdapterMetadata,
-  parsePackageManifest,
+  readValidatedInstallFiles,
   sha256Schema,
+  validateAdapterMetadata,
   validateCatalogIdentity,
-  validatePrivateConfig,
-  verifyFileDigest,
-  verifyInstallFileHashes,
   type AdapterMetadata,
   type AdapterRequires,
-  type CatalogIdentity,
+  type InstallFileContents,
   type InstallFileName,
 } from "./package.js";
 import { GITHUB_REVISION_RE, MAX_PACKAGE_FILE_BYTES } from "./repository/constants.js";
@@ -82,7 +78,6 @@ export type PersistedAdapter = {
 };
 
 type PackageFileName = InstallFileName | typeof ADAPTER_META_FILE;
-type InstalledFileName = PackageFileName | typeof RECEIPT_FILE;
 
 interface TargetSpec {
   repository: string;
@@ -93,7 +88,8 @@ interface TargetSpec {
 interface PreparedPackage {
   meta: AdapterMetadata;
   manifest: ExtensionManifest;
-  files: Record<PackageFileName, Buffer>;
+  metaRaw: Buffer;
+  files: InstallFileContents;
   packageSha256: string;
   revision: string;
 }
@@ -108,19 +104,19 @@ interface CommitContext {
   loaded?: ReadonlyMap<string, AdapterReceipt>;
 }
 
-const ALL_INSTALL_NAMES: readonly InstalledFileName[] = [
-  ADAPTER_META_FILE,
-  ...INSTALL_FILES,
-  RECEIPT_FILE,
-];
-const ALLOWED_INSTALL_ENTRIES = new Set<string>(ALL_INSTALL_NAMES);
-
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 function isEnoent(error: unknown): boolean {
   return (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+}
+
+type WarnFn = (message: string) => void;
+
+function scopedWarn(repository: Repository, warn: WarnFn | undefined): WarnFn | undefined {
+  if (!warn) return undefined;
+  return (message) => warn(`仓库 ${repository.name}：${message}`);
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -310,18 +306,33 @@ async function listInstalledEntries(dir: string): Promise<Dirent[]> {
   }
 }
 
-function validateInstalledEntry(entry: Dirent): void {
+function assertRegularInstalledEntries(entries: readonly Dirent[]): void {
+  for (const entry of entries) {
+    requireIntegrity(
+      isRegularDirent(entry),
+      `安装条目必须是普通文件：${entry.name}`,
+    );
+  }
+}
+
+function assertInstalledFileSet(entries: readonly Dirent[], meta: AdapterMetadata): void {
+  const expected = new Set<string>([
+    ADAPTER_META_FILE,
+    RECEIPT_FILE,
+    ...Object.keys(meta.files),
+  ]);
+  const actual = new Set(entries.map((entry) => entry.name));
+  const missing = [...expected].filter((name) => !actual.has(name));
+  const extra = [...actual].filter((name) => !expected.has(name));
   requireIntegrity(
-    ALLOWED_INSTALL_ENTRIES.has(entry.name),
-    `安装目录包含未声明条目：${entry.name}`,
-  );
-  requireIntegrity(
-    isRegularDirent(entry),
-    `安装条目必须是普通文件：${entry.name}`,
+    missing.length === 0 && extra.length === 0,
+    `安装目录文件集合与 adapter.json 声明不一致${
+      missing.length > 0 ? `，缺少：${missing.join(", ")}` : ""
+    }${extra.length > 0 ? `，多余：${extra.join(", ")}` : ""}`,
   );
 }
 
-async function readInstalledFile(dir: string, name: string): Promise<Buffer> {
+async function readInstalledFile(dir: string, name: PackageFileName): Promise<Buffer> {
   let data: Buffer;
   try {
     data = await fsp.readFile(path.join(dir, name));
@@ -337,36 +348,23 @@ async function readInstalledFile(dir: string, name: string): Promise<Buffer> {
   return data;
 }
 
-async function readInstalledFiles(dir: string): Promise<Record<InstalledFileName, Buffer>> {
-  const entries = await listInstalledEntries(dir);
-  for (const entry of entries) validateInstalledEntry(entry);
-  const files = {} as Record<InstalledFileName, Buffer>;
-  for (const name of ALL_INSTALL_NAMES) {
-    files[name] = await readInstalledFile(dir, name);
-  }
-  return files;
-}
-
-function validateInstalledPayload(
+async function readInstalledAdapterPayload(
+  dir: string,
   receipt: AdapterReceipt,
-  files: Record<InstalledFileName, Buffer>,
-): { manifest: ExtensionManifest; requires: AdapterRequires } {
-  verifyFileDigest(ADAPTER_META_FILE, files[ADAPTER_META_FILE], receipt.packageSha256);
-  const meta = parseAdapterMetadata(files[ADAPTER_META_FILE]);
-  requireIntegrity(meta.id === receipt.id, "adapter.json id 与安装收据不一致");
-  requireIntegrity(meta.version === receipt.version, "adapter.json version 与安装收据不一致");
-  const installFiles: Record<InstallFileName, Uint8Array> = {
-    "asg-extension.json": files["asg-extension.json"],
-    "index.mjs": files["index.mjs"],
-    "gateway.yaml": files["gateway.yaml"],
-  };
-  verifyInstallFileHashes(meta, installFiles);
-  const manifest = parsePackageManifest(
-    files["asg-extension.json"],
+): Promise<{ manifest: ExtensionManifest; requires: AdapterRequires }> {
+  const entries = await listInstalledEntries(dir);
+  assertRegularInstalledEntries(entries);
+  const metaRaw = await readInstalledFile(dir, ADAPTER_META_FILE);
+  const meta = validateAdapterMetadata(
+    metaRaw,
+    receipt.packageSha256,
     receipt.id,
     receipt.version,
   );
-  validatePrivateConfig(files["gateway.yaml"], manifest);
+  assertInstalledFileSet(entries, meta);
+  const { manifest } = await readValidatedInstallFiles(meta, (name) =>
+    readInstalledFile(dir, name),
+  );
   return { manifest, requires: meta.requires };
 }
 
@@ -382,8 +380,7 @@ export async function readInstalledAdapter(
   if (!dir) return undefined;
   const receipt = await loadReceipt(dir, id, root);
   if (!receipt) return undefined;
-  const files = await readInstalledFiles(dir);
-  const payload = validateInstalledPayload(receipt, files);
+  const payload = await readInstalledAdapterPayload(dir, receipt);
   return {
     receipt,
     dir,
@@ -471,8 +468,12 @@ async function findCatalogEntry(
   repository: Repository,
   id: string,
   signal?: AbortSignal,
+  warn?: WarnFn,
 ): Promise<CatalogEntry> {
-  const snapshot = await readRepository(root, repository, { signal });
+  const snapshot = await readRepository(root, repository, {
+    signal,
+    warn: scopedWarn(repository, warn),
+  });
   const entry = snapshot.entries.find((item) => item.adapterId === id);
   if (!entry) {
     throw new AdapterError("ADAPTER_NOT_FOUND", `仓库 ${repository.name} 中不存在适配器：${id}`);
@@ -515,42 +516,6 @@ async function readPackageFileSafely(
   }
 }
 
-async function fetchPackageFiles(
-  snapshot: RepositorySnapshot,
-  id: string,
-  signal?: AbortSignal,
-): Promise<Record<PackageFileName, Buffer>> {
-  const files = {} as Record<PackageFileName, Buffer>;
-  const names: readonly PackageFileName[] = [ADAPTER_META_FILE, ...INSTALL_FILES];
-  for (const name of names) {
-    throwIfAborted(signal);
-    files[name] = await readPackageFileSafely(snapshot, id, name, signal);
-  }
-  return files;
-}
-
-function validatePreparedPackage(
-  id: string,
-  entry: CatalogEntry,
-  files: Record<PackageFileName, Buffer>,
-  packageSha256: string,
-): { meta: AdapterMetadata; manifest: ExtensionManifest } {
-  verifyFileDigest(ADAPTER_META_FILE, files[ADAPTER_META_FILE], packageSha256);
-  const meta = parseAdapterMetadata(files[ADAPTER_META_FILE]);
-  requireIntegrity(meta.id === id, `adapter.json id ${meta.id} 与目标 ${id} 不一致`);
-  requireIntegrity(meta.version === entry.version, "目录索引 version 与 adapter.json 不一致");
-  const installFiles: Record<InstallFileName, Uint8Array> = {
-    "asg-extension.json": files["asg-extension.json"],
-    "index.mjs": files["index.mjs"],
-    "gateway.yaml": files["gateway.yaml"],
-  };
-  verifyInstallFileHashes(meta, installFiles);
-  const manifest = parsePackageManifest(files["asg-extension.json"], id, meta.version);
-  validatePrivateConfig(files["gateway.yaml"], manifest);
-  validateCatalogIdentity(entry as CatalogIdentity, meta, manifest);
-  return { meta, manifest };
-}
-
 function resolveRevision(
   origin: Origin,
   snapshot: RepositorySnapshot,
@@ -576,9 +541,14 @@ async function preparePackage(
   origin: Origin,
   spec: TargetSpec,
   signal?: AbortSignal,
+  warn?: WarnFn,
 ): Promise<PreparedPackage> {
   throwIfAborted(signal);
-  const snapshot = await readRepository(root, repository, { refresh: true, signal });
+  const snapshot = await readRepository(root, repository, {
+    refresh: true,
+    signal,
+    warn: scopedWarn(repository, warn),
+  });
   const entry = snapshot.entries.find((item) => item.adapterId === spec.adapterId);
   if (!entry) {
     throw new AdapterError(
@@ -588,15 +558,25 @@ async function preparePackage(
   }
   const packageSha256 = requireEntrySha(entry);
   if (spec.packageSha256 !== undefined) assertSnapshotSha(spec.packageSha256, packageSha256);
-  const files = await fetchPackageFiles(snapshot, spec.adapterId, signal);
-  const { meta, manifest } = validatePreparedPackage(
+  const metaRaw = await readPackageFileSafely(
+    snapshot,
     spec.adapterId,
-    entry,
-    files,
-    packageSha256,
+    ADAPTER_META_FILE,
+    signal,
   );
+  const meta = validateAdapterMetadata(
+    metaRaw,
+    packageSha256,
+    spec.adapterId,
+    entry.version,
+  );
+  const { manifest, files } = await readValidatedInstallFiles(meta, (name) => {
+    throwIfAborted(signal);
+    return readPackageFileSafely(snapshot, spec.adapterId, name, signal);
+  });
+  validateCatalogIdentity(entry, meta, manifest);
   const revision = resolveRevision(origin, snapshot, packageSha256);
-  return { meta, manifest, files, packageSha256, revision };
+  return { meta, manifest, metaRaw, files, packageSha256, revision };
 }
 
 /* ------------------------------- 复用与冲突检查 ------------------------------- */
@@ -609,6 +589,7 @@ async function reuseExisting(
   existing: PersistedAdapter,
   loaded: ReadonlyMap<string, AdapterReceipt> | undefined,
   signal?: AbortSignal,
+  warn?: WarnFn,
 ): Promise<PersistedAdapter> {
   throwIfAborted(signal);
   requireConflict(
@@ -620,7 +601,7 @@ async function reuseExisting(
       existing.receipt.packageSha256 === spec.packageSha256,
       `适配器 ${spec.adapterId} 已安装包摘要与发现记录不一致`,
     );
-    const entry = await findCatalogEntry(root, repository, spec.adapterId, signal);
+    const entry = await findCatalogEntry(root, repository, spec.adapterId, signal, warn);
     assertSnapshotSha(spec.packageSha256, requireEntrySha(entry));
   }
   throwIfAborted(signal);
@@ -721,10 +702,11 @@ async function writeStagingPayload(
   receipt: AdapterReceipt,
   signal?: AbortSignal,
 ): Promise<void> {
-  const names: readonly PackageFileName[] = [ADAPTER_META_FILE, ...INSTALL_FILES];
-  for (const name of names) {
+  throwIfAborted(signal);
+  await writeStagingFile(dir, ADAPTER_META_FILE, prepared.metaRaw);
+  for (const [name, bytes] of Object.entries(prepared.files)) {
     throwIfAborted(signal);
-    await writeStagingFile(dir, name, prepared.files[name]);
+    await writeStagingFile(dir, name, bytes);
   }
   throwIfAborted(signal);
   await writeStagingFile(dir, RECEIPT_FILE, `${JSON.stringify(receipt, null, 2)}\n`);
@@ -810,6 +792,7 @@ export async function ensurePersisted(
   target: InstallTarget,
   signal?: AbortSignal,
   loaded?: ReadonlyMap<string, AdapterReceipt>,
+  warn?: WarnFn,
 ): Promise<PersistedAdapter> {
   throwIfAborted(signal);
   const spec = parseInstallTarget(target);
@@ -817,9 +800,9 @@ export async function ensurePersisted(
   const origin = parseOriginValue(repository.origin, "repository.origin", "REPOSITORY_INVALID", root);
   const existing = await readInstalledAdapter(root, spec.adapterId);
   if (existing) {
-    return reuseExisting(root, repository, origin, spec, existing, loaded, signal);
+    return reuseExisting(root, repository, origin, spec, existing, loaded, signal, warn);
   }
-  const prepared = await preparePackage(root, repository, origin, spec, signal);
+  const prepared = await preparePackage(root, repository, origin, spec, signal, warn);
   checkLoadedConflict(loaded, spec.adapterId, prepared.meta.version, prepared.packageSha256);
   const receipt = buildReceipt(spec.repository, origin, spec.adapterId, prepared);
   const staging = await createStaging(root, spec.adapterId, prepared, receipt, signal);

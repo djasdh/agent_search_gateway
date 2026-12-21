@@ -161,16 +161,18 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 1. **精确字符串** `"[repository:]adapterId"`：省略仓库名时为 `official`；按精确 ID 解析，不做模糊匹配、别名解析或把搜索源 ID 当作安装目标。仓库未配置或已禁用报 `REPOSITORY_NOT_FOUND`。
 2. **发现记录**（来自 `discover(..., repository=...)` 的映射）：只读取并转发 `repository`、`adapterId`、`packageSha256`，其余字段忽略；索引重新解析后若摘要不一致报 `ADAPTER_SNAPSHOT_CHANGED`。
 
-安装前先查找同源且有效的现有安装：命中时直接离线复用，不下载、不隐式升级，返回实际安装版本且 `changed=False`。不同来源或当前宿主已加载另一版本/摘要会报 `ADAPTER_CONFLICT`；摘要、文件集合、路径/符号链接或 manifest/入口身份校验失败报 `ADAPTER_INTEGRITY_FAILED`；包不兼容报 `ADAPTER_INCOMPATIBLE`；仓库数据不可用报 `REPOSITORY_UNAVAILABLE`。需要外部命令、凭据或配置但缺失时，安装仍落盘并加载，返回 `available=False` 与 `missing` 对象（`commands` / `credentials` / `configuration` 三个字符串数组）；不会自动安装外部条件。
+安装前先查找同源且有效的现有安装：命中时直接离线复用，不下载、不隐式升级，返回实际安装版本且 `changed=False`。不同来源或当前宿主已加载另一版本/摘要会报 `ADAPTER_CONFLICT`；摘要、文件集合、路径/符号链接或 manifest/入口身份校验失败报 `ADAPTER_INTEGRITY_FAILED`；包不兼容报 `ADAPTER_INCOMPATIBLE`；仓库数据不可用报 `REPOSITORY_UNAVAILABLE`。刷新失败时，使用旧缓存会发出告警。缺少外部命令、凭据或配置时仍落盘并加载，`missing` 对象用 `commands` / `credentials` / `configuration` 三个字符串数组报告缺项；不会自动安装外部条件。
 
-成功返回安装确认（ACK）字典，包含 `id`、`repository`、`version`、`packageSha256`、`installed`、`loaded`、`available`、`changed`，可选 `missing`。成功返回后当前脚本与同一 Node 宿主后续脚本立即可用；它**不包含** `tool` / `sourceId` / `capability`，不能传给 `search`。失败抛出 `RuntimeError`/`AsgError`，可通过 `exc.code` 读取稳定错误码。
+成功返回安装确认（ACK）字典，包含 `id`、`repository`、`version`、`packageSha256`、`installed`、`loaded`、`available`、`changed`，可选 `missing`。当前脚本与同一 Node 宿主后续脚本立即可见已加载的能力。ACK **不包含** `tool` / `sourceId` / `capability`，不能传给 `search`。失败抛出 `RuntimeError`/`AsgError`，可通过 `exc.code` 读取稳定错误码。
+
+`ack["available"]` 是包级字符串：`"full"` 表示全部可用，`"partial"` 表示部分可用，`"none"` 表示均不可用。请显式比较字符串，三个值在 Python 条件中都为真。部分可用时，安装后重新调用 `discover()` 查具体能力，每条结果的 `available` 是布尔值。仓库的 `verification` 只描述业务验收历史。
 
 最小离线/本地仓库完整链路（前提：`<root>/repositories.yaml` 中已启用名为 `local` 的本地仓库，仓库根含 `repository.json`、`catalog/index.json` 和 `adapters/<adapterId>/`；目标适配器所需外部命令、凭据或绑定按 `requires`/私有配置准备，例如示例需要 `npx` 与外网）：
 
 ```python
 ack = install("local:open-meteo-cmer81")
 print(ack["id"], ack["version"], ack["changed"], ack["available"])
-if ack["available"]:
+if ack["available"] == "full":
     place = fetch("open-meteo-cmer81@geocoding=Berlin")
     print(resolve(place["links"]["forecast"])["data"]["daily"])
 ```
@@ -184,7 +186,9 @@ rec = next(
 )
 ack = install(rec)
 print(ack["id"], ack["version"], ack["available"])
-hits = search("Python", engines=[rec], categories=[rec], limit=2)
+if any(item["available"] and item["capability"]["category"] == "videos"
+       for item in discover(rec["sourceId"], tool="search", match="exact", limit=50)):
+    hits = search("Python", engines=[rec], categories=[rec], limit=2)
 ```
 
 ### `search(query, **kwargs)`
@@ -218,9 +222,23 @@ hits = search("Python", engines=[rec], categories=[rec], limit=2)
 
 ### `fetch(url, **kwargs)`
 
-直接传入 HTTP(S) URL 时仍走 URL 抓取，路径或查询中的 `@` 不改变分发。返回后端 `FetchOutcome`（含 `ok: true` 与 `text`），失败时抛出 `RuntimeError`。
+直接传入 HTTP(S) URL 时按[抓取插件匹配规则](fetch-plugin-contract.md#provider-契约)分发，路径或查询中的 `@` 不改变分发。已加载的插件可以用 MCP、HTTP 接口或本机 CLI 完成抓取，未匹配时走内置通用抓取。返回后端 `FetchOutcome`（含 `ok: true` 与 `text`），失败时抛出 `RuntimeError`。
 
-传入 `namespace@address`、候选映射或指定模糊候选时复用 `resolve` 的参数与返回契约，包括版本检查。对象读取失败不回退到 URL 抓取。
+普通 URL 的 `source` 可传精确 `sourceId` 或一条 `discover(tool="fetch")` 记录。指定的插件优先尝试，执行失败再按注册顺序试其余匹配插件；只要有插件接管，就不会回退到内置抓取。未知、禁用或不匹配 URL 的指定来源报 `FETCH_SOURCE_INVALID`。显式指定 `source="builtin:web"` 只用内置抓取。
+
+```python
+# 假设已安装且启用了能抓取该 URL 的 example-fetch 插件
+record = next(r for r in discover("example-fetch", tool="fetch", match="exact")
+              if r["sourceId"] == "example-fetch")
+result = fetch("https://example.com/", source=record)
+print(result["text"])
+for code, count in result.get("errorCounts", {}).items():
+    print(f"{code} × {count}")
+```
+
+仅回退成功时附加 `errorCounts`，正文 `text` 不混入错误信息。全部失败时异常消息按尝试顺序列出各插件的 ID、错误码和原因。
+
+传入 `namespace@address`、候选映射或指定模糊候选时复用 `resolve` 的参数与返回契约，包括版本检查。对象读取失败不回退到 URL 抓取。注意：`fetch("web@https://example.org/")` 和读取含此 `ref` 的搜索候选都走保留的 `web@` 对象路径，跳过 URL 插件。
 
 ### `resolve(ref, **kwargs)`
 
@@ -285,7 +303,7 @@ for item in discover("PDF", tool="fetch", match="exact", limit=10):
 PY
 ```
 
-结果应包含 `builtin:web`。抓取按 URL 自动分派；只有 `tool="search"` 的来源 ID 可用于 `search` 的 `engines` 参数。
+结果应包含 `builtin:web`。抓取记录可传给 `fetch` 的 `source`；只有 `tool="search"` 的来源 ID 可用于 `search` 的 `engines` 参数。
 
 ## 示例：search → 按版本 resolve → 写 CSV → publish（仅标准库）
 

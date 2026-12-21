@@ -79,6 +79,8 @@ export interface AdapterPackageInfo {
   fixture: AdapterKind;
 }
 
+export type FetchAdapterFixtures = Record<"http" | "cli" | "mcp", { id: string; expectedText: string }>;
+
 export interface AdapterE2eWorkspace {
   parent: string;
   root: string;
@@ -356,6 +358,98 @@ function writeRepositoryIndex(repoDir: string, entries: Array<Record<string, unk
   );
 }
 
+const FETCH_ENTRIES: Record<"http" | "cli" | "mcp", string> = {
+  http: `const TARGET = "__TARGET_URL__";
+export const fetch = {
+  platform: "e2e", capabilities: [{ name: "__CAPABILITY_NAME__" }],
+  match: (url) => url.href === TARGET,
+  async fetch(url, ctx) {
+    if (ctx.mcp) throw new Error("ctx.mcp injected");
+    const res = await ctx.http.request(url.href, { method: "POST" });
+    return { ok: true, status: res.status, contentType: "text/plain", bytes: Buffer.from(await res.text()) };
+  },
+};`,
+  cli: `import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+const run = promisify(execFile);
+const TARGET = "__TARGET_URL__";
+const SCRIPT = 'fetch(process.argv[1], { method: "PUT" }).then((r) => r.text()).then((t) => process.stdout.write(t))';
+export const fetch = {
+  platform: "e2e", capabilities: [{ name: "__CAPABILITY_NAME__" }],
+  match: (url) => url.href === TARGET,
+  async fetch(url, ctx) {
+    if (ctx.mcp || ctx.http) throw new Error("unexpected service");
+    const { stdout } = await run(process.execPath, ["-e", SCRIPT, url.href], { timeout: 10000 });
+    return { ok: true, status: 200, contentType: "text/plain", bytes: Buffer.from(stdout) };
+  },
+};`,
+  mcp: `const TARGET = "__TARGET_URL__";
+let failOnce = true;
+export const fetch = {
+  platform: "e2e", capabilities: [{ name: "__CAPABILITY_NAME__" }],
+  match: (url) => url.href === TARGET,
+  async fetch(_url, ctx) {
+    if (failOnce) { failOnce = false; return { ok: false, errorCode: "FIXTURE_ERROR", errorMessage: "fixture failure" }; }
+    if (!ctx.mcp) throw new Error("ctx.mcp missing");
+    const result = await ctx.mcp.call("private_upstream", { q: "mcp-fetch-e2e", count: 1 });
+    const marker = result.structuredContent.hits[0].marker;
+    return { ok: true, status: 200, contentType: "text/plain", bytes: Buffer.from(String(marker)) };
+  },
+};`,
+};
+
+/** 向已有 E2E 仓库追加 HTTP / CLI / MCP 三个抓取适配器，共用同一目标 URL。 */
+export function addFetchAdapters(ws: AdapterE2eWorkspace, targetUrl: string): FetchAdapterFixtures {
+  const defs = [
+    { kind: "http" as const, services: ["http"], gatewayYaml: false, expectedText: "http-backend-response" },
+    { kind: "cli" as const, services: undefined, gatewayYaml: false, expectedText: "cli-backend-response" },
+    { kind: "mcp" as const, services: ["mcp"], gatewayYaml: true, expectedText: PACKAGE_DEFS.alpha.marker },
+  ];
+  const entries: Array<Record<string, unknown>> = [];
+  const fixtures = {} as FetchAdapterFixtures;
+  for (const def of defs) {
+    const id = `fetch-${def.kind}-e2e`;
+    const dir = join(ws.repoDir, "adapters", id);
+    mkdirSync(dir, { recursive: true });
+    const manifest = {
+      id, name: `Fetch ${def.kind} E2E`, version: "1.0.0", api_version: 2, provides: ["fetch"], entry: "index.mjs",
+      ...(def.services ? { services: def.services } : {}),
+    };
+    const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+    const entryBytes = Buffer.from(renderTemplate(FETCH_ENTRIES[def.kind], {
+      __TARGET_URL__: targetUrl,
+      __CAPABILITY_NAME__: `${def.kind}-page`,
+    }), "utf8");
+    writeFileSync(join(dir, "asg-extension.json"), manifestBytes);
+    writeFileSync(join(dir, "index.mjs"), entryBytes);
+    const files: Record<string, string> = {
+      "asg-extension.json": sha256Bytes(manifestBytes),
+      "index.mjs": sha256Bytes(entryBytes),
+    };
+    if (def.gatewayYaml) {
+      const gatewayBytes = Buffer.from(gatewayYamlFor(id, ws.upstream.alpha.url), "utf8");
+      writeFileSync(join(dir, "gateway.yaml"), gatewayBytes);
+      files["gateway.yaml"] = sha256Bytes(gatewayBytes);
+    }
+    const adapterBytes = Buffer.from(`${JSON.stringify({
+      schema_version: 1, id, version: manifest.version, kind: "extension", gateway_min: GATEWAY_MIN,
+      requires: { commands: [], credentials: [] }, files,
+    }, null, 2)}\n`, "utf8");
+    writeFileSync(join(dir, "adapter.json"), adapterBytes);
+    entries.push({
+      adapterId: id, platforms: ["e2e"], objects: [], status: "passed", version: manifest.version,
+      name: manifest.name, gatewayMin: GATEWAY_MIN, packageSha256: sha256Bytes(adapterBytes),
+      requires: { commands: [], credentials: [] },
+      capabilities: [{ tool: "fetch", sourceId: id, capability: { name: `${def.kind}-page`, examples: [targetUrl] } }],
+    });
+    fixtures[def.kind] = { id, expectedText: def.expectedText };
+  }
+  const indexPath = join(ws.repoDir, "catalog", "index.json");
+  const existing = JSON.parse(readFileSync(indexPath, "utf8")) as Array<Record<string, unknown>>;
+  writeFileSync(indexPath, `${JSON.stringify([...existing, ...entries], null, 2)}\n`, "utf8");
+  return fixtures;
+}
+
 export function buildAdapterRepository(
   repoDir: string,
   upstreamUrls: Record<AdapterKind, string>,
@@ -390,7 +484,11 @@ function baseGatewayConfig(root: string, port: number): Record<string, unknown> 
     browser: { enabled: false },
     embedding: { enabled: false },
     plugin_cache: { enabled: false },
-    fetch: { files_route: false, download_dir: join(root, "downloads") },
+    fetch: {
+      files_route: false,
+      download_dir: join(root, "downloads"),
+      private_ip_exempt_cidrs: ["127.0.0.1/32"],
+    },
     extensions: {},
   };
 }

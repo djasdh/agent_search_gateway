@@ -288,7 +288,7 @@ function renderCapabilityText(payload: CapabilitySearchResult): string {
       : results.length;
   const header =
     `共 ${total} 条能力，显示 ${results.length} 条；` +
-    "search：sourceId→engines、capability.category→categories；fetch 按 URL 自动分发。";
+    "search：sourceId→engines、capability.category→categories；fetch 按 URL 自动分发，可用 sourceId→source 指定优先来源。";
   if (results.length === 0) return `${header}\n未找到匹配的能力。`;
   const lines = selectTextLines(results, header.length);
   const omitted = results.length - lines.length;

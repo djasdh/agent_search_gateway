@@ -18,9 +18,9 @@ import {
 } from "./dataplane-common.js";
 
 const USAGE =
-  "用法: asg fetch <url> [--max-chars <n>] [--render auto|always|never] [--timeout <秒>]";
+  "用法: asg fetch <url> [--max-chars <n>] [--render auto|always|never] [--source <id>] [--timeout <秒>]";
 
-const VALUE_FLAGS = ["--max-chars", "--render", "--timeout"] as const;
+const VALUE_FLAGS = ["--max-chars", "--render", "--source", "--timeout"] as const;
 
 const RENDER_MODES = ["auto", "always", "never"] as const;
 type RenderMode = (typeof RENDER_MODES)[number];
@@ -64,11 +64,13 @@ export const run: CommandFn = async ({ root, rest }) => {
 
   const maxChars = optionInteger(values, "--max-chars", 1, 200000);
   const render = parseRender(optionString(values, "--render"));
+  const source = optionString(values, "--source");
   const timeoutSeconds = optionTimeoutSeconds(values);
 
   const args: Record<string, unknown> = { url };
   if (maxChars !== undefined) args.max_chars = maxChars;
   if (render !== undefined) args.render = render;
+  if (source !== undefined) args.source = source;
 
   const result = await callGatewayTool(root, "fetch", args, timeoutSeconds * 1000);
   const outcome = result.isError

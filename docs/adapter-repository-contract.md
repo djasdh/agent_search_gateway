@@ -6,6 +6,8 @@
 
 静态仓库可为 GitHub 仓库、HTTPS 静态站点或本地目录，只提供不可变文件与索引，不提供动态服务端。生产端项目（`asg-adapters`）或网关项目尚未发布到 GitHub 时，可先用本地目录作为 `type: local` 仓库验证；发布后再使用 GitHub/HTTPS 来源。
 
+V1 分发 [Extension V2](extension-v2-contract.md) 插件。仓库按业务能力建立索引，插件自行决定使用哪些上游接口。官方工厂目前只生成 MCP 适配器，第三方仓库也可以发布 HTTP、CLI 等实现。
+
 | 名称 | 规则 |
 | --- | --- |
 | 消费端仓库名 | `^[a-z][a-z0-9_-]{0,31}$`，用于 `discover(..., repository=...)`、`install()` 的 `[repo:]adapterId` 与安装收据 |
@@ -53,7 +55,7 @@ repositories:
         ├── adapter.json           # 必选，安装元数据
         ├── asg-extension.json     # 必选，安装文件，V2 manifest
         ├── index.mjs              # 必选，安装文件，entry 固定为 index.mjs
-        ├── gateway.yaml           # 必选，安装文件，适配器私有配置
+        ├── gateway.yaml           # 仅当 manifest.services 含 mcp 时安装，定义私有 MCP 来源
         ├── README.md              # 可选，不安装
         ├── verification.json      # 可选，不安装
         └── generation.json        # 可选，不安装
@@ -171,6 +173,8 @@ repositories:
 
 ### 2.3 `adapter.json`
 
+以下示例对应使用 `mcp` 服务的插件。其他插件省略 `files` 中的 `gateway.yaml` 项。
+
 ```json
 {
   "schema_version": 1,
@@ -192,18 +196,18 @@ repositories:
 
 - `schema_version` 必须为 `1`；`id` 按第 1 节规则；`version` 符合 SemVer 与 `EXTENSION_VERSION_RE`；`kind` 必须为 `"extension"`；`gateway_min` 为最低网关版本。
 - `requires` 必填对象，含 `commands` 与 `credentials` 两个字符串数组（可为空数组），元素非空且不重复；只声明名称，不得包含密钥值。
-- `files` 键必须且只能是 `asg-extension.json`、`index.mjs`、`gateway.yaml`；值为对应文件原始字节的 64 位小写十六进制 SHA-256；不得包含路径或符号链接。
+- `files` 必须包含 `asg-extension.json` 和 `index.mjs`。当且仅当 manifest 的 `services` 包含 `"mcp"`（包括与其他服务混用）时，必须另含 `gateway.yaml`。`services` 缺省、为空或仅含其他服务时只列前两个文件，不提供空 YAML 占位。不得声明其他键、路径或符号链接。每个值是对应文件原始字节的 64 位小写十六进制 SHA-256。
 - V2 manifest 的 `entry` 固定为 `index.mjs`，`id` 与目录名一致，`api_version` 为 `2`。
-- **入口必须独立、无包外文件依赖**：安装后仅存在三个安装文件及 `adapter.json` 元数据；`index.mjs` 不得相对/绝对引用仓库或本机其他文件，不得依赖未安装的辅助文件或符号链接，只使用入口单文件与运行时环境。
+- **入口必须独立**：`index.mjs` 不得相对/绝对导入仓库或本机其他模块，不得依赖未安装的辅助文件或符号链接。插件可以调用运行环境提供的外部命令，所需命令名列入 `requires.commands`。
 - `adapter.json` 不属于 `files`，其原始字节摘要由目录索引 `packageSha256` 锁定；必须稳定产出，不含时间、耗时、验收环境等易变信息（键顺序与格式固定）。
-- 安装目录保存 `adapter.json` 元数据副本及三个安装文件；`README.md`、`verification.json`、`generation.json` 可以存在，但不进入安装目录，不参与安装摘要校验。
+- 安装目录只保存 `adapter.json` 元数据副本、`files` 声明的文件与宿主生成的 `.installation.json` 收据；`README.md`、`verification.json`、`generation.json` 可以存在于仓库，但不进入安装目录，不参与安装摘要校验。
 
 ## 3. 消费端解析与校验
 
 ### 3.1 来源快照与校验
 
 - **GitHub 提交解析**：仅在需要读取仓库时才把 `ref` 解析为单个提交 SHA；本次读取的 `repository.json`、索引与包文件都从该提交读取，不混用提交；安装收据的 `revision` 为该 40 位小写提交 SHA。无需读取仓库的离线复用不解析提交。提交锁定只服务本次读取，不跨发现/安装或跨仓库共享；发现记录只绑定 `packageSha256`，不绑定提交；无关仓库提交变化或失败不影响已安装包复用或其他仓库结果。
-- **摘要校验（所有来源一致）**：GitHub 与 HTTPS/local 都必须以索引 `packageSha256` 校验 `adapter.json` 原始字节，以 `adapter.json.files` 校验三个安装文件原始字节；不得以提交锁定、HTTP 200 或文件存在代替摘要。
+- **摘要校验（所有来源一致）**：先以索引 `packageSha256` 校验 `adapter.json` 原始字节，再按 `adapter.json.files` 读取并逐个校验文件原始字节，核对文件集合与 manifest 的服务声明一致；不得以提交锁定、HTTP 200 或文件存在代替摘要。
 - 索引/元数据缓存必须原子写入；刷新失败保留上一份有效旧版，不得截断或半写覆盖。没有有效缓存且源不可用报 `REPOSITORY_UNAVAILABLE`；缓存结构损坏报 `REPOSITORY_INVALID`。
 - 安装重新解析索引得到的 `packageSha256` 与发现记录不一致报 `ADAPTER_SNAPSHOT_CHANGED`；文件摘要/集合/路径/符号链接或 manifest/entry 身份不符报 `ADAPTER_INTEGRITY_FAILED`；包 `schema_version`/`kind`/`gateway_min` 不兼容报 `ADAPTER_INCOMPATIBLE`。
 
@@ -213,7 +217,7 @@ repositories:
 
 - **结构失败**：`repository.json`、`adapter.json`、`files` 摘要、`capabilities` 非空与来源、入口独立性、manifest、`gateway.yaml`、导出、路径或兼容版本不满足契约。结构失败不得进入 `catalog/index.json`，不得发布为可安装包。
 - **业务实测状态**：`status` 只表达真实 ASG 验收结果，区分 `passed`、`partial`、`failed`、`untested`。缺少凭据或上游不可用等未实测可为 `untested` / `partial`，不是结构失败；消费端不得将 `status` 当作完整性或安全性保证。
-- `verification.json`、`generation.json` 可保存验收/生成细节，但不参与安装；易变时间信息不得写入 `adapter.json` 或要求摘要稳定的包文件。
+- `verification.json`、`generation.json` 可保存验收/生成细节，但不参与安装。生产端按 `adapterId`、`version`、`packageSha256` 识别受测包，换包后不得沿用旧包的验收结论；没有对应验收证据的新包为 `untested`。易变时间信息不得写入 `adapter.json` 或要求摘要稳定的包文件。
 
 ### 3.3 发布顺序
 

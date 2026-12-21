@@ -25,9 +25,20 @@ import { AdapterError } from "./repository/index.js";
 
 export type { AdapterState } from "./loader.js";
 
+export type AdapterInstallAck = Pick<AdapterReceipt, "id" | "repository" | "version" | "packageSha256"> &
+  Pick<AdapterState, "available" | "missing"> & {
+    installed: true;
+    loaded: true;
+    changed: boolean;
+  };
+
 export interface AdapterRuntime {
   readonly loaded: ReadonlyMap<string, AdapterState>;
-  install(target: InstallTarget, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  install(
+    target: InstallTarget,
+    signal?: AbortSignal,
+    warn?: (message: string) => void,
+  ): Promise<AdapterInstallAck>;
 }
 
 export interface CreateAdapterRuntimeOptions {
@@ -63,31 +74,19 @@ function receiptConflict(
   return conflictError(id, "已加载其它版本或来源的包，当前宿主不允许热替换");
 }
 
-function ackDictionary(state: AdapterState, changed: boolean): Record<string, unknown> {
-  const { receipt } = state;
-  const ack: Record<string, unknown> = {
+function ackDictionary(state: AdapterState, changed: boolean): AdapterInstallAck {
+  const { receipt, available, missing } = state;
+  return {
     id: receipt.id,
     repository: receipt.repository,
     version: receipt.version,
     packageSha256: receipt.packageSha256,
     installed: true,
     loaded: true,
-    available: state.available,
+    available,
     changed,
+    ...(missing && { missing: structuredClone(missing) }),
   };
-  if (!state.available) {
-    const missing = state.missing ?? {
-      commands: [],
-      credentials: [],
-      configuration: [],
-    };
-    ack.missing = {
-      commands: [...missing.commands],
-      credentials: [...missing.credentials],
-      configuration: [...missing.configuration],
-    };
-  }
-  return ack;
 }
 
 function registerDelta(
@@ -125,7 +124,11 @@ class AdapterRuntimeImpl implements AdapterRuntime {
     return this.loader.loadedAdapters;
   }
 
-  async install(target: InstallTarget, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  async install(
+    target: InstallTarget,
+    signal?: AbortSignal,
+    warn?: (message: string) => void,
+  ): Promise<AdapterInstallAck> {
     const loadedReceipts = new Map<string, AdapterReceipt>();
     for (const [id, state] of this.loaded) loadedReceipts.set(id, state.receipt);
     const persisted = await ensurePersisted(
@@ -133,6 +136,7 @@ class AdapterRuntimeImpl implements AdapterRuntime {
       target,
       signal,
       loadedReceipts,
+      warn,
     );
     const state = await this.ensureLoaded(persisted);
     return ackDictionary(state, persisted.changed);
@@ -143,7 +147,7 @@ class AdapterRuntimeImpl implements AdapterRuntime {
     const loaded = this.loaded.get(receipt.id);
     if (loaded) {
       const error = receiptConflict(receipt.id, loaded.receipt, receipt);
-      return error ? Promise.reject(error) : Promise.resolve(loaded);
+      return error ? Promise.reject(error) : Promise.resolve(this.loader.refreshAvailability(loaded));
     }
     const pending = this.pending.get(receipt.id);
     if (pending) {
