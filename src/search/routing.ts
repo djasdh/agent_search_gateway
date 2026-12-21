@@ -109,7 +109,22 @@ export interface PlanRouteInput {
   sourceFilters?: string[];
   fanout?: number;
   defaultFanout?: number;
+  /** 只在自动 rotating 真正分批前调用的排序回调；显式引擎路由不调用。 */
+  orderRotating?: RotatingOrder;
 }
+
+export interface RotatingOrderInput {
+  category: string;
+  /** 已过滤禁用/skipReason/不可用的候选，按优先级与目录顺序排好。 */
+  sources: readonly SourceDescriptor[];
+}
+
+export interface RotatingOrderResult {
+  ordered: readonly SourceDescriptor[];
+  skipped?: ReadonlyArray<{ source: SourceDescriptor; reason: string }>;
+}
+
+export type RotatingOrder = (input: RotatingOrderInput) => RotatingOrderResult;
 
 interface ResolvedRef {
   ref: string;
@@ -901,6 +916,65 @@ function buildRotatingBatches(
   return batches;
 }
 
+/** 静态不可用判定：禁用、凭据/运行时缺失或目录已标记不可用都不进入分布与分批。 */
+function staticRotatingSkipReason(source: SourceDescriptor): string | undefined {
+  if (source.skipReason !== undefined) return source.skipReason;
+  if (!source.enabled) return "disabled";
+  if (!source.available) return "unavailable";
+  return undefined;
+}
+
+interface RotatingSelection {
+  ordered: SourceDescriptor[];
+  skipped: Array<{ source: SourceDescriptor; reason: string }>;
+}
+
+function splitStaticRotating(
+  sources: readonly SourceDescriptor[],
+): RotatingSelection {
+  const ordered: SourceDescriptor[] = [];
+  const skipped: Array<{ source: SourceDescriptor; reason: string }> = [];
+  for (const source of sources) {
+    const reason = staticRotatingSkipReason(source);
+    if (reason === undefined) ordered.push(source);
+    else skipped.push({ source, reason });
+  }
+  return { ordered, skipped };
+}
+
+function selectRotatingSources(
+  scope: PlanScope,
+  prioritized: readonly SourceDescriptor[],
+): RotatingSelection {
+  const eligible = splitStaticRotating(prioritized);
+  if (!scope.input.orderRotating) return eligible;
+  const result = scope.input.orderRotating({
+    category: scope.primaryCategory,
+    sources: eligible.ordered,
+  });
+  return {
+    ordered: [...result.ordered],
+    skipped: [...eligible.skipped, ...(result.skipped ?? [])],
+  };
+}
+
+function collectSkippedRotatingCandidates(
+  skipped: ReadonlyArray<{ source: SourceDescriptor; reason: string }>,
+  scope: PlanScope,
+): PlanCandidate[] {
+  return skipped.map((item, index) => ({
+    ...makePlanCandidate(
+      item.source,
+      "rotating",
+      0,
+      index,
+      roleCandidateReason(item.source, "rotating", scope),
+      scope.input.explicit?.sourceIds,
+    ),
+    skipReason: item.reason,
+  }));
+}
+
 function roleCandidateReason(
   source: SourceDescriptor,
   role: RoutingRole,
@@ -983,9 +1057,10 @@ function buildAutoRoutePlan(scope: PlanScope): RoutePlan {
     if (!resolution.skipped) roleBuckets[resolution.role].push(source);
   }
   const residentOrdered = sortRoleBucket(roleBuckets.resident, orderIndex, catalogIndex);
-  const rotatingOrdered = sortRoleBucket(roleBuckets.rotating, orderIndex, catalogIndex);
+  const rotatingPrioritized = sortRoleBucket(roleBuckets.rotating, orderIndex, catalogIndex);
   const fallbackOrdered = sortRoleBucket(roleBuckets.fallback, orderIndex, catalogIndex);
-  const rotatingBatches = buildRotatingBatches(rotatingOrdered, effectiveFanoutValue(scope));
+  const rotatingSelection = selectRotatingSources(scope, rotatingPrioritized);
+  const rotatingBatches = buildRotatingBatches(rotatingSelection.ordered, effectiveFanoutValue(scope));
   const plan: RoutePlan = {
     category: scope.primaryCategory,
     categories: scope.categories,
@@ -995,7 +1070,8 @@ function buildAutoRoutePlan(scope: PlanScope): RoutePlan {
     candidates: [
       ...skippedCandidates,
       ...collectRoleCandidates(residentOrdered, "resident", undefined, scope),
-      ...collectRoleCandidates(rotatingOrdered, "rotating", rotatingBatches, scope),
+      ...collectSkippedRotatingCandidates(rotatingSelection.skipped, scope),
+      ...collectRoleCandidates(rotatingSelection.ordered, "rotating", rotatingBatches, scope),
       ...collectRoleCandidates(fallbackOrdered, "fallback", undefined, scope),
     ],
     resident: residentOrdered.map((source) => source.id),

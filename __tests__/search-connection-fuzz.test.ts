@@ -23,6 +23,7 @@ const fuzzOptions = FUZZ.options;
 const BASE_TIME_MS = 3_000_000;
 const DRAIN_MS = 12_000;
 const RECOVERY_ADVANCE_MS = 10;
+const RATE_LIMIT_WAIT_MS = 30_000;
 
 type Selection = typeof TARGET_SOURCE_ID | typeof TARGET_NAMED_SOURCE_ID;
 
@@ -46,7 +47,7 @@ interface ExpectedSpec {
   ok: boolean;
   code?: string;
   hit: boolean;
-  status: "success" | "empty" | "failed" | "timeout" | "cancelled";
+  status: "success" | "empty" | "failed" | "timeout" | "cancelled" | "skipped";
   retry30?: boolean;
   notQuota?: boolean;
 }
@@ -101,6 +102,12 @@ const DURATION_BY_MODE: Record<FaultKind, number> = {
 
 const TIMEOUT_SPEC: ExpectedSpec = EXPECTED_BY_MODE.headers_hang;
 const CANCELLED_SPEC: ExpectedSpec = { ok: false, hit: false, status: "cancelled" };
+const SKIPPED_SPEC: ExpectedSpec = {
+  ok: false,
+  code: ErrorCodes.SEARCH_UPSTREAM,
+  hit: false,
+  status: "skipped",
+};
 
 interface ModelRequest {
   id: number;
@@ -120,6 +127,7 @@ interface ConnectionModel {
   now: number;
   mode: FaultKind;
   nextId: number;
+  cooldownUntil: number;
   requests: ModelRequest[];
 }
 
@@ -162,6 +170,12 @@ function expectedForMode(mode: FaultKind): ExpectedSpec {
 }
 
 function beginModelRequest(request: ModelRequest, model: ConnectionModel, at: number): void {
+  // 冷却期内的请求在真正出站前被跳过：不占上游、不消耗并发槽位，立即终态。
+  if (at < model.cooldownUntil) {
+    request.status = "done";
+    request.expected = SKIPPED_SPEC;
+    return;
+  }
   request.status = "active";
   request.started = true;
   request.startTime = at;
@@ -202,9 +216,12 @@ function expectedForCompletion(request: ModelRequest): ExpectedSpec {
 function finishDue(model: ConnectionModel, request: ModelRequest, at: number): void {
   request.status = "done";
   if (!request.canceled) {
-    request.expected = expectedForCompletion(request);
+    const expected = expectedForCompletion(request);
+    request.expected = expected;
+    if (expected === EXPECTED_BY_MODE.http_429) {
+      model.cooldownUntil = Math.max(model.cooldownUntil, at + RATE_LIMIT_WAIT_MS);
+    }
   }
-  void at;
   startQueued(model, at);
 }
 
@@ -296,6 +313,7 @@ function assertOutcomeMatches(outcome: SearchOutcome, request: ModelRequest): vo
     return;
   }
   expect(outcome.text, tag).toContain(`[${expected.code}]`);
+  if (expected.status === "skipped") expect(outcome.text, tag).toContain("已跳过");
   if (expected.retry30) expect(outcome.text, tag).toMatch(/30\s*(?:秒|s)/);
   if (expected.notQuota) expect(outcome.text, tag).not.toContain("额度");
 }
@@ -314,6 +332,16 @@ function assertRequestMetrics(request: ModelRequest, world: ConnectionWorld): vo
   const called = calledSourceMetrics(entries[0]!);
   if (!request.started) {
     expect(called.length, `未出站请求不计源调用 #${request.id}`).toBe(0);
+    if (request.expected?.status === "skipped") {
+      expect(
+        entries[0]!.sourceMetrics?.find((item) => item.skipReason === "rate_limited"),
+        `限流跳过计量 #${request.id}`,
+      ).toMatchObject({ called: false, status: "skipped", skipReason: "rate_limited" });
+      expect(entries[0]!.errorCode, `限流跳过公开码 #${request.id}`).toBe(
+        ErrorCodes.SEARCH_UPSTREAM,
+      );
+      expect(entries[0]!.incomplete, `限流跳过标记不完整 #${request.id}`).toBe(true);
+    }
     return;
   }
   expect(called, `源终态唯一 #${request.id}`).toHaveLength(1);
@@ -557,8 +585,21 @@ async function drainAndRecover(model: ConnectionModel, world: ConnectionWorld): 
   expect(model.requests.every((request) => request.status === "done"), "收尾后无未终态请求").toBe(
     true,
   );
+  if (model.cooldownUntil > model.now) {
+    const callsBefore = world.target.upstream.calls.length;
+    const cooling = await issueRequest(model, world, TARGET_SOURCE_ID);
+    expect(cooling.started, "冷却期探测不得出站").toBe(false);
+    expect(cooling.expected?.status, "冷却期探测应被限流跳过").toBe("skipped");
+    expect(world.target.upstream.calls.length, "冷却期探测不产生上游调用").toBe(callsBefore);
+    await advanceWorld(model, world, model.cooldownUntil - model.now);
+    expect(world.target.upstream.calls.length, "等待冷却到期不得出站").toBe(callsBefore);
+  }
+  const callsBeforeRecovery = world.target.upstream.calls.length;
   await issueRequest(model, world, TARGET_SOURCE_ID);
   await issueRequest(model, world, TARGET_NAMED_SOURCE_ID);
+  expect(world.target.upstream.calls.length, "冷却到期后恢复探测均实际出站").toBe(
+    callsBeforeRecovery + 2,
+  );
   await advanceWorld(model, world, RECOVERY_ADVANCE_MS);
   const probes = model.requests.slice(-TARGET_MAX_CONCURRENT);
   expect(probes.every((request) => request.expected?.ok === true), "恢复探测应全部成功").toBe(true);
@@ -593,6 +634,7 @@ describe("无状态搜索连接 fuzz：并发槽、混沌注入、取消/放行�
                   now: Date.now(),
                   mode: "ok",
                   nextId: 1,
+                  cooldownUntil: 0,
                   requests: [],
                 };
                 modelRef = model;

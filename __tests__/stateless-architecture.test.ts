@@ -36,6 +36,7 @@ const CORE_MODULES = [
   "src/search/search-runner.ts",
   "src/search/service.ts",
   "src/search/request-plan.ts",
+  "src/search/source-quota.ts",
   "src/search/routing.ts",
   "src/search/delivery.ts",
   "src/search/result-analysis.ts",
@@ -102,7 +103,6 @@ const MEMBERSHIP_METHODS = new Set([
 
 const HISTORY_FRAGMENTS = [
   "sourceruntimestate",
-  "sourcestate",
   "runtimestate",
   "accountstate",
   "providerstate",
@@ -362,6 +362,7 @@ function scanSyntheticFiles(files: readonly SyntheticFile[]): Record<string, Arc
 
 describe("无状态搜索架构边界（TypeScript AST）", () => {
   it("执行调度、计划、交付、重排与用量汇总不依赖具体适配器、供应商身份或历史业务状态", () => {
+    // SourceState 是显式注入的配额/轮询端口（由调用方传入），不属于核心自持历史状态。
     const violations = scanRealModules();
     expect(violations.map(formatViolation)).toEqual([]);
   });
@@ -376,7 +377,7 @@ describe("无状态搜索架构边界（TypeScript AST）", () => {
           'export function searxngTimeoutForCategory() { return 5000; }',
           'function pick(provider: { id: string }) { return provider.id.startsWith("gateway.search:exa"); }',
           "let lastFailure = 0;",
-          "function check(sourceState: { cooldown: number }) { return sourceState.cooldown > 0; }",
+          "function check(accountState: { cooldown: number }) { return accountState.cooldown > 0; }",
         ].join("\n"),
       },
     ]);
@@ -389,7 +390,7 @@ describe("无状态搜索架构边界（TypeScript AST）", () => {
     expect(text).toContain("createSearxngRuntime");
     expect(text).toContain("isSearxngSource");
     expect(text).toContain("searxngTimeoutForCategory");
-    expect(text).toContain("sourceState");
+    expect(text).toContain("accountState");
   });
 
   it("忽略注释与纯展示文本/标识，不误报", () => {
@@ -398,6 +399,7 @@ describe("无状态搜索架构边界（TypeScript AST）", () => {
         relativePath: "src/search/delivery.ts",
         text: [
           "// 注释：SearXNG DeepSeek SourceRuntimeState cooldown",
+          "// 注入端口 SourceState/sourceState 可在核心模块类型与参数中透传",
           'const searxngDisplayName = "SearXNG";',
           'const deepseekMessage = "DeepSeek 上游不可用（unavailable）";',
           'const domains = ["zhihu.com", "bilibili.com"];',

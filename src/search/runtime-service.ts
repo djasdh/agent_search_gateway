@@ -14,15 +14,30 @@ import {
   type SearchSettingsDeps,
 } from "./service.js";
 
+type ExtensionQuota = NonNullable<Settings["extensions"][string]["quota"]>;
+
+/** 只提取扩展的 quota 切片给 sourcePolicy，避免私有 config/bindings 进入搜索运行期。 */
+function extensionQuotaSlices(
+  extensions: Settings["extensions"],
+): Record<string, { quota: ExtensionQuota }> | undefined {
+  const slices: Record<string, { quota: ExtensionQuota }> = {};
+  for (const [engineId, entry] of Object.entries(extensions)) {
+    if (entry.quota !== undefined) slices[engineId] = { quota: entry.quota };
+  }
+  return Object.keys(slices).length > 0 ? slices : undefined;
+}
+
 export function searchServiceDepsFromSettings(
   settings: Settings,
   secrets: Secrets,
 ): SearchSettingsDeps {
+  const extensions = extensionQuotaSlices(settings.extensions);
   return {
     search: settings.search,
     rerank: settings.rerank,
     secrets: { search: secrets.search },
-    fetch: { max_bytes: settings.fetch.max_bytes },
+    fetch: settings.fetch,
+    ...(extensions === undefined ? {} : { extensions }),
   };
 }
 

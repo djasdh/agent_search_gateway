@@ -28,6 +28,14 @@ import type { SourceExecutionMetric, SourceMetricStatus } from "./metrics.js";
 import { Semaphore } from "../utils/semaphore.js";
 import type { SchedulerDeps, SchedulerRequest, ScheduledSourceOutcome } from "./scheduler.js";
 import type { BudgetChild } from "./budget.js";
+import {
+  reserveSearchSource,
+  searchSourcePolicy,
+  settleSourceQuota,
+  sourceUnavailableReason,
+  type SourceReservation,
+} from "./source-quota.js";
+import type { SourcePolicy } from "../sources/state.js";
 
 type SuccessfulSearchResult = Extract<GatewaySearchResult, { ok: true }>;
 type FailedSearchResult = Extract<GatewaySearchResult, { ok: false }>;
@@ -388,11 +396,13 @@ function runtimeForCall(call: PreparedSourceCall): EngineRuntime | undefined {
 async function invokeSourceOnce(
   call: PreparedSourceCall,
   startedPerf: number,
+  outbound: { started: boolean },
 ): Promise<GatewaySearchResult> {
   try {
     const runtime = runtimeForCall(call);
     if (!runtime) throw new Error(`源 ${call.source.id} 缺少执行实现`);
     const pending = Promise.resolve(runtime.search(call.query, call.options, call.deps.providerCtx));
+    outbound.started = true;
     const raw = await raceWithAbort(pending, call.callChild.signal, call.callChild.timedOut);
     call.engineLabels = engineLabelsFor(raw);
     const result = validateResult(raw, call.source, call.deps.objectPlugins);
@@ -496,23 +506,43 @@ function logSourceOutcome(call: PreparedSourceCall): void {
   );
 }
 
-async function completeSourceCall(call: PreparedSourceCall): Promise<ScheduledSourceOutcome> {
+async function completeSourceCall(
+  call: PreparedSourceCall,
+  reservation: SourceReservation,
+  outbound: { started: boolean },
+): Promise<ScheduledSourceOutcome> {
   const { req, metric } = call;
   metric.called = true;
   metric.status = "failed";
   const startedPerf = performance.now();
   metric.startedAtMs = startedPerf - req.requestStartMs;
 
-  const rawResult = await invokeSourceOnce(call, startedPerf);
+  const rawResult = await invokeSourceOnce(call, startedPerf, outbound);
   const endedPerf = performance.now();
   metric.endedAtMs = endedPerf - req.requestStartMs;
   metric.callMs = Math.round((endedPerf - startedPerf) * 100) / 100;
 
   const result = normalizeCallResult(call, rawResult);
   const finalized = finalizeCallResult(call, result);
+  if (outbound.started) settleSourceQuota(reservation, result);
+  else reservation.settle({ used: 0 });
   const outcome = buildOutcome(call, finalized);
   logSourceOutcome(call);
   return outcome;
+}
+
+async function runReservedCall(
+  call: PreparedSourceCall,
+  reservation: SourceReservation,
+): Promise<ScheduledSourceOutcome> {
+  const outbound = { started: false };
+  try {
+    return await completeSourceCall(call, reservation, outbound);
+  } catch (err) {
+    // 未真正出站的异常退回本次预扣；已出站异常保留预扣，由状态层按需结算。
+    if (!outbound.started) reservation.settle({ used: 0 });
+    throw err;
+  }
 }
 
 function scopeOption(
@@ -573,22 +603,80 @@ function invalidPreparedOutcome(
   };
 }
 
-async function executeWithSlot(run: SourceRun): Promise<ScheduledSourceOutcome | undefined> {
+function reserveAfterPrepare(
+  run: SourceRun,
+  call: PreparedSourceCall,
+  policy: SourcePolicy,
+): SourceReservation | undefined {
+  const reserved = reserveSearchSource(run.deps.sourceState, policy);
+  if (!reserved.ok) {
+    call.callChild.dispose();
+    markSkipped(run, reserved.skipReason);
+    return undefined;
+  }
+  return reserved.reservation;
+}
+
+interface StartedCall {
+  call: PreparedSourceCall;
+  policy: SourcePolicy;
+}
+
+function startSourceCall(run: SourceRun): StartedCall | undefined {
   if (markBudgetUnavailable(run)) return undefined;
   const callTimeout = resolveCallTimeout(run);
   if (callTimeout === undefined) return undefined;
 
   const call = createPreparedCall(run, callTimeout);
-  const prepared = await prepareSourceRuntime(call);
-  if (prepared.kind === "stop") return undefined;
-  if (prepared.kind === "invalid") return invalidPreparedOutcome(call, prepared.message);
-  if (!(await resolvePublicImageQuery(call))) return undefined;
-  if (callStopped(call)) {
+  const policy = searchSourcePolicy(run.deps.settingsDeps, run.source.id, call.options.recallLimit);
+  // 已知耗尽/冷却时不再发起包括配置探测在内的任何上游请求。
+  const earlyReason = sourceUnavailableReason(run.deps.sourceState, policy);
+  if (earlyReason !== undefined) {
     call.callChild.dispose();
-    markTimeoutOrCancel(call, "budget_exhausted");
+    markSkipped(run, earlyReason);
     return undefined;
   }
-  return completeSourceCall(call);
+  return { call, policy };
+}
+
+function handlePrepareDecision(
+  call: PreparedSourceCall,
+  prepared: PrepareDecision,
+): ScheduledSourceOutcome | undefined {
+  if (prepared.kind === "invalid") return invalidPreparedOutcome(call, prepared.message);
+  return undefined;
+}
+
+function stopAfterPrepare(call: PreparedSourceCall): undefined {
+  call.callChild.dispose();
+  markTimeoutOrCancel(call, "budget_exhausted");
+  return undefined;
+}
+
+async function reserveAndExecute(
+  run: SourceRun,
+  started: StartedCall,
+): Promise<ScheduledSourceOutcome | undefined> {
+  const reservation = reserveAfterPrepare(run, started.call, started.policy);
+  if (reservation === undefined) return undefined;
+  // 预占后再次确认取消/预算：一旦已停止则不发起出站并退回本次预扣。
+  if (callStopped(started.call)) {
+    started.call.callChild.dispose();
+    reservation.settle({ used: 0 });
+    markTimeoutOrCancel(started.call, "budget_exhausted");
+    return undefined;
+  }
+  return runReservedCall(started.call, reservation);
+}
+
+async function executeWithSlot(run: SourceRun): Promise<ScheduledSourceOutcome | undefined> {
+  const started = startSourceCall(run);
+  if (started === undefined) return undefined;
+  const prepared = await prepareSourceRuntime(started.call);
+  if (prepared.kind !== "continue") return handlePrepareDecision(started.call, prepared);
+  if (!(await resolvePublicImageQuery(started.call))) return undefined;
+  if (callStopped(started.call)) return stopAfterPrepare(started.call);
+  return reserveAndExecute(run, started);
 }
 
 /**

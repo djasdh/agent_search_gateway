@@ -111,7 +111,7 @@ function baseSettings(overrides: DeepPartial<Settings> = {}): Settings {
       sources: {
         web: { type: "searxng", url: "http://web.test", timeout_ms: 5000 },
       },
-      exa: { enabled: true, timeout_ms: 40 },
+      exa: { enabled: true, timeout_ms: 40, quota: { limit: -1 } },
     },
   };
   return makeSettings(deepMerge(base, overrides));
@@ -286,8 +286,61 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+const NON_PERSISTENT_EXA_FAULTS = EXA_FAULT_NAMES.filter(
+  (name) => name !== "rate_limited" && name !== "quota_exhausted",
+);
+
+function persistentFeedback(faultName: FaultName):
+  | { skipReason: "rate_limited" | "quota_exhausted"; waitMs: number }
+  | undefined {
+  if (faultName === "rate_limited") return { skipReason: "rate_limited", waitMs: 30_000 };
+  if (faultName === "quota_exhausted") {
+    return { skipReason: "quota_exhausted", waitMs: 86_400_000 };
+  }
+  return undefined;
+}
+
+async function runBlockedThenWait(
+  history: Harness,
+  persistent: { skipReason: "rate_limited" | "quota_exhausted"; waitMs: number },
+  expectedTime: number,
+): Promise<number> {
+  const blockedPending = history.svc.search({
+    query: "history blocked",
+    categories: "general",
+    engines: EXA_ID,
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  const blocked = await blockedPending;
+  expect(blocked.ok).toBe(false);
+  expect(blocked.code).toBe(ErrorCodes.SEARCH_UPSTREAM);
+  expect(blocked.text).toContain("已跳过");
+  expect(nonConfigCalls(history.calls)).toHaveLength(1);
+  expect(history.metrics.at(-1)?.sourceMetrics?.[0]).toMatchObject({
+    sourceId: EXA_ID,
+    called: false,
+    status: "skipped",
+    skipReason: persistent.skipReason,
+  });
+  expect(vi.getTimerCount()).toBe(0);
+  await vi.advanceTimersByTimeAsync(persistent.waitMs);
+  return expectedTime + persistent.waitMs;
+}
+
+async function runPersistentPhase(
+  history: Harness,
+  faultName: FaultName,
+  expectedTime: number,
+): Promise<number> {
+  const persistent = persistentFeedback(faultName);
+  if (persistent === undefined) return expectedTime;
+  const finalTime = await runBlockedThenWait(history, persistent, expectedTime);
+  expect(performance.now()).toBe(finalTime);
+  return finalTime;
+}
+
 describe("T1 历史无关：固定预算虚拟时钟与可控事件序列", () => {
-  it.each(EXA_FAULT_NAMES)("A=%s 后固定预算下 B 真实出站并成功，且与新实例运行 B 等价", async (faultName) => {
+  it.each(EXA_FAULT_NAMES)("A=%s 后固定预算下 B 按新状态语义出站或冷却后恢复，且与新实例运行 B 等价", async (faultName) => {
     vi.useFakeTimers();
     const contract = EXA_FAULTS[faultName];
     const wire = makeT1Wire([faultName]);
@@ -310,10 +363,12 @@ describe("T1 历史无关：固定预算虚拟时钟与可控事件序列", () =
     });
     expect(vi.getTimerCount()).toBe(0);
 
+    const finalTime = await runPersistentPhase(history, faultName, expectedTime);
+
     const next = await runT1Success(history, wire, "history B", 2);
     expect(next.ok, next.text).toBe(true);
     expect(next.text).toContain("Fresh Hit");
-    expect(performance.now()).toBe(expectedTime);
+    expect(performance.now()).toBe(finalTime);
     expect(history.metrics.at(-1)?.sourceMetrics?.[0]).toMatchObject({
       sourceId: EXA_ID,
       called: true,
@@ -325,13 +380,13 @@ describe("T1 历史无关：固定预算虚拟时钟与可控事件序列", () =
     const fresh = createHarness(freshWire.handler, t1Overrides());
     const baseline = await runT1Success(fresh, freshWire, "history B", 1);
     expect(normalizedOutcome(next)).toEqual(normalizedOutcome(baseline));
-    expect(performance.now()).toBe(expectedTime);
+    expect(performance.now()).toBe(finalTime);
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("随机故障历史不改变最终成功：每步真实出站并保留终态，最终与新实例一致", async () => {
+  it("非冷却故障随机历史不改变最终成功：每步真实出站并保留终态，最终与新实例一致", async () => {
     const histories = fc.array(
-      fc.constantFrom(...EXA_FAULT_NAMES),
+      fc.constantFrom(...NON_PERSISTENT_EXA_FAULTS),
       { minLength: 1, maxLength: 3 },
     );
     await fc.assert(
@@ -709,15 +764,18 @@ const CLASSIFICATION_CASES: readonly ClassificationCase[] = [
 
 describe("单源与正式搜索的对外错误分类", () => {
   it.each(CLASSIFICATION_CASES)("$label → $category / $code，并保持单源诊断一致", async (spec) => {
-    const harness = createHarness((_url, init) => spec.wire(init.signal ?? null));
-    const formal = await harness.svc.search({
+    const wire = (_url: string, init: RequestInit) => spec.wire(init.signal ?? null);
+    const formalHarness = createHarness(wire);
+    const formal = await formalHarness.svc.search({
       query: "classification formal",
       categories: "general",
       engines: spec.sourceId,
     });
     expectFailure(formal, spec);
 
-    const single = await harness.svc.single({
+    // 独立状态实例验证单源入口的真实出站与诊断，避免前一次明确冷却影响分类契约。
+    const singleHarness = createHarness(wire);
+    const single = await singleHarness.svc.single({
       sourceId: spec.sourceId,
       query: "classification single",
       categories: "general",
@@ -759,33 +817,38 @@ describe("单源与正式搜索的对外错误分类", () => {
       return await wire(init.signal ?? null);
     }));
     const settings = baseSettings({
+      source_state: { persistent: false },
       fetch: { download_dir: join(root, "downloads") },
       browser: { enabled: false },
       ad_filter: { enabled: false, level: "off" },
     });
     const secrets = makeSecrets({ search: { exa: { api_key: "exa-test-key" } } });
-    const server = await createServer(settings, secrets, silentLogger);
-    const client = new Client({ name: "stateless-errors", version: "1" });
-    const [outbound, inbound] = InMemoryTransport.createLinkedPair();
     try {
-      await server.connect(inbound);
-      await client.connect(outbound);
       for (const spec of CLASSIFICATION_CASES) {
         wire = spec.wire;
-        const result = await client.callTool({
-          name: "search",
-          arguments: { query: "mcp classification", categories: "general", engines: spec.sourceId },
-        });
-        expect(result.isError).toBe(true);
-        const content = result.content as Array<{ type: string; text?: string }>;
-        const text = content[0]?.text ?? "";
-        expect(text.startsWith(`[${spec.code}]`)).toBe(true);
-        expect(text).toContain(spec.category);
-        expect(text).toMatch(spec.hint);
+        // 每个分类用例独立建服务与内存状态，让明确冷却不污染后续分类契约。
+        const server = await createServer(settings, secrets, silentLogger);
+        const client = new Client({ name: "stateless-errors", version: "1" });
+        const [outbound, inbound] = InMemoryTransport.createLinkedPair();
+        try {
+          await server.connect(inbound);
+          await client.connect(outbound);
+          const result = await client.callTool({
+            name: "search",
+            arguments: { query: "mcp classification", categories: "general", engines: spec.sourceId },
+          });
+          expect(result.isError).toBe(true);
+          const content = result.content as Array<{ type: string; text?: string }>;
+          const text = content[0]?.text ?? "";
+          expect(text.startsWith(`[${spec.code}]`)).toBe(true);
+          expect(text).toContain(spec.category);
+          expect(text).toMatch(spec.hint);
+        } finally {
+          await client.close();
+          await closeGatewayRuntime();
+        }
       }
     } finally {
-      await client.close();
-      await closeGatewayRuntime();
       cwd.mockRestore();
       rmSync(root, { recursive: true, force: true });
     }

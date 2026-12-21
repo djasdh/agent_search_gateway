@@ -25,6 +25,8 @@ import type { RequestBudget } from "./budget.js";
 import type { PlanCandidate, RoutePlan, RoutePlanBatch } from "./routing.js";
 import type { SourceExecutionMetric } from "./metrics.js";
 import type { SearchScope } from "./service-types.js";
+import type { SearchSettingsDeps } from "./service-types.js";
+import type { SourceState } from "../sources/state.js";
 import type { Semaphore } from "../utils/semaphore.js";
 import { executeSingleSource } from "./executor.js";
 
@@ -88,6 +90,10 @@ export interface SchedulerDeps {
   ) => CleanResult;
   /** 外部对象插件注册表；用于校验候选引用。 */
   objectPlugins?: ReadonlyMap<string, unknown>;
+  /** 来源配额/轮询状态端口。 */
+  sourceState: SourceState;
+  /** 供 sourcePolicy 读取的搜索配置切片与密钥。 */
+  settingsDeps: SearchSettingsDeps;
 }
 
 function orderOutcomesByPlan(outcomes: ScheduledSourceOutcome[], plan: RoutePlan): ScheduledSourceOutcome[] {

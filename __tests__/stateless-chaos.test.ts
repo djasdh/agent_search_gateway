@@ -113,6 +113,8 @@ function bSignature(world: TargetWorld, outcome: SearchOutcome): BSignature {
 interface AExpectation {
   script: FaultScript;
   assertA: (outcome: SearchOutcome, world: TargetWorld) => void;
+  cooldownMs?: number;
+  skipReason?: string;
 }
 
 function assertRateLimited(outcome: SearchOutcome, world: TargetWorld): void {
@@ -133,7 +135,12 @@ function assertTimedOut(outcome: SearchOutcome, world: TargetWorld): void {
 }
 
 const A_VARIANTS: readonly AExpectation[] = [
-  { script: { kind: "http_429", retryAfterSeconds: 30 }, assertA: assertRateLimited },
+  {
+    script: { kind: "http_429", retryAfterSeconds: 30 },
+    assertA: assertRateLimited,
+    cooldownMs: 30_000,
+    skipReason: "rate_limited",
+  },
   { script: { kind: "http_401" }, assertA: assertAuthRequired },
   { script: { kind: "headers_hang" }, assertA: assertTimedOut },
 ];
@@ -164,16 +171,41 @@ async function runT1Variant(variant: AExpectation): Promise<void> {
   variant.assertA(aOutcome, worldAfterA);
   const afterATime = Date.now();
   expect(worldAfterA.upstream.callsFor("after"), "B 出站前不提前调用").toHaveLength(0);
-  const afterAOutcome = await settleWithin(
-    track(worldAfterA.svc.search({ query: "after", engines: TARGET_SOURCE_ID })),
-    1_100,
-    "B-after-A",
-  );
-  const afterA = bSignature(worldAfterA, afterAOutcome);
-  expect(worldAfterA.upstream.callsFor("after")[0]!.startedAt, "A 终态后同一时刻 B 出站").toBe(
-    afterATime,
-  );
-  expect(worldAfterA.upstream.callsFor("first"), "A 只出站一次").toHaveLength(1);
+  let afterA: BSignature;
+  if (variant.cooldownMs !== undefined) {
+    const blockedOutcome = await settleWithin(
+      track(worldAfterA.svc.search({ query: "after", engines: TARGET_SOURCE_ID })),
+      1_100,
+      "B-blocked",
+    );
+    expect(blockedOutcome.ok, "冷却期内 B 应被跳过").toBe(false);
+    expect(blockedOutcome.text, "跳过原因可见").toContain("已跳过");
+    expect(worldAfterA.upstream.callsFor("after"), "冷却期内不得出站").toHaveLength(0);
+    const skipped = worldAfterA.metrics.at(-1)?.sourceMetrics?.[0];
+    expect(skipped).toMatchObject({ called: false, status: "skipped", skipReason: variant.skipReason });
+    await advance(variant.cooldownMs);
+    const resumedAt = Date.now();
+    const afterAOutcome = await settleWithin(
+      track(worldAfterA.svc.search({ query: "after", engines: TARGET_SOURCE_ID })),
+      1_100,
+      "B-after-cooldown",
+    );
+    afterA = bSignature(worldAfterA, afterAOutcome);
+    expect(worldAfterA.upstream.callsFor("after")[0]!.startedAt, "冷却到期后 B 才出站").toBe(resumedAt);
+    expect(worldAfterA.upstream.callsFor("first"), "A 只出站一次").toHaveLength(1);
+    expect(resumedAt).toBe(afterATime + variant.cooldownMs!);
+  } else {
+    const afterAOutcome = await settleWithin(
+      track(worldAfterA.svc.search({ query: "after", engines: TARGET_SOURCE_ID })),
+      1_100,
+      "B-after-A",
+    );
+    afterA = bSignature(worldAfterA, afterAOutcome);
+    expect(worldAfterA.upstream.callsFor("after")[0]!.startedAt, "A 终态后同一时刻 B 出站").toBe(
+      afterATime,
+    );
+    expect(worldAfterA.upstream.callsFor("first"), "A 只出站一次").toHaveLength(1);
+  }
 
   const baseline = await runBInFreshWorld(createStatelessUpstream());
 

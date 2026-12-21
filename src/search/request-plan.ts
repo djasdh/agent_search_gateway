@@ -24,6 +24,7 @@ import {
   type ObjectSearchBinding,
 } from "./object-scope.js";
 import { resolveQueryVariants, validateVariants } from "./query-variants.js";
+import { rotatingOrderFor } from "./source-quota.js";
 import {
   buildRoutePlan,
   formatRoutingIssues,
@@ -496,6 +497,7 @@ function planRoute(
     ...(reverseImageSources.length > 0 ? { reverseImageSources } : {}),
     fanout: base.shape.effParams.fanout,
     defaultFanout: search.fanout_default,
+    orderRotating: rotatingOrderFor(scope.runtime, base.shape.effParams.recallLimit),
   };
   const tRoute = performance.now();
   const plan = buildRoutePlan(routeInput);

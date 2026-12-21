@@ -1,4 +1,5 @@
 import type { Logger } from "../logger.js";
+import { createSourceState } from "../sources/state.js";
 import { Semaphore } from "../utils/semaphore.js";
 import { runSearchRequest, runSingleSourceRequest } from "./search-runner.js";
 import type {
@@ -37,6 +38,7 @@ export function createSearchService(
   const { search, rerank } = deps;
   const sem = new Semaphore(search.max_concurrent);
   const resolveDomainFilter = typeof domainFilter === "function" ? domainFilter : () => domainFilter;
+  const sourceState = searchDeps.sourceState ?? createSourceState();
   const runtime: SearchRuntime = {
     deps,
     searchDeps,
@@ -56,6 +58,7 @@ export function createSearchService(
     sourceSemaphores: new Map<string, Semaphore>(),
     loggedCatalogWarnings: new Set<string>(),
     metricsSink: searchDeps.metricsSink,
+    sourceState,
   };
   return {
     search: (params: SearchParams) => runSearchRequest(runtime, params),

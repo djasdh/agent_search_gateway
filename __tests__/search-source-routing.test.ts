@@ -10,6 +10,7 @@ import type { DomainFilter } from "../src/filter/domain-filter.js";
 import { Logger } from "../src/logger.js";
 import { createSearchService, type SearchMetrics } from "../src/search/service.js";
 import { buildRoutePlan } from "../src/search/routing.js";
+import { createSourceState, type SourceState } from "../src/sources/state.js";
 import { ErrorCodes } from "../src/utils/errors.js";
 import { delayWithSignal, hangUntilAbort } from "./helpers/network.js";
 import { deepMerge, makeSecrets, makeSettings, searchServiceDeps, type DeepPartial } from "./helpers/settings.js";
@@ -82,6 +83,7 @@ function makeSvc(
   overrides: DeepPartial<Settings> = {},
   secrets = makeSecrets(),
   metricsSink?: (metrics: SearchMetrics) => void,
+  sourceState?: SourceState,
 ) {
   const base: DeepPartial<Settings> = {
     rerank: { enabled: false, engine_boost: {} },
@@ -91,6 +93,12 @@ function makeSvc(
       },
       max_concurrent: 2,
       request_timeout_ms: 500,
+      // 非计量用例的 mock 商业源显式不限，避免默认预算/动态免费额度查询影响断言。
+      exa: { quota: { limit: -1 } },
+      tavily: { quota: { limit: -1 } },
+      firecrawl: { quota: { limit: -1 } },
+      zhihu: { quota: { limit: -1 } },
+      deepseek: { quota: { limit: -1 } },
     },
   };
   const settings = makeSettings(deepMerge(base, overrides));
@@ -98,6 +106,7 @@ function makeSvc(
     settings,
     svc: createSearchService(searchServiceDeps(settings, secrets), domainFilter, silentLogger, {
       ...(metricsSink ? { metricsSink } : {}),
+      ...(sourceState ? { sourceState } : {}),
     }),
   };
 }
@@ -422,8 +431,13 @@ describe("原生源类别契约与网关调度", () => {
     expect(newsPlan.resident).toEqual(["gateway.search:exa"]);
     const newsRotating = newsPlan.rotatingBatches.flatMap((batch) => batch.sources);
     expect(newsRotating[0]).toBe("gateway.search:tavily");
-    // 优先顺序/角色覆盖不是允许名单：未列出的新源仍进入候选集合（R-01）。
-    expect(newsRotating).toContain("gateway.search:firecrawl");
+    // 优先顺序/角色覆盖不是允许名单：未列出的新源仍进入候选集合（R-01），
+    // 但禁用/带 skipReason 的源不会进入实际分布批次。
+    expect(newsPlan.candidates.find((c) => c.sourceId === "gateway.search:firecrawl")).toMatchObject({
+      role: "rotating",
+      skipReason: "disabled",
+    });
+    expect(newsRotating).not.toContain("gateway.search:firecrawl");
     expect(newsPlan.fallback).toEqual(["web"]);
 
     const explicitPlan = buildRoutePlan({
@@ -469,14 +483,19 @@ describe("原生源类别契约与网关调度", () => {
     expect(calls.some((call) => call.url.includes("127.0.0.1:1"))).toBe(false);
   });
 
-  it("A-08：限流/额度失败只影响本次请求，后续请求仍真实出站且兜底可用", async () => {
+  it("A-08：限流后按 Retry-After 跳过同源，到期恢复并继续使用兜底", async () => {
+    let now = Date.now();
+    const sourceState = createSourceState({ now: () => now });
     let exaCalls = 0;
     stubFetch((call) => {
       if (call.url.startsWith("https://api.exa.ai/search")) {
         exaCalls += 1;
-        return jsonResponse({ error: "rate limited", tag: "RATE_LIMIT_EXCEEDED" }, 429, {
-          "Retry-After": "30",
-        });
+        if (exaCalls === 1) {
+          return jsonResponse({ error: "rate limited", tag: "RATE_LIMIT_EXCEEDED" }, 429, {
+            "Retry-After": "30",
+          });
+        }
+        return exaResponse();
       }
       return nativeFetchHandler()(call);
     });
@@ -486,9 +505,12 @@ describe("原生源类别契约与网关调度", () => {
         news: { mode: "auto" as const, rotating: ["gateway.search:exa"], fallback: ["web"] },
       },
     };
+    const metrics: SearchMetrics[] = [];
     const { svc } = makeSvc(
       { search: { exa: { enabled: true }, routing } },
       NATIVE_SECRETS,
+      (m) => metrics.push(m),
+      sourceState,
     );
     const first = await svc.search({ query: "quota general", categories: "general" });
     expect(first.ok).toBe(true);
@@ -496,11 +518,31 @@ describe("原生源类别契约与网关调度", () => {
     // 当次失败后由兜底 web 提供结果，并标注不完整。
     expect(first.text).toContain("Searxng Fallback Hit");
     expect(first.text).toContain("Exa");
+    expect(metricSourceById(metrics.at(-1)!, "gateway.search:exa")).toMatchObject({
+      called: true,
+      status: "failed",
+      error: { category: "rate_limited" },
+    });
 
-    const next = await svc.search({ query: "quota news", categories: "news" });
-    expect(next.ok).toBe(true);
+    const during = await svc.search({ query: "quota news", categories: "news" });
+    expect(during.ok, during.text).toBe(true);
+    expect(exaCalls).toBe(1);
+    expect(during.text).toContain("Searxng Fallback Hit");
+    expect(metricSourceById(metrics.at(-1)!, "gateway.search:exa")).toMatchObject({
+      called: false,
+      status: "skipped",
+      skipReason: "rate_limited",
+    });
+
+    now += 30_000;
+    const next = await svc.search({ query: "quota recovered", categories: "news" });
+    expect(next.ok, next.text).toBe(true);
     expect(exaCalls).toBe(2);
-    expect(next.text).toContain("Searxng Fallback Hit");
+    expect(next.text).toContain("Exa Hit");
+    expect(metricSourceById(metrics.at(-1)!, "gateway.search:exa")).toMatchObject({
+      called: true,
+      status: "success",
+    });
   });
 
   it("A-09：鉴权失败/限流/超时/正常空结果沿用错误码且空结果不是故障", async () => {
@@ -518,10 +560,13 @@ describe("原生源类别契约与网关调度", () => {
       return nativeFetchHandler()(call);
     });
     const metrics: SearchMetrics[] = [];
+    let now = Date.now();
+    const sourceState = createSourceState({ now: () => now });
     const { svc } = makeSvc(
       { search: { exa: { enabled: true, timeout_ms: 20 } } },
       NATIVE_SECRETS,
       (m) => metrics.push(m),
+      sourceState,
     );
 
     const auth = await svc.search({ query: "auth query", categories: "general", engines: "gateway.search:exa" });
@@ -548,10 +593,21 @@ describe("原生源类别契约与网关调度", () => {
     expect(limited.text).toContain("rate_limited");
     expect(limited.text).toMatch(/5\s*(?:秒|s)/);
     expect(limited.text).not.toContain("quota_exhausted");
-    // 限流只作用于当次请求：不推进时间再次请求仍真实出站并成功。
+    // 限流按 Retry-After 冷却同源：到期前不再出站，到期后真实出站并成功。
     mode = "hit";
     const outboundBefore = calls.filter((call) => call.url.startsWith("https://api.exa.ai/search")).length;
-    const next = await svc.search({ query: "rate query 2", categories: "general", engines: "gateway.search:exa" });
+    const duringCooldown = await svc.search({ query: "rate query 2", categories: "general", engines: "gateway.search:exa" });
+    expect(duringCooldown.ok).toBe(false);
+    expect(duringCooldown.code).toBe(ErrorCodes.SEARCH_UPSTREAM);
+    expect(duringCooldown.text).toContain("限流冷却中");
+    expect(calls.filter((call) => call.url.startsWith("https://api.exa.ai/search"))).toHaveLength(outboundBefore);
+    expect(lastMetricFirstSource(metrics)).toMatchObject({
+      called: false,
+      status: "skipped",
+      skipReason: "rate_limited",
+    });
+    now += 5_000;
+    const next = await svc.search({ query: "rate query 3", categories: "general", engines: "gateway.search:exa" });
     expect(next.ok, next.text).toBe(true);
     expect(next.text).toContain("Exa Hit");
     expect(calls.filter((call) => call.url.startsWith("https://api.exa.ai/search"))).toHaveLength(outboundBefore + 1);
@@ -1498,7 +1554,7 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("A-08/P-06：共享账户额度失败不跳过同次及后续请求的其他入口", async () => {
+  it("A-08/P-06：明确额度耗尽后同次继续尝试其它入口，后续不再出站已耗尽来源", async () => {
     let quotaCalls = 0;
     let siblingCalls = 0;
     setExternalEngineProviders([
@@ -1571,7 +1627,13 @@ describe("类别限定、自有类别、错误语义与观测边界", () => {
     });
     expect(again.ok).toBe(false);
     expect(again.code).toBe(ErrorCodes.SEARCH_UPSTREAM);
-    expect(quotaCalls).toBe(2);
+    expect(again.text).toMatch(/额度过?耗尽|quota_exhausted/);
+    expect(quotaCalls).toBe(1);
+    expect(lastMetricSourceById(metrics, "gateway.search:quotaSharedA")).toMatchObject({
+      called: false,
+      status: "skipped",
+      skipReason: "quota_exhausted",
+    });
   });
 
   it("C-04/E-04：新调度路径仅在 /config 确认 SearXNG 未声明时保留未知类别提示", async () => {

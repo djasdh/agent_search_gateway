@@ -1,7 +1,8 @@
 import type { DomainFilter } from "../filter/domain-filter.js";
 import type { EngineProviderContext, SearchScope } from "../engines/provider.js";
 import type { Logger } from "../logger.js";
-import type { FetchSettings, RerankSettings, SearchSettings, Secrets } from "../settings/index.js";
+import type { FetchSettings, RerankSettings, SearchSettings, Secrets, Settings } from "../settings/index.js";
+import type { SourceState } from "../sources/state.js";
 import { ErrorCodes } from "../utils/errors.js";
 import type { Semaphore } from "../utils/semaphore.js";
 import type { BillingSummary } from "./billing.js";
@@ -83,6 +84,8 @@ export interface SearchDeps {
   objectPlugins?: ReadonlyMap<string, unknown>;
   /** 结构化耗时打点回调；缺省时仅落一条 debug 日志。 */
   metricsSink?: (metrics: SearchMetrics) => void;
+  /** 来源配额/轮询共享状态；省略时由 createSearchService 创建独立内存实例。 */
+  sourceState?: SourceState;
 }
 
 /** 单次搜索的分阶段耗时（ms），供瓶颈定位。 */
@@ -142,7 +145,10 @@ export interface SearchSettingsDeps {
   rerank: RerankSettings;
   secrets: Pick<Secrets, "search">;
   /** 仅供内置适配器读取的必要元数据，不透传整份 fetch 配置给外部插件。 */
-  fetch?: Pick<FetchSettings, "max_bytes">;
+  fetch?: Pick<FetchSettings, "max_bytes"> &
+    Partial<Pick<FetchSettings, "tavily" | "firecrawl">>;
+  /** 仅供 sourcePolicy 读取的扩展配额切片；不得包含扩展私有 config/secrets。 */
+  extensions?: Record<string, { quota?: NonNullable<Settings["extensions"][string]["quota"]> }>;
 }
 
 /** 单次请求的观测上下文；由 service 创建，随阶段填充。 */
@@ -169,6 +175,7 @@ export interface SearchRuntime {
   sourceSemaphores: Map<string, Semaphore>;
   loggedCatalogWarnings: Set<string>;
   metricsSink?: SearchDeps["metricsSink"];
+  sourceState: SourceState;
 }
 
 /** 一次请求的统一上下文：共享运行时 + 观测指标 + 时间预算。 */

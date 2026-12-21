@@ -193,6 +193,8 @@ export async function executeSearchPlan(
     budget,
     sourceSemaphores: runtime.sourceSemaphores,
     clean: cleaner.clean,
+    sourceState: runtime.sourceState,
+    settingsDeps: runtime.deps,
   };
   const scheduled = await executeQueries(prepared, schedulerReq, deps);
   return {
