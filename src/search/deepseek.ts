@@ -9,10 +9,10 @@
  * 所有失败都返回结构化错误，不抛裸异常。
  */
 
-import type { GatewaySearchError, GatewaySearchResult } from "../engines/provider.js";
+import type { GatewayBillingInfo, GatewaySearchError, GatewaySearchResult } from "../engines/provider.js";
 import { normalizeUrlKey, webSearchResult, type WebHit } from "../engines/web.js";
 import { isAbortLikeError } from "../utils/timeout.js";
-import { createDeadline } from "../engines/native/shared.js";
+import { createDeadline, parseRetryAfter } from "../engines/native/shared.js";
 
 /** DeepSeek Search API 单次请求与本地候选的计数上限。 */
 export const DEEPSEEK_MAX_LIMIT = 50;
@@ -96,8 +96,29 @@ function hostnameOf(url: string): string | undefined {
   }
 }
 
-function fail(kind: GatewaySearchError["kind"], message: string, started: number): GatewaySearchResult {
-  return { ok: false, error: { kind, message }, latencyMs: Date.now() - started };
+type FailureFields = Partial<Pick<
+  GatewaySearchError,
+  "category" | "status" | "upstreamCode" | "retryable" | "retryAfterMs" | "quotaExhausted" | "source"
+>>;
+
+/** 官方按请求计量；DeepSeek 搜索预算单位为 requests。 */
+function requestBilling(amount: number): GatewayBillingInfo {
+  return { usage: [{ unit: "requests", amount }] };
+}
+
+/** 失败、空结果、超时与 Harness 服务端搜索均不按 Search API 请求计费，显式反馈 0。 */
+function fail(
+  kind: GatewaySearchError["kind"],
+  message: string,
+  started: number,
+  fields: FailureFields = {},
+): GatewaySearchResult {
+  return {
+    ok: false,
+    error: { kind, message, ...fields },
+    latencyMs: Date.now() - started,
+    billing: requestBilling(0),
+  };
 }
 
 /** 上游把错误塞在 200 响应里（Anthropic 风格）。 */
@@ -159,12 +180,36 @@ async function cancelBody(res: Response): Promise<void> {
 
 function specialHttpFailure(
   status: number,
-): { kind: GatewaySearchError["kind"]; message: string } | undefined {
+  retryField: { retryAfterMs?: number },
+): { kind: GatewaySearchError["kind"]; message: string; fields: FailureFields } | undefined {
   if (status === 401 || status === 403) {
-    return { kind: "auth", message: `DeepSeek 鉴权失败（HTTP ${status}）` };
+    return {
+      kind: "auth",
+      message: `DeepSeek 鉴权失败（HTTP ${status}）`,
+      fields: {
+        status,
+        category: status === 403 ? "permission_denied" : "authentication",
+        retryable: false,
+        ...retryField,
+      },
+    };
   }
-  if (status === 402) return { kind: "api", message: "DeepSeek 余额不足（HTTP 402）" };
-  if (status === 429) return { kind: "api", message: "DeepSeek 请求限流（HTTP 429）" };
+  if (status === 402) {
+    // 官方错误文档：HTTP 402 明确表示账户余额不足，不可自动重试。
+    return {
+      kind: "api",
+      message: "DeepSeek 余额不足（HTTP 402）",
+      fields: { status: 402, category: "quota_exhausted", retryable: false, quotaExhausted: true, ...retryField },
+    };
+  }
+  if (status === 429) {
+    // 官方错误文档：HTTP 429 为 QPS 限流，等待后重试；透传 Retry-After。
+    return {
+      kind: "api",
+      message: "DeepSeek 请求限流（HTTP 429）",
+      fields: { status: 429, category: "rate_limited", retryable: true, ...retryField },
+    };
+  }
   return undefined;
 }
 
@@ -173,14 +218,19 @@ async function httpFailure(
   started: number,
   isTimedOut: () => boolean,
 ): Promise<GatewaySearchResult> {
-  const special = specialHttpFailure(res.status);
+  const retryAfterMs = parseRetryAfter(res.headers);
+  const retryField = retryAfterMs === undefined ? {} : { retryAfterMs };
+  const special = specialHttpFailure(res.status, retryField);
   if (special) {
     await cancelBody(res);
-    return fail(special.kind, special.message, started);
+    return fail(special.kind, special.message, started, special.fields);
   }
   const detail = await readErrorMessage(res, isTimedOut);
   const suffix = detail ? `：${detail}` : "";
-  return fail("api", `DeepSeek HTTP ${res.status}${suffix}`, started);
+  return fail("api", `DeepSeek HTTP ${res.status}${suffix}`, started, {
+    status: res.status,
+    ...retryField,
+  });
 }
 
 function thrownFailure(
@@ -504,15 +554,19 @@ export async function searchDeepSeekRaw(
     const parsed = await parseDeepSeekJson<RawResponse>(res, started);
     if (!parsed.ok) return parsed.result;
 
-    const mapped = mapRawItems(parsed.data.results, options.needContent);
+    const rawResults = parsed.data.results;
+    // 官方计费规则：仅 HTTP 200 且返回非空 results 数组的成功请求计费。
+    const billable = Array.isArray(rawResults) && rawResults.length > 0;
+    const mapped = mapRawItems(rawResults, options.needContent);
     // 稳定降序：Array.prototype.sort 在现代运行时保证稳定。
     mapped.sort((a, b) => b.sortScore - a.sortScore);
     const filtered = filterRawResults(mapped, options.minScore);
 
-    return webSearchResult(
+    const page = webSearchResult(
       filtered.slice(0, limit).map((result) => result.hit),
       Date.now() - started,
     );
+    return { ...page, billing: requestBilling(billable ? 1 : 0) };
   } catch (err) {
     return thrownFailure(err, options.timeoutMs, started, timeout.timedOut());
   } finally {
@@ -556,7 +610,9 @@ export async function searchDeepSeekHarness(
     const failure = harnessFailureResult(state, started);
     if (failure) return failure;
 
-    return webSearchResult(state.hits.slice(0, limit), Date.now() - started);
+    const page = webSearchResult(state.hits.slice(0, limit), Date.now() - started);
+    // 官方规则：Harness 服务端 web 搜索不按 Search API 请求计费，仅计模型 token，不扣请求预算。
+    return { ...page, billing: requestBilling(0) };
   } catch (err) {
     return thrownFailure(err, options.timeoutMs, started, timeout.timedOut());
   } finally {

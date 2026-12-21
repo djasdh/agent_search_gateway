@@ -626,9 +626,9 @@ describe("DeepSeek 通用上游重复请求、指标与部分失败", () => {
       rawCount: 2,
       cleanedCount: 2,
     });
-    expect(upstream?.billing).toBeUndefined();
+    expect(upstream?.billing).toEqual({ usage: [{ unit: "requests", amount: 1 }] });
     expect(captured[0].billing?.coverage).toMatchObject({
-      knownSources: 0,
+      knownSources: 1,
       complete: false,
     });
     expect(captured[0].incomplete).toBe(false);

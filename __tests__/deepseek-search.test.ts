@@ -178,12 +178,31 @@ describe("searchDeepSeekRaw", () => {
     expect(res.results[0]?.text).toBe("Content full content text");
   });
 
-  it("空 results 返回 ok:true 与空数组", async () => {
+  it("空 results 返回 ok:true 与空数组；非空与空结果的请求计量不同", async () => {
     stubFetch(() => jsonResponse({ results: [] }));
     const res = await searchDeepSeekRaw("q", rawOptions());
     expect(res.ok).toBe(true);
     if (!res.ok) return;
     expect(res.results).toEqual([]);
+    expect(res.billing).toEqual({ usage: [{ unit: "requests", amount: 0 }] });
+  });
+
+  it("成功非空 results 计 1 次请求；失败不计费", async () => {
+    stubFetch(() =>
+      jsonResponse({
+        results: [{ url: "https://deepseek.example/a", title: "A", summary: "s", rerank_score: 2 }],
+      }),
+    );
+    const ok = await searchDeepSeekRaw("q", rawOptions());
+    expect(ok.ok).toBe(true);
+    if (!ok.ok) return;
+    expect(ok.billing).toEqual({ usage: [{ unit: "requests", amount: 1 }] });
+
+    stubFetch(() => jsonResponse({ error: { message: "boom" } }, 500));
+    const failed = await searchDeepSeekRaw("q", rawOptions());
+    expect(failed.ok).toBe(false);
+    if (failed.ok) return;
+    expect(failed.billing).toEqual({ usage: [{ unit: "requests", amount: 0 }] });
   });
 
   it("minScore 按 rerank_score/3 在源内过滤", async () => {
@@ -242,22 +261,53 @@ describe("searchDeepSeekRaw", () => {
     }
   });
 
-  it("HTTP 402 → api 且提示余额不足", async () => {
+  it("HTTP 402 → api 且结构化标记余额不足，不计请求预算", async () => {
     stubFetch(() => jsonResponse({ error: { message: "insufficient balance" } }, 402));
     const res = await searchDeepSeekRaw("q", rawOptions());
     expect(res.ok).toBe(false);
     if (res.ok) return;
-    expect(res.error.kind).toBe("api");
+    expect(res.error).toMatchObject({
+      kind: "api",
+      status: 402,
+      category: "quota_exhausted",
+      quotaExhausted: true,
+      retryable: false,
+    });
     expect(res.error.message).toContain("余额不足");
+    expect(res.billing).toEqual({ usage: [{ unit: "requests", amount: 0 }] });
   });
 
-  it("HTTP 429 → api 且提示限流", async () => {
+  it("HTTP 429 → api 限流并透传 Retry-After，不计请求预算", async () => {
     stubFetch(() => jsonResponse({ error: { message: "rate limit" } }, 429));
     const res = await searchDeepSeekRaw("q", rawOptions());
     expect(res.ok).toBe(false);
     if (res.ok) return;
-    expect(res.error.kind).toBe("api");
+    expect(res.error).toMatchObject({
+      kind: "api",
+      status: 429,
+      category: "rate_limited",
+      retryable: true,
+    });
+    expect(res.error.retryAfterMs).toBeUndefined();
     expect(res.error.message).toContain("限流");
+    expect(res.billing).toEqual({ usage: [{ unit: "requests", amount: 0 }] });
+
+    const withHeader = new Response(JSON.stringify({ error: { message: "rate limit" } }), {
+      status: 429,
+      headers: { "Content-Type": "application/json", "Retry-After": "5" },
+    });
+    stubFetch(() => withHeader);
+    const delayed = await searchDeepSeekRaw("q", rawOptions());
+    expect(delayed.ok).toBe(false);
+    if (delayed.ok) return;
+    expect(delayed.error).toMatchObject({
+      kind: "api",
+      status: 429,
+      category: "rate_limited",
+      retryable: true,
+      retryAfterMs: 5000,
+    });
+    expect(delayed.billing).toEqual({ usage: [{ unit: "requests", amount: 0 }] });
   });
 
   it("HTTP 500 → api 且带出响应 error.message", async () => {
@@ -278,12 +328,13 @@ describe("searchDeepSeekRaw", () => {
     expect(res.error.kind).toBe("invalid");
   });
 
-  it("TimeoutError → timeout", async () => {
+  it("TimeoutError → timeout 且不计费", async () => {
     stubReject(timeoutError());
     const res = await searchDeepSeekRaw("q", rawOptions());
     expect(res.ok).toBe(false);
     if (res.ok) return;
     expect(res.error.kind).toBe("timeout");
+    expect(res.billing).toEqual({ usage: [{ unit: "requests", amount: 0 }] });
   });
 });
 
@@ -309,6 +360,46 @@ describe("searchDeepSeekHarness", () => {
     });
     expect(calls[0].body).not.toHaveProperty("max_uses");
     expect(JSON.stringify(calls[0].body)).not.toContain("max_uses");
+  });
+
+  it("harness 服务端搜索不按 Search API 请求计费：成功也不扣请求预算", async () => {
+    stubFetch(() =>
+      jsonResponse({
+        content: [
+          {
+            type: "web_search_tool_result",
+            content: [
+              {
+                type: "web_search_result",
+                url: "https://harness.example/a",
+                title: "A",
+                snippet: "s",
+              },
+            ],
+          },
+        ],
+        usage: { server_tool_use: { web_search_requests: 1, tool_search: 1 } },
+      }),
+    );
+    const res = await searchDeepSeekHarness("q", harnessOptions());
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.billing).toEqual({ usage: [{ unit: "requests", amount: 0 }] });
+  });
+
+  it("harness HTTP 402 同样透传余额不足结构化错误且不计费", async () => {
+    stubFetch(() => jsonResponse({ type: "error", error: { message: "insufficient balance" } }, 402));
+    const res = await searchDeepSeekHarness("q", harnessOptions());
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.error).toMatchObject({
+      kind: "api",
+      status: 402,
+      category: "quota_exhausted",
+      quotaExhausted: true,
+      retryable: false,
+    });
+    expect(res.billing).toEqual({ usage: [{ unit: "requests", amount: 0 }] });
   });
 
   it("解析 web_search_result：字段映射、标题回退、多块按 URL 去重、citation 补 content", async () => {

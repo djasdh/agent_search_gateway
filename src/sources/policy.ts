@@ -4,7 +4,7 @@ import { asObject, dig } from "../engines/values.js";
 import type { SourceFeedback, SourcePolicy } from "./state.js";
 import { accountFor, DEFAULT_RETRY_MS, effectiveRecall, pickOverride, quotaAt, secretAt, type Override } from "./policies/config.js";
 import { nativeApiKey } from "./credentials.js";
-import { deepseekRule } from "./policies/deepseek.js";
+import { deepseekDefaultLimit, deepseekRule } from "./policies/deepseek.js";
 import { defaultRule } from "./policies/default.js";
 import { exaRule } from "./policies/exa.js";
 import { retryFields, usedFromBilling } from "./policies/feedback.js";
@@ -33,6 +33,7 @@ interface Target {
   overrides: readonly Override[];
   retryMs?: number;
   recall: number;
+  defaultLimit?: number;
 }
 
 function sourceKey(config: unknown, kind: PolicyKind, id: string): string {
@@ -64,6 +65,7 @@ function configuredTarget(
     overrides: [search, fetch],
     retryMs: (kind === "fetch" ? fetch : search).retryMs,
     recall: effectiveRecall(config, rule.vendor, recallLimit),
+    defaultLimit: rule.vendor === "deepseek" ? deepseekDefaultLimit(config) : rule.limit,
   };
 }
 
@@ -97,7 +99,7 @@ export function sourcePolicy(
   const quota = pickOverride(target.overrides);
   return {
     account: target.account,
-    limit: quota.limit ?? target.rule.limit,
+    limit: quota.limit ?? target.defaultLimit ?? target.rule.limit,
     period: quota.period ?? target.rule.period,
     retryMs: target.retryMs ?? DEFAULT_RETRY_MS,
     units: target.rule.units(kind, target.recall),
@@ -106,22 +108,18 @@ export function sourcePolicy(
 }
 
 /** 来源是否显式配置了 quota 字段（值恰好等于默认也算覆盖）；判定规则与 quota 读取一致。 */
-function targetHasOverride(target: Target): boolean {
-  return target.overrides.some((item) => Object.keys(item).length > 0);
-}
-
 export function sourcePolicyOverridden(
   config: unknown,
   kind: "search" | "fetch",
   id: string,
 ): boolean {
-  if (kind === "search") {
-    const reverse = reverseTarget(config, {}, id);
-    if (reverse) return targetHasOverride(reverse);
-  }
-  const configured = configuredTarget(config, {}, kind, id);
-  if (configured) return targetHasOverride(configured);
-  return targetHasOverride(unknownTarget(config, kind, id));
+  const target = resolveTarget(config, {}, kind, id);
+  const quota = pickOverride(target.overrides);
+  return (
+    quota.limit !== undefined ||
+    quota.period !== undefined ||
+    target.retryMs !== undefined
+  );
 }
 
 export function sourceFeedback(

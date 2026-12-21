@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Reporter } from "../../src/cli/output.js";
 import { run as enginesRun } from "../../src/cli/commands/engines.js";
 import { loadSettingsFrom } from "../../src/settings/load.js";
-import { sourcePolicy } from "../../src/sources/policy.js";
+import { sourcePolicy, sourcePolicyOverridden } from "../../src/sources/policy.js";
 import { sourceStatePath } from "../../src/sources/runtime.js";
 import { createSourceState } from "../../src/sources/state.js";
 
@@ -219,6 +219,26 @@ describe("CLI 来源状态（asg engines status）", () => {
     expect(
       rows.find((row) => row.side === "fetch" && row.id === "native:tavily"),
     ).toMatchObject({ quota_source: "override" });
+  });
+
+  it("未配置 quota 的配置源/扩展源不算覆盖，另一侧仅配置 retry_interval 不影响本侧", () => {
+    const unconfigured = {
+      search: { sources: { web: { type: "searxng" } } },
+    };
+    expect(sourcePolicyOverridden(unconfigured, "search", "web")).toBe(false);
+    expect(sourcePolicyOverridden(unconfigured, "search", "gateway.search:ext")).toBe(false);
+
+    const searchRetryOnly = {
+      search: { tavily: { quota: { retry_interval: 60 } } },
+    };
+    expect(sourcePolicyOverridden(searchRetryOnly, "search", "gateway.search:tavily")).toBe(true);
+    expect(sourcePolicyOverridden(searchRetryOnly, "fetch", "native:tavily")).toBe(false);
+
+    const fetchRetryOnly = {
+      fetch: { tavily: { quota: { retry_interval: 120 } } },
+    };
+    expect(sourcePolicyOverridden(fetchRetryOnly, "search", "gateway.search:tavily")).toBe(false);
+    expect(sourcePolicyOverridden(fetchRetryOnly, "fetch", "native:tavily")).toBe(true);
   });
 
   it("状态库损坏时明确报错，不伪装成已用 0", async () => {

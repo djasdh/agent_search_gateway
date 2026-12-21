@@ -113,9 +113,13 @@ describe("来源默认额度声明（官方可核验事实）", () => {
     expect(webCfg).toEqual(siteCfg);
   });
 
-  it("DeepSeek：未核验固定免费数，默认不限；读取 search.deepseek.quota", () => {
-    const def = sourcePolicy({}, {}, "search", "gateway.upstream:deepseek");
-    expect(def).toMatchObject({ limit: -1, period: "daily", units: 1, unit: "requests" });
+  it("DeepSeek：官方 API 无固定免费额度默认 0，显式正额度或 -1 才可用；自建 base_url 默认不限", () => {
+    const official = sourcePolicy({}, {}, "search", "gateway.upstream:deepseek");
+    expect(official).toMatchObject({ limit: 0, period: "daily", units: 1, unit: "requests" });
+    expect(sourcePolicy({ search: { deepseek: { mode: "harness" } } }, {}, "search", "gateway.upstream:deepseek")).toMatchObject({
+      limit: 0,
+    });
+
     const configured = sourcePolicy(
       { search: { deepseek: { quota: { limit: 30, period: "daily", retry_interval: 45 } } } },
       {},
@@ -123,6 +127,42 @@ describe("来源默认额度声明（官方可核验事实）", () => {
       "gateway.upstream:deepseek",
     );
     expect(configured).toMatchObject({ limit: 30, period: "daily", retryMs: 45_000 });
+    const unlimited = sourcePolicy(
+      { search: { deepseek: { quota: { limit: -1 } } } },
+      {},
+      "search",
+      "gateway.upstream:deepseek",
+    );
+    expect(unlimited.limit).toBe(-1);
+
+    const selfHostedRaw = sourcePolicy(
+      { search: { deepseek: { api: { base_url: "http://127.0.0.1:9000/v1/tools" } } } },
+      {},
+      "search",
+      "gateway.upstream:deepseek",
+    );
+    expect(selfHostedRaw).toMatchObject({ limit: -1, period: "daily", units: 1, unit: "requests" });
+    const selfHostedHarness = sourcePolicy(
+      { search: { deepseek: { mode: "harness", harness: { base_url: "http://127.0.0.1:9000/anthropic/v1" } } } },
+      {},
+      "search",
+      "gateway.upstream:deepseek",
+    );
+    expect(selfHostedHarness).toMatchObject({ limit: -1, period: "daily", units: 1, unit: "requests" });
+    const officialHarness = sourcePolicy(
+      { search: { deepseek: { mode: "harness", harness: { base_url: "https://api.deepseek.com/anthropic/v1" } } } },
+      {},
+      "search",
+      "gateway.upstream:deepseek",
+    );
+    expect(officialHarness.limit).toBe(0);
+
+    process.env.DEEPSEEK_API_KEY = "ds-env-key";
+    const fromEnv = sourcePolicy({}, {}, "search", "gateway.upstream:deepseek");
+    const fromSecret = sourcePolicy({}, secretsFor("deepseek", "ds-env-key"), "search", "gateway.upstream:deepseek");
+    expect(fromEnv.account).toBe(fromSecret.account);
+    expect(fromEnv.account).toContain("deepseek:");
+    expect(fromEnv.account).not.toContain("ds-env-key");
   });
 });
 

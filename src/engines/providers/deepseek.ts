@@ -15,11 +15,10 @@ import type {
   RecallCapability,
   SourceSearchOptions,
 } from "../provider.js";
-import { asObject, dig, nonEmptyString, numberOr } from "../values.js";
+import { asObject, nonEmptyString, numberOr } from "../values.js";
 import { DEEPSEEK_MAX_LIMIT, searchDeepSeekHarness, searchDeepSeekRaw } from "../../search/deepseek.js";
 import { clampLimit } from "../native/shared.js";
-import { resolveSecretValue } from "../../settings/secret-ref.js";
-import { secretEnvNameForPath } from "../../settings/secrets.js";
+import { nativeApiKey } from "../../sources/credentials.js";
 
 const DEFAULT_RAW_BASE_URL = "https://api.deepseek.com/v1/tools";
 const DEFAULT_HARNESS_BASE_URL = "https://api.deepseek.com/anthropic/v1";
@@ -39,13 +38,9 @@ function deepseekConfig(ctx: EngineProviderContext): Record<string, unknown> {
   return asObject(asObject(ctx.config.search).deepseek);
 }
 
-/** CLI 传入的密钥可能是 `env:NAME`，解析后再判断；只放在环境变量里时也可见。 */
+/** CLI 传入的密钥可能是 `env:NAME`，复用来源策略同一 nativeApiKey 解析口径。 */
 function secret(ctx: EngineProviderContext): string {
-  const value = dig(ctx.secrets, ["search", "deepseek", "api_key"]);
-  const resolved = resolveSecretValue(nonEmptyString(value) ?? "").trim();
-  if (resolved.length > 0) return resolved;
-  const envName = secretEnvNameForPath(["search", "deepseek", "api_key"]);
-  return envName === undefined ? "" : (process.env[envName] ?? "").trim();
+  return nativeApiKey(ctx.secrets, "deepseek");
 }
 
 function resolveSearchLimit(ctx: EngineProviderContext, recallLimit: number | undefined): number {
@@ -132,6 +127,7 @@ export const deepseekProvider: EngineProvider = {
           ok: false as const,
           error: { kind: "auth" as const, message: "DeepSeek 未配置 API key" },
           latencyMs: 0,
+          billing: { usage: [{ unit: "requests", amount: 0 }] },
         });
       }
 
