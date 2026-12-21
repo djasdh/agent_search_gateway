@@ -7,6 +7,7 @@
 
 import type { GatewaySearchError, GatewaySearchResult } from "../provider.js";
 import { isAbortLikeError } from "../../utils/timeout.js";
+import { cancelBody, cancelReader } from "../../fetch/streams.js";
 
 export type NativeSearchSource = "exa" | "tavily" | "firecrawl" | "zhihu" | "zhihu-web";
 export type NativeSearchCategory = "general" | "news" | "finance";
@@ -290,6 +291,8 @@ export interface JsonRequestSpec {
   timeoutMs: number;
   externalSignal: AbortSignal | undefined;
   started: number;
+  /** 可选响应体字节上限；超出即取消读取，避免无界 res.text()。 */
+  maxResponseBytes?: number;
 }
 
 export type JsonRequestOutcome =
@@ -369,13 +372,102 @@ async function fetchWithDeadline(
   }
 }
 
+type TextReadOutcome =
+  | { type: "text"; text: string }
+  | { type: "error"; result: NativeSearchFailure };
+
+function responseTooLargeFailure(
+  spec: JsonRequestSpec,
+  status: number,
+  limit: number,
+): NativeSearchFailure {
+  return failure(spec.source, spec.started, {
+    kind: "invalid",
+    category: "invalid_response",
+    status,
+    message: `${spec.label} 响应超过大小上限（>${limit} bytes）`,
+    retryable: false,
+    upstreamCode: "RESPONSE_TOO_LARGE",
+  });
+}
+
+type ChunkRead =
+  | { ok: true; buf: Buffer }
+  | { ok: false; overflow: boolean; err?: unknown };
+
+async function readBodyChunks(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  limit: number,
+  deadline: Deadline,
+): Promise<ChunkRead> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await withAbortSignal(reader.read(), deadline.signal);
+      if (done) return { ok: true, buf: Buffer.concat(chunks) };
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > limit) return { ok: false, overflow: true };
+      chunks.push(value);
+    }
+  } catch (err) {
+    return { ok: false, overflow: false, err };
+  }
+}
+
+async function readFallbackText(
+  spec: JsonRequestSpec,
+  res: Response,
+  deadline: Deadline,
+  limit: number,
+): Promise<TextReadOutcome> {
+  try {
+    const text = await withAbortSignal(res.text(), deadline.signal);
+    if (Buffer.byteLength(text, "utf8") > limit) {
+      return { type: "error", result: responseTooLargeFailure(spec, res.status, limit) };
+    }
+    return { type: "text", text };
+  } catch (err) {
+    return { type: "error", result: abortedFailure(spec, deadline, err) };
+  }
+}
+
+async function readBoundedText(
+  spec: JsonRequestSpec,
+  res: Response,
+  deadline: Deadline,
+  limit: number,
+): Promise<TextReadOutcome> {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > limit) {
+    cancelBody(res.body);
+    return { type: "error", result: responseTooLargeFailure(spec, res.status, limit) };
+  }
+  const body = res.body;
+  if (!body) return await readFallbackText(spec, res, deadline, limit);
+  const reader = body.getReader();
+  try {
+    const chunks = await readBodyChunks(reader, limit, deadline);
+    if (chunks.ok) return { type: "text", text: new TextDecoder().decode(chunks.buf) };
+    const result = chunks.overflow
+      ? responseTooLargeFailure(spec, res.status, limit)
+      : abortedFailure(spec, deadline, chunks.err);
+    return { type: "error", result };
+  } finally {
+    cancelReader(reader);
+  }
+}
+
 async function readTextWithDeadline(
   spec: JsonRequestSpec,
   res: Response,
   deadline: Deadline,
-): Promise<
-  { type: "text"; text: string } | { type: "error"; result: NativeSearchFailure }
-> {
+): Promise<TextReadOutcome> {
+  const limit = spec.maxResponseBytes;
+  if (limit !== undefined && Number.isFinite(limit) && limit > 0) {
+    return await readBoundedText(spec, res, deadline, limit);
+  }
   try {
     const text = await withAbortSignal(res.text(), deadline.signal);
     return { type: "text", text };

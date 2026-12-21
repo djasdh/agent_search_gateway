@@ -124,7 +124,7 @@ function tavilyStatusFields(status: number, suffix: string): TavilyFailureFields
   return tavilyDefaultFields(status, suffix);
 }
 
-function tavilyFailure(
+export function tavilyFailure(
   status: number,
   headers: Headers,
   text: string,
@@ -193,7 +193,7 @@ function buildTavilyBody(
   return body;
 }
 
-function tavilyBilling(data: unknown): GatewayBillingInfo | undefined {
+export function tavilyBilling(data: unknown): GatewayBillingInfo | undefined {
   if (!isRecord(data) || !isRecord(data.usage)) return undefined;
   const credits = data.usage.credits;
   if (typeof credits !== "number" || !Number.isFinite(credits) || credits < 0) return undefined;

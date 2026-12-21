@@ -41,7 +41,7 @@ type FirecrawlPayloadResult =
   | { ok: true; payload: Record<string, unknown> }
   | { ok: false; failure: NativeSearchFailure };
 
-function parseFirecrawlErrorText(text: string): FirecrawlErrorInfo {
+export function parseFirecrawlErrorText(text: string): FirecrawlErrorInfo {
   const parsed = parseJsonObject(text);
   if (!parsed) return { detail: optionalString(text) };
   return {
@@ -124,7 +124,7 @@ function firecrawlStatusFields(
   return firecrawlDefaultFields(status, code, suffix);
 }
 
-function firecrawlFailure(
+export function firecrawlFailure(
   status: number,
   headers: Headers,
   info: FirecrawlErrorInfo,
