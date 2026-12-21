@@ -10,6 +10,9 @@ logging:
   level: info          # debug | info | warn | error
   file: ""             # 空=输出到 stdout，否则写文件
 
+source_state:
+  persistent: true     # 源运行状态（配额/轮询等）持久化；false=仅进程内
+
 flaresolverr:
   url: http://127.0.0.1:8192
   enabled: true            # 路由②（CF/JS 渲染）总开关
@@ -26,7 +29,12 @@ search:
       type: searxng
       url: http://127.0.0.1:8888
       timeout_ms: 5000   # 单源超时；类别超时见 search.category_timeout_ms
+      # quota:               # 可选逐源配额；省略字段沿用来源默认（SearXNG/MCP 默认 -1 不限 / daily）
+      #   limit: 100         # 单位按厂商（SearXNG/MCP 为 requests）；0=禁用，-1=明确不限
+      #   period: daily      # 预算周期 daily | monthly | once（与耗尽后重试间隔独立）
+      #   retry_interval: 3600 # 耗尽后重试间隔（正整数秒；默认 86400 秒=24 小时）
     # 供应商 MCP 示例（按需取消注释；仅调用指定工具，凭据可用 env:NAME 引用环境变量）：
+    # 普通 MCP 搜索源同样支持上述 quota 字段（默认 -1 不限 / daily）；adapter_only 来源不支持。
     # vendor:
     #   type: mcp
     #   transport:
@@ -63,6 +71,7 @@ search:
   # - 网关源与 SearXNG 引擎同名时用 <实例id>:<引擎名> 指定（如 searxng:baidu）。
   routing:
     default_role: rotating
+    distribution: 2      # 0=随机 / 1=严格轮询 / 2=顺序打满（默认）
     categories:
       general:
         mode: auto
@@ -73,21 +82,30 @@ search:
         order: []
         # fanout: 1             # 仅控制本类别 rotating 轮换批次宽度
   # 原生商业搜索源（直连官方接口，默认关闭；凭据在 secrets.yaml 或对应环境变量）。
+  # 以下原生搜索源均支持可选 quota：省略 quota/字段时沿用来源默认免费额度与周期。
+  #   quota:
+  #     limit: 100         # 单位按厂商：Exa=USD、Tavily/Firecrawl=credits、知乎/DeepSeek=requests；0=禁用，-1=明确不限
+  #     period: daily      # 预算周期 daily | monthly | once（独立于耗尽后重试间隔）
+  #     retry_interval: 3600 # 耗尽后重试间隔（正整数秒；默认 86400 秒=24 小时）
   exa:
     enabled: false
     limit: 10
     timeout_ms: 15000
+    # 省略 quota 时默认免费额度：10 USD/month
   tavily:
     enabled: false
     limit: 10
     timeout_ms: 15000
+    # 省略 quota 时默认免费额度：1000 credits/month（搜索/抓取共享预算与周期）
   firecrawl:
     enabled: false
     limit: 10
     timeout_ms: 15000
+    # 省略 quota 时默认免费额度：1000 credits/month（搜索/抓取共享预算与周期）
   # 知乎站内与全网是两个可独立调度的源（共用 search.zhihu.api_key 与计费账户）。
   zhihu:
     timeout_ms: 15000
+    # 省略 quota 时默认 -1（明确不限）/ daily；官方免费额度不固定，可按 /api/v1/quota 配置
     site:
       enabled: false
       limit: 10
@@ -113,6 +131,10 @@ search:
     tracemoe_url: https://api.trace.moe
     tracemoe_timeout_ms: 15000
     tracemoe_max_results: 8      # 附加源候选上限（合并前）
+    # tracemoe_quota:            # 可选逐源配额（扁平字段，与 tracemoe_* 一致）；省略沿用默认
+    #   limit: 100               # 单位按厂商；0=禁用，-1=明确不限
+    #   period: daily            # daily | monthly | once
+    #   retry_interval: 3600     # 耗尽后重试秒数；默认 86400 秒
     local_max_bytes: 5242880     # image_path 读取上限（multipart 直传与图床发布共用）
     # 本地图专用：tineye 要由 TinEye 服务器拉图，因此本地文件需先发布到公网图床；
     # 仅 publish 启用且本次实际选中可用 SearXNG 时才发布。
@@ -130,12 +152,20 @@ search:
       timeout_ms: 15000
       max_results: 8
       minsim: 30                   # 相似度下限 0-100（挡低分噪音）
+      # quota:                   # 可选逐源配额；省略沿用来源默认
+      #   limit: 100             # 0=禁用，-1=明确不限
+      #   period: daily          # daily | monthly | once
+      #   retry_interval: 86400  # 耗尽后重试秒数；默认 86400 秒
     # 百度识图：中文/国内图（抓网页，无 key、有风控；本机 IPv6 出口会被拒，网关 fetch 走 IPv4）
     baidu:
       enabled: true
       url: https://graph.baidu.com
       timeout_ms: 15000
       max_results: 8
+      # quota:                   # 可选逐源配额；省略沿用来源默认
+      #   limit: 100
+      #   period: daily
+      #   retry_interval: 86400
 
   # DeepSeek 通用搜索上游（ADR-0023）：默认关闭。
   # 开启后作为 general 类别源参与角色策略调度（是否与 SearXNG 并发由 routing 策略决定）；不新增 MCP 工具/参数。
@@ -146,6 +176,7 @@ search:
     enabled: false
     mode: raw                # raw | harness
     limit: 10                # 单次最多返回条数（1-50）
+    # 省略 quota 时默认 -1（明确不限）/ daily（无固定公开免费额度可核验）
     api:                     # mode=raw
       base_url: https://api.deepseek.com/v1/tools
       need_content: false
@@ -213,6 +244,7 @@ ad_filter:
     - bing.com
 
 fetch:
+  distribution: 2          # 抓取源分布：0=随机 / 1=严格轮询 / 2=顺序打满（默认）
   timeout_ms: 15000        # 一次抓取或对象读取的总期限，重定向和浏览器回退不重置预算
   max_bytes: 5242880       # 响应体上限 5MB
   user_agent: ""           # 空=默认 Chrome UA
@@ -229,6 +261,27 @@ fetch:
   download_ttl_ms: 604800000    # 产物 TTL 7 天
   download_max_total_bytes: 4294967296  # 产物总量配额 4GB（超出按最旧优先清理）
   files_route: true             # 提供 GET /files/<id> 下载链接（id = 内容 sha256）
+  # 原生抓取源（直连官方接口，默认关闭；凭据复用 secrets.search.<厂商>.api_key）。
+  # quota 与 search.<厂商>.quota 共用同厂商预算：limit/period 只能一边配置或两边一致，
+  # 两边冲突会在加载配置时拒绝；预算周期与耗尽后重试间隔独立，retry_interval 可两侧不同。
+  # limit 单位按厂商为 credits（Tavily/Firecrawl）；0=禁用，-1=明确不限；
+  # retry_interval 为耗尽后重试的正整数秒，默认 86400 秒（24 小时）。
+  tavily:
+    enabled: false
+    timeout_ms: 5000
+    # 省略 quota 时默认免费额度：1000 credits/month（与搜索共享预算与周期）
+    # quota:
+    #   limit: 100       # credits；0=禁用，-1=明确不限
+    #   period: daily    # 预算周期 daily | monthly | once（与耗尽重试间隔独立）
+    #   retry_interval: 3600 # 耗尽后重试正整数秒；默认 86400 秒
+  firecrawl:
+    enabled: false
+    timeout_ms: 5000
+    # 省略 quota 时默认免费额度：1000 credits/month（与搜索共享预算与周期）
+    # quota:
+    #   limit: 100       # credits；0=禁用，-1=明确不限
+    #   period: monthly  # 预算周期 daily | monthly | once（与耗尽重试间隔独立）
+    #   retry_interval: 3600 # 耗尽后重试正整数秒；默认 86400 秒
 
 browser:
   enabled: true            # 浏览器能力（fetch 路由③ + browser_* 工具）
@@ -289,3 +342,8 @@ plugin_index:              # 第三方插件向量索引（默认关闭；独立
 # extensions:
 #   demo-plugin:           # 必须是 manifest id，不是 engineId
 #     storage_account: default-account
+#   "gateway.search:demo": # routing / quota 按完整 engineId 配置
+#     quota:
+#       limit: 100         # 0=禁用，-1=明确不限
+#       period: daily      # daily | monthly | once
+#       retry_interval: 86400

@@ -99,6 +99,41 @@ const httpUrlSchema = z
     { message: "URL 必须是有效的 http/https 地址" },
   );
 
+/** 调度分布模式：0=随机，1=严格轮询，2=顺序打满（默认）。 */
+const distributionSchema = z
+  .union([z.literal(0), z.literal(1), z.literal(2)], {
+    error: "distribution 只能是 0（随机）、1（严格轮询）或 2（顺序打满）",
+  })
+  .default(2);
+
+/**
+ * 逐源配额配置。
+ *
+ * 所有字段都可省略且不在此补默认值：未设置字段交由来源定义处继承或解析
+ * （例如 retry_interval 的默认 86400 秒由来源定义处负责），避免配置层写死
+ * 而破坏跨搜索/抓取共享预算与单边覆盖语义。
+ */
+const sourceQuotaSchema = z
+  .object({
+    /** >=0 为次数上限；-1 表示明确不限。 */
+    limit: z
+      .number()
+      .int("quota.limit 必须是整数")
+      .refine((value) => value === -1 || value >= 0, "quota.limit 必须 >= 0，或 -1 表示明确不限")
+      .optional(),
+    period: z.enum(["daily", "monthly", "once"]).optional(),
+    /** 重试间隔（正整数秒）。 */
+    retry_interval: z.number().int().positive("quota.retry_interval 必须是正整数秒").optional(),
+  })
+  .strict();
+
+/** 源运行状态持久化配置。 */
+const sourceStateSchema = z
+  .object({
+    persistent: z.boolean().default(true),
+  })
+  .strict();
+
 const sourceMetadataSchema = {
   display_name: z.string().trim().min(1, "display_name 不能为空").optional(),
   description: z.string().trim().min(1, "description 不能为空").optional(),
@@ -115,6 +150,7 @@ export const searxngSourceSchema = z
     id: sourceIdSchema.optional(),
     url: httpUrlSchema,
     timeout_ms: z.number().int().positive().default(5000),
+    quota: sourceQuotaSchema.optional(),
     ...sourceMetadataSchema,
   })
   .strict();
@@ -189,6 +225,7 @@ export const mcpSearchSourceSchema = z
     /** 可选显式选择字段；实例的正式标识仍是 search.sources.<id> 的键。 */
     id: sourceIdSchema.optional(),
     ...mcpConnectionShape,
+    quota: sourceQuotaSchema.optional(),
     categories: z
       .array(z.string().trim().min(1, "categories 不能包含空项"))
       .min(1, "categories 至少需要一个类别")
@@ -245,6 +282,8 @@ const categoryRoutingPolicySchema = z
 const searchRoutingSchema = z
   .object({
     default_role: routingRoleSchema.default("rotating"),
+    /** 轮换/调度分布：0 随机，1 严格轮询，2 顺序打满。 */
+    distribution: distributionSchema,
     categories: z.record(z.string(), categoryRoutingPolicySchema).default({}),
   })
   .strict();
@@ -288,6 +327,7 @@ const saucenaoSchema = z
     timeout_ms: z.number().int().positive().default(15000),
     max_results: z.number().int().positive().max(20).default(8),
     minsim: z.number().min(0).max(100).default(30),
+    quota: sourceQuotaSchema.optional(),
   })
   .strict();
 
@@ -297,6 +337,7 @@ const baiduReverseSchema = z
     url: z.string().url().default("https://graph.baidu.com"),
     timeout_ms: z.number().int().positive().default(15000),
     max_results: z.number().int().positive().max(30).default(8),
+    quota: sourceQuotaSchema.optional(),
   })
   .strict();
 
@@ -315,6 +356,8 @@ const reverseImageSchema = z
     tracemoe_url: z.string().url().default("https://api.trace.moe"),
     tracemoe_timeout_ms: z.number().int().positive().default(15000),
     tracemoe_max_results: z.number().int().positive().max(20).default(8),
+    /** trace.moe 沿用扁平字段命名，与 tracemoe_url/tracemoe_timeout_ms 保持一致。 */
+    tracemoe_quota: sourceQuotaSchema.optional(),
     /** 本地图片（image_path）读取上限；multipart 直传与图床发布共用。 */
     local_max_bytes: z.number().int().positive().default(5242880),
     publish: publishSchema.default(() => publishSchema.parse({})),
@@ -353,6 +396,7 @@ const searchDeepseekSchema = z
     enabled: z.boolean().default(false),
     mode: z.enum(["raw", "harness"]).default("raw"),
     limit: z.number().int().positive().max(50).default(10),
+    quota: sourceQuotaSchema.optional(),
     api: searchDeepseekApiSchema.default(() => searchDeepseekApiSchema.parse({})),
     harness: searchDeepseekHarnessSchema.default(() => searchDeepseekHarnessSchema.parse({})),
   })
@@ -364,6 +408,7 @@ const nativeSearchSourceSchema = z
     enabled: z.boolean().default(false),
     limit: z.number().int().positive().max(100).default(10),
     timeout_ms: z.number().int().positive().default(15000),
+    quota: sourceQuotaSchema.optional(),
   })
   .strict();
 
@@ -371,6 +416,7 @@ const nativeSearchSourceSchema = z
 const searchZhihuSchema = z
   .object({
     timeout_ms: z.number().int().positive().default(15000),
+    quota: sourceQuotaSchema.optional(),
     site: z
       .object({
         enabled: z.boolean().default(false),
@@ -455,8 +501,19 @@ export const adFilterSchema = z
   })
   .strict();
 
+/** 原生抓取源（直连官方接口，默认关闭；凭据复用 secrets.search.<厂商>.api_key）。 */
+const nativeFetchSourceSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    timeout_ms: z.number().int().positive().default(5000),
+    quota: sourceQuotaSchema.optional(),
+  })
+  .strict();
+
 export const fetchSchema = z
   .object({
+    /** 抓取源分布：0 随机，1 严格轮询，2 顺序打满。 */
+    distribution: distributionSchema,
     timeout_ms: z.number().int().positive().default(15000),
     max_bytes: z.number().int().positive().default(5242880),
     user_agent: z.string().default(""),
@@ -474,6 +531,8 @@ export const fetchSchema = z
     download_ttl_ms: z.number().int().positive().default(604800000),
     download_max_total_bytes: z.number().int().positive().default(4294967296),
     files_route: z.boolean().default(true),
+    tavily: nativeFetchSourceSchema.default(() => nativeFetchSourceSchema.parse({})),
+    firecrawl: nativeFetchSourceSchema.default(() => nativeFetchSourceSchema.parse({})),
   })
   .strict();
 
@@ -534,10 +593,10 @@ export const embeddingSchema = z
   .strict();
 
 /**
- * 第三方扩展的网关配置（routing 按完整 engineId 索引；config/storage_account 按 manifest id 索引）。
+ * 第三方扩展的网关配置（routing/quota 按完整 engineId 索引；config/storage_account 按 manifest id 索引）。
  *
  * config 段由插件 manifest 的 config_schema 校验，网关这里只要求它是对象；
- * storage_account 用于插件缓存、向量索引与文件授权的账户作用域隔离，不进入 config/secret/routing。
+ * storage_account 用于插件缓存、向量索引与文件授权的账户作用域隔离，不进入 config/secret/routing/quota。
  */
 const extensionRoutingSchema = z
   .object({
@@ -569,6 +628,8 @@ const extensionBindingsSchema = z.preprocess(
 const extensionSchema = z
   .object({
     routing: extensionRoutingSchema.default(() => extensionRoutingSchema.parse({})),
+    /** 第三方搜索扩展逐源配额，键为完整 engineId（与 routing 同惯例）。 */
+    quota: sourceQuotaSchema.optional(),
     config: z.record(z.string(), z.unknown()).default(() => ({})),
     storage_account: storageAccountSchema.optional(),
     mcp_sources: mcpSourcesSchema.optional(),
@@ -596,6 +657,7 @@ export const settingsSchema = z
     gateway: gatewaySchema.default(() => gatewaySchema.parse({})),
     logging: loggingSchema.default(() => loggingSchema.parse({})),
     flaresolverr: flaresolverrSchema.default(() => flaresolverrSchema.parse({})),
+    source_state: sourceStateSchema.default(() => sourceStateSchema.parse({})),
     search: searchSchema.default(() => searchSchema.parse({})),
     rerank: rerankSchema.default(() => rerankSchema.parse({})),
     ad_filter: adFilterSchema.default(() => adFilterSchema.parse({})),
@@ -606,4 +668,19 @@ export const settingsSchema = z
     plugin_index: pluginIndexSchema.default(() => pluginIndexSchema.parse({})),
     extensions: extensionsSchema,
   })
-  .strict();
+  .strict()
+  .superRefine((settings, ctx) => {
+    // 搜索与抓取同厂商共享预算：limit/period 单边配置生效，两边冲突明确拒绝；retry_interval 可独立。
+    for (const vendor of ["tavily", "firecrawl"] as const) {
+      for (const field of ["limit", "period"] as const) {
+        const searchValue = settings.search[vendor].quota?.[field];
+        const fetchValue = settings.fetch[vendor].quota?.[field];
+        if ([searchValue, fetchValue].includes(undefined) || searchValue === fetchValue) continue;
+        ctx.addIssue({
+          code: "custom",
+          path: ["fetch", vendor, "quota", field],
+          message: `fetch.${vendor}.quota.${field}=${fetchValue} 与 search.${vendor}.quota.${field}=${searchValue} 冲突：搜索与抓取共用同厂商预算，limit/period 只能两边一致或仅在一侧配置；retry_interval 可独立配置`,
+        });
+      }
+    }
+  });

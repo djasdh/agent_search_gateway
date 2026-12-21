@@ -25,7 +25,7 @@ function routingFor(ids: readonly string[]): SearchRouting {
       fallback: [], exclude: [], order: [sourceId], fanout: 1,
     };
   }
-  return { default_role: "rotating", categories };
+  return { default_role: "rotating", distribution: 2, categories };
 }
 
 /** 索引夹具共用的网关设置：受控 embedding、显式索引开关与按插件类别的路由。 */
