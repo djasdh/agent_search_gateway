@@ -17,6 +17,7 @@ import { analyzeJsShell, countVisibleChars, type JsShellAnalysis } from "./conte
 import { parseDataImage } from "./data-uri.js";
 import {
   credentialRejectMessage,
+  checkUrlAllowed,
   directFetch,
   type DirectFetchResult,
   type FetchErrorKind,
@@ -44,11 +45,24 @@ import {
   type FetchSourceInvalidReason,
 } from "./plugins/registry.js";
 import {
+  isNativeSourceId,
+  runNativeFetchAttempts,
+  selectNativeCandidates,
+  type NativeFetchRunResult,
+  type NativeSelection,
+  type NativeSourceInvalidReason,
+  type NativeStateStage,
+} from "./native-routing.js";
+import { nativeFetchProviders, type NativeFetchProvider } from "./providers/native.js";
+import {
   ssrfOf,
   type BrowserSettings,
   type FetchSettings,
   type FlaresolverrSettings,
+  type Secrets,
+  type Settings,
 } from "../settings/index.js";
+import type { SourceState } from "../sources/state.js";
 
 export { capOutput } from "./page-content.js";
 
@@ -107,6 +121,16 @@ export interface FetchServiceDeps {
     /** 已加载的对象插件，按 manifest.id（pluginId）索引。 */
     objects?: ReadonlyMap<string, ObjectPlugin>;
   };
+  /**
+   * 原生商业抓取源依赖；由根节点注入 settings / secrets / 共享 SourceState。
+   * providers 仅用于测试或复用已构造列表，缺省时按契约加载 providers/native.ts。
+   */
+  native?: {
+    settings: Settings;
+    secrets: Secrets;
+    state: SourceState;
+    providers?: readonly NativeFetchProvider[];
+  };
 }
 
 /** 保留对象命名空间：不走 URL 抓取插件，也不允许插件覆盖。 */
@@ -157,16 +181,17 @@ interface ProviderAttemptFailure {
   reason: string;
 }
 
-const SOURCE_INVALID_REASONS: Readonly<Record<FetchSourceInvalidReason, string>> = {
+const SOURCE_INVALID_REASONS: Readonly<Record<FetchSourceInvalidReason | NativeSourceInvalidReason, string>> = {
   unknown: "未知的抓取来源",
   disabled: "抓取来源已禁用",
   no_match: "抓取来源不匹配该 URL",
+  unavailable: "抓取来源不可用",
 };
 
 /** 显式来源无效：不出站，区别于执行失败。 */
 function sourceInvalidOutcome(
   sourceId: string,
-  reason: FetchSourceInvalidReason,
+  reason: FetchSourceInvalidReason | NativeSourceInvalidReason,
 ): FetchOutcome {
   const code = ErrorCodes.FETCH_SOURCE_INVALID;
   return {
@@ -209,6 +234,34 @@ function allPluginsFailedOutcome(attempts: readonly ProviderAttemptFailure[]): F
     code: first.code,
     text: withCode(first.code, `抓取失败：\n${failureLines(attempts)}`),
   };
+}
+
+function isExplicitNativeSource(source: string | undefined, nativeDeps: FetchServiceDeps["native"]): source is string {
+  return source !== undefined && isNativeSourceId(source, nativeDeps?.providers ?? []);
+}
+
+function nativeProvidersFor(nativeDeps: FetchServiceDeps["native"]): readonly NativeFetchProvider[] {
+  if (!nativeDeps) return [];
+  return nativeDeps.providers ?? nativeFetchProviders(nativeDeps.settings, nativeDeps.secrets);
+}
+
+type NativeNonFailureRunResult = Exclude<NativeFetchRunResult, { status: "failed" | "state_fault" }>;
+
+function nativeNonFailureOutcome(result: NativeNonFailureRunResult, explicitId: string | undefined, timeoutMs: number, outputLimit: number | undefined): FetchOutcome {
+  if (result.status === "invalid") return sourceInvalidOutcome(explicitId ?? "native", result.reason);
+  if (result.status === "canceled") return canceledFetchOutcome();
+  if (result.status === "timedOut") return timedOutFetchOutcome(timeoutMs);
+  return fallbackSuccessOutcome({ ok: true, text: capOutput(result.text, outputLimit) }, result.attempts);
+}
+
+function allNativeAndWebFailedOutcome(attempts: readonly ProviderAttemptFailure[], webOutcome: FetchOutcome): FetchOutcome {
+  const webAttempt = outcomeFailure(BUILTIN_FETCH_SOURCE_ID, webOutcome);
+  const lines = [
+    ...attempts.map((item) => `- 商业源 ${item.id}（${item.code}）：${item.reason}`),
+    `- 内置抓取 ${webAttempt.id}（${webAttempt.code}）：${webAttempt.reason}`,
+  ].join("\n");
+  const first = attempts[0] ?? webAttempt;
+  return { ok: false, code: first.code, text: withCode(first.code, `抓取失败：\n${lines}`) };
 }
 
 function selectionFailureOutcome(error: unknown, attempts: readonly ProviderAttemptFailure[]): FetchOutcome {
@@ -990,19 +1043,98 @@ export function createFetchService(
     return allPluginsFailedOutcome(attempts);
   }
 
+  async function nativeStateFallback(stage: NativeStateStage, ctx: FetchRunContext): Promise<FetchOutcome> {
+    // 只记录阶段与脱敏 URL，不输出底层异常文本，避免泄露状态库路径/密钥。
+    logger.warn(`fetch native state failure (${stage}): ${ctx.logUrl}`);
+    return runDirectAttempt(ctx);
+  }
+
+  async function finishNativeFailure(attempts: readonly ProviderAttemptFailure[], ctx: FetchRunContext): Promise<FetchOutcome> {
+    const webOutcome = await runDirectAttempt(ctx);
+    checkDeadline(ctx.deadline);
+    if (attempts.length === 0) return webOutcome;
+    if (webOutcome.ok) return fallbackSuccessOutcome(webOutcome, attempts);
+    return allNativeAndWebFailedOutcome(attempts, webOutcome);
+  }
+
+  async function runSelectedNative(
+    selection: Extract<NativeSelection, { ok: true }>,
+    explicitId: string | undefined,
+    url: URL,
+    ctx: FetchRunContext,
+    nativeDeps: NonNullable<FetchServiceDeps["native"]>,
+  ): Promise<FetchOutcome> {
+    // 禁止把带用户名/密码的 URL 转发给第三方商业源；入口已拦截，这里再兜底。
+    if (credentialRejectMessage(url)) return runDirectAttempt(ctx);
+    // 沿用协议、凭据与 SSRF 规则；校验失败原样走 Web 保留错误语义，不调用第三方。
+    const check = await raceWithAbort(checkUrlAllowed(fetchSettings, url), ctx.deadline.signal, ctx.deadline.timedOut);
+    checkDeadline(ctx.deadline);
+    if (!check.ok) return runDirectAttempt(ctx);
+    const result = await runNativeFetchAttempts({
+      candidates: selection.candidates,
+      explicit: selection.explicit,
+      state: nativeDeps.state,
+      deadline: ctx.deadline,
+      timeoutMs: fetchSettings.timeout_ms,
+      url,
+      log: (message) => logger.debug(`${message} ${ctx.logUrl}`),
+    });
+    if (result.status === "state_fault") return nativeStateFallback(result.stage, ctx);
+    if (result.status === "failed") return finishNativeFailure(result.attempts, ctx);
+    return nativeNonFailureOutcome(result, explicitId, fetchSettings.timeout_ms, ctx.maxChars ?? fetchSettings.max_output_chars);
+  }
+
+  async function missingNativeOutcome(explicitId: string | undefined, ctx: FetchRunContext): Promise<FetchOutcome> {
+    if (explicitId !== undefined) return sourceInvalidOutcome(explicitId, "unknown");
+    return runDirectAttempt(ctx);
+  }
+
+  /**
+   * 商业源优先路由：成功返回纯正文且不写公共 Web 缓存；
+   * 全部失败（含业务拒绝）或状态库故障回退现有 Web 路径，保留其缓存/二进制语义；
+   * 显式来源无效直接拒绝，不出站也不回退。
+   */
+  async function runNativeOrFallback(explicitId: string | undefined, url: URL, ctx: FetchRunContext, providers: readonly NativeFetchProvider[]): Promise<FetchOutcome> {
+    const nativeDeps = deps.native;
+    if (!nativeDeps) return missingNativeOutcome(explicitId, ctx);
+    const selection = selectNativeCandidates({
+      providers,
+      ...(explicitId !== undefined ? { explicitId } : {}),
+      settings: nativeDeps.settings,
+      secrets: nativeDeps.secrets,
+      state: nativeDeps.state,
+    });
+    if (!selection.ok) {
+      if ("stateFault" in selection) return nativeStateFallback(selection.stateFault, ctx);
+      return sourceInvalidOutcome(explicitId ?? "native", selection.reason);
+    }
+    if (selection.candidates.length === 0) return runDirectAttempt(ctx);
+    return runSelectedNative(selection, explicitId, url, ctx, nativeDeps);
+  }
+
   async function runUrlFetch(
     params: FetchParams,
     baseCtx: FetchRunContext,
   ): Promise<FetchOutcome> {
     const url = parseSelectableUrl(params.url);
     if (!url) return runDirectAttempt(baseCtx);
-    const registry = deps.plugins.registry;
-    if (!registry) {
-      if (params.source !== undefined) return sourceInvalidOutcome(params.source, "unknown");
-      return runDirectAttempt(baseCtx);
+    const nativeDeps = deps.native;
+    const source = params.source;
+    if (isExplicitNativeSource(source, nativeDeps)) {
+      return runNativeOrFallback(source, url, baseCtx, nativeProvidersFor(nativeDeps));
     }
-    const pluginOutcome = await fetchWithPlugins(registry, url, baseCtx, params.source);
-    return pluginOutcome ?? runDirectAttempt(baseCtx);
+    const registry = deps.plugins.registry;
+    if (registry) {
+      const pluginOutcome = await fetchWithPlugins(registry, url, baseCtx, source);
+      if (pluginOutcome !== undefined) return pluginOutcome;
+    } else if (source !== undefined) {
+      return sourceInvalidOutcome(source, "unknown");
+    }
+    // 只有平台插件无匹配（或未配置注册表）时才启用商业源；插件失败不回退商业源/Web。
+    if (nativeDeps) {
+      return runNativeOrFallback(undefined, url, baseCtx, nativeProvidersFor(nativeDeps));
+    }
+    return runDirectAttempt(baseCtx);
   }
 
   async function runFetch(
