@@ -133,6 +133,7 @@ export function buildGatewayConfig(
   sources: Record<string, unknown>,
 ): {
   gateway: { host: string; port: number };
+  source_state: { persistent: boolean };
   ad_filter: { enabled: boolean; level: string; hosts_file: string };
   fetch: { download_dir: string; files_route: boolean };
   browser: { enabled: boolean };
@@ -149,6 +150,7 @@ export function buildGatewayConfig(
 } {
   return {
     gateway: { host: "127.0.0.1", port },
+    source_state: { persistent: false },
     ad_filter: { enabled: false, level: "off", hosts_file: join(root, "hosts") },
     fetch: { download_dir: join(root, "downloads"), files_route: false },
     browser: { enabled: false },

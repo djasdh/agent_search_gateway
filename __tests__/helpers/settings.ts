@@ -41,7 +41,11 @@ export function deepMerge<T>(base: T, patch: unknown): T {
 
 /** 基于真实默认值构造 Settings（测试与运行时共用同一份默认值）。 */
 export function makeSettings(overrides: DeepPartial<Settings> = {}): Settings {
-  return deepMerge(defaultSettings(), overrides);
+  // 测试夹具默认关闭来源状态持久化，避免进程 cwd 指向仓库时写 data/source-state.sqlite。
+  // 需要验证持久化的用例应显式传入 source_state.persistent=true，并配合独立临时根。
+  const defaults = defaultSettings();
+  defaults.source_state = { persistent: false };
+  return deepMerge(defaults, overrides);
 }
 
 export function makeSecrets(overrides: DeepPartial<Secrets> = {}): Secrets {

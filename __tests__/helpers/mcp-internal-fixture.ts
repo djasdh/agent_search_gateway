@@ -457,6 +457,7 @@ export function installInternalMcpPlugin(
 function gatewayConfigValue(options: InternalRuntimeOptions): Record<string, unknown> {
   return {
     gateway: { host: "127.0.0.1", port: 3000 },
+    source_state: { persistent: false },
     ad_filter: { enabled: false, level: "off", hosts_file: join(options.root, "hosts") },
     fetch: { download_dir: join(options.root, "downloads"), files_route: false },
     browser: { enabled: false },
