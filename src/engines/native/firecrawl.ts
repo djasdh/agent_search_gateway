@@ -50,8 +50,12 @@ function parseFirecrawlErrorText(text: string): FirecrawlErrorInfo {
   };
 }
 
+// 官方 SDK/真实响应：额度耗尽错误码为 `insufficient_credits`（402）。
+// 不使用关键词子串匹配，避免把 payment/billing 等无关协议或策略失败判成额度耗尽。
+const FIRECRAWL_QUOTA_CODES: ReadonlySet<string> = new Set(["insufficient_credits"]);
+
 function isQuotaErrorCode(code: string | undefined): boolean {
-  return code !== undefined && /(?:quota|credit|payment|billing)/i.test(code);
+  return code !== undefined && FIRECRAWL_QUOTA_CODES.has(code);
 }
 
 function isFirecrawlTimeoutStatus(status: number): boolean {

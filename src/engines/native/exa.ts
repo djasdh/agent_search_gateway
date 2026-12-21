@@ -40,8 +40,16 @@ function joinHighlights(value: unknown): string | undefined {
   return parts.length > 0 ? parts.join("\n") : undefined;
 }
 
+// 官方错误码：https://exa.ai/docs/admin/error-codes.md
+// 仅这三个 402 tag 明确表示额度/预算耗尽；X402/MPP 支付协议与策略类 tag 不在此列。
+const EXA_QUOTA_TAGS: ReadonlySet<string> = new Set([
+  "NO_MORE_CREDITS",
+  "API_KEY_BUDGET_EXCEEDED",
+  "TEAM_BUDGET_EXCEEDED",
+]);
+
 function isExaQuotaCode(code: string | undefined): boolean {
-  return code !== undefined && /(?:quota|credit|payment|billing|balance|usage[_-]?limit)/i.test(code);
+  return code !== undefined && EXA_QUOTA_TAGS.has(code);
 }
 
 function exaQuotaFields(status: number, suffix: string): ExaFailureFields {

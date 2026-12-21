@@ -173,14 +173,15 @@ describe("额度与限流仅按官方证据判定", () => {
     expect(tavily.quotaExhausted).not.toBe(true);
   });
 
-  it("官方协议状态/错误码证据仍映射 quota_exhausted", async () => {
-    installFetchStub(() =>
-      jsonResponse({ error: "No more credits", tag: "NO_MORE_CREDITS" }, 402),
-    );
-    expect(expectFailure(await nativeSearch("exa", "q", options()))).toMatchObject({
-      category: "quota_exhausted",
-      quotaExhausted: true,
-    });
+  it("官方协议状态/明确错误码证据映射 quota_exhausted", async () => {
+    for (const tag of ["NO_MORE_CREDITS", "API_KEY_BUDGET_EXCEEDED", "TEAM_BUDGET_EXCEEDED"]) {
+      installFetchStub(() => jsonResponse({ error: "No more credits", tag }, 402));
+      expect(expectFailure(await nativeSearch("exa", "q", options()))).toMatchObject({
+        category: "quota_exhausted",
+        upstreamCode: tag,
+        quotaExhausted: true,
+      });
+    }
 
     installFetchStub(() =>
       jsonResponse({ detail: { error: "plan usage limit exceeded" } }, 432),
@@ -191,11 +192,56 @@ describe("额度与限流仅按官方证据判定", () => {
     });
 
     installFetchStub(() =>
-      jsonResponse({ success: false, code: "INSUFFICIENT_CREDITS", error: "no credits" }, 402),
+      jsonResponse({ success: false, code: "insufficient_credits", error: "Insufficient credits" }, 402),
     );
     expect(expectFailure(await nativeSearch("firecrawl", "q", options()))).toMatchObject({
       category: "quota_exhausted",
+      upstreamCode: "insufficient_credits",
       quotaExhausted: true,
     });
+
+    // HTTP 200 业务拒绝仍按真实错误码保留额度耗尽证据。
+    installFetchStub(() =>
+      jsonResponse({ success: false, code: "insufficient_credits", error: "Insufficient credits" }, 200),
+    );
+    expect(expectFailure(await nativeSearch("firecrawl", "q", options()))).toMatchObject({
+      category: "quota_exhausted",
+      status: 200,
+      upstreamCode: "insufficient_credits",
+      quotaExhausted: true,
+    });
+  });
+
+  it("无关支付/策略失败（含 payment/billing/credit 子串）不推断额度耗尽", async () => {
+    for (const [status, tag] of [
+      [402, "X402_PAYMENT_REQUIRED"],
+      [402, "X402_VERIFICATION_FAILED"],
+      [402, "MPP_VERIFICATION_FAILED"],
+      [403, "PROHIBITED_CONTENT"],
+      [403, "TEAM_BLOCKED"],
+      [403, "FEATURE_DISABLED"],
+    ] as const) {
+      installFetchStub(() => jsonResponse({ error: "rejected", tag }, status));
+      const err = expectFailure(await nativeSearch("exa", "q", options()));
+      expect(err.status).toBe(status);
+      expect(err.upstreamCode).toBe(tag);
+      expect(err.category).not.toBe("quota_exhausted");
+      expect(err.quotaExhausted).not.toBe(true);
+    }
+
+    for (const [status, code] of [
+      [402, "billing_unavailable"],
+      [403, "paid_plan_required"],
+      [403, "PROHIBITED_CONTENT"],
+      [400, "payment_policy_denied"],
+      [402, "INSUFFICIENT_CREDITS"],
+    ] as const) {
+      installFetchStub(() => jsonResponse({ success: false, code, error: "rejected" }, status));
+      const err = expectFailure(await nativeSearch("firecrawl", "q", options()));
+      expect(err.status).toBe(status);
+      expect(err.upstreamCode).toBe(code);
+      expect(err.category).not.toBe("quota_exhausted");
+      expect(err.quotaExhausted).not.toBe(true);
+    }
   });
 });
