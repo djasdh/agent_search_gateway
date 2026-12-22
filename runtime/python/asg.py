@@ -61,6 +61,10 @@ def discover(query="", *, tool=None, match="fuzzy", limit=10, repository=False, 
         仓库发现失败时抛出 RuntimeError，带稳定错误码时为 AsgError（可用
         .code 读取，例如 REPOSITORY_NOT_FOUND、REPOSITORY_UNAVAILABLE、
         REPOSITORY_INVALID）。
+
+    示例:
+        sources = discover("exa", tool="search", match="exact")
+        print(sources)
     """
     return _call(
         "discover",
@@ -203,6 +207,11 @@ def search(query, **kwargs):
         list[dict]：按交付顺序排列的公开候选；每项含必填 "ref"、"text"，以及可选
         "key"、"version"、"score" 与二元 "range"。内部字段不会暴露。整次搜索失败时
         抛出 RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取）。
+
+    示例:
+        rows = search("Python asyncio", limit=3)
+        if rows:
+            print(fetch(rows[0])["text"][:500])
     """
     return _call("search", _search_params(query, kwargs))
 
@@ -268,6 +277,10 @@ def fetch(url, **kwargs):
             if "price" in links:
                 price = fetch(links["price"])
         失败时抛出 RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取，例如 FETCH_SOURCE_INVALID）。
+
+    示例:
+        page = fetch("https://example.com")
+        print(page["text"][:500])
     """
     if _fetch_uses_resolve(url, kwargs):
         if "source" in kwargs:
