@@ -183,16 +183,88 @@ def _search_params(query, kwargs):
     return params
 
 
+def _is_page_int(value, minimum=1):
+    """判断分页字段是否为非布尔整数且不小于 minimum。"""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+
+class _SearchResult(dict):
+    """search 结果对象：映射保留分页元数据，列表操作针对当前页，迭代可按需跨页。"""
+
+    __slots__ = ("_explicit_page",)
+    __asg_search_result__ = True
+
+    def __init__(self, payload, *, explicit_page=False):
+        super().__init__(payload)
+        self._explicit_page = bool(explicit_page)
+
+    def _rows(self):
+        rows = dict.get(self, "results")
+        return rows if isinstance(rows, list) else []
+
+    def __getitem__(self, key):
+        if isinstance(key, (int, slice)):
+            return self._rows()[key]
+        return dict.__getitem__(self, key)
+
+    def __len__(self):
+        return len(self._rows())
+
+    def __bool__(self):
+        return bool(self._rows())
+
+    def __iter__(self):
+        return self._iter_pages()
+
+    def _iter_pages(self):
+        for row in self._rows():
+            yield row
+        if self._explicit_page:
+            return
+        search_id = dict.get(self, "search_id")
+        page = dict.get(self, "page")
+        total_pages = dict.get(self, "total_pages")
+        if not isinstance(search_id, str) or not search_id:
+            return
+        if not _is_page_int(page) or not _is_page_int(total_pages, 0):
+            return
+        while page < total_pages:
+            next_page = page + 1
+            payload = _call("search", {"query": search_id, "page": next_page})
+            if isinstance(payload, Mapping) and isinstance(payload.get("results"), list):
+                rows = payload["results"]
+                next_total = payload.get("total_pages")
+                if _is_page_int(next_total, 0):
+                    total_pages = next_total
+                page = next_page
+                for row in rows:
+                    yield row
+            elif isinstance(payload, list):
+                page = next_page
+                for row in payload:
+                    yield row
+            else:
+                return
+
+
+def _wrap_search_result(payload, explicit_page=False):
+    """将带 results 的分页响应包装为可迭代结果；旧版列表与其它返回值原样保留。"""
+    if isinstance(payload, Mapping) and isinstance(payload.get("results"), list):
+        return _SearchResult(payload, explicit_page=explicit_page)
+    return payload
+
+
 def search(query, **kwargs):
-    """执行一次搜索并返回公开候选列表。
+    """执行一次搜索，返回可读取当前页并可按需跨页迭代的结果对象。
 
     参数:
-        query: 必填非空白字符串，原始查询词。
+        query: 必填非空白字符串。普通搜索为原始查询词；显式 page 翻页时为之前
+            search 结果中的 search_id（7 天内有效）。
         engines: 可选非空列表；元素为来源 ID 字符串或 discover(tool="search")
             返回的搜索能力记录，记录中只提取 sourceId。字符串须非空白且不含逗号。
         categories: 可选非空列表；元素为类别名字符串或搜索能力记录，记录中只提取
             capability.category。字符串须非空白且不含逗号；只传 engines 不会推断 categories。
-        limit: 可选正整数（>=1），限制合并后的交付数量。
+        limit: 可选正整数（>=1），限制每页交付数量；直接迭代时按该数量逐页获取。
         match: 可选，仅支持 "fuzzy"：在正式目录中近似选择来源与类别，并为普通文本
             生成规范化变体；省略时按原规则精确选择。
         variants: 可选，最多三个非空字符串，作为额外上游查询；显式变体优先于
@@ -200,20 +272,36 @@ def search(query, **kwargs):
         scope: 可选，对象引用字符串或含 ref 与可选 version 的 Mapping（如 resolve
             返回的对象）；仅提取 ref/version 并作为页内检索作用域转发，额外字段留在
             本地。ref 须为非空白字符串；version 若提供须为非空白字符串。
+        page: 可选正整数（>=1）；显式翻页时只接受 query=search_id 与 page，不能
+            同时传入 engines/categories/limit/match/variants/scope。返回该指定页，
+            且默认只迭代该指定页，不自动续读其它页。
 
     其他关键字参数会被严格拒绝。
 
     返回:
-        list[dict]：按交付顺序排列的公开候选；每项含必填 "ref"、"text"，以及可选
-        "key"、"version"、"score" 与二元 "range"。内部字段不会暴露。整次搜索失败时
-        抛出 RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取）。
+        搜索结果对象：可按 result["results"] 取当前页候选列表，按
+        result["search_id"] 等读取分页元数据（page、page_size、total、total_pages）；
+        支持 rows[0]、len(rows)、bool(rows)、切片与 json.dumps(result)（序列化当前页
+        及分页元数据）。直接 for row in search(...) 按需逐页迭代全部结果，每页数量由
+        limit 控制；break 会立即停止且不预读下一页。翻页只按 search_id 继续读取已
+        召回结果，不写入新查询；原始空结果、末页与过期异常不会静默重查。每项候选含
+        必填 "ref"、"text"，以及可选 "key"、"version"、"score" 与二元 "range"。
+        旧版无分页元数据的响应仍返回原列表。整次搜索失败时抛出 RuntimeError，
+        带稳定错误码时为 AsgError（可用 .code 读取）。
 
     示例:
+        for row in search("关键词", limit=5):
+            print(row["ref"])
+        # limit 是每页数量；直接迭代按需获取所有页，break 会停止且不预读。
+        # 翻页使用 search_id（7 天内有效）；显式 page=2 只读取并迭代该页。
+
         rows = search("Python asyncio", limit=3)
         if rows:
             print(fetch(rows[0])["text"][:500])
     """
-    return _call("search", _search_params(query, kwargs))
+    params = _search_params(query, kwargs)
+    explicit_page = "page" in params
+    return _wrap_search_result(_call("search", params), explicit_page)
 
 
 def _is_object_ref(ref):
@@ -316,11 +404,21 @@ def _candidate_version(item):
     return getattr(item, "version", None)
 
 
+def _is_search_result(value):
+    """识别 search 分页结果对象，避免把当前页误当作关系映射。"""
+    return isinstance(value, Mapping) and getattr(value, "__asg_search_result__", False)
+
+
 def _candidate_items(candidates):
     if candidates is None or isinstance(candidates, (str, bytes)):
         raise ValueError("resolve 的 match='fuzzy' 需要候选列表或映射 candidates")
     try:
-        items = list(candidates.values()) if isinstance(candidates, Mapping) else list(candidates)
+        if _is_search_result(candidates):
+            items = list(dict.get(candidates, "results", []))
+        elif isinstance(candidates, Mapping):
+            items = list(candidates.values())
+        else:
+            items = list(candidates)
     except TypeError as exc:
         raise ValueError("resolve 的 match='fuzzy' 需要候选列表或映射 candidates") from exc
     if not items:
@@ -345,7 +443,11 @@ def _select_candidate(ref, candidates):
     exact = _select_exact(ref, items)
     if exact is not None:
         return exact
-    source = candidates if isinstance(candidates, Mapping) else items
+    source = (
+        candidates
+        if isinstance(candidates, Mapping) and not _is_search_result(candidates)
+        else items
+    )
     try:
         selected = fuzzy_match(ref, source)
     except ValueError as exc:

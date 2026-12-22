@@ -115,6 +115,9 @@ def _mapping_entries(items, key):
 
 def _entries(items, key):
     if isinstance(items, Mapping):
+        if getattr(items, "__asg_search_result__", False):
+            rows = items.get("results")
+            return _record_entries(rows if isinstance(rows, list) else [], key)
         return _mapping_entries(items, key)
     return _record_entries(list(items), key)
 

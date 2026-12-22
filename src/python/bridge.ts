@@ -83,6 +83,7 @@ const searchSchema = z.strictObject({
   match: z.enum(["fuzzy"]).optional(),
   variants: z.array(searchVariant, "必须是字符串数组").max(3, "最多包含 3 项").optional(),
   scope: resolveSchema.optional(),
+  page: positiveInt.optional(),
 });
 const fetchSchema = z.strictObject({ url: nonBlank, source: nonBlank.optional() });
 const discoverSchema = z.strictObject({
@@ -126,6 +127,23 @@ function checkOutcome<T extends { ok: boolean; code?: string; text: string }>(
     outcome.text,
     extractSafeErrorMetadata(outcome),
   );
+}
+
+/** 校验 search 参数：显式 page 仅用于按搜索 ID 翻页，拒绝同时传入其它搜索参数。 */
+function parseSearchParams(raw: unknown): z.infer<typeof searchSchema> {
+  const input = parseParams(searchSchema, raw);
+  if (input.page !== undefined) {
+    const extra = (
+      ["engines", "categories", "limit", "match", "variants", "scope"] as const
+    ).filter((key) => input[key] !== undefined);
+    if (extra.length > 0) {
+      throw new PythonBridgeError(
+        PythonBridgeErrorCodes.INVALID_PARAMS,
+        `参数无效：显式 page 时只接受 query 与 page，不能同时提供 ${extra.join("、")}`,
+      );
+    }
+  }
+  return input;
 }
 
 /** 组装正式 search 参数：严格 schema 已白名单，仅将 limit 映射为 numResults。 */
@@ -314,10 +332,14 @@ export function createPythonBridge(deps: {
   const handlers = new Map<string, Handler>([
     ["search", async (raw, signal) => {
       const outcome = checkOutcome(
-        await deps.search(toSearchParams(parseParams(searchSchema, raw), signal)),
+        await deps.search(toSearchParams(parseSearchParams(raw), signal)),
         ErrorCodes.SEARCH_UPSTREAM,
       );
-      return (outcome.results ?? []).map(toPublicCandidate);
+      const results = (outcome.results ?? []).map(toPublicCandidate);
+      if (outcome.pagination) {
+        return { ...outcome.pagination, results };
+      }
+      return results;
     }],
     ["fetch", async (raw, signal) => {
       const params = parseParams(fetchSchema, raw);

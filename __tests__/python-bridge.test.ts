@@ -97,6 +97,79 @@ describe("python bridge", () => {
     expect(result).toEqual([]);
   });
 
+  it("search 翻页只转发 query 与 page，并在带分页元数据时投影当前页候选", async () => {
+    const { bridge, search } = createBridge();
+    const signal = new AbortController().signal;
+    search.mockResolvedValue({
+      ok: true,
+      text: "渲染文本",
+      pagination: {
+        search_id: "srch_abc",
+        page: 2,
+        page_size: 5,
+        total: 12,
+        total_pages: 3,
+      },
+      results: [
+        {
+          ref: "web@https://example.com/2",
+          text: "第二页",
+          key: "article:2",
+          version: "v2",
+          score: 0.8,
+          range: [1, 2],
+          origins: [{ sourceId: "local_sx", rank: 2, ref: "web@https://example.com/2", engines: ["local_sx"] }],
+          internalOnly: "不得透传",
+        } as CleanedResult & { internalOnly: string },
+      ],
+    });
+
+    const result = await bridge("search", { query: "srch_abc", page: 2 }, signal);
+
+    expect(search).toHaveBeenCalledWith({ query: "srch_abc", page: 2, signal });
+    expect(result).toEqual({
+      search_id: "srch_abc",
+      page: 2,
+      page_size: 5,
+      total: 12,
+      total_pages: 3,
+      results: [
+        {
+          ref: "web@https://example.com/2",
+          text: "第二页",
+          key: "article:2",
+          version: "v2",
+          score: 0.8,
+          range: [1, 2],
+        },
+      ],
+    });
+  });
+
+  it("search 显式 page 拒绝非法值和其它搜索参数且不调用后端", async () => {
+    const { bridge, search } = createBridge();
+    const signal = new AbortController().signal;
+    const bad = [
+      { query: "srch_abc", page: 0 },
+      { query: "srch_abc", page: -1 },
+      { query: "srch_abc", page: 1.5 },
+      { query: "srch_abc", page: "2" },
+      { query: "srch_abc", page: true },
+      { query: "srch_abc", page: 2, limit: 5 },
+      { query: "srch_abc", page: 2, engines: ["local_sx"] },
+      { query: "srch_abc", page: 2, categories: ["general"] },
+      { query: "srch_abc", page: 2, match: "fuzzy" },
+      { query: "srch_abc", page: 2, variants: ["q"] },
+      { query: "srch_abc", page: 2, scope: { ref: "web@https://example.com/" } },
+    ];
+    for (const params of bad) {
+      await expect(bridge("search", params, signal)).rejects.toMatchObject({
+        code: INVALID_PARAMS_CODE,
+      });
+    }
+    expect(search).not.toHaveBeenCalled();
+  });
+
   it("search 失败时抛出后端稳定错误码", async () => {
     const { bridge, search } = createBridge();
     const signal = new AbortController().signal;

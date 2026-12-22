@@ -206,19 +206,35 @@ if any(item["available"] and item["capability"]["category"] == "videos"
 
 ### `search(query, **kwargs)`
 
-执行一次搜索并返回公开候选列表。部分源失败时仍可能返回其余来源的候选；整次搜索失败时抛出 `RuntimeError`。
+执行一次搜索并返回分页结果对象：可读取当前页候选与分页元数据，也可直接迭代按需跨页读取。部分源失败时仍可能返回其余来源的候选；整次搜索失败时抛出 `RuntimeError`。
 
 | 参数 | 类型 | 必填 | 约束 |
 | --- | --- | --- | --- |
-| `query` | `str` | 是（位置参数） | 非空白字符串 |
+| `query` | `str` | 是（位置参数） | 普通搜索为非空白查询词；显式 `page` 翻页时为之前返回的 `search_id`（7 天内有效） |
 | `scope` | `str` 或 `Mapping` | 否 | 限定在一个支持范围搜索的对象内；只发送 `ref` 和可选 `version`。不支持或版本不符时失败，不改为全局搜索 |
 | `engines` | `list[str \| Mapping]` | 否 | 来源 ID 或搜索能力记录，记录中取 `sourceId` |
 | `categories` | `list[str \| Mapping]` | 否 | 类别名或搜索能力记录，记录中取 `capability.category` |
 | `match` | `str` | 否 | `"fuzzy"` 在正式目录近似选源、匹配类别，并为普通文本生成规范化变体；省略时按原规则精确选择 |
 | `variants` | `list[str]` | 否 | 最多三个非空查询，例如 `search('pyhton', variants=['python'])`；拼写纠错或同义词可由调用方提供 |
-| `limit` | `int` | 否 | 大于等于 1 |
+| `limit` | `int` | 否 | 大于等于 1；每页交付数量，直接迭代时按该数量逐页获取 |
+| `page` | `int` | 否 | 大于等于 1；显式翻页时只接受 `query=search_id` 与 `page`，不能同时传入其他搜索参数；只读取并迭代该指定页 |
 
-`engines`、`categories` 若提供则必须非空，可混用字符串和 `discover(tool="search")` 返回的记录（包括仓库发现记录）。只传 `engines` 不会推断 `categories`。元素提取后必须是非空白且不含逗号的字符串。模糊选源有歧义时调用失败。原查询先执行，显式变体优先于自动变体（全半角规范化、空白合并、连字符或下划线分词），去重后最多追加三个查询，可能产生额外上游费用。`limit` 限制合并后的交付数量。不要把 `install` 的返回字典传给 `search`。返回列表中的每个候选只投影公开字段：
+`engines`、`categories` 若提供则必须非空，可混用字符串和 `discover(tool="search")` 返回的记录（包括仓库发现记录）。只传 `engines` 不会推断 `categories`。元素提取后必须是非空白且不含逗号的字符串。模糊选源有歧义时调用失败。原查询先执行，显式变体优先于自动变体（全半角规范化、空白合并、连字符或下划线分词），去重后最多追加三个查询，可能产生额外上游费用。`limit` 限制每页交付数量；显式 `page` 时不能再带 `limit`、`engines`、`categories`、`match`、`variants` 或 `scope`。不要把 `install` 的返回字典传给 `search`。
+
+带分页元数据的返回对象形如：
+
+```python
+{
+    "search_id": "...",    # 翻页 ID，7 天内有效；过期后继续翻页抛出异常，不静默重查
+    "page": 1,             # 当前页码
+    "page_size": 5,        # 每页数量
+    "total": 12,           # 总命中数
+    "total_pages": 3,      # 总页数
+    "results": [...],      # 当前页候选列表
+}
+```
+
+当前页候选只投影公开字段：
 
 ```python
 {
@@ -231,7 +247,16 @@ if any(item["available"] and item["capability"]["category"] == "videos"
 }
 ```
 
-候选中的内部字段（如来源追踪或重排细节）不会暴露给 Python。
+候选中的内部字段（如来源追踪或重排细节）不会暴露给 Python。结果对象支持按当前页操作：`result["results"]` 取当前页候选，`len(rows)`、`bool(rows)`、`rows[0]` 与 `rows[1:3]` 切片都针对当前页；`json.dumps(result)` 可正确序列化当前页与分页元数据。结果对象也可以直接传给 `fuzzy_search`、`fuzzy_match` 与 `resolve(..., candidates=rows)`，按当前页候选处理，不会把元数据误当成关系映射。
+
+直接迭代结果对象会按需逐页读取全部命中：`limit` 是每页数量；`break` 会立即停止且不预读下一页；后续页只按原 `search_id` 请求已召回结果，不重新执行搜索。原始空结果、末页和过期异常都不会静默重查。显式 `page` 的结果默认只迭代该指定页。
+
+```python
+for row in search("关键词", limit=5):
+    print(row["ref"])
+```
+
+只读取指定页而不从头迭代：先保留上一页结果中的 `search_id`，再调用 `search(search_id, page=2)`；此时只返回该页并只迭代该页。没有分页元数据的旧版桥接响应仍保持原候选列表。
 
 ### `fetch(url, **kwargs)`
 
