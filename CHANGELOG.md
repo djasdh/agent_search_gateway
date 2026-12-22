@@ -1,5 +1,28 @@
 # 更新日志
 
+## 0.7.0-rc.2 — 2026-12-22
+
+**第二个候选版。** 搜索、发现与抓取补齐分页、续读和字段控制，并统一 Python 与 MCP 的参数和结果契约。
+
+### 升级与配置
+
+- 这是预发布版。通过安装脚本显式选择 `--version 0.7.0-rc.2`；默认稳定版通道仍为 `v0.6.2`。
+- 以下相对 `0.7.0-rc.1` 的破坏性迁移不保留旧别名：
+  - **`search` 参数**：MCP 的 `num_results` 改为 `limit`，`engines`、`categories` 改为非空字符串数组（每项非空且不含逗号）；CLI 选项保留。Python `search` 的 `engines`、`categories` 只接受列表，直接传字符串会拒绝。
+  - **分页结果对象**：Python `search` 与 `discover` 返回分页字典（`results`、`page`、`page_size`、`total`、`total_pages`，`search` 另含 `search_id` 等），不再是裸列表；当前页用 `result["results"]`，直接迭代按需逐页读取。`search` 用 `search_id` 加 `page` 读取已保存的后续页（保留 7 天）。
+  - **`fetch` 与 `web@`**：MCP 与 Python 的抓取目标参数统一为 `target`，Python 移除 `url` 别名；`web@` 始终直达内置 Web，公开 `source`、`url`、`offset`、`next_offset` 与 `truncated`，支持 `offset`/`max_chars` 续读，拒绝 `source`/`render` 覆盖，且 `data` 不重复携带正文。
+  - **`exit_code`**：Python MCP 的 `structuredContent` 将 `exitCode` 改为 `exit_code`，移除旧键；非零退出仍返回 `isError: false`，只有启动失败、超时、取消或传输错误等工具失败才返回 `isError: true`。
+  - **`availability`**：适配器安装确认（ACK）的包级 `available` 改名为 `availability`（`full`/`partial`/`none`）；`discover` 每条能力的 `available` 仍为布尔值。
+  - **`fields` / `timeout_ms`**：MCP 与 Python `search` 新增可选 `fields`（非空展示字段数组，仅影响最终输出）与 `timeout_ms`（本次搜索总预算）；预算到期返回已完成结果并标记 `partial`/警告，显式翻页仅接受搜索 ID、`page` 与 `fields`。
+  - **仓库聚合**：Python `discover(repository=..., group_by="adapter")` 按 `(repository, adapterId)` 聚合适配器并保留全部能力，结果可直接传给 `install`；本地 `discover` 与 MCP 不支持 `group_by`。
+
+### 搜索、发现与抓取
+
+- 搜索分页快照独立存入 `<root>/data/search-results.sqlite`，跨重启保留 7 天；MCP `search` 文本页尾附带搜索 ID 与分页信息，翻页不重新请求上游。Python 搜索候选使用统一公开投影，`fields` 只返回所选公开字段并保留来源、链接与图像元数据。
+- 仓库发现支持 `page`/`limit` 分页与懒迭代，并按适配器聚合；发现记录及安装回执的字段与查询契约同步调整。
+- 普通 URL 抓取支持 `render`（`auto`/`always`/`never`）与 `offset`/`max_chars` 分段续读，MCP 与 Python 可传搜索结果引用；`clean` 模式优先提取语义正文，结果公开实际来源、URL 与续读位置。
+- Python MCP `python` 的 `timeout_ms` 上限调整为 2147483647；输出超限时返回 `truncated`、`total_chars`、`returned_chars` 及各路截断统计。Python 模糊匹配忽略缺失字段并默认匹配 `title`，`parse_text` 扩展日期与数字解析。
+
 ## 0.7.0-rc.1 — 2026-12-22
 
 **0.7 系列首个候选版。** 现在可以在同一条 Python 命令里发现、安装并调用适配器。搜索和通用抓取支持跨请求轮询、额度管理及自动换源。
