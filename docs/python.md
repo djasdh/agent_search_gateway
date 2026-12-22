@@ -216,12 +216,17 @@ if any(item["available"] and item["capability"]["category"] == "videos"
 | `categories` | `list[str \| Mapping]` | 否 | 类别名或搜索能力记录，记录中取 `capability.category` |
 | `match` | `str` | 否 | `"fuzzy"` 在正式目录近似选源、匹配类别，并为普通文本生成规范化变体；省略时按原规则精确选择 |
 | `variants` | `list[str]` | 否 | 最多三个非空查询，例如 `search('pyhton', variants=['python'])`；拼写纠错或同义词可由调用方提供 |
-| `limit` | `int` | 否 | 大于等于 1；每页交付数量，直接迭代时按该数量逐页获取 |
+| `limit` | `int` | 否 | 大于等于 1；每页交付数量，直接迭代时按该数量逐页获取。`num_results` 不是别名，误用会报错并提示改用 `limit` |
+| `language` | `str` | 否 | 语言代码，如 `en`、`zh-CN`；省略时使用源默认值 |
+| `safesearch` | `str` | 否 | 安全搜索：`"0"` 无、`"1"` 中、`"2"` 严 |
+| `min_score` | `float` | 否 | 0–1；按最终展示分数过滤，缺失分数的候选保留 |
+| `recall_limit` | `int` | 否 | 1–1000；单个搜索源的召回目标，省略时使用源默认行为；是否可调及实际数量取决于源能力 |
+| `fanout` | `int` | 否 | 1–4；轮换批次宽度，每批同时查询的 rotating 源数量，默认 1 |
 | `timeout_ms` | `int` | 否 | 正整数，上限 2147483647（Node.js 定时器上限）；本次搜索的总时间预算（毫秒），默认使用网关配置。超时后返回已完成的结果。显式 `page` 时不能传入 |
 | `page` | `int` | 否 | 大于等于 1；显式翻页时只接受 `query=search_id` 与 `page`（可另带本地 `fields`），不能同时传入 `timeout_ms` 等其它搜索参数；只读取并迭代该指定页 |
 | `fields` | `list[str]` | 否 | 本地展示投影，非空字符串列表，按请求顺序只返回指定字段；不传给桥接，可与显式 `page` 组合，跨页按需迭代保持同一投影。允许字段：`ref`、`title`、`url`、`text`、`sources`、`engines`、`score`、`published_at`、`range`、`version`、`key`、`image_url`、`thumbnail_url`、`resolution`、`image_format`、`image_source`；空列表、未知字段或非法类型在本机拒绝。缺失字段（含被省略的 0–0 `range` 与图像专属字段）为 `None` |
 
-`engines`、`categories` 若提供则必须非空，可混用字符串和 `discover(tool="search")` 返回的记录（包括仓库发现记录）。只传 `engines` 不会推断 `categories`。元素提取后必须是非空白且不含逗号的字符串。模糊选源有歧义时调用失败。原查询先执行，显式变体优先于自动变体（全半角规范化、空白合并、连字符或下划线分词），去重后最多追加三个查询，可能产生额外上游费用。`limit` 限制每页交付数量；显式 `page` 时不能再带 `limit`、`engines`、`categories`、`match`、`variants`、`scope` 或 `timeout_ms`（`fields` 是本地展示参数，可以同时提供）。不要把 `install` 的返回字典传给 `search`。
+`engines`、`categories` 若提供则必须非空，可混用字符串和 `discover(tool="search")` 返回的记录（包括仓库发现记录）。只传 `engines` 不会推断 `categories`。元素提取后必须是非空白且不含逗号的字符串；必须传列表，直接传字符串（如 `engines='exa'`）会报错并给出数组示例（如 `engines=["exa"]`）。模糊选源有歧义时调用失败。原查询先执行，显式变体优先于自动变体（全半角规范化、空白合并、连字符或下划线分词），去重后最多追加三个查询，可能产生额外上游费用。`limit` 限制每页交付数量；显式 `page` 时不能再带 `limit`、`engines`、`categories`、`language`、`safesearch`、`min_score`、`recall_limit`、`fanout`、`match`、`variants`、`scope` 或 `timeout_ms`（`fields` 是本地展示参数，可以同时提供）。不要把 `install` 的返回字典传给 `search`。
 
 `timeout_ms` 不改变 Python 脚本自身的执行期限；未传入时沿用网关 `search.request_timeout_ms`。预算到期会返回已完成来源的结果，并在结果对象标记 `"partial": true`；完整结果与正常空命中为 `"partial": false`。没有可用结果且预算耗尽时抛出 `SEARCH_TIMEOUT`，各源在预算内正常返回空结果仍是正常空命中。按 `search_id` 读取后续页沿用首次搜索保存的快照与 `partial` 标记。
 

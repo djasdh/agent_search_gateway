@@ -79,6 +79,11 @@ const searchSchema = z.strictObject({
   engines: csvList.optional(),
   categories: csvList.optional(),
   limit: positiveInt.optional(),
+  language: z.string("必须是字符串").optional(),
+  safesearch: z.enum(["0", "1", "2"]).optional(),
+  min_score: z.number("必须是数字").min(0, "不能小于 0").max(1, "不能超过 1").optional(),
+  recall_limit: z.int("必须是整数").min(1, "必须大于等于 1").max(1000, "不能超过 1000").optional(),
+  fanout: z.int("必须是整数").min(1, "必须大于等于 1").max(4, "不能超过 4").optional(),
   match: z.enum(["fuzzy"]).optional(),
   variants: z.array(searchVariant, "必须是字符串数组").max(3, "最多包含 3 项").optional(),
   scope: resolveSchema.optional(),
@@ -129,12 +134,57 @@ function checkOutcome<T extends { ok: boolean; code?: string; text: string }>(
   );
 }
 
+function searchListHint(key: "engines" | "categories", value: string): string {
+  const fallback = key === "engines" ? "exa" : "general";
+  const items = value.split(",").map((item) => item.trim()).filter(Boolean);
+  const example = items.length > 0 ? items : [fallback];
+  return `${key} 必须是字符串数组，例如 ${key}=${JSON.stringify(example)}`;
+}
+
+/** 对常见误用给出明确替代示例：num_results 指向 limit，字符串来源提示数组写法。 */
+function validateSearchHints(raw: unknown): void {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return;
+  const hints = raw as Record<string, unknown>;
+  if ("num_results" in hints) {
+    throw new PythonBridgeError(
+      PythonBridgeErrorCodes.INVALID_PARAMS,
+      "参数无效：search 不接受 num_results，请改用 limit（例如 limit=3）",
+    );
+  }
+  if (typeof hints.engines === "string") {
+    throw new PythonBridgeError(
+      PythonBridgeErrorCodes.INVALID_PARAMS,
+      `参数无效：${searchListHint("engines", hints.engines)}`,
+    );
+  }
+  if (typeof hints.categories === "string") {
+    throw new PythonBridgeError(
+      PythonBridgeErrorCodes.INVALID_PARAMS,
+      `参数无效：${searchListHint("categories", hints.categories)}`,
+    );
+  }
+}
+
 /** 校验 search 参数：显式 page 仅用于按搜索 ID 翻页，拒绝同时传入其它搜索参数。 */
 function parseSearchParams(raw: unknown): z.infer<typeof searchSchema> {
+  validateSearchHints(raw);
   const input = parseParams(searchSchema, raw);
   if (input.page !== undefined) {
     const extra = (
-      ["engines", "categories", "limit", "match", "variants", "scope", "timeout_ms"] as const
+      [
+        "engines",
+        "categories",
+        "limit",
+        "language",
+        "safesearch",
+        "min_score",
+        "recall_limit",
+        "fanout",
+        "match",
+        "variants",
+        "scope",
+        "timeout_ms",
+      ] as const
     ).filter((key) => input[key] !== undefined);
     if (extra.length > 0) {
       throw new PythonBridgeError(
@@ -146,16 +196,19 @@ function parseSearchParams(raw: unknown): z.infer<typeof searchSchema> {
   return input;
 }
 
-/** 组装正式 search 参数：严格 schema 已白名单，仅将 limit 映射为 numResults。 */
+/** 组装正式 search 参数：严格 schema 已白名单，并映射到 SearchParams 字段名。 */
 function toSearchParams(
   input: z.infer<typeof searchSchema>,
   signal: AbortSignal,
 ) {
-  const { limit, timeout_ms, ...params } = input;
+  const { limit, timeout_ms, safesearch, min_score, recall_limit, ...params } = input;
   return {
     ...params,
     ...(limit !== undefined ? { numResults: limit } : {}),
     ...(timeout_ms !== undefined ? { timeoutMs: timeout_ms } : {}),
+    ...(safesearch !== undefined ? { safeSearch: safesearch } : {}),
+    ...(min_score !== undefined ? { minScore: min_score } : {}),
+    ...(recall_limit !== undefined ? { recallLimit: recall_limit } : {}),
     signal,
   };
 }

@@ -91,6 +91,80 @@ describe("python bridge", () => {
     ]);
   });
 
+  it("search 映射 language/safesearch/min_score/recall_limit/fanout 并接受边界值", async () => {
+    const { bridge, search } = createBridge();
+    const signal = new AbortController().signal;
+    const cases = [
+      {
+        input: { query: "下限", language: "zh-CN", safesearch: "0", min_score: 0, recall_limit: 1, fanout: 1 },
+        expected: { query: "下限", language: "zh-CN", safeSearch: "0", minScore: 0, recallLimit: 1, fanout: 1, signal },
+      },
+      {
+        input: { query: "上限", language: "", safesearch: "2", min_score: 1, recall_limit: 1000, fanout: 4 },
+        expected: { query: "上限", language: "", safeSearch: "2", minScore: 1, recallLimit: 1000, fanout: 4, signal },
+      },
+    ];
+    for (const item of cases) {
+      await bridge("search", item.input, signal);
+    }
+    expect(search.mock.calls.map(([params]) => params)).toEqual(cases.map((item) => item.expected));
+  });
+
+  it("search 拒绝新参数的非法类型与边界且不调用后端", async () => {
+    const { bridge, search } = createBridge();
+    const signal = new AbortController().signal;
+    const bad = [
+      { query: "q", language: 1 },
+      { query: "q", language: null },
+      { query: "q", language: ["zh"] },
+      { query: "q", safesearch: "3" },
+      { query: "q", safesearch: 1 },
+      { query: "q", safesearch: null },
+      { query: "q", min_score: -0.01 },
+      { query: "q", min_score: 1.01 },
+      { query: "q", min_score: "0.5" },
+      { query: "q", min_score: true },
+      { query: "q", recall_limit: 0 },
+      { query: "q", recall_limit: 1001 },
+      { query: "q", recall_limit: 1.5 },
+      { query: "q", recall_limit: "5" },
+      { query: "q", fanout: 0 },
+      { query: "q", fanout: 5 },
+      { query: "q", fanout: 1.5 },
+      { query: "q", fanout: "2" },
+    ];
+    for (const params of bad) {
+      await expect(bridge("search", params, signal)).rejects.toMatchObject({
+        code: INVALID_PARAMS_CODE,
+      });
+    }
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it("search 对旧 num_results 与字符串来源给出明确替代示例", async () => {
+    const { bridge, search } = createBridge();
+    const signal = new AbortController().signal;
+    await expect(
+      bridge("search", { query: "q", num_results: 3 }, signal),
+    ).rejects.toMatchObject({
+      code: INVALID_PARAMS_CODE,
+      message: expect.stringMatching(/num_results.*limit/),
+    });
+    await expect(
+      bridge("search", { query: "q", engines: "exa" }, signal),
+    ).rejects.toMatchObject({
+      code: INVALID_PARAMS_CODE,
+      message: expect.stringContaining('engines=["exa"]'),
+    });
+    await expect(
+      bridge("search", { query: "q", categories: "general" }, signal),
+    ).rejects.toMatchObject({
+      code: INVALID_PARAMS_CODE,
+      message: expect.stringContaining('categories=["general"]'),
+    });
+    expect(search).not.toHaveBeenCalled();
+  });
+
   it("search 仅提供 query 时不注入多余参数", async () => {
     const { bridge, search } = createBridge();
     const signal = new AbortController().signal;
@@ -167,6 +241,11 @@ describe("python bridge", () => {
       { query: "srch_abc", page: 2, limit: 5 },
       { query: "srch_abc", page: 2, engines: ["local_sx"] },
       { query: "srch_abc", page: 2, categories: ["general"] },
+      { query: "srch_abc", page: 2, language: "zh-CN" },
+      { query: "srch_abc", page: 2, safesearch: "1" },
+      { query: "srch_abc", page: 2, min_score: 0.5 },
+      { query: "srch_abc", page: 2, recall_limit: 5 },
+      { query: "srch_abc", page: 2, fanout: 2 },
       { query: "srch_abc", page: 2, match: "fuzzy" },
       { query: "srch_abc", page: 2, variants: ["q"] },
       { query: "srch_abc", page: 2, scope: { ref: "web@https://example.com/" } },

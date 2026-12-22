@@ -344,9 +344,19 @@ def search(query, **kwargs):
             search 结果中的 search_id（7 天内有效）。
         engines: 可选非空列表；元素为来源 ID 字符串或 discover(tool="search")
             返回的搜索能力记录，记录中只提取 sourceId。字符串须非空白且不含逗号。
+            必须传列表，不能直接传字符串（会报错并给出数组示例，如 engines=["exa"]）。
         categories: 可选非空列表；元素为类别名字符串或搜索能力记录，记录中只提取
             capability.category。字符串须非空白且不含逗号；只传 engines 不会推断 categories。
+            必须传列表，不能直接传字符串（会报错并给出数组示例，如 categories=["general"]）。
         limit: 可选正整数（>=1），限制每页交付数量；直接迭代时按该数量逐页获取。
+            旧写法 num_results 不是别名，会被拒绝并提示改用 limit。
+        language: 可选字符串，语言代码（如 "en"、"zh-CN"）；省略时使用源默认值。
+        safesearch: 可选字符串，安全搜索："0" 无、"1" 中、"2" 严。
+        min_score: 可选数字（0-1），最低相关度分数；按最终展示分数过滤，缺失分数保留。
+        recall_limit: 可选整数（1-1000），单个搜索源的召回目标；省略时使用源默认
+            行为，是否可调及实际数量取决于源能力。
+        fanout: 可选整数（1-4），轮换批次宽度，每批同时查询的 rotating 源数量，
+            默认 1；不影响常驻与兜底源。
         match: 可选，仅支持 "fuzzy"：在正式目录中近似选择来源与类别，并为普通文本
             生成规范化变体；省略时按原规则精确选择。
         variants: 可选，最多三个非空字符串，作为额外上游查询；显式变体优先于
@@ -356,9 +366,9 @@ def search(query, **kwargs):
             本地。ref 须为非空白字符串；完整 search 候选的 version=None 按未提供
             处理，显式 version 若提供须为非空白字符串。
         page: 可选正整数（>=1）；显式翻页时只接受 query=search_id 与 page（可另带
-            本地展示参数 fields），不能同时传入 engines/categories/limit/match/
-            variants/scope/timeout_ms。返回该指定页，且默认只迭代该指定页，不自动
-            续读其它页。
+            本地展示参数 fields），不能同时传入 engines/categories/limit/language/
+            safesearch/min_score/recall_limit/fanout/match/variants/scope/timeout_ms。
+            返回该指定页，且默认只迭代该指定页，不自动续读其它页。
         fields: 可选本地展示字段投影，必须是非空字符串列表，不在桥接层发送，可与
             显式 page 组合。允许字段及顺序：ref、title、url、text、sources、engines、
             score、published_at、range、version、key、image_url、thumbnail_url、
