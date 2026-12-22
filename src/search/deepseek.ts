@@ -29,6 +29,7 @@ export interface DeepSeekRawOptions {
   limit: number;
   needContent: boolean;
   localization: string;
+  /** 兼容旧调用；源内不再按 rerank_score 过滤，min_score 统一在聚合后按展示分执行。 */
   minScore?: number;
   signal?: AbortSignal;
 }
@@ -390,15 +391,6 @@ function mapRawItems(items: unknown, needContent: boolean): MappedRawItem[] {
   return mapped;
 }
 
-function filterRawResults(
-  mapped: MappedRawItem[],
-  minScore: number | undefined,
-): MappedRawItem[] {
-  if (minScore === undefined) return mapped;
-  const threshold = minScore;
-  return mapped.filter((result) => result.hit.score === undefined || result.hit.score >= threshold);
-}
-
 function buildHarnessPayload(
   query: string,
   options: DeepSeekHarnessOptions,
@@ -560,10 +552,9 @@ export async function searchDeepSeekRaw(
     const mapped = mapRawItems(rawResults, options.needContent);
     // 稳定降序：Array.prototype.sort 在现代运行时保证稳定。
     mapped.sort((a, b) => b.sortScore - a.sortScore);
-    const filtered = filterRawResults(mapped, options.minScore);
 
     const page = webSearchResult(
-      filtered.slice(0, limit).map((result) => result.hit),
+      mapped.slice(0, limit).map((result) => result.hit),
       Date.now() - started,
     );
     return { ...page, billing: requestBilling(billable ? 1 : 0) };

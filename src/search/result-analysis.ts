@@ -24,6 +24,30 @@ import type {
   SearchFailure,
   SearchMetrics,
 } from "./service-types.js";
+import {
+  filterBySiteConstraint,
+  parseSiteConstraint,
+  type SiteConstraint,
+} from "./site-constraint.js";
+
+export interface SiteFilterSummary extends SiteConstraint {
+  /** 通过 site: 主机名校验的候选数（位于分数过滤之前）。 */
+  keptCount: number;
+  /** 被 site: 主机名约束排除的候选数。 */
+  filteredCount: number;
+}
+
+function filterByDisplayedScore(
+  results: readonly CleanedResult[],
+  minScore: number | undefined,
+): CleanedResult[] {
+  if (minScore === undefined) return [...results];
+  return results.filter((item) => {
+    const score = item.fusionScore ?? item.score;
+    // 缺失展示分不伪造为 0 或 1；与既有最低分语义一致，默认保留。
+    return score === undefined || score >= minScore;
+  });
+}
 
 export function isReverseOutcome(
   catalog: SourceCatalog,
@@ -271,6 +295,7 @@ export interface RankedHits {
   rawCount: number;
   latencyMs: number;
   display: SearchDisplay;
+  siteFilter: SiteFilterSummary;
 }
 
 export async function rankHits(
@@ -290,7 +315,10 @@ export async function rankHits(
     0,
   );
   const rawCount = view.successful.reduce((sum, outcome) => sum + outcome.rawCount, 0);
-  const engineCounts = countContributions(cleaned, view.calledMetrics);
+  const siteConstraint = parseSiteConstraint(prepared.query);
+  const siteFiltered = filterBySiteConstraint(cleaned, siteConstraint);
+  const available = filterByDisplayedScore(siteFiltered.results, metrics.params.minScore);
+  const engineCounts = countContributions(available, view.calledMetrics);
   const latencyMs = Math.max(0, ...view.successful.map((outcome) => outcome.latencyMs));
   const fusionMs = performance.now() - tLocal;
   metrics.extra.localMs = execution.cleanDurationMs + fusionMs;
@@ -298,7 +326,7 @@ export async function rankHits(
   metrics.extra.filterMs = execution.cleanDurationMs;
   metrics.extra.engineCounts = engineCounts;
   const display = collectDisplay(view.successful);
-  const semantic = await rankSemantic(scope, prepared, execution, cleaned);
+  const semantic = await rankSemantic(scope, prepared, execution, available);
   if (isSearchFailure(semantic)) return semantic;
   return {
     ranked: semantic.ranked,
@@ -307,5 +335,10 @@ export async function rankHits(
     rawCount,
     latencyMs,
     display,
+    siteFilter: {
+      ...siteConstraint,
+      keptCount: siteFiltered.results.length,
+      filteredCount: siteFiltered.filteredCount,
+    },
   };
 }

@@ -369,7 +369,7 @@ describe("searxng + DeepSeek 通用上游融合", () => {
     expect(r.text.indexOf("Harness Top")).toBeLessThan(r.text.indexOf("Searxng Second"));
   });
 
-  it("min_score：raw 在源内过滤、searxng 正常过滤、harness 不过滤", async () => {
+  it("min_score 按聚合后的展示融合分过滤（含阈值边界），缺失分不伪造", async () => {
     mock.searxngResults = [
       searchResult("https://searxng.example/keep", "Searxng Kept", { score: 0.9 }),
       searchResult("https://searxng.example/drop", "Searxng Dropped", { score: 0.3 }),
@@ -380,14 +380,25 @@ describe("searxng + DeepSeek 通用上游融合", () => {
     ];
 
     const rawService = createSearchService(makeDeps(), domainFilter, silentLogger);
-    const rawOutcome = await rawService.search({ query: "min score raw", minScore: 0.5 });
-    expect(rawOutcome.ok).toBe(true);
-    expect(rawOutcome.text).toContain("Searxng Kept");
-    expect(rawOutcome.text).not.toContain("Searxng Dropped");
-    expect(rawOutcome.text).toContain("Raw Kept");
-    expect(rawOutcome.text).not.toContain("Raw Dropped");
+    // 多源各 2 条：展示融合分为 1.00, 1.00, 0.50, 0.50；min_score=0.5 含边界全部保留。
+    const boundary = await rawService.search({ query: "min score raw", minScore: 0.5 });
+    expect(boundary.ok).toBe(true);
+    expect(boundary.text).toContain("Searxng Kept");
+    expect(boundary.text).toContain("Searxng Dropped");
+    expect(boundary.text).toContain("Raw Kept");
+    expect(boundary.text).toContain("Raw Dropped");
+    expect(lineWith(boundary.text, "Searxng Dropped")).toContain("score 0.50");
+    expect(lineWith(boundary.text, "Raw Dropped")).toContain("score 0.50");
 
-    // harness 无原始分：不参与 min_score 过滤
+    const aboveService = createSearchService(makeDeps(), domainFilter, silentLogger);
+    const above = await aboveService.search({ query: "min score raw", minScore: 0.51 });
+    expect(above.ok).toBe(true);
+    expect(above.text).toContain("Searxng Kept");
+    expect(above.text).toContain("Raw Kept");
+    expect(above.text).not.toContain("Searxng Dropped");
+    expect(above.text).not.toContain("Raw Dropped");
+
+    // harness 无原始分：多源展示为名次融合分 1.00，不伪造原始分也不误杀。
     resetMock();
     mock.searxngResults = [searchResult("https://searxng.example/keep", "Searxng Kept", { score: 0.9 })];
     mock.harnessContent = [harnessBlock([harnessResult("https://harness.example/low", "Harness Unscored")])];
@@ -399,6 +410,7 @@ describe("searxng + DeepSeek 通用上游融合", () => {
     const harnessOutcome = await harnessService.search({ query: "min score harness", minScore: 0.5 });
     expect(harnessOutcome.ok).toBe(true);
     expect(harnessOutcome.text).toContain("Harness Unscored");
+    expect(lineWith(harnessOutcome.text, "Harness Unscored")).toContain("score 1.00");
   });
 
   it.each([

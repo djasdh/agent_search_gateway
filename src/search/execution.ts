@@ -83,7 +83,6 @@ function createCleanRunner(
 ): { clean(sourceId: string, page: SearchPage, engines?: string[][]): CleanResult; durationMs(): number } {
   let cleanDuration = 0;
   const resolveDomainFilter = scope.runtime.resolveDomainFilter;
-  const minScore = scope.metrics.params.minScore;
   const clean = (sourceId: string, page: SearchPage, engines?: string[][]): CleanResult => {
     const source = catalog.byId.get(sourceId);
     const filter = resolveDomainFilter();
@@ -92,7 +91,6 @@ function createCleanRunner(
       return cleanResults(sourceId, page, {
         engines,
         sourceName: source?.name,
-        minScore,
         shouldBlock: filter.enabled
           ? (host) => isBlocked(host, filter.blocked, filter.allowlist)
           : undefined,

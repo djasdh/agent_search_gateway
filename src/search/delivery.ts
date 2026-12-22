@@ -1,5 +1,4 @@
 import type { SourceCatalog } from "../engines/source-catalog.js";
-import type { CleanedResult } from "./clean.js";
 import type { PublishResult } from "./image-publish.js";
 import type { SourceExecutionMetric } from "./metrics.js";
 import { renderSearchMarkdown } from "./render.js";
@@ -558,6 +557,25 @@ function zeroResultFilterNote(params: SearchParams): string | undefined {
   return `> 注：已按 ${parts.join(" / ")} 过滤；0 结果可能是该来源未启用或无匹配。`;
 }
 
+function siteConstraintNotes(hits: RankedHits): string[] {
+  const { domains, invalidTokens, keptCount, filteredCount } = hits.siteFilter;
+  const notes: string[] = [];
+  if (domains.length > 0) {
+    if (keptCount === 0) {
+      notes.push(`没有符合 site: ${domains.join(", ")} 主机名约束的结果（无匹配）。`);
+    } else {
+      const detail = filteredCount > 0 ? `，已过滤 ${filteredCount} 条不匹配结果` : "";
+      notes.push(`已执行 site: 主机名约束（${domains.join(", ")}）${detail}。`);
+    }
+  }
+  if (invalidTokens.length > 0) {
+    notes.push(
+      `无法识别 site: 约束语法（${invalidTokens.join(", ")}），不支持该写法，未执行对应主机名过滤。`,
+    );
+  }
+  return notes;
+}
+
 interface Presentation {
   displayQuery: string;
   notes: readonly string[];
@@ -591,12 +609,12 @@ function renderDelivery(
 }
 
 function allResultsFiltered(
-  ranked: readonly CleanedResult[],
+  hits: RankedHits,
   successful: readonly ScheduledSourceOutcome[],
 ): boolean {
-  if (ranked.length !== 0) return false;
+  if (hits.ranked.length !== 0) return false;
   if (successful.length === 0) return false;
-  if (!successful.every((outcome) => outcome.cleaned.results.length === 0)) return false;
+  if (hits.candidateCount !== 0) return false;
   return successful.some((outcome) => outcome.rawCount > 0);
 }
 
@@ -638,12 +656,13 @@ async function deliverSuccess(state: DeliveryState): Promise<SearchOutcome> {
   else if (deliveryIncomplete(view, false)) notes.unshift("本次结果不完整（部分源失败或未完成）。");
   notes.push(...state.unavailableUpstreamNotes);
   notes.push(...state.reverseNotes);
+  notes.push(...siteConstraintNotes(hits));
   const displayQuery = displayQueryFor(prepared);
   metrics.extra.query = displayQuery;
   const rendered = renderDelivery(scope, prepared, hits, { displayQuery, notes });
   metrics.extra.renderMs = rendered.renderMs;
   const incomplete = deliveryIncomplete(view, budget.timedOut);
-  const allFiltered = allResultsFiltered(hits.ranked, view.successful);
+  const allFiltered = allResultsFiltered(hits, view.successful);
   metrics.extra.finalCount = hits.ranked.length;
   metrics.extra.resultSources = resultSourcesOf(hits.ranked);
   metrics.extra.incomplete = incomplete;

@@ -3,6 +3,7 @@ import { parseRef } from "../engines/ref.js";
 import { splitCandidate, unitIdentity, type SearchUnit } from "./candidate.js";
 
 export interface CleanOptions {
+  /** 兼容旧调用；清洗阶段不按源内分过滤，min_score 统一在聚合后按最终展示分执行。 */
   minScore?: number;
   shouldBlock?: (hostname: string) => boolean;
   sourceName?: string;
@@ -57,10 +58,6 @@ function makeOrigin(sourceId: string, index: number, item: SearchPage["results"]
   };
 }
 
-function belowMinScore(item: SearchPage["results"][number], opts: CleanOptions): boolean {
-  return opts.minScore !== undefined && item.score !== undefined && item.score < opts.minScore;
-}
-
 function appendUnits(
   results: CleanedResult[],
   seen: Set<string>,
@@ -93,7 +90,6 @@ export function cleanResults(sourceId: string, page: SearchPage, opts: CleanOpti
       blockedCount++;
       continue;
     }
-    if (belowMinScore(item, opts)) continue;
     appendUnits(results, seen, item, makeOrigin(sourceId, index, item, opts), url, page.display?.items?.[index]);
   }
   return { results, blockedCount };
