@@ -192,5 +192,46 @@ describe("Python 真实进程：fuzzy_search/fuzzy_match 映射与多语", () =>
 
     expectDataOk(await runData(code), "records_ok\n");
   });
+
+  it("长摘要中的完整标题在默认阈值下仍命中，无关候选不误命中", async () => {
+    const title = "AbortSignal: timeout() static method";
+    const code = [
+      "from asg import fuzzy_match, fuzzy_search",
+      `title = ${pyJson(title)}`,
+      "for n in (0, 5, 50, 500):",
+      "    text = title + ' - Web APIs | MDN ' + 'more text ' * n",
+      "    items = [{'ref': 'web@https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/timeout_static', 'text': text}]",
+      "    assert fuzzy_search(title, items) == items, (n, fuzzy_search(title, items))",
+      "    assert fuzzy_search(title, items, key='text') == items, n",
+      "    assert fuzzy_match(title, items) is items[0], n",
+      "unrelated = [{'ref': 'web@https://example.test/cooking', 'text': 'Completely unrelated result about cooking recipes'}]",
+      "assert fuzzy_search(title, unrelated) == [], fuzzy_search(title, unrelated)",
+      "assert fuzzy_match(title, unrelated) is None",
+      "print('long_title_ok')",
+    ].join("\n");
+
+    expectDataOk(await runData(code), "long_title_ok\n");
+  });
+
+  it("规范化完全相等优先于包含子串，同等完整匹配仍按约定抛歧义", async () => {
+    const code = [
+      "from asg import fuzzy_match, fuzzy_search",
+      "assert fuzzy_match('exa', ['exa', 'example']) == 'exa'",
+      "assert fuzzy_match('exa', ['example', 'exa']) == 'exa'",
+      "assert fuzzy_match('ＥＸＡ', ['example', 'exa']) == 'exa'",
+      "hits = fuzzy_search('exa', ['example', 'exa', 'example2'], limit=2)",
+      "assert hits == ['exa', 'example'], hits",
+      "for items in (['exa', 'exa'], ['example', 'example2']):",
+      "    try:",
+      "        fuzzy_match('exa', items)",
+      "    except ValueError:",
+      "        pass",
+      "    else:",
+      "        raise AssertionError(('同等完整匹配未抛歧义', items))",
+      "print('exact_priority_ok')",
+    ].join("\n");
+
+    expectDataOk(await runData(code), "exact_priority_ok\n");
+  });
 });
 

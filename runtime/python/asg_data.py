@@ -17,6 +17,40 @@ _JSON_BRACKETS = frozenset("{}[]")
 _JSON_PAIRS = {"{": "}", "[": "]"}
 _DATE_CN = re.compile(r"(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]")
 _ISO_DATE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
+_YMD_SLASH_DOT = re.compile(
+    r"(?<![\dA-Za-z])(\d{4})([./])(\d{1,2})\2(\d{1,2})(?![\dA-Za-z]|[./]\d)"
+)
+_MONTHS = {
+    "january": 1,
+    "jan": 1,
+    "february": 2,
+    "feb": 2,
+    "march": 3,
+    "mar": 3,
+    "april": 4,
+    "apr": 4,
+    "may": 5,
+    "june": 6,
+    "jun": 6,
+    "july": 7,
+    "jul": 7,
+    "august": 8,
+    "aug": 8,
+    "september": 9,
+    "sept": 9,
+    "sep": 9,
+    "october": 10,
+    "oct": 10,
+    "november": 11,
+    "nov": 11,
+    "december": 12,
+    "dec": 12,
+}
+_MONTH_PATTERN = "|".join(sorted(_MONTHS, key=len, reverse=True))
+_DATE_EN = re.compile(
+    rf"(?<![A-Za-z0-9])({_MONTH_PATTERN})\s+(\d{{1,2}})(?:\s*,\s*|\s+)(\d{{4}})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 _NUMBER_TOKEN = re.compile(
     r"(?<![\dA-Za-z_.,])[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\dA-Za-z_.,])"
 )
@@ -97,6 +131,14 @@ def _rank(query, items, key, threshold, limit):
     if limit is not None and limit < 0:
         raise ValueError("limit 必须是非负整数")
     fuzz, process = _rapidfuzz()
+
+    def score(s1, s2, *, score_cutoff=None):
+        if s1 == s2:
+            return 100.0
+        if s1 and s1 in s2:
+            return 99.0
+        return fuzz.WRatio(s1, s2, score_cutoff=score_cutoff)
+
     entries = _entries(items, key)
     choices, owners = _flatten_fields(entries)
     max_fields = max((len(fields) for _, fields in entries), default=1)
@@ -104,7 +146,7 @@ def _rank(query, items, key, threshold, limit):
     matches = process.extract(
         query,
         choices,
-        scorer=fuzz.WRatio,
+        scorer=score,
         processor=_normalize_text,
         limit=field_limit,
         score_cutoff=threshold,
@@ -135,6 +177,8 @@ def fuzzy_search(query, items, *, key=None, threshold=70, limit=10):
 
     返回:
         按相似度从高到低排列的原对象列表，同分保持输入顺序。
+        规范化后完全相等按 100 分、作为完整子串出现按 99 分处理，
+        完全相等优先于包含子串，长摘要也能命中完整标题。
     """
     return [item for _, item in _rank(query, items, key, threshold, limit)]
 
@@ -151,7 +195,9 @@ def fuzzy_match(query, items, *, key=None, threshold=70):
 
     返回:
         唯一最高分的原对象；无分数达到 threshold 时返回 None；
-        最高分并列时抛出 ValueError，请改用 fuzzy_search 查看候选。
+        规范化后完全相等按 100 分、作为完整子串出现按 99 分处理，
+        完全相等优先于包含子串，长摘要也能命中完整标题；
+        同等匹配最高分并列时抛出 ValueError，请改用 fuzzy_search 查看候选。
     """
     scored = _rank(query, items, key, threshold, 2)
     if not scored:
@@ -299,20 +345,29 @@ def _parse_json(text):
     raise ValueError("文本中没有有效的 JSON 对象或数组")
 
 
-def _normalize_chinese_date(match):
-    year, month, day = (int(part) for part in match.groups())
-    return f"{year:04d}-{month:02d}-{day:02d}"
+def _date_candidates(text):
+    for match in _DATE_CN.finditer(text):
+        year, month, day = (int(part) for part in match.groups())
+        yield match.start(), year, month, day
+    for match in _ISO_DATE.finditer(text):
+        year, month, day = (int(part) for part in match.group(0).split("-"))
+        yield match.start(), year, month, day
+    for match in _YMD_SLASH_DOT.finditer(text):
+        yield match.start(), int(match.group(1)), int(match.group(3)), int(match.group(4))
+    for match in _DATE_EN.finditer(text):
+        month = _MONTHS[match.group(1).casefold()]
+        yield match.start(), int(match.group(3)), month, int(match.group(2))
 
 
 def _parse_date(text):
     from dateutil.parser import parse
 
-    normalized = _DATE_CN.sub(_normalize_chinese_date, text)
-    match = _ISO_DATE.search(normalized)
-    if match is None:
+    candidates = list(_date_candidates(text))
+    if not candidates:
         raise ValueError(f"无法解析日期：{text!r}")
+    _, year, month, day = min(candidates, key=lambda item: item[0])
     try:
-        return parse(match.group(0), fuzzy=True).date()
+        return parse(f"{year:04d}-{month:02d}-{day:02d}").date()
     except (OverflowError, TypeError, ValueError) as exc:
         raise ValueError(f"无法解析日期：{text!r}") from exc
 
@@ -402,7 +457,9 @@ def parse_text(text, kind):
     参数:
         text: 待解析的字符串。
         kind: 目标类型，必须是 "json"、"date"、"number" 或 "table"。
-            json 返回对象或数组；date 返回 datetime.date；number 返回 Decimal；
+            json 返回对象或数组；
+            date 提取日期并返回 datetime.date，支持年月日、ISO 日期、英文月份及年月日顺序的斜线或点号分隔格式。
+            number 提取首个数字并返回 Decimal，不进行单位换算。
             table 返回由 Markdown 表格得到的字典列表。
 
     返回:

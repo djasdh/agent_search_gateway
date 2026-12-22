@@ -301,4 +301,86 @@ describe("runPython 真实 Python 子进程约定", () => {
       run(cwd, "print('fraction')", unusedCall, { timeoutMs: 1.5 }),
     ).rejects.toThrow(/整数/);
   });
+
+  it("AsgError 注入全局作用域，可直接捕获并读取原始错误码", async () => {
+    const cwd = makeCwd();
+    const result = await run(
+      cwd,
+      [
+        "try:",
+        "    search('test', num_results=2)",
+        "except AsgError as exc:",
+        "    print(exc.code)",
+      ].join("\n"),
+      async () => {
+        throw Object.assign(new Error("参数无效：params Unrecognized key: \"num_results\""), {
+          code: "PYTHON_BRIDGE_INVALID_PARAMS",
+        });
+      },
+    );
+    expect(result).toEqual({
+      exitCode: 0,
+      stdout: "PYTHON_BRIDGE_INVALID_PARAMS\n",
+      stderr: "",
+    });
+  });
+
+  it("stdout 超限时有界截断并返回真实总量与返回字符数", async () => {
+    const cwd = makeCwd();
+    const result = await run(
+      cwd,
+      "import sys\nsys.stdout.write('a' * (2 * 1024 * 1024))",
+      unusedCall,
+      { timeoutMs: 10_000 },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.length).toBeLessThanOrEqual(1024 * 1024);
+    expect(result.stderr).toBe("");
+    expect(result.truncated).toBe(true);
+    expect(result.stdout_truncated).toBe(true);
+    expect(result.stderr_truncated).toBe(false);
+    expect(result.stdout_total_chars).toBe(2 * 1024 * 1024);
+    expect(result.stdout_returned_chars).toBe(result.stdout.length);
+    expect(result.total_chars).toBe(2 * 1024 * 1024);
+    expect(result.returned_chars).toBe(result.stdout.length);
+  });
+
+  it("多字节 stdout 在字节边界截断且不产生残缺字符", async () => {
+    const cwd = makeCwd();
+    const result = await run(
+      cwd,
+      "import sys\nsys.stdout.write('汉' * 400000)",
+      unusedCall,
+      { timeoutMs: 10_000 },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).not.toContain("\uFFFD");
+    expect([...result.stdout].every((char) => char === "汉")).toBe(true);
+    expect(result.stdout_truncated).toBe(true);
+    expect(result.stdout_total_chars).toBe(400000);
+    expect(result.stdout_returned_chars).toBe([...result.stdout].length);
+    expect(result.returned_chars).toBe([...result.stdout].length);
+  });
+
+  it("stderr 超限时有界截断并单独统计多字节字符", async () => {
+    const cwd = makeCwd();
+    const result = await run(
+      cwd,
+      "import sys\nsys.stderr.write('错误' * 300000)",
+      unusedCall,
+      { timeoutMs: 10_000 },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("");
+    expect(Buffer.byteLength(result.stderr, "utf8")).toBeLessThanOrEqual(1024 * 1024);
+    expect(result.stderr).not.toContain("\uFFFD");
+    expect([...result.stderr].every((char) => char === "错" || char === "误")).toBe(true);
+    expect(result.truncated).toBe(true);
+    expect(result.stdout_truncated).toBe(false);
+    expect(result.stderr_truncated).toBe(true);
+    expect(result.stderr_total_chars).toBe(600000);
+    expect(result.stderr_returned_chars).toBe([...result.stderr].length);
+    expect(result.total_chars).toBe(600000);
+    expect(result.returned_chars).toBe([...result.stderr].length);
+  });
 });

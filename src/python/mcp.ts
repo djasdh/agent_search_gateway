@@ -33,12 +33,27 @@ const pythonOutputSchema = z.strictObject({
   stdout: z.string(),
   stderr: z.string(),
   exitCode: z.number().int(),
+  truncated: z.boolean().optional(),
+  total_chars: z.number().int().min(0).optional(),
+  returned_chars: z.number().int().min(0).optional(),
+  stdout_truncated: z.boolean().optional(),
+  stdout_total_chars: z.number().int().min(0).optional(),
+  stdout_returned_chars: z.number().int().min(0).optional(),
+  stderr_truncated: z.boolean().optional(),
+  stderr_total_chars: z.number().int().min(0).optional(),
+  stderr_returned_chars: z.number().int().min(0).optional(),
 });
 const TEXT_LIMIT = 4096;
 const TRUNCATED_HINT = "\n…（输出已截断，完整内容见 structuredContent）";
+const STRUCTURED_TRUNCATED_HINT =
+  "\n…（输出已截断，structuredContent 也受 1 MiB 上限截断，详见 truncated/total_chars/returned_chars）";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : String(error);
+}
+
+function truncatedHint(result: PythonRunResult): string {
+  return result.truncated ? STRUCTURED_TRUNCATED_HINT : TRUNCATED_HINT;
 }
 
 function renderText(result: PythonRunResult): string {
@@ -50,7 +65,8 @@ function renderText(result: PythonRunResult): string {
   }
   const full = chunks.join("\n") || (result.exitCode === 0 ? "Python 执行完成（无输出）" : "");
   if (full.length <= TEXT_LIMIT) return full;
-  return `${full.slice(0, TEXT_LIMIT - TRUNCATED_HINT.length)}${TRUNCATED_HINT}`;
+  const hint = truncatedHint(result);
+  return `${full.slice(0, TEXT_LIMIT - hint.length)}${hint}`;
 }
 
 export function registerPythonTool(
