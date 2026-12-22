@@ -79,7 +79,7 @@ def _install_target(target):
 
 
 def install(target):
-    """从静态适配器仓库安装并加载扩展，供当前及后续桥接调用立即使用。
+    """安装适配器并加载到当前宿主。已安装相同版本时自动复用，无需重复下载。
 
     参数:
         target: 精确字符串 "[repository:]adapterId"（省略仓库为 official，禁止
