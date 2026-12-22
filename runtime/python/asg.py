@@ -469,6 +469,10 @@ def _fetch_bounded_int(value, label, minimum, maximum):
 def fetch(target, *, offset=0, max_chars=None, **kwargs):
     """按 target 抓取 URL 内容，或按 resolve 语义读取对象引用。
 
+    普通 URL 自动按抓取规则选源，结果用 source 公开实际来源；web@ 引用（如
+    web@https://... 或含该 ref 的候选映射）直达内置 Web 抓取，跳过 URL 插件
+    与原生源，并拒绝 source 覆盖。
+
     参数:
         target: 必填。普通 http/https 等带 scheme 的 URL 字符串（即使包含 @）走
             抓取路径；对象引用（如 book@123、ns@addr、web@URL）、含 ref/version
@@ -479,25 +483,28 @@ def fetch(target, *, offset=0, max_chars=None, **kwargs):
             字符串，或 discover(tool="fetch") 返回的能力记录（只提取 sourceId，
             其他字段忽略）；其他类型记录、安装回执和 None 会被明确拒绝。省略时
             按 URL 自动选择；builtin:web 可显式指定。对象读取不接受 source。
-        offset: 可选，仅普通 URL 抓取有效；从 0 开始的 Unicode 码点偏移，默认 0，
-            用于续读同一 URL 返回文本。必须是 0-9007199254740991 的安全整数。
-            offset 对当次 URL 返回文本定位，没有 fetch_id、page 或持久化游标；
-            页面更新可能移动位置。
-        max_chars: 可选，仅普通 URL 抓取有效；输出正文最大字符数，必须是
+        offset: 可选，普通 URL 与 web@ 引用有效；从 0 开始的 Unicode 码点偏移，
+            默认 0，用于续读同一 URL 返回文本。必须是 0-9007199254740991 的安全
+            整数。offset 对当次 URL 返回文本定位，没有 fetch_id、page 或持久化
+            游标；页面更新可能移动位置。
+        max_chars: 可选，普通 URL 与 web@ 引用有效；输出正文最大字符数，必须是
             1-200000 的整数，按 Unicode 码点截断；省略时使用网关默认上限。
         version、match、candidates: 仅在对象读取路径有效，规则同 resolve；
             完整 search 候选的 version=None 按未提供处理，显式 version=None 仍拒绝。
 
-    普通 URL 抓取接受 source、offset、max_chars；对象读取不接受 source，
-    也不接受 offset、max_chars，其他未知关键字参数会被严格拒绝。内部桥接
-    仍以 url 字段传递普通 URL。
+    普通 URL 抓取接受 source、offset、max_chars；web@ 引用走 resolve，接受
+    offset、max_chars 并拒绝 source；其他对象读取不接受 source，也不接受
+    offset、max_chars，其他未知关键字参数会被严格拒绝。内部桥接仍以 url 字段
+    传递普通 URL。
 
     返回:
         dict：URL 抓取返回后端抓取结果对象（含 ok=True 与 text 等字段）；发生
         回退且最终成功时额外含 errorCounts 映射（错误码 -> 次数），text 仍为
         纯正文；对象读取返回 resolve 结果。读取 file@ 引用仅返回文件元数据，不返回原始文件内容。
-        URL 结果可含 offset、next_offset 与 truncated：next_offset 是下一段起点，
-        没有下一段（含已到末尾）时为 None，可直接传入下一次 offset。
+        普通 URL 与 web@ 结果可含 source（实际使用的来源 ID）、url、offset、
+        next_offset 与 truncated：next_offset 是下一段起点，没有下一段（含已到
+        末尾）时为 None，可直接传入下一次 offset。web@ 的 data 不重复携带与
+        text 相同的网页正文。
         可选字段 links 包含关联对象映射，其值可直接传给 fetch() 或 resolve() 读取。
         示例（obj 是已读取的对象）:
             links = obj.get("links", {})
@@ -507,13 +514,17 @@ def fetch(target, *, offset=0, max_chars=None, **kwargs):
 
     示例:
         page = fetch("https://example.com", max_chars=650)
-        print(page["text"])
+        print(page["source"], page["next_offset"])
+        print(page["text"][:500])
         if page.get("next_offset") is not None:
             next_page = fetch("https://example.com", offset=page["next_offset"], max_chars=650)
 
         book = fetch("book@123")             # 对象引用 / Mapping 均走 resolve
         same = fetch(target="book@123")
         hit = fetch(rows[0])
+        web = fetch("web@https://example.com/article", offset=0, max_chars=650)
+        print(web["source"], web["next_offset"])  # web@ 直达内置 Web 抓取
+        print(web["text"][:500])                  # 按需打印正文，避免重复输出 data 与 text
     """
     if "url" in kwargs:
         raise TypeError("fetch 的公开参数已改为 target，不支持 url 别名")
@@ -618,6 +629,10 @@ def _select_candidate(ref, candidates):
 def resolve(ref, **kwargs):
     """解析对象引用，返回重新读取的对象。
 
+    web@ 引用（如 web@https://...）直达内置 Web 抓取，跳过 URL 插件与原生
+    商业抓取，拒绝 source 覆盖；结果用 source 公开实际来源并支持续读参数。
+    其他对象适配器保持原契约；普通 URL 请用 fetch()，由网关自动选源。
+
     参数:
         ref: 必填；非空白引用字符串，或含 ref 与可选 version 的 Mapping。
             可直接传入 search 候选、resolve 结果或 publish 返回值；从 Mapping
@@ -626,6 +641,10 @@ def resolve(ref, **kwargs):
             仍按非法输入拒绝。
         version: 可选非空字符串；指定后必须与对象版本精确匹配。Mapping 中的
             version 会被沿用，若同时传入不同的显式 version 则抛出 ValueError。
+        offset: 可选，仅 web@ 引用有效；规则同 fetch 的 offset（非负安全整数，
+            按 Unicode 码点定位当次返回文本）。
+        max_chars: 可选，仅 web@ 引用有效；规则同 fetch 的 max_chars
+            （1-200000 的整数，按 Unicode 码点截断）。
         match: 可选，"exact"（默认规则）或 "fuzzy"；仅 "fuzzy" 启用候选匹配。
         candidates: match="fuzzy" 时必填的非空候选列表或映射，例如 search 返回的
             记录，或对象 links 关系映射。列表每项是含 ref、可选 text 和 version 的
@@ -638,12 +657,20 @@ def resolve(ref, **kwargs):
 
     返回:
         dict：对象结果，含 ok=True、ref、type、data、可选 version 与 text；读取 file@ 引用仅返回文件元数据，不返回原始文件内容。
+        web@ 结果还可含 source（实际使用的内置来源 ID）、url、offset、
+        next_offset 与 truncated；next_offset 为 None 表示没有下一段。web@ 的
+        data 不重复携带与 text 相同的网页正文。
         可选字段 links 包含关联对象映射，其值可直接传给 fetch() 或 resolve() 读取。
         示例（obj 是已读取的对象）:
             links = obj.get("links", {})
             if "price" in links:
                 price = fetch(links["price"])
         对象不存在或指定版本不匹配时抛出 RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取，例如 OBJECT_NOT_FOUND、OBJECT_VERSION_MISMATCH）。
+
+    示例:
+        web = resolve("web@https://example.com/article", offset=0, max_chars=650)
+        print(web["source"], web["next_offset"])
+        print(web["text"][:500])
     """
     ref = _resolve_ref(ref, kwargs)
     has_candidates = "candidates" in kwargs

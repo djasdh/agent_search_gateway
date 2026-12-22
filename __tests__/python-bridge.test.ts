@@ -320,6 +320,69 @@ describe("python bridge", () => {
     expect(withVersion).toEqual(outcome);
   });
 
+  it("resolve 转发 web@ 的 offset / max_chars 并透传来源与续读字段", async () => {
+    const { bridge, resolve } = createBridge();
+    const signal = new AbortController().signal;
+    const outcome = {
+      ok: true,
+      ref: "web@https://example.com/article",
+      type: "web.page",
+      version: "v2",
+      source: "builtin:web",
+      url: "https://example.com/article",
+      offset: 650,
+      next_offset: 1300,
+      truncated: true,
+      data: { title: "标题" },
+      text: "第二段正文",
+    };
+    resolve.mockResolvedValue(outcome as FetchResolveOutcome);
+
+    const result = await bridge(
+      "resolve",
+      {
+        ref: "web@https://example.com/article",
+        version: "v2",
+        offset: 650,
+        max_chars: 650,
+      },
+      signal,
+    );
+
+    expect(resolve).toHaveBeenCalledWith("web@https://example.com/article", {
+      version: "v2",
+      offset: 650,
+      maxChars: 650,
+      signal,
+    });
+    expect(result).toEqual(outcome);
+    expect((result as { data?: Record<string, unknown> }).data?.text).toBeUndefined();
+  });
+
+  it("resolve 拒绝非法续读参数与 source 覆盖，search scope 不接受续读字段", async () => {
+    const { bridge, resolve, search } = createBridge();
+    const signal = new AbortController().signal;
+    const ref = "web@https://example.com/article";
+    const invalid = [
+      { ref, offset: -1 },
+      { ref, offset: 1.5 },
+      { ref, offset: "1" },
+      { ref, max_chars: 0 },
+      { ref, max_chars: 200001 },
+      { ref, max_chars: null },
+      { ref, source: "builtin:web" },
+      { query: "q", scope: { ref, offset: 0 } },
+    ];
+    for (const params of invalid) {
+      const method = "query" in params ? "search" : "resolve";
+      await expect(bridge(method, params, signal)).rejects.toMatchObject({
+        code: INVALID_PARAMS_CODE,
+      });
+    }
+    expect(resolve).not.toHaveBeenCalled();
+    expect(search).not.toHaveBeenCalled();
+  });
+
   it("resolve 失败时抛出后端稳定错误码", async () => {
     const { bridge, resolve } = createBridge();
     const signal = new AbortController().signal;

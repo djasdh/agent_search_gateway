@@ -73,7 +73,13 @@ const csvList = z
   .transform((items) => items.join(","));
 
 const searchVariant = nonBlank;
-const resolveSchema = z.strictObject({ ref: nonBlank, version: nonBlank.optional() });
+const referenceSchema = z.strictObject({ ref: nonBlank, version: nonBlank.optional() });
+const resolveSchema = z.strictObject({
+  ref: nonBlank,
+  version: nonBlank.optional(),
+  offset: z.int("必须是整数").min(0, "不能小于 0").optional(),
+  max_chars: z.int("必须是整数").min(1, "必须大于等于 1").max(200000, "不能超过 200000").optional(),
+});
 const searchSchema = z.strictObject({
   query: nonBlank,
   engines: csvList.optional(),
@@ -81,7 +87,7 @@ const searchSchema = z.strictObject({
   limit: positiveInt.optional(),
   match: z.enum(["fuzzy"]).optional(),
   variants: z.array(searchVariant, "必须是字符串数组").max(3, "最多包含 3 项").optional(),
-  scope: resolveSchema.optional(),
+  scope: referenceSchema.optional(),
   page: positiveInt.optional(),
   timeout_ms: positiveInt.max(MAX_TIMER_DELAY_MS, "不能超过 2147483647").optional(),
 });
@@ -350,9 +356,14 @@ export function createPythonBridge(deps: {
       );
     }],
     ["resolve", async (raw, signal): Promise<FetchResolveOutcome> => {
-      const { ref, version } = parseParams(resolveSchema, raw);
+      const { ref, version, offset, max_chars } = parseParams(resolveSchema, raw);
       const outcome = checkOutcome(
-        await deps.resolve(ref, { ...(version !== undefined ? { version } : {}), signal }),
+        await deps.resolve(ref, {
+          ...(version !== undefined ? { version } : {}),
+          ...(offset !== undefined ? { offset } : {}),
+          ...(max_chars !== undefined ? { maxChars: max_chars } : {}),
+          signal,
+        }),
         "OBJECT_RESOLVE_FAILED",
       );
       return outcome;

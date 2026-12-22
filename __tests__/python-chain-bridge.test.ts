@@ -422,6 +422,124 @@ describe("Python 真实桥接：fetch 公开参数 target", () => {
   });
 });
 
+describe("Python 真实桥接：web@ 内置语义与续读字段", () => {
+  it("fetch(web@, offset/max_chars) 与 web@ 映射仍走 resolve 并透传实际来源和续读字段", async () => {
+    const harness = createHarness();
+    const webOutcome = {
+      ok: true,
+      ref: "web@https://example.org/article",
+      type: "web.page",
+      version: "v2",
+      source: "builtin:web",
+      url: "https://example.org/article",
+      offset: 650,
+      next_offset: 1300,
+      truncated: true,
+      data: { title: "标题", items: [{ ref: "book@123" }] },
+      text: "第二段正文",
+    };
+    harness.resolve
+      .mockResolvedValueOnce(webOutcome)
+      .mockResolvedValueOnce({ ...webOutcome, next_offset: null, truncated: false, offset: 1300 })
+      .mockResolvedValueOnce({ ...webOutcome, offset: 0 });
+    const code = [
+      "from asg import fetch, resolve",
+      "first = fetch('web@https://example.org/article', offset=650, max_chars=650)",
+      "assert first['source'] == 'builtin:web' and first['url'] == 'https://example.org/article', first",
+      "assert first['offset'] == 650 and first['next_offset'] == 1300 and first['truncated'] is True, first",
+      "assert first['data'] == {'title': '标题', 'items': [{'ref': 'book@123'}]}, first",
+      "second = fetch({'ref': 'web@https://example.org/article', 'version': 'v2', 'text': '忽略'}, max_chars=650)",
+      "assert second['next_offset'] is None and second['truncated'] is False, second",
+      "direct = resolve('web@https://example.org/article', offset=0, max_chars=650)",
+      "assert direct['source'] == 'builtin:web' and direct['offset'] == 0, direct",
+      "print('web_fields_ok')",
+    ].join("\n");
+
+    const { result, seen } = await runIn(harness, code);
+
+    expectPyOk(result, "web_fields_ok\n");
+    expect(harness.fetch).not.toHaveBeenCalled();
+    expect(harness.resolve).toHaveBeenCalledTimes(3);
+    expect(seen).toEqual([
+      {
+        method: "resolve",
+        params: { ref: "web@https://example.org/article", offset: 650, max_chars: 650 },
+      },
+      {
+        method: "resolve",
+        params: {
+          ref: "web@https://example.org/article",
+          version: "v2",
+          max_chars: 650,
+        },
+      },
+      {
+        method: "resolve",
+        params: { ref: "web@https://example.org/article", offset: 0, max_chars: 650 },
+      },
+    ]);
+  });
+
+  it("web@ 拒绝 source 覆盖，其他适配器对象保持原结果", async () => {
+    const harness = createHarness();
+    const code = [
+      "from asg import fetch",
+      "sources = ['builtin:web', 'native:tavily', 'example-fetch']",
+      "for ref in ('web@https://example.org/a', {'ref': 'web@https://example.org/b'}):",
+      "    for source in sources:",
+      "        try:",
+      "            fetch(ref, source=source)",
+      "        except ValueError as exc:",
+      "            assert 'source' in str(exc), exc",
+      "        else:",
+      "            raise AssertionError('web@ 未拒绝 source 覆盖')",
+      "book = fetch('book@123')",
+      "assert book['ref'] == 'book@123' and 'source' not in book, book",
+      "print('web_source_guard_ok')",
+    ].join("\n");
+
+    const { result, seen } = await runIn(harness, code);
+
+    expectPyOk(result, "web_source_guard_ok\n");
+    expect(harness.fetch).not.toHaveBeenCalled();
+    expect(seen).toEqual([{ method: "resolve", params: { ref: "book@123" } }]);
+  });
+
+  it("help(fetch)/help(resolve) 与 docs 标明 web@ 直达内置、普通 URL 自动选源并公开 source", async () => {
+    const harness = createHarness();
+    const { result, seen } = await runIn(harness, [
+      "import contextlib, io",
+      "from asg import fetch, resolve",
+      "buf = io.StringIO()",
+      "with contextlib.redirect_stdout(buf):",
+      "    help(fetch)",
+      "    help(resolve)",
+      "text = buf.getvalue()",
+      "for word in ('web@', '内置 Web', 'source', '自动', 'resolve', 'offset', 'max_chars'):",
+      "    assert word in text, (word, text)",
+      "assert 'web@https://example.com/article' in text, text",
+      "assert 'text\"][:500]' in text, text",
+      "print('help_web_ok')",
+    ].join("\n"));
+
+    expectPyOk(result, "help_web_ok\n");
+    expect(seen).toEqual([]);
+    const docs = readFileSync(fileURLToPath(new URL("../docs/python.md", import.meta.url)), "utf8");
+    for (const word of [
+      "web@",
+      "内置 Web",
+      "公开实际",
+      "next_offset",
+      "不重复携带",
+      "其余结构化字段保留",
+      "text\"][:500]",
+      "其他适配器对象",
+    ]) {
+      expect(docs).toContain(word);
+    }
+  });
+});
+
 describe("Python 真实桥接：search scope 与链路组合", () => {
   it("search(scope=ref 字符串或 Mapping) 仅投影 ref/version 并透传正式 search", async () => {
     const harness = createHarness();
