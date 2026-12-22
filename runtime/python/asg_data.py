@@ -398,12 +398,26 @@ def _find_ast_node(nodes, kind):
     return None
 
 
+def _ast_link(text, attrs):
+    url = attrs.get("url", "")
+    if "(" in url or ")" in url:
+        url = f"<{url}>"
+    title = attrs.get("title")
+    if title:
+        escaped = title.replace("\\", "\\\\").replace('"', '\\"')
+        return f'[{text}]({url} "{escaped}")'
+    return f"[{text}]({url})"
+
+
 def _ast_text(node):
     if not isinstance(node, dict):
         return ""
     children = node.get("children")
     if isinstance(children, list):
-        return "".join(_ast_text(child) for child in children)
+        text = "".join(_ast_text(child) for child in children)
+        if node.get("type") == "link":
+            return _ast_link(text, node.get("attrs") or {})
+        return text
     if node.get("type") == "text":
         return node.get("raw", "")
     return node.get("raw", "")
