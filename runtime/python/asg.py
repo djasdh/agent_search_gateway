@@ -261,8 +261,8 @@ def fetch(url, **kwargs):
     返回:
         dict：URL 抓取返回后端抓取结果对象（含 ok=True 与 text 等字段）；发生
         回退且最终成功时额外含 errorCounts 映射（错误码 -> 次数），text 仍为
-        纯正文；对象读取返回 resolve 结果。失败时抛出 RuntimeError，带稳定
-        错误码时为 AsgError（可用 .code 读取，例如 FETCH_SOURCE_INVALID）。
+        纯正文；对象读取返回 resolve 结果。读取 file@ 引用仅返回文件元数据，不返回原始文件内容。
+        失败时抛出 RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取，例如 FETCH_SOURCE_INVALID）。
     """
     if _fetch_uses_resolve(url, kwargs):
         if "source" in kwargs:
@@ -357,9 +357,8 @@ def resolve(ref, **kwargs):
     其他关键字参数会被严格拒绝。
 
     返回:
-        dict：对象结果，含 ok=True、ref、type、data、可选 version 与 text；对象
-        不存在或指定版本不匹配时抛出 RuntimeError，带稳定错误码时为 AsgError
-        （可用 .code 读取，例如 OBJECT_NOT_FOUND、OBJECT_VERSION_MISMATCH）。
+        dict：对象结果，含 ok=True、ref、type、data、可选 version 与 text；读取 file@ 引用仅返回文件元数据，不返回原始文件内容。
+        对象不存在或指定版本不匹配时抛出 RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取，例如 OBJECT_NOT_FOUND、OBJECT_VERSION_MISMATCH）。
     """
     ref = _resolve_ref(ref, kwargs)
     has_candidates = "candidates" in kwargs
@@ -376,7 +375,12 @@ def resolve(ref, **kwargs):
 
 
 def publish(path, **kwargs):
-    """将调用工作目录 cwd 内的本地产物发布为 file@sha256 引用。
+    """将当前工作目录内的文件发布为 file@sha256 引用，可跨调用使用。
+
+    文件采用内容寻址，相同内容返回相同引用。文件大小受 fetch.max_bytes 限制。
+    默认保留 7 天，存储总容量默认 4 GB，超过容量时可能提前清理，具体取决于网关配置。
+    返回的引用可用于以图搜图等操作。fetch() 和 resolve() 仅返回文件元数据，不返回原始文件内容。
+    跨调用需共用存储：各宿主需使用同一配置根与 download_dir；更换存储目录或使用不共享存储的宿主时可能无法读取。
 
     参数:
         path: 必填非空路径字符串或 os.PathLike（如 pathlib.Path）；bytes 按 UTF-8
@@ -388,5 +392,12 @@ def publish(path, **kwargs):
     返回:
         dict：{"ref": "file@<64 位小写 SHA-256>"}；失败时抛出 RuntimeError，
         带稳定错误码时为 AsgError（可用 .code 读取）。该路径检查不是沙箱隔离。
+
+    错误码:
+        PUBLISH_NOT_FOUND: 源文件不存在。
+        PUBLISH_OUTSIDE_CWD: 路径不在允许的工作目录内。
+        PUBLISH_NOT_REGULAR_FILE: 目标不是工作目录内的常规文件（目录、符号链接、特殊文件等）。
+        PUBLISH_TOO_LARGE: 文件超过 fetch.max_bytes 限制。
+        PUBLISH_FAILED: 其他发布失败（如 I/O、存储写入失败或大小上限配置无效）。
     """
     return _call("publish", {"path": os.fsdecode(path), **kwargs})
