@@ -476,6 +476,12 @@ def _fetch_render(value):
     return value
 
 
+def _is_web_target(value):
+    """判断 fetch/resolve 的目标是否为保留的 web@ 引用。"""
+    ref = value.get("ref") if isinstance(value, Mapping) else value
+    return isinstance(ref, str) and ref.startswith("web@")
+
+
 def fetch(target, *, offset=0, max_chars=None, render=None, **kwargs):
     """按 target 抓取 URL 内容，或按 resolve 语义读取对象引用。
 
@@ -546,6 +552,8 @@ def fetch(target, *, offset=0, max_chars=None, render=None, **kwargs):
             raise ValueError("fetch 的对象读取不接受 source")
         if render is not None:
             raise ValueError("fetch 的对象读取不接受 render")
+        if not _is_web_target(target) and (offset != 0 or max_chars is not None):
+            raise ValueError("fetch 的 offset / max_chars 仅支持 web@ 引用")
         if offset != 0:
             kwargs["offset"] = offset
         if max_chars is not None:
@@ -643,6 +651,20 @@ def _select_candidate(ref, candidates):
     return selected
 
 
+def _validate_resolve_continuation(ref, kwargs):
+    """校验续读参数仅用于 web@ 引用且取值合法。"""
+    if "offset" not in kwargs and "max_chars" not in kwargs:
+        return
+    if not isinstance(ref, str) or not ref.startswith("web@"):
+        raise ValueError("resolve 的 offset / max_chars 仅支持 web@ 引用")
+    if "offset" in kwargs:
+        kwargs["offset"] = _fetch_bounded_int(kwargs["offset"], "offset", 0, _FETCH_SAFE_INT_MAX)
+    if "max_chars" in kwargs:
+        kwargs["max_chars"] = _fetch_bounded_int(
+            kwargs["max_chars"], "max_chars", 1, _FETCH_MAX_CHARS_LIMIT
+        )
+
+
 def resolve(ref, **kwargs):
     """解析对象引用，返回重新读取的对象。
 
@@ -700,6 +722,7 @@ def resolve(ref, **kwargs):
         ref = _resolve_ref(selected, kwargs)
     elif has_candidates:
         raise ValueError("resolve 仅在 match='fuzzy' 时接受 candidates")
+    _validate_resolve_continuation(ref, kwargs)
     return _call("resolve", {"ref": ref, **kwargs})
 
 

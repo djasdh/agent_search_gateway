@@ -279,7 +279,7 @@ search:
 
 ### 3.2 读取入口与结果
 
-内部读取入口是抓取服务的 `resolve(ref, { version?, signal? })`。MCP 不单独注册 `resolve` 工具：Agent 统一调用 `fetch`，入参为 `target`（无旧 `url` 别名），可传普通 http/https URL 或对象引用（`web@…`、`file@…`、适配器 ref）；CLI `asg fetch <url|ref>` 同样把 `target` 发给 MCP。`target` 以 scheme 开头时按 URL 处理（路径、查询或 userinfo 中的 `@` 不改变 URL 路径，凭据与协议安全校验不放宽），不含 scheme 且含 `@` 时交给对象读取；空 target、畸形引用、非 http/https 协议和对象参数冲突返回明确业务错误，不静默忽略。Python `resolve(ref, ...)` 保留不变。
+内部读取入口是抓取服务的 `resolve(ref, { version?, offset?, maxChars?, signal? })`。MCP 不单独注册 `resolve` 工具：Agent 统一调用 `fetch`，入参为 `target`（无旧 `url` 别名），可传普通 http/https URL 或对象引用（`web@…`、`file@…`、适配器 ref）；CLI `asg fetch <url|ref>` 同样把 `target` 发给 MCP。`target` 以 scheme 开头时按 URL 处理（路径、查询或 userinfo 中的 `@` 不改变 URL 路径，凭据与协议安全校验不放宽），不含 scheme 且含 `@` 时交给对象读取；空 target、畸形引用、非 http/https 协议和对象参数冲突返回明确业务错误，不静默忽略。普通 URL 与 `web@` 支持 `max_chars` / `offset`，`web@` 始终传给 `resolve` 并直达内置 Web 抓取，继续拒绝 `source` / `render`；`file@` 与其他对象拒绝 `max_chars` / `offset` / `source` / `render` 组合。Python `resolve(ref, ...)` 保留，公开 `fetch` 参数为 `target`（无旧 `url` 别名）。
 
 结果沿用 `FetchOutcome` 外层，成功带对象字段、失败带错误码：
 
@@ -298,7 +298,7 @@ interface FetchResolveOutcome {
 
 - 成功：`ok: true`，含原始 `ref`、`type`、`data`、可选 `version` 与文本 `text`。
 - 失败：`ok: false`，含原始 `ref`、稳定 `code` 与 `text`。无效引用、未找到、版本不匹配、插件返回结构非法分别为 `OBJECT_INVALID_REF`、`OBJECT_NOT_FOUND`、`OBJECT_VERSION_MISMATCH`、`OBJECT_INVALID_RESULT`。`web@` 通用抓取失败沿用 `FETCH_*`。
-- MCP `fetch` 读取对象引用时保留紧凑文本：正文只输出对象 `text`（来自 `data`），有 `links` 时在正文后追加“关联：”并逐行列出关系名、`ref` 与可选 `text`/`version`，不重复输出 `data`/`text` 结构；失败走原生 `isError: true`，文本以 `[CODE] ` 开头。对象引用不接受 URL 抓取参数 `max_chars` / `render` / `source`，传入时返回 `FETCH_PARAM_INVALID`；普通 URL 仍保留自动匹配及这三个参数，`web@` 始终直达内置 Web 抓取，不允许 `source` 覆盖。
+- MCP `fetch` 读取对象引用与普通 URL 时保留紧凑文本：正文只输出对象 `text`（来自 `data`），有 `links` 时在正文后追加“关联：”并逐行列出关系名、`ref` 与可选 `text`/`version`，不重复输出 `data`/`text` 结构；成功结果标明实际使用的来源（`来源：<sourceId>`），有下一段时附 `…（内容已截断，下一段 offset=<next_offset>）`，不留空段或末尾提示。`web@` 由 `resolve` 直达内置 Web 抓取，结果不再重复携带 `data` 网页正文；`file@` 与其他对象保持原契约。失败走原生 `isError: true`，文本以 `[CODE] ` 开头。普通 URL 与 `web@` 支持 `max_chars` / `offset`；`web@` 拒绝 `source` / `render`，其余对象拒绝 `max_chars` / `offset` / `source` / `render`，均返回 `FETCH_PARAM_INVALID`。
 - `fetch.timeout_ms` 是整次抓取或读取的总期限（默认 15000 ms），DNS、重定向、浏览器回退、正文处理与落盘共享预算。对象读取超时返回 `OBJECT_TIMEOUT`，其中 `web@` 沿用 `FETCH_TIMEOUT`。只有调用方取消才映射为 `OBJECT_ABORTED`。
 - `web@` 直达内置通用 Web 抓取（跳过 URL 抓取插件与原生商业抓取，不提供版本）；`file@` 只读取文件存储，返回脱敏元数据与 `version`（文件 id）。
 - 第三方插件声明非空 `objects` 时须导出 `resolve(address, { version?, signal }, ctx)`，`provides` 可为空数组。上下文只包含自身的 `pluginConfig` / `pluginSecrets` / `pluginBackends` 和第 7 节中已授权且可用的服务，不提供宿主配置、密钥或 `logger`。

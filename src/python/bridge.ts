@@ -358,6 +358,12 @@ export function createPythonBridge(deps: {
     }],
     ["resolve", async (raw, signal): Promise<FetchResolveOutcome> => {
       const { ref, version, offset, max_chars } = parseParams(resolveSchema, raw);
+      if (!ref.startsWith("web@") && (offset !== undefined || max_chars !== undefined)) {
+        throw new PythonBridgeError(
+          PythonBridgeErrorCodes.INVALID_PARAMS,
+          "参数无效：offset / max_chars 仅支持 web@ 引用",
+        );
+      }
       const outcome = checkOutcome(
         await deps.resolve(ref, {
           ...(version !== undefined ? { version } : {}),

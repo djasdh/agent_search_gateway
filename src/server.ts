@@ -541,17 +541,6 @@ export async function createGatewayServices(
   return { semantic, browserPool, fetchStore, extensions, searchService, fetchService, sourceState };
 }
 
-type FetchApiOutcome = FetchOutcome & {
-  source?: string;
-  url?: string;
-  offset?: number;
-  next_offset?: number | null;
-  truncated?: boolean;
-};
-type FetchApiParams = FetchParams & { offset?: number };
-type FetchApiResolveParams = FetchResolveParams & { offset?: number; maxChars?: number };
-type FetchApiResolveOutcome = FetchResolveOutcome & FetchApiOutcome;
-
 /** 仅 MCP 文本在还有下一段/实际来源时附元信息；正文本身保持纯切片。 */
 export function fetchContinuationText(result: {
   ok: boolean;
@@ -608,7 +597,7 @@ function objectParamConflictMessage(
   return `对象引用只支持读取，不接受 URL 抓取参数：${names.join("、")}`;
 }
 
-function formatResolvedFetchText(outcome: FetchApiResolveOutcome): string {
+function formatResolvedFetchText(outcome: FetchResolveOutcome): string {
   const body = outcome.ok ? formatFetchObjectText(outcome) : outcome.text;
   return fetchContinuationText({ ...outcome, text: body });
 }
@@ -617,9 +606,9 @@ function resolveFetchParams(
   target: string,
   args: { offset?: number; max_chars?: number },
   signal: AbortSignal,
-): FetchApiResolveParams {
+): FetchResolveParams {
   if (parseRef(target)?.pluginId !== "web") return { signal };
-  const params: FetchApiResolveParams = { signal };
+  const params: FetchResolveParams = { signal };
   if (args.offset !== undefined) params.offset = args.offset;
   if (args.max_chars !== undefined) params.maxChars = args.max_chars;
   return params;
@@ -634,8 +623,8 @@ function urlFetchParams(
     source?: string;
   },
   signal: AbortSignal,
-): FetchApiParams {
-  const params: FetchApiParams = {
+): FetchParams {
+  const params: FetchParams = {
     signal,
     url: target,
     maxChars: args.max_chars,
@@ -646,7 +635,7 @@ function urlFetchParams(
   return params;
 }
 
-function fetchResultContent(result: FetchApiOutcome): FetchFailureResult {
+function fetchResultContent(result: FetchOutcome): FetchFailureResult {
   const content: Array<{ type: "text"; text: string }> = [
     { type: "text", text: fetchContinuationText(result) },
   ];
@@ -925,7 +914,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         if (conflict !== undefined) {
           return fetchFailureResult(ErrorCodes.FETCH_PARAM_INVALID, conflict);
         }
-        const resolved: FetchApiResolveOutcome = await fetchService.resolve(
+        const resolved: FetchResolveOutcome = await fetchService.resolve(
           classified.target,
           resolveFetchParams(classified.target, args, signal),
         );
@@ -937,7 +926,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           isError: !resolved.ok,
         };
       }
-      const result: FetchApiOutcome = await fetchService.fetch(
+      const result: FetchOutcome = await fetchService.fetch(
         urlFetchParams(classified.target, args, signal),
       );
       return fetchResultContent(result);

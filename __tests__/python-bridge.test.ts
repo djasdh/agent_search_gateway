@@ -379,6 +379,8 @@ describe("python bridge", () => {
       { ref, max_chars: null },
       { ref, source: "builtin:web" },
       { ref, render: "never" },
+      { ref: "book@123", offset: 0 },
+      { ref: "book@123", max_chars: 10 },
       { query: "q", scope: { ref, offset: 0 } },
     ];
     for (const params of invalid) {

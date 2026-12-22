@@ -148,7 +148,7 @@ function createChainHarness(): Harness {
 }
 
 describe("Python 真实桥接：fetch/resolve 对象语义", () => {
-  it("fetch(url) 保留含 @ 的 http/https URL 并保持普通抓取路径", async () => {
+  it("fetch(target) 保留含 @ 的 http/https URL 并保持普通抓取路径", async () => {
     const harness = createHarness();
     const urls = [
       "https://user:pass@example.com/a@b?email=a@b.com",

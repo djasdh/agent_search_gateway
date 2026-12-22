@@ -21,7 +21,7 @@
 
 ASG 负责发现、加载和调用插件。插件用 Extension V2 的 `provides` / `objects` 声明对外能力，用 `services` 声明自己需要的宿主服务。比如同一个 `fetch(url)`，可以由插件调用抓取 MCP、HTTP 接口或本机 CLI 来实现。官方 `asg-adapters` 工厂目前只生成 MCP 适配器，第三方仓库可发布其他实现。
 
-普通 URL 优先匹配平台插件，也可用 `fetch(url, source=抓取发现记录或来源ID)` 指定优先实现；插件接管后失败只在其他匹配插件间回退。没有插件接管时，网关依次尝试启用的原生商业抓取源 `native:tavily` / `native:firecrawl`，最后由内置 Web 兜底；显式指定原生源优先，`web@`、显式 `builtin:web` 与 `ctx.fetch.page` 直达内置 Web。回退成功只返回正文和 `errorCounts`，全部失败才逐项报告，所有尝试共用取消与 `fetch.timeout_ms` 总预算。详见[选源与回退](docs/fetch-plugin-contract.md#普通-url-的选源与回退)与[使用指南](docs/usage.md)。
+普通 URL 优先匹配平台插件，也可用 `fetch(target, source=抓取发现记录或来源ID)` 指定优先实现；插件接管后失败只在其他匹配插件间回退。没有插件接管时，网关依次尝试启用的原生商业抓取源 `native:tavily` / `native:firecrawl`，最后由内置 Web 兜底；显式指定原生源优先，`web@`、显式 `builtin:web` 与 `ctx.fetch.page` 直达内置 Web。回退成功只返回正文和 `errorCounts`，全部失败才逐项报告，所有尝试共用取消与 `fetch.timeout_ms` 总预算。详见[选源与回退](docs/fetch-plugin-contract.md#普通-url-的选源与回退)与[使用指南](docs/usage.md)。
 
 扩展可从静态适配器仓库安装。仓库列表在独立的 `<root>/repositories.yaml`，不写入 `gateway.yaml`；`official` 默认指向 `github:djasdh/asg-adapters` 的 `main`。生产端 `asg-adapters` 或网关项目发布到 GitHub 之前，可先用本地仓库验证：
 

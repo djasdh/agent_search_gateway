@@ -37,7 +37,9 @@ it("MCP fetch 优先指定来源，成功仅汇总错误次数，全部失败列
         name: "fetch", arguments: { target: "https://fixture.example/", ...args },
       });
       expect((await call({ source: " " })).isError).toBe(true);
-      expect((await call({ source: "second" })).content).toEqual([{ type: "text", text: "抓取正文" }]);
+      expect((await call({ source: "second" })).content).toEqual([
+        { type: "text", text: "抓取正文\n\n来源：second" },
+      ]);
       const recovered = await call({ source: "third", max_chars: 2 });
       expect(recovered.isError).toBe(false);
       const recoveredContent = recovered.content as Array<{ type: string; text?: string }>;

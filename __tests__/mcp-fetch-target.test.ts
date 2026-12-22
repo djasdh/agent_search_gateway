@@ -107,6 +107,21 @@ async function startFixtureHttp(): Promise<{
       res.end(Buffer.from([1, 2, 3, 4]));
       return;
     }
+    if (url.pathname === "/long") {
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("ABCDEFGHIJ");
+      return;
+    }
+    if (url.pathname === "/spa") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(
+        "<html><head><title>Shell</title></head><body><div id='app'></div>" +
+        "<script src='/bundle.js'></script>" +
+        "<script>void 0;</script>".repeat(50) +
+        "</body></html>",
+      );
+      return;
+    }
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
     res.end(url.pathname === "/web" ? "DIRECT_WEB" : "DIRECT_PAGE");
   });
@@ -235,10 +250,12 @@ describe("MCP fetch target 契约", () => {
         });
         expect(builtin.isError).toBe(false);
         expect(bodyText(builtin.text)).toBe("DIRECT");
+        expect(builtin.text).toContain("来源：builtin:web");
 
         const web = await callFetch(gateway.client, { target: `web@${http.base}/web` });
         expect(web.isError).toBe(false);
         expect(bodyText(web.text)).toBe("DIRECT_WEB");
+        expect(web.text).toContain("来源：builtin:web");
         const pluginLog = readFileSync(logPath, "utf8");
         expect(pluginLog).not.toContain("/web");
 
@@ -248,7 +265,51 @@ describe("MCP fetch target 契约", () => {
           offset: 0,
         });
         expect(webSliced.isError).toBe(false);
-        expect(bodyText(webSliced.text).startsWith("DIRECT")).toBe(true);
+        expect(bodyText(webSliced.text)).toBe("DIRECT");
+        expect(webSliced.text).toContain("来源：builtin:web");
+        expect(webSliced.text).toContain("下一段 offset=6");
+
+        const longFirst = await callFetch(gateway.client, {
+          target: `${http.base}/long`,
+          source: "builtin:web",
+          max_chars: 4,
+          offset: 0,
+        });
+        expect(longFirst.isError).toBe(false);
+        expect(bodyText(longFirst.text)).toBe("ABCD");
+        expect(longFirst.text).toContain("来源：builtin:web");
+        expect(longFirst.text).toContain("下一段 offset=4");
+        const longSecond = await callFetch(gateway.client, {
+          target: `${http.base}/long`,
+          source: "builtin:web",
+          max_chars: 100,
+          offset: 4,
+        });
+        expect(longSecond.isError).toBe(false);
+        expect(bodyText(longSecond.text)).toBe("EFGHIJ");
+        expect(longSecond.text).toContain("来源：builtin:web");
+        expect(longSecond.text).not.toContain("下一段 offset");
+
+        const webLong = await callFetch(gateway.client, {
+          target: `web@${http.base}/long`,
+          offset: 2,
+          max_chars: 5,
+        });
+        expect(webLong.isError).toBe(false);
+        expect(bodyText(webLong.text)).toBe("CDEFG");
+        expect(webLong.text).toContain("来源：builtin:web");
+        expect(webLong.text).toContain("下一段 offset=7");
+        expect(webLong.text.split("CDEFG")).toHaveLength(2);
+        expect(webLong.text).not.toContain('"data"');
+
+        const rendered = await callFetch(gateway.client, {
+          target: `${http.base}/spa`,
+          source: "builtin:web",
+          render: "never",
+        });
+        expect(rendered.isError).toBe(true);
+        expect(rendered.text).toMatch(/^\[FETCH_RENDER_FAIL\]/);
+        expect(rendered.text).toContain("render=never");
 
         for (const conflict of [
           { source: "target-fetch" },
@@ -355,6 +416,7 @@ describe("MCP fetch target 契约", () => {
         for (const conflict of [
           { source: "chain-a" },
           { max_chars: 20 },
+          { offset: 1 },
           { render: "auto" },
         ]) {
           const result = await callFetch(gateway.client, {
@@ -368,6 +430,81 @@ describe("MCP fetch target 契约", () => {
         await gateway.close();
       }
     } finally {
+      cwd.mockRestore();
+      removeTempRoot(root);
+    }
+  });
+});
+
+describe("Python 真实内核 fetch/resolve 契约", () => {
+  it("普通 URL 与 web@ 续读、来源、render 及非 web 对象拒绝续读组合", async () => {
+    const root = createTempRoot("asg-python-fetch-kernel-");
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(root);
+    const http = await startFixtureHttp();
+    vi.stubEnv("ASG_PYTHON", process.env.ASG_PYTHON?.trim() || "python3");
+    try {
+      const gateway = await startInMemoryGateway(writeTargetGateway(root));
+      try {
+        const code = [
+          "from asg import fetch, resolve",
+          `base = ${JSON.stringify(http.base)}`,
+          'target = base + "/long"',
+          "first = fetch(target, max_chars=4)",
+          'assert first["source"] == "builtin:web" and first["url"] == target, first',
+          'assert first["text"] == "ABCD" and first["offset"] == 0, first',
+          'assert first["next_offset"] == 4 and first["truncated"] is True, first',
+          'second = fetch(target, offset=first["next_offset"], max_chars=100)',
+          'assert second["text"] == "EFGHIJ" and second["next_offset"] is None, second',
+          'assert second["truncated"] is False and second["source"] == "builtin:web", second',
+          'web = fetch("web@" + target, offset=1, max_chars=3)',
+          'assert web["source"] == "builtin:web" and web["text"] == "BCD", web',
+          'assert web["offset"] == 1 and web["next_offset"] == 4 and web["truncated"] is True, web',
+          'assert "data" not in web, web',
+          'direct = resolve("web@" + target, offset=4, max_chars=2)',
+          'assert direct["source"] == "builtin:web" and direct["text"] == "EF", direct',
+          'assert direct["offset"] == 4 and direct["next_offset"] == 6, direct',
+          'assert "data" not in direct, direct',
+          'try:',
+          '    fetch(base + "/spa", render="never")',
+          'except RuntimeError as exc:',
+          '    assert getattr(exc, "code", None) == "FETCH_RENDER_FAIL", (exc, getattr(exc, "code", None))',
+          'else:',
+          '    raise AssertionError("render=never 未生效")',
+          'file_ref = "file@" + "a" * 64',
+          'bad = [',
+          '    lambda: fetch(file_ref, max_chars=1),',
+          '    lambda: fetch(file_ref, offset=1),',
+          '    lambda: resolve(file_ref, max_chars=1),',
+          '    lambda: resolve(file_ref, offset=1),',
+          '    lambda: fetch("web@" + target, source="builtin:web"),',
+          '    lambda: fetch("web@" + target, render="never"),',
+          ']',
+          'for call in bad:',
+          '    try:',
+          '        call()',
+          '    except (ValueError, TypeError):',
+          '        pass',
+          '    else:',
+          '        raise AssertionError("非法组合未拒绝")',
+          'print("real_kernel_ok")',
+        ].join("\n");
+        const raw = await gateway.client.callTool({
+          name: "python",
+          arguments: { code },
+        }) as {
+          structuredContent?: { stdout?: unknown; stderr?: unknown; exitCode?: unknown };
+          isError?: boolean;
+        };
+        const structured = raw.structuredContent;
+        expect(raw.isError, JSON.stringify(raw)).not.toBe(true);
+        expect(structured?.exitCode, String(structured?.stderr)).toBe(0);
+        expect(String(structured?.stdout)).toContain("real_kernel_ok");
+      } finally {
+        await gateway.close();
+      }
+    } finally {
+      await http.close();
+      vi.unstubAllEnvs();
       cwd.mockRestore();
       removeTempRoot(root);
     }
