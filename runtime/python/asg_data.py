@@ -468,7 +468,7 @@ def _parse_table(text):
 
 
 def parse_text(text, kind):
-    """从文本提取 JSON、日期、数字或 Markdown 表格。
+    r"""从文本提取 JSON、日期、数字或 Markdown 表格。
 
     参数:
         text: 待解析的字符串。
@@ -476,10 +476,15 @@ def parse_text(text, kind):
             json 返回对象或数组；
             date 提取日期并返回 datetime.date，支持年月日、ISO 日期、英文月份及年月日顺序的斜线或点号分隔格式。
             number 提取首个数字并返回 Decimal，不进行单位换算。
-            table 返回由 Markdown 表格得到的字典列表。
+            table 提取 Markdown 表格并返回字典列表，要求包含表头和分隔行，单元格值均为字符串，保留 Markdown 链接。
 
     返回:
         解析结果；text 不是字符串、kind 不支持或无法解析时抛出 ValueError。
+
+    示例:
+        text = "| 名称 | 链接 |\n| --- | --- |\n| 苹果 | [官网](https://example.com) |"
+        print(parse_text(text, "table"))
+        # 预期结果: [{'名称': '苹果', '链接': '[官网](https://example.com)'}]
     """
     if not isinstance(text, str):
         raise ValueError("text 必须是字符串")
