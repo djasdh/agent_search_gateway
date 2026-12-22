@@ -10,7 +10,8 @@ import {
   invalidResponseFailure,
   runNativeFetch,
   toFetchResult,
-  truncateUtf8,
+  truncateUtf8Info,
+  truncatedFlag,
   type NativeFetchCallOptions,
   type NativeFetchParseContext,
   type NativeFetchResult,
@@ -71,7 +72,12 @@ function parseFirecrawl(data: unknown, ctx: NativeFetchParseContext): NativeFetc
       retryable: false,
     });
   }
-  return { ok: true, text: truncateUtf8(markdown, ctx.maxBytes) };
+  const clipped = truncateUtf8Info(markdown, ctx.maxBytes);
+  return {
+    ok: true,
+    text: clipped.text,
+    ...truncatedFlag(clipped.truncated),
+  };
 }
 
 export function fetchFirecrawl(options: NativeFetchCallOptions): Promise<NativeFetchResult> {

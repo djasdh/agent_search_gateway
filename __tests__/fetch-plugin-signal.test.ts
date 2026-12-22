@@ -193,8 +193,8 @@ describe("fetch 插件请求级 signal（loadExtensions → FetchService）", ()
     await Promise.resolve();
     expect(secondSettled).toBe(false);
     release();
-    expect(await second).toEqual({ ok: true, text: "shared-value" });
-    expect(await svc.fetch({ url: "https://cache-signal.test/shared" })).toEqual({ ok: true, text: "shared-value" });
+    expect(await second).toEqual({ ok: true, text: "shared-value", offset: 0, next_offset: null, truncated: false });
+    expect(await svc.fetch({ url: "https://cache-signal.test/shared" })).toEqual({ ok: true, text: "shared-value", offset: 0, next_offset: null, truncated: false });
     expect(probe).toMatchObject({ calls: 3, loaderCalls: 1 });
     expect(stub.calls).toHaveLength(1);
   });

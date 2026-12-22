@@ -9,7 +9,7 @@ import { ErrorCodes } from "../../utils/errors.js";
 export type NativeFetchVendor = "tavily" | "firecrawl";
 
 export type NativeFetchResult =
-  | { ok: true; text: string; billing?: GatewayBillingInfo }
+  | { ok: true; text: string; truncated?: boolean; billing?: GatewayBillingInfo }
   | { ok: false; code: string; message: string; error?: GatewaySearchError; billing?: GatewayBillingInfo };
 
 export type NativeFetchProvider = {
@@ -46,10 +46,17 @@ export interface NativeFetchAdapter {
   parse(data: unknown, ctx: NativeFetchParseContext): NativeFetchResult;
 }
 
-/** 只保留能完整编码进 maxBytes 的 UTF-8 字符，避免切断多字节字符。 */
-export function truncateUtf8(text: string, maxBytes: number): string {
-  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return "";
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+export interface TruncatedUtf8 {
+  text: string;
+  truncated: boolean;
+}
+
+/** 只保留能完整编码进 maxBytes 的 UTF-8 字符，避免切断多字节字符；同时标记是否发生截断。 */
+export function truncateUtf8Info(text: string, maxBytes: number): TruncatedUtf8 {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    return { text: "", truncated: text.length > 0 };
+  }
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return { text, truncated: false };
   let out = "";
   let bytes = 0;
   for (const char of text) {
@@ -58,7 +65,16 @@ export function truncateUtf8(text: string, maxBytes: number): string {
     out += char;
     bytes += size;
   }
-  return out;
+  return { text: out, truncated: true };
+}
+
+export function truncateUtf8(text: string, maxBytes: number): string {
+  return truncateUtf8Info(text, maxBytes).text;
+}
+
+/** 只在截断时附带 truncated: true，避免未截断结果多出字段。 */
+export function truncatedFlag(truncated: boolean | undefined): { truncated?: true } {
+  return truncated ? { truncated: true } : {};
 }
 
 function codeForError(error: GatewaySearchError): string {

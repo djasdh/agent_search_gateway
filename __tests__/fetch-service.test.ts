@@ -634,7 +634,7 @@ describe("普通 URL 来源选择与插件回退", () => {
     cfg.plugins.registry = createFetchProviderRegistry([first, second]);
     const svc = createFetchService(cfg, silentLogger);
     const r = await svc.fetch({ url: "https://lazy.example/page" });
-    expect(r).toEqual({ ok: true, text: "first-body" });
+    expect(r).toEqual({ ok: true, text: "first-body", offset: 0, next_offset: null, truncated: false });
     expect(laterHooks).toBe(0);
   });
 
@@ -801,7 +801,7 @@ describe("普通 URL 来源选择与插件回退", () => {
       url: "https://prefer-stop.example/page",
       source: "target",
     });
-    expect(r).toEqual({ ok: true, text: "target" });
+    expect(r).toEqual({ ok: true, text: "target", offset: 0, next_offset: null, truncated: false });
     expect(laterHooks).toBe(0);
   });
 
