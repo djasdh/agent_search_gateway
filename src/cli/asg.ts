@@ -13,7 +13,7 @@ const USAGE = `用法: asg <命令> [选项]
 命令:
   status                      三个服务的现场探测
   search <query> [选项]       对运行中的网关做搜索测试
-  fetch <url> [选项]          对运行中的网关做抓取测试
+  fetch <url|ref> [选项]      对运行中的网关做抓取/对象读取测试
   start | stop | restart      整栈启停
   serve                       前台 supervisor（供服务管理器调用）
   logs [service...] [-f]      日志；默认合并 gateway + supervisor

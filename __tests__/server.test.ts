@@ -245,7 +245,7 @@ describe("MCP HTTP server", () => {
         jsonrpc: "2.0",
         id: 9,
         method: "tools/call",
-        params: { name: "fetch", arguments: { url: "http://127.0.0.1:1/" } },
+        params: { name: "fetch", arguments: { target: "http://127.0.0.1:1/" } },
       },
       { sessionId },
     );

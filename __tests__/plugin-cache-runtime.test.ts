@@ -103,7 +103,7 @@ describe.skipIf(!cacheStoreAvailable())("网关插件持久缓存", () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000_000);
     expect(vi.getTimerCount(), "测试开始不应有遗留计时器").toBe(0);
-    const fetch = (client: Client) => client.callTool({ name: "fetch", arguments: { url: "https://cache.test/shared" } });
+    const fetch = (client: Client) => client.callTool({ name: "fetch", arguments: { target: "https://cache.test/shared" } });
     const sessions = await Promise.all(Array.from({ length: 5 }, session));
     expect(vi.getTimerCount(), "会话运行期只保留 fetch 产物清扫计时器").toBe(1);
     const results = await Promise.all(sessions.map(fetch));
@@ -159,7 +159,7 @@ describe.skipIf(!cacheStoreAvailable())("网关插件持久缓存", () => {
   it("MCP 取消通知能终止唯一等待者，忽略中止的加载结果不能写回", async () => {
     const client = await session();
     const probe = await import(pathToFileURL(modulePath).href);
-    const call = { name: "fetch", arguments: { url: "https://cache.test/slow" } };
+    const call = { name: "fetch", arguments: { target: "https://cache.test/slow" } };
     const controller = new AbortController();
     const pending = client.callTool(call, undefined, { signal: controller.signal });
     await probe.started;

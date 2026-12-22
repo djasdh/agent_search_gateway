@@ -185,7 +185,7 @@ describe("插件向量索引配置与入口契约", () => {
     ]);
     const fetchTool = listed.tools.find((tool) => tool.name === "fetch")!;
     const fetchProps = (fetchTool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
-    expect(Object.keys(fetchProps).sort()).toEqual(["max_chars", "render", "source", "url"]);
+    expect(Object.keys(fetchProps).sort()).toEqual(["max_chars", "render", "source", "target"]);
   });
 });
 
@@ -324,7 +324,7 @@ describe.skipIf(!indexStoreAvailable())("网关插件向量索引（真实 MCP �
     });
     expect(existsSync(join(root, "data", "plugin-cache.sqlite"))).toBe(true);
 
-    const fetched = await client.callTool({ name: "fetch", arguments: { url: network.url } });
+    const fetched = await client.callTool({ name: "fetch", arguments: { target: network.url } });
     expect(textOf(fetched)).toContain("NETWORK_OK");
 
     const loaded = await loadExtensions(root, { logger, extensionConfig: settings.extensions });

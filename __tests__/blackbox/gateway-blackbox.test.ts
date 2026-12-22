@@ -215,4 +215,37 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
       env,
     );
   });
+
+  it("真实 MCP/CLI fetch 使用 target，引用与协议错误给稳定码且不出站", async () => {
+    const before = env.searxngRequests.length;
+    const webRef = await mcpCall(env.baseUrl, "fetch", { target: "web@ftp://example.invalid/a" });
+    expect(webRef.status).toBe(200);
+    expect(webRef.isError).toBe(true);
+    expect(webRef.text).toMatch(/^\[FETCH_INVALID_URL\]/);
+
+    const protocol = await mcpCall(env.baseUrl, "fetch", { target: "ftp://example.invalid/a" });
+    expect(protocol.status).toBe(200);
+    expect(protocol.isError).toBe(true);
+    expect(protocol.text).toMatch(/^\[FETCH_INVALID_URL\]/);
+    expect(protocol.text).toContain("不支持协议");
+
+    const malformed = await mcpCall(env.baseUrl, "fetch", { target: "@" });
+    expect(malformed.status).toBe(200);
+    expect(malformed.isError).toBe(true);
+    expect(malformed.text).toMatch(/^\[OBJECT_INVALID_REF\]/);
+
+    const cliRef = runCli(env.root, ["fetch", "web@ftp://example.invalid/a"]);
+    expect(cliRef.status).toBe(1);
+    expect(cliRef.json).toMatchObject({
+      ok: false,
+      error: { code: "FETCH_INVALID_URL" },
+    });
+    const cliProtocol = runCli(env.root, ["fetch", "ftp://example.invalid/a"]);
+    expect(cliProtocol.status).toBe(2);
+    expect(cliProtocol.json).toMatchObject({
+      ok: false,
+      error: { code: "UNEXPECTED", message: expect.stringContaining("http/https URL 或对象引用") },
+    });
+    expect(env.searxngRequests.slice(before)).toEqual([]);
+  });
 });

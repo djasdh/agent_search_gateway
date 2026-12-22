@@ -1264,7 +1264,7 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     const fetchUrl = `https://${FETCH_HOST}/cap-fetch`;
     const fetched = await fixture.gateway.client.callTool({
       name: "fetch",
-      arguments: { url: fetchUrl },
+      arguments: { target: fetchUrl },
     });
     const fetchText = textOf(fetched);
     expect(fetched.isError, fetchText).not.toBe(true);

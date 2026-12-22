@@ -72,7 +72,7 @@ mem_sample "搜索后"
 echo "===== 2. fetch 压测（普通站 direct） ====="
 for i in 1 2 3; do
   T0=$(date +%s%N)
-  mcp_call "$SID" $((200+i)) fetch '{"url":"http://1.1.1.1/","max_chars":500}' >/dev/null
+  mcp_call "$SID" $((200+i)) fetch '{"target":"http://1.1.1.1/","max_chars":500}' >/dev/null
   T1=$(date +%s%N)
   echo "  fetch[$i]: $(( (T1-T0)/1000000 ))ms"
 done

@@ -143,7 +143,7 @@ fetch:
 
 普通 URL 的抓取链路：
 
-1. **直达内置 Web**：`web@` 引用、显式 `source: "builtin:web"` 以及插件内的 `ctx.fetch.page` 始终直接使用内置通用 Web 抓取，跳过平台插件与原生商业抓取。
+1. **直达内置 Web**：`web@` 引用、显式 `source: "builtin:web"` 以及插件内的 `ctx.fetch.page` 始终直接使用内置通用 Web 抓取，跳过平台插件与原生商业抓取。MCP `fetch` 的 `target` 可传普通 URL 或搜索结果引用（`web@`、`file@`、适配器 ref）；`web@` 始终直达内置 Web，不接受 `source` 覆盖，对象引用也不接受 `max_chars` / `render` / `source`（返回 `FETCH_PARAM_INVALID`）。
 2. **显式来源**：显式指定插件 `sourceId` 时沿用旧规则（必须已注册、启用且匹配 URL，否则 `FETCH_SOURCE_INVALID`；失败只在其他匹配插件间回退，不转交原生源或内置 Web）。显式指定 `source: "native:tavily"` / `"native:firecrawl"` 时，该源必须已启用、可用且额度未耗尽，否则返回 `FETCH_SOURCE_INVALID`、不出站也不回退；有效时优先尝试该原生源，执行失败后按分发顺序尝试其余可用原生源，最后由内置 Web 兜底。
 3. **平台插件匹配优先**：未显式指定来源的普通 URL 先按原规则检查平台插件。匹配并接管后保持旧规则不变（失败只尝试其他匹配插件，不回退到原生商业抓取或内置 Web；`enabled` / `match` 抛错中止选源）。
 4. **通用商业抓取与 Web 兜底**：没有平台插件接管时，按 `fetch.distribution` 顺序依次尝试已启用、有凭据、未处于配额耗尽/冷却等待中的原生源；全部失败或暂不可用后，最后由现有内置 Web 抓取（直连/FlareSolverr/浏览器回退）兜底。

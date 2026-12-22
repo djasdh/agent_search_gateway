@@ -25,6 +25,8 @@ export const ErrorCodes = {
   FETCH_NETWORK: "FETCH_NETWORK",
   FETCH_INVALID_URL: "FETCH_INVALID_URL",
   FETCH_SOURCE_INVALID: "FETCH_SOURCE_INVALID",
+  /** 对象引用不接受 URL 抓取参数（max_chars / render / source），或试图覆盖 web@ 内置路由。 */
+  FETCH_PARAM_INVALID: "FETCH_PARAM_INVALID",
   // publish (Python 本地产物发布)
   PUBLISH_NOT_FOUND: "PUBLISH_NOT_FOUND",
   PUBLISH_OUTSIDE_CWD: "PUBLISH_OUTSIDE_CWD",

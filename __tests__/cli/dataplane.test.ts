@@ -69,7 +69,7 @@ function fakeMcpServer(): McpServer {
     "fetch",
     {
       inputSchema: {
-        url: z.string(),
+        target: z.string(),
         max_chars: z.number().optional(),
         render: z.enum(["auto", "always", "never"]).optional(),
         source: z.string().optional(),
@@ -77,17 +77,23 @@ function fakeMcpServer(): McpServer {
     },
     async (args) => {
       lastCall = { tool: "fetch", args };
-      if (args.url.includes("fail")) {
+      if (args.target.endsWith("@")) {
+        return {
+          content: [{ type: "text" as const, text: "[OBJECT_INVALID_REF] 无效的对象引用" }],
+          isError: true,
+        };
+      }
+      if (args.target.includes("fail")) {
         return {
           content: [{ type: "text" as const, text: "[FETCH_BLOCKED] blocked by test" }],
           isError: true,
         };
       }
-      if (args.url.includes("plain")) {
+      if (args.target.includes("plain")) {
         // 普通正文可以以 [INFO] 开头，不应误判为数据面失败。
         return { content: [{ type: "text" as const, text: "[INFO] hello" }] };
       }
-      if (args.url.includes("fallback")) {
+      if (args.target.includes("fallback")) {
         return {
           content: [
             { type: "text" as const, text: "回退正文" },
@@ -275,16 +281,31 @@ describe("asg search / fetch 数据面命令", () => {
     expect(lastCall).toBeUndefined();
   });
 
-  it("fetch 映射 url / max_chars", async () => {
+  it("fetch 映射 target / max_chars", async () => {
     const root = makeRoot();
     const result = await asFetch(root, ["https://example.com/a", "--max-chars", "123"]);
     const data = result.data as any;
 
     expect(data).toMatchObject({ tool: "fetch", ok: true, code: null, render: "auto" });
     expect(JSON.parse(data.text)).toEqual({
-      url: "https://example.com/a",
+      target: "https://example.com/a",
       max_chars: 123,
     });
+  });
+
+  it("fetch 把对象引用作为 target 发给 MCP 并透传稳定错误", async () => {
+    const root = makeRoot();
+    const refs = ["web@https://example.com/a", "file@" + "a".repeat(64), "plugin-a@item=1"];
+    for (const target of refs) {
+      const result = await asFetch(root, [target]);
+      expect(JSON.parse((result.data as any).text)).toEqual({ target });
+      expect(lastCall).toEqual({ tool: "fetch", args: { target } });
+    }
+    const failed = await asFetch(root, ["plugin-a@"]);
+    expect(failed.ok).toBe(false);
+    expect(failed.exitCode).toBe(1);
+    expect((failed.data as any).code).toBe("OBJECT_INVALID_REF");
+    expect(lastCall).toEqual({ tool: "fetch", args: { target: "plugin-a@" } });
   });
 
   it("fetch 映射 --render", async () => {
@@ -294,7 +315,7 @@ describe("asg search / fetch 数据面命令", () => {
 
     expect(data).toMatchObject({ tool: "fetch", ok: true, render: "always" });
     expect(JSON.parse(data.text)).toEqual({
-      url: "https://example.com/a",
+      target: "https://example.com/a",
       render: "always",
     });
   });
@@ -303,17 +324,17 @@ describe("asg search / fetch 数据面命令", () => {
     const root = makeRoot();
     const sourced = await asFetch(root, ["https://example.com/a", "--source", "builtin:web"]);
     expect(JSON.parse((sourced.data as any).text)).toEqual({
-      url: "https://example.com/a",
+      target: "https://example.com/a",
       source: "builtin:web",
     });
     expect(lastCall).toEqual({
       tool: "fetch",
-      args: { url: "https://example.com/a", source: "builtin:web" },
+      args: { target: "https://example.com/a", source: "builtin:web" },
     });
 
     const inline = await asFetch(root, ["https://example.com/b", "--source=plugin:one"]);
     expect(JSON.parse((inline.data as any).text)).toEqual({
-      url: "https://example.com/b",
+      target: "https://example.com/b",
       source: "plugin:one",
     });
 
@@ -431,7 +452,7 @@ describe("asg search / fetch 数据面命令", () => {
   it("fetch 的 -- 之后 URL 仍作为位置参数", async () => {
     const root = makeRoot();
     const result = await asFetch(root, ["--", "https://example.com/a"]);
-    expect(JSON.parse((result.data as any).text)).toEqual({ url: "https://example.com/a" });
+    expect(JSON.parse((result.data as any).text)).toEqual({ target: "https://example.com/a" });
   });
 
   it("单横线短选项按未知选项报错，且不调用网关", async () => {
@@ -573,7 +594,11 @@ describe("asg search / fetch 数据面命令", () => {
     await expect(asSearch(root, ["x", "--fanout", "5"])).rejects.toMatchObject({ exitCode: 2 });
     await expect(asSearch(root, ["x", "--bogus"])).rejects.toMatchObject({ exitCode: 2 });
     await expect(asFetch(root, [])).rejects.toMatchObject({ exitCode: 2 });
-    await expect(asFetch(root, ["ftp://example.com"])).rejects.toMatchObject({ exitCode: 2 });
+    await expect(asFetch(root, ["ftp://example.com"])).rejects.toMatchObject({
+      exitCode: 2,
+      message: expect.stringContaining("http/https URL 或对象引用"),
+    });
+    await expect(asFetch(root, ["example.com"])).rejects.toMatchObject({ exitCode: 2 });
     await expect(asFetch(root, ["https://example.com", "--max-chars", "0"])).rejects.toMatchObject({
       exitCode: 2,
     });

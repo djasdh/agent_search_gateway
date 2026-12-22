@@ -14,7 +14,9 @@ import { createFlareSolverrClient, type FlareSolverrClient } from "./fetch/flare
 import { createFetchProviderRegistry } from "./fetch/plugins/index.js";
 import type { FetchProviderRegistry } from "./fetch/plugins/registry.js";
 import { createFetchService } from "./fetch/service.js";
+import type { FetchOutcome } from "./fetch/service.js";
 import type { FetchStore, StoredFileRef } from "./fetch/store.js";
+import { classifyFetchTarget, formatFetchObjectText } from "./fetch/target.js";
 import { ExtensionLoader, type LoadedExtensions } from "./extensions/loader.js";
 import type { ObjectPlugin } from "./extensions/objects.js";
 import { createAdapterRuntime, type AdapterRuntime } from "./extensions/runtime.js";
@@ -43,6 +45,7 @@ import { createSearchPageStore, type SearchPageStore } from "./search/page-store
 import { closeSharedSourceState, sharedSourceState } from "./sources/runtime.js";
 import { searchScopeSchema } from "./search/object-scope.js";
 import type { EmbeddingProvider } from "./search/embedding/provider.js";
+import { ErrorCodes, withCode } from "./utils/errors.js";
 import { collectSecretStrings, redactString } from "./utils/redact.js";
 import { mcpSessionContext } from "./utils/session-context.js";
 import { MAX_TIMER_DELAY_MS } from "./utils/timeout.js";
@@ -491,6 +494,47 @@ export async function createGatewayServices(
   return { semantic, browserPool, fetchStore, extensions, searchService, fetchService, sourceState };
 }
 
+const URL_ONLY_FETCH_PARAMS = ["max_chars", "render", "source"] as const;
+
+type FetchFailureResult = {
+  content: Array<{ type: "text"; text: string }>;
+  isError: boolean;
+};
+
+function fetchFailureResult(code: string, message: string): FetchFailureResult {
+  return { content: [{ type: "text" as const, text: withCode(code, message) }], isError: true };
+}
+
+function invalidFetchTargetMessage(
+  failure: Extract<ReturnType<typeof classifyFetchTarget>, { ok: false }>,
+): string {
+  if (failure.reason === "empty") return "target 不能为空：需要 http/https URL 或对象引用";
+  if (failure.reason === "unsupported-protocol") {
+    return `仅支持 http/https URL 或对象引用（不支持协议：${failure.protocol ?? "未知"}）`;
+  }
+  return "target 不是合法 http/https URL 或对象引用";
+}
+
+function objectParamConflictMessage(
+  args: Partial<Record<(typeof URL_ONLY_FETCH_PARAMS)[number], unknown>>,
+): string | undefined {
+  const names = URL_ONLY_FETCH_PARAMS.filter((name) => args[name] !== undefined);
+  if (names.length === 0) return undefined;
+  const note = args.source !== undefined
+    ? "；web@ 始终使用内置 Web 抓取，不能指定 source"
+    : "";
+  return `对象引用只支持读取，不接受 URL 抓取参数：${names.join("、")}${note}`;
+}
+
+function fetchResultContent(result: FetchOutcome): FetchFailureResult {
+  const content: Array<{ type: "text"; text: string }> = [{ type: "text", text: result.text }];
+  if (result.errorCounts) {
+    const summary = Object.entries(result.errorCounts).map(([code, count]) => `${code} × ${count}`);
+    content.push({ type: "text", text: `抓取回退成功：${summary.join("、")}` });
+  }
+  return { content, isError: !result.ok };
+}
+
 export async function createServer(settings: Settings, secrets: Secrets, logger: Logger): Promise<McpServer> {
   const server = new McpServer(
     {
@@ -693,47 +737,63 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     {
       description:
         "读取网页正文、接口数据或文件。默认自动匹配抓取来源，必要时自动渲染 JavaScript 页面。\n\n" +
-        '示例：{"url":"https://example.com"}\n\n' +
+        '示例：{"target":"https://example.com"}\n\n' +
+        "target 也可传搜索结果返回的对象引用（如 web@https://…、file@… 或适配器 ref）；web@ 始终使用内置 Web 抓取，不接受 source 覆盖。\n\n" +
         "HTML 转为 Markdown，PDF 提取正文，纯文本及 JSON 等直接返回，二进制文件返回本地路径和下载链接。\n\n" +
         '指定 source="builtin:web" 可绕过插件，强制使用内置抓取。',
       inputSchema: z.strictObject({
-        url: z.string().url().describe("要抓取的网页 URL；扩展可能支持额外的 URL 参数（见扩展文档）"),
+        target: z
+          .string()
+          .describe("要读取的 http/https URL，或搜索结果返回的对象引用（web@…、file@…、适配器 ref）"),
         max_chars: z
           .number()
           .int()
           .positive()
           .max(200000)
           .optional()
-          .describe("输出 markdown 最大字符数（上限 200000）"),
+          .describe("普通 URL 输出 markdown 最大字符数（上限 200000）；对象引用不接受此参数"),
         render: z
           .enum(["auto", "always", "never"])
           .optional()
           .describe(
-            "浏览器渲染策略：auto（默认，正文为空/疑似 JS 时自动升级）、always（强制渲染）、never（不渲染）",
+            "普通 URL 的浏览器渲染策略：auto（默认，正文为空/疑似 JS 时自动升级）、always（强制渲染）、never（不渲染）；对象引用不接受此参数",
           ),
         source: z
           .string()
           .refine((value) => value.trim().length > 0, "不能为空")
           .optional()
           .describe(
-            "优先尝试的 sourceId；未知、禁用或不匹配时报 FETCH_SOURCE_INVALID。指定 builtin:web 则只用内置抓取。",
+            "仅普通 URL 可用的优先 sourceId；未知、禁用或不匹配时报 FETCH_SOURCE_INVALID。指定 builtin:web 则只用内置抓取；对象引用不接受 source，web@ 始终使用内置 Web 抓取。",
           ),
       }),
     },
     async (args, { signal }) => {
+      const classified = classifyFetchTarget(args.target);
+      if (!classified.ok) {
+        return fetchFailureResult(ErrorCodes.FETCH_INVALID_URL, invalidFetchTargetMessage(classified));
+      }
+      if (classified.kind === "ref") {
+        const conflict = objectParamConflictMessage(args);
+        if (conflict !== undefined) {
+          return fetchFailureResult(ErrorCodes.FETCH_PARAM_INVALID, conflict);
+        }
+        const resolved = await fetchService.resolve(classified.target, { signal });
+        return {
+          content: [{
+            type: "text" as const,
+            text: resolved.ok ? formatFetchObjectText(resolved) : resolved.text,
+          }],
+          isError: !resolved.ok,
+        };
+      }
       const result = await fetchService.fetch({
         signal,
-        url: args.url,
+        url: classified.target,
         maxChars: args.max_chars,
         render: args.render,
         source: args.source,
       });
-      const content = [{ type: "text" as const, text: result.text }];
-      if (result.errorCounts) {
-        const summary = Object.entries(result.errorCounts).map(([code, count]) => `${code} × ${count}`);
-        content.push({ type: "text", text: `抓取回退成功：${summary.join("、")}` });
-      }
-      return { content, isError: !result.ok };
+      return fetchResultContent(result);
     },
   );
 

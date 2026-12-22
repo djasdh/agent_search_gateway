@@ -1,11 +1,12 @@
 /**
- * `asg fetch <url> [选项]`：对运行中的网关做一次抓取冒烟测试。
+ * `asg fetch <url|ref> [选项]`：对运行中的网关做一次抓取/对象读取冒烟测试。
  *
  * 只调用 MCP 的 fetch 工具，不写配置、不重启服务。人类模式直接输出
  * 网关返回的 markdown/正文；`--json` 额外给出 endpoint、耗时和错误码。
  */
 
 import type { CommandFn } from "../context.js";
+import { classifyFetchTarget } from "../../fetch/target.js";
 import { callGatewayTool } from "../dataplane.js";
 import {
   optionInteger,
@@ -18,7 +19,7 @@ import {
 } from "./dataplane-common.js";
 
 const USAGE =
-  "用法: asg fetch <url> [--max-chars <n>] [--render auto|always|never] [--source <id>] [--timeout <秒>]";
+  "用法: asg fetch <url|ref> [--max-chars <n>] [--render auto|always|never] [--source <id>] [--timeout <秒>]";
 
 const VALUE_FLAGS = ["--max-chars", "--render", "--source", "--timeout"] as const;
 
@@ -33,16 +34,13 @@ function parseRender(value: string | undefined): RenderMode | undefined {
   return value as RenderMode;
 }
 
-function validateFetchUrl(url: string): void {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    usage(`不是合法 URL：${url}`);
+function validateFetchTarget(target: string): void {
+  const classified = classifyFetchTarget(target);
+  if (classified.ok) return;
+  if (classified.reason === "unsupported-protocol") {
+    usage(`fetch 只支持 http/https URL 或对象引用（当前：${classified.protocol ?? "未知协议"}）`);
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    usage(`fetch 只支持 http/https URL（当前：${parsed.protocol}）`);
-  }
+  usage(`fetch 需要一个合法的 http/https URL 或对象引用：${target}`);
 }
 
 function attachRender(
@@ -57,17 +55,17 @@ function attachRender(
 
 export const run: CommandFn = async ({ root, rest }) => {
   const { values, positionals } = parseOptions(rest, VALUE_FLAGS);
-  if (positionals.length !== 1) usage(`fetch 需要一个 URL\n${USAGE}`);
+  if (positionals.length !== 1) usage(`fetch 需要一个 URL 或对象引用\n${USAGE}`);
 
-  const url = positionals[0]!;
-  validateFetchUrl(url);
+  const target = positionals[0]!;
+  validateFetchTarget(target);
 
   const maxChars = optionInteger(values, "--max-chars", 1, 200000);
   const render = parseRender(optionString(values, "--render"));
   const source = optionString(values, "--source");
   const timeoutSeconds = optionTimeoutSeconds(values);
 
-  const args: Record<string, unknown> = { url };
+  const args: Record<string, unknown> = { target };
   if (maxChars !== undefined) args.max_chars = maxChars;
   if (render !== undefined) args.render = render;
   if (source !== undefined) args.source = source;
