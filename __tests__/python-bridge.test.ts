@@ -205,6 +205,62 @@ describe("python bridge", () => {
     expect(result).toEqual(outcome);
   });
 
+  it("fetch 转发 offset / max_chars 并保留续读结果字段", async () => {
+    const { bridge, fetch } = createBridge();
+    const signal = new AbortController().signal;
+    const outcome = {
+      ok: true,
+      text: "第二段",
+      source: "builtin:web",
+      url: "https://example.com/a",
+      offset: 650,
+      next_offset: 1300,
+      truncated: true,
+    };
+    fetch.mockResolvedValue(outcome as FetchOutcome & Record<string, unknown>);
+
+    const result = await bridge(
+      "fetch",
+      { url: "https://example.com/a", offset: 650, max_chars: 650 },
+      signal,
+    );
+
+    expect(fetch).toHaveBeenCalledWith({
+      url: "https://example.com/a",
+      offset: 650,
+      maxChars: 650,
+      signal,
+    });
+    expect(result).toEqual(outcome);
+  });
+
+  it("fetch 拒绝非法 offset / max_chars 且不调用后端", async () => {
+    const { bridge, fetch } = createBridge();
+    const signal = new AbortController().signal;
+    const url = "https://example.org/";
+    const invalid = [
+      { offset: -1 },
+      { offset: 1.5 },
+      { offset: Number.MAX_SAFE_INTEGER + 1 },
+      { offset: "1" },
+      { offset: null },
+      { offset: true },
+      { max_chars: 0 },
+      { max_chars: -1 },
+      { max_chars: 200001 },
+      { max_chars: 1.5 },
+      { max_chars: "10" },
+      { max_chars: null },
+      { max_chars: true },
+    ];
+    for (const params of invalid) {
+      await expect(bridge("fetch", { url, ...params }, signal)).rejects.toMatchObject({
+        code: "PYTHON_BRIDGE_INVALID_PARAMS",
+      });
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("fetch 只接受非空的来源 ID，拒绝未投影的记录与多余字段", async () => {
     const { bridge, fetch } = createBridge();
     const signal = new AbortController().signal;
@@ -262,6 +318,69 @@ describe("python bridge", () => {
     });
     expect(withoutVersion).toEqual(outcome);
     expect(withVersion).toEqual(outcome);
+  });
+
+  it("resolve 转发 web@ 的 offset / max_chars 并透传来源与续读字段", async () => {
+    const { bridge, resolve } = createBridge();
+    const signal = new AbortController().signal;
+    const outcome = {
+      ok: true,
+      ref: "web@https://example.com/article",
+      type: "web.page",
+      version: "v2",
+      source: "builtin:web",
+      url: "https://example.com/article",
+      offset: 650,
+      next_offset: 1300,
+      truncated: true,
+      data: { title: "标题" },
+      text: "第二段正文",
+    };
+    resolve.mockResolvedValue(outcome as FetchResolveOutcome);
+
+    const result = await bridge(
+      "resolve",
+      {
+        ref: "web@https://example.com/article",
+        version: "v2",
+        offset: 650,
+        max_chars: 650,
+      },
+      signal,
+    );
+
+    expect(resolve).toHaveBeenCalledWith("web@https://example.com/article", {
+      version: "v2",
+      offset: 650,
+      maxChars: 650,
+      signal,
+    });
+    expect(result).toEqual(outcome);
+    expect((result as { data?: Record<string, unknown> }).data?.text).toBeUndefined();
+  });
+
+  it("resolve 拒绝非法续读参数与 source 覆盖，search scope 不接受续读字段", async () => {
+    const { bridge, resolve, search } = createBridge();
+    const signal = new AbortController().signal;
+    const ref = "web@https://example.com/article";
+    const invalid = [
+      { ref, offset: -1 },
+      { ref, offset: 1.5 },
+      { ref, offset: "1" },
+      { ref, max_chars: 0 },
+      { ref, max_chars: 200001 },
+      { ref, max_chars: null },
+      { ref, source: "builtin:web" },
+      { query: "q", scope: { ref, offset: 0 } },
+    ];
+    for (const params of invalid) {
+      const method = "query" in params ? "search" : "resolve";
+      await expect(bridge(method, params, signal)).rejects.toMatchObject({
+        code: INVALID_PARAMS_CODE,
+      });
+    }
+    expect(resolve).not.toHaveBeenCalled();
+    expect(search).not.toHaveBeenCalled();
   });
 
   it("resolve 失败时抛出后端稳定错误码", async () => {
