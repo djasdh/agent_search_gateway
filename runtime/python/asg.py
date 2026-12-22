@@ -89,9 +89,9 @@ def install(target):
 
     返回:
         dict：安装确认，含 id、repository、version、packageSha256、installed、
-        loaded、available、changed，以及可选 missing 对象
+        loaded、availability、changed，以及可选 missing 对象
         {"commands": [...], "credentials": [...], "configuration": [...]}。
-        available 为字符串："full" 全部可用，"partial" 部分可用，"none" 均不可用。
+        availability 为字符串："full" 全部可用，"partial" 部分可用，"none" 均不可用。
         请显式比较；部分可用时用 discover 查看各项能力。缺少外部条件不抛错。
         安装或加载失败时抛出 RuntimeError，
         带稳定错误码时为 AsgError（可用 .code 读取）。

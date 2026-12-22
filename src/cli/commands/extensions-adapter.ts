@@ -202,7 +202,7 @@ function adapterInstallData(installed: PersistedAdapter) {
     name: manifest.name,
     installed: true,
     loaded: false,
-    available: "none",
+    availability: "none",
     changed,
     dir,
     requires,

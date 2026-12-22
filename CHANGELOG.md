@@ -23,7 +23,7 @@
 - 新增 `asg extensions repo list|add <name> <source> [--ref]|remove|enable|disable|update [name]` 管理仓库配置与索引缓存；`asg extensions search --repo <name>` 查询指定仓库能力目录，旧 GitHub `topic:asg-plugin` 搜索保留。
 - 新增 `asg extensions install [repo:]adapterId` 精确安装静态仓库适配器，支持同源有效安装离线复用、幂等返回与冲突/完整性错误码；旧 `<owner/repo>[@version]` GitHub Release 安装与 `--backend`/`--no-setup` 保留。
 - 安装包包含 `adapter.json`、V2 manifest 和 `index.mjs`；只有声明 `mcp` 服务的包才带私有 `gateway.yaml`。安装时校验包与文件摘要，支持通过主配置 `extensions.<id>.bindings.<source>.transport` 覆盖包内传输。
-- Python 支持 `discover(..., repository=True)` 与 `install(target)`。安装成功后当前宿主立即可用，包级 `available` 分为 `full`、`partial`、`none`，缺失条件由 `missing` 报告；发现记录仍按能力返回布尔值。
+- Python 支持 `discover(..., repository=True)` 与 `install(target)`。安装成功后当前宿主立即可用，包级 `availability` 分为 `full`、`partial`、`none`，缺失条件由 `missing` 报告；发现记录仍按能力返回布尔值。
 - 明确进程模型：HTTP `/mcp` 与 stdio 长期 Node 宿主持有加载状态并在多个 Python 脚本子进程间共享；每次 Python 脚本仍是新子进程，CLI `asg python` 每次新 Node 宿主。已加载版本不热替换，更新/卸载在下一个 Node 宿主进程生效；磁盘 `data/extensions/<id>/` 是共享事实，无全局 IPC、后台同步或隐式升级。
 - 目录、配置与文档更新：`repositories.yaml` 与 `gateway.yaml` 一样作为本地实例配置被 `.gitignore` 忽略；README、扩展开发、Python 指南与插件作者 skill 同步补充生产端/网关本地仓库流程、前提与最小脚本。
 

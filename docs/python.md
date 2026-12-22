@@ -176,16 +176,16 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 
 安装前先查找同源且有效的现有安装：命中时直接离线复用，不下载、不隐式升级，返回实际安装版本且 `changed=False`。不同来源或当前宿主已加载另一版本/摘要会报 `ADAPTER_CONFLICT`；摘要、文件集合、路径/符号链接或 manifest/入口身份校验失败报 `ADAPTER_INTEGRITY_FAILED`；包不兼容报 `ADAPTER_INCOMPATIBLE`；仓库数据不可用报 `REPOSITORY_UNAVAILABLE`。刷新失败时，使用旧缓存会发出告警。缺少外部命令、凭据或配置时仍落盘并加载，`missing` 对象用 `commands` / `credentials` / `configuration` 三个字符串数组报告缺项；不会自动安装外部条件。
 
-成功返回安装确认（ACK）字典，包含 `id`、`repository`、`version`、`packageSha256`、`installed`、`loaded`、`available`、`changed`，可选 `missing`。当前脚本与同一 Node 宿主后续脚本立即可见已加载的能力。ACK **不包含** `tool` / `sourceId` / `capability`，不能传给 `search`。失败抛出 `RuntimeError`/`AsgError`，可通过 `exc.code` 读取稳定错误码。
+成功返回安装确认（ACK）字典，包含 `id`、`repository`、`version`、`packageSha256`、`installed`、`loaded`、`availability`、`changed`，可选 `missing`。当前脚本与同一 Node 宿主后续脚本立即可见已加载的能力。ACK **不包含** `tool` / `sourceId` / `capability`，不能传给 `search`。失败抛出 `RuntimeError`/`AsgError`，可通过 `exc.code` 读取稳定错误码。
 
-`ack["available"]` 是包级字符串：`"full"` 表示全部可用，`"partial"` 表示部分可用，`"none"` 表示均不可用。请显式比较字符串，三个值在 Python 条件中都为真。部分可用时，安装后重新调用 `discover()` 查具体能力，每条结果的 `available` 是布尔值。仓库的 `verification` 只描述业务验收历史。
+`ack["availability"]` 是包级字符串：`"full"` 表示全部可用，`"partial"` 表示部分可用，`"none"` 表示均不可用。请显式比较字符串，三个值在 Python 条件中都为真。部分可用时，安装后重新调用 `discover()` 查具体能力，每条结果的 `available` 是布尔值。仓库的 `verification` 只描述业务验收历史。
 
 最小离线/本地仓库完整链路（前提：`<root>/repositories.yaml` 中已启用名为 `local` 的本地仓库，仓库根含 `repository.json`、`catalog/index.json` 和 `adapters/<adapterId>/`；目标适配器所需外部命令、凭据或绑定按 `requires`/私有配置准备，例如示例需要 `npx` 与外网）：
 
 ```python
 ack = install("local:open-meteo-cmer81")
-print(ack["id"], ack["version"], ack["changed"], ack["available"])
-if ack["available"] == "full":
+print(ack["id"], ack["version"], ack["changed"], ack["availability"])
+if ack["availability"] == "full":
     place = fetch("open-meteo-cmer81@geocoding=Berlin")
     print(resolve(place["links"]["forecast"])["data"]["daily"])
 ```
@@ -198,7 +198,7 @@ rec = next(
     if r["capability"]["category"] == "videos"
 )
 ack = install(rec)
-print(ack["id"], ack["version"], ack["available"])
+print(ack["id"], ack["version"], ack["availability"])
 if any(item["available"] and item["capability"]["category"] == "videos"
        for item in discover(rec["sourceId"], tool="search", match="exact", limit=50)):
     hits = search("Python", engines=[rec], categories=[rec], limit=2)

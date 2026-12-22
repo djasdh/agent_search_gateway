@@ -12,7 +12,6 @@ const PYTHON_DESCRIPTION =
   "示例：print(fetch(\"https://example.com\")[\"text\"][:200])\n\n" +
   "内置函数无需导入：search、fetch、resolve、publish、discover、install、fuzzy_search、fuzzy_match、parse_text。使用 help(函数名) 查看详细用法。\n\n" +
   "discover() 查询本地能力，discover(repository=True) 查询已启用仓库，install(target) 接受仓库发现记录并安装适配器。" +
-  "install 返回的 available 是 full/partial/none 字符串，须显式比较；discover 每项的 available 是布尔值。" +
   "每次调用使用独立的 Python 解释器。HTTP MCP 使用临时工作目录，调用结束后自动清理，需要保留的文件请在本次调用内使用 publish() 发布。";
 
 const pythonInputSchema = z.strictObject({

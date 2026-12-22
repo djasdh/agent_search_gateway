@@ -536,7 +536,7 @@ describe("AdapterRuntime 动态安装与可见性", () => {
 
     const ack = await runtime.install("local:dyn-adapter");
     expect(Object.keys(ack).sort()).toEqual([
-      "available", "changed", "id", "installed", "loaded", "packageSha256", "repository", "version",
+      "availability", "changed", "id", "installed", "loaded", "packageSha256", "repository", "version",
     ]);
     expect(ack).toMatchObject({
       id: "dyn-adapter",
@@ -544,7 +544,7 @@ describe("AdapterRuntime 动态安装与可见性", () => {
       version: "1.0.0",
       installed: true,
       loaded: true,
-      available: "full",
+      availability: "full",
       changed: true,
     });
     expect(typeof ack.packageSha256).toBe("string");
@@ -574,7 +574,7 @@ describe("AdapterRuntime 动态安装与可见性", () => {
     await expectInMemorySearchAndResolve(searchService, objectPlugin!, registry);
   });
 
-  it("缺少命令/凭据/必要配置仍加载，返回 available=none 与三数组 missing", async () => {
+  it("缺少命令/凭据/必要配置仍加载，返回 availability=none 与三数组 missing", async () => {
     const root = tempRoot();
     setupRepo(root, [
       {
@@ -599,7 +599,7 @@ describe("AdapterRuntime 动态安装与可见性", () => {
     const { runtime } = await loadBeforeInstall(root);
 
     const depsAck = await runtime.install("local:needs-deps");
-    expect(depsAck.available).toBe("none");
+    expect(depsAck.availability).toBe("none");
     expect(depsAck.missing).toEqual({
       commands: ["asg-definitely-missing-command"],
       credentials: ["ASG_ADAPTER_MISSING_CREDENTIAL"],
@@ -608,7 +608,7 @@ describe("AdapterRuntime 动态安装与可见性", () => {
     expect(runtime.loaded.get("needs-deps")?.available).toBe("none");
 
     const configAck = await runtime.install("local:needs-config");
-    expect(configAck.available).toBe("none");
+    expect(configAck.availability).toBe("none");
     expect(configAck.missing).toMatchObject({
       commands: [],
       credentials: [],
@@ -949,11 +949,11 @@ describe("生效 transport 的依赖检测与覆盖", () => {
       },
     });
     const okAck = await runtime.install("local:cmd-override");
-    expect(okAck).toMatchObject({ available: "full", loaded: true });
+    expect(okAck).toMatchObject({ availability: "full", loaded: true });
     expect(okAck).not.toHaveProperty("missing");
 
     const badAck = await runtime.install("local:cmd-missing");
-    expect(badAck.available).toBe("none");
+    expect(badAck.availability).toBe("none");
     expect(badAck.missing).toEqual({
       commands: ["/path/to/missing-python"],
       credentials: [],
@@ -993,7 +993,7 @@ describe("生效 transport 的依赖检测与覆盖", () => {
       },
     });
     const envAck = await runtime.install("local:env-placeholder");
-    expect(envAck.available).toBe("none");
+    expect(envAck.availability).toBe("none");
     expect(envAck.missing).toEqual({
       commands: [],
       credentials: ["ASG_ADAPTER_MISSING_TRANSPORT_ENV"],
@@ -1001,7 +1001,7 @@ describe("生效 transport 的依赖检测与覆盖", () => {
     });
 
     const configAck = await runtime.install("local:config-placeholder");
-    expect(configAck.available).toBe("none");
+    expect(configAck.availability).toBe("none");
     expect(configAck.missing).toMatchObject({
       commands: [],
       credentials: [],
@@ -1039,7 +1039,7 @@ describe("生效 transport 的依赖检测与覆盖", () => {
       },
     });
     const ack = await runtime.install("local:engine-config-placeholder");
-    expect(ack.available).toBe("none");
+    expect(ack.availability).toBe("none");
     expect(ack.missing).toMatchObject({
       commands: [],
       credentials: [],
@@ -1062,7 +1062,7 @@ describe("生效 transport 的依赖检测与覆盖", () => {
     ]);
     const { runtime } = await loadBeforeInstall(root);
     const ack = await runtime.install("local:args-placeholder");
-    expect(ack.available).toBe("none");
+    expect(ack.availability).toBe("none");
     expect(ack.missing).toEqual({
       commands: [],
       credentials: [],
@@ -1094,7 +1094,7 @@ describe("生效 transport 的依赖检测与覆盖", () => {
       env: { ...process.env, PATH: binDir, PATHEXT: ".CMD" },
     });
     const ack = await runtime.install("local:win-command");
-    expect(ack).toMatchObject({ available: "full", loaded: true });
+    expect(ack).toMatchObject({ availability: "full", loaded: true });
   });
 });
 
@@ -1127,7 +1127,7 @@ describe("非 MCP 仓库包与混合服务", () => {
     });
     const ack = await runtime.install("local:plain-http");
     expect(ack).toMatchObject({
-      available: "full",
+      availability: "full",
       installed: true,
       loaded: true,
       changed: true,
@@ -1141,10 +1141,10 @@ describe("非 MCP 仓库包与混合服务", () => {
     ]);
     expect(registry.candidates(new URL("https://plain.example/a")).next().value).toMatchObject({ id: "plain-http" });
     const reused = await runtime.install("local:plain-http");
-    expect(reused).toMatchObject({ changed: false, available: "full" });
+    expect(reused).toMatchObject({ changed: false, availability: "full" });
 
     const missingServices = await runtime.install("local:plain-missing");
-    expect(missingServices).toMatchObject({ available: "full", installed: true, loaded: true });
+    expect(missingServices).toMatchObject({ availability: "full", installed: true, loaded: true });
     expect(
       fs.existsSync(path.join(root, "data", "extensions", "plain-missing", "gateway.yaml")),
     ).toBe(false);
@@ -1172,7 +1172,7 @@ describe("非 MCP 仓库包与混合服务", () => {
     ]);
     const { runtime } = await loadBeforeInstall(root);
     const ack = await runtime.install("local:mixed-mcp");
-    expect(ack).toMatchObject({ available: "full", installed: true, loaded: true });
+    expect(ack).toMatchObject({ availability: "full", installed: true, loaded: true });
     expect(
       fs.readdirSync(path.join(root, "data", "extensions", "mixed-mcp")),
     ).toContain("gateway.yaml");
@@ -1313,7 +1313,7 @@ describe("私有 MCP 实际回环", () => {
       { objectPlugins: loader.result.objects },
     );
     const directAck = await runtime.install("local:mcp-direct");
-    expect(directAck).toMatchObject({ available: "full", loaded: true });
+    expect(directAck).toMatchObject({ availability: "full", loaded: true });
     const directOutcome = await searchService.search({
       query: "direct-q",
       engines: "gateway.search:mcp-direct",
@@ -1326,7 +1326,7 @@ describe("私有 MCP 实际回环", () => {
 
     proxy.headers.length = 0;
     const overrideAck = await runtime.install("local:mcp-override");
-    expect(overrideAck).toMatchObject({ available: "full", loaded: true });
+    expect(overrideAck).toMatchObject({ availability: "full", loaded: true });
     expect(overrideAck).not.toHaveProperty("missing");
     const overrideOutcome = await searchService.search({
       query: "override-q",
@@ -1363,8 +1363,8 @@ describe("V1 可用性透传到本地发现与默认调度", () => {
     const { loader, registry, runtime } = await loadBeforeInstall(root);
     const falseAck = await runtime.install("local:avail-false");
     const trueAck = await runtime.install("local:avail-true");
-    expect(falseAck.available).toBe("none");
-    expect(trueAck.available).toBe("full");
+    expect(falseAck.availability).toBe("none");
+    expect(trueAck.availability).toBe("full");
 
     const common = {
       settings: defaultSettings(),
@@ -1509,6 +1509,61 @@ describe("包级三态与逐能力可用性", () => {
     };
   }
 
+  it("未安装记录 available=false，缺凭据仍可安装并返回 availability=none 与 missing", async () => {
+    const root = tempRoot();
+    setupRepo(root, [
+      {
+        id: "missing-credential",
+        services: null,
+        entry: fetchEntry("missing-credential", "missing.example"),
+        requires: { credentials: ["ASG_ADAPTER_MISSING_CREDENTIAL"] },
+      },
+    ]);
+    delete process.env.ASG_ADAPTER_MISSING_CREDENTIAL;
+    const { runtime } = await loadBeforeInstall(root);
+
+    const before = await discoverRepository(
+      root,
+      { repository: "local", query: "missing-credential", tool: "fetch", match: "exact" },
+      runtime.loaded,
+    );
+    expect(before.results).toHaveLength(1);
+    expect(before.results[0]).toMatchObject({
+      adapterId: "missing-credential",
+      installed: false,
+      loaded: false,
+      available: false,
+    });
+
+    const ack = await runtime.install("local:missing-credential");
+    expect(Object.keys(ack).sort()).toEqual([
+      "availability", "changed", "id", "installed", "loaded", "missing", "packageSha256", "repository", "version",
+    ]);
+    expect(ack).toMatchObject({
+      availability: "none",
+      installed: true,
+      loaded: true,
+      missing: {
+        commands: [],
+        credentials: ["ASG_ADAPTER_MISSING_CREDENTIAL"],
+        configuration: [],
+      },
+    });
+    expect(ack).not.toHaveProperty("available");
+
+    const after = await discoverRepository(
+      root,
+      { repository: "local", query: "missing-credential", tool: "fetch", match: "exact" },
+      runtime.loaded,
+    );
+    expect(after.results[0]).toMatchObject({
+      adapterId: "missing-credential",
+      installed: true,
+      loaded: true,
+      available: false,
+    });
+  });
+
   it("唯一 fetch provider 自身 available=false 时包级为 none、逐能力为 false，且不冻结动态钩子", async () => {
     const root = tempRoot();
     setupRepo(root, [{ id: "false-fetch", entry: dynamicFetchEntry }]);
@@ -1517,7 +1572,7 @@ describe("包级三态与逐能力可用性", () => {
 
     const ack = await runtime.install("local:false-fetch");
     expect(ack).toMatchObject({
-      available: "none",
+      availability: "none",
       installed: true,
       loaded: true,
     });
@@ -1554,7 +1609,7 @@ describe("包级三态与逐能力可用性", () => {
     });
     expect(localDiscoverRow(recovered, "fetch", "false-fetch").available).toBe(true);
     const reused = await runtime.install("local:false-fetch");
-    expect(reused).toMatchObject({ changed: false, available: "full" });
+    expect(reused).toMatchObject({ changed: false, availability: "full" });
     const refreshed = await discoverRepository(root, { repository: "local", tool: "fetch" }, runtime.loaded);
     expect(refreshed.results[0]).toMatchObject({ adapterId: "false-fetch", available: true });
   });
@@ -1568,7 +1623,7 @@ describe("包级三态与逐能力可用性", () => {
 
     const ack = await runtime.install("local:secret-search");
     expect(ack).toMatchObject({
-      available: "none",
+      availability: "none",
       installed: true,
       loaded: true,
       missing: {
@@ -1615,7 +1670,8 @@ describe("包级三态与逐能力可用性", () => {
     });
 
     const ack = await runtime.install("local:secret-search");
-    expect(ack).toMatchObject({ available: "full", installed: true, loaded: true });
+    expect(ack).toMatchObject({ availability: "full", installed: true, loaded: true });
+    expect(ack).not.toHaveProperty("available");
     expect(ack).not.toHaveProperty("missing");
 
     const repo = await discoverRepository(
@@ -1656,7 +1712,7 @@ describe("包级三态与逐能力可用性", () => {
     const { loader, registry, runtime } = await loadBeforeInstall(root);
 
     const ack = await runtime.install("local:all-unavailable");
-    expect(ack).toMatchObject({ available: "none", installed: true, loaded: true });
+    expect(ack).toMatchObject({ availability: "none", installed: true, loaded: true });
     expect(ack).not.toHaveProperty("missing");
 
     const [fetchRepo, searchRepo] = await Promise.all([
@@ -1713,7 +1769,8 @@ describe("包级三态与逐能力可用性", () => {
     const { loader, registry, runtime } = await loadBeforeInstall(root);
 
     const ack = await runtime.install("local:partial-fetch-object");
-    expect(ack).toMatchObject({ available: "partial", installed: true, loaded: true });
+    expect(ack).toMatchObject({ availability: "partial", installed: true, loaded: true });
+    expect(ack).not.toHaveProperty("available");
     expect(ack).not.toHaveProperty("missing");
 
     const [fetchRepo, objectRepo] = await Promise.all([
@@ -1779,7 +1836,7 @@ describe("包级三态与逐能力可用性", () => {
 
     const ack = await runtime.install("local:partial-secret");
     expect(ack).toMatchObject({
-      available: "partial",
+      availability: "partial",
       installed: true,
       loaded: true,
       missing: {
@@ -1788,6 +1845,7 @@ describe("包级三态与逐能力可用性", () => {
         configuration: [],
       },
     });
+    expect(ack).not.toHaveProperty("available");
 
     const [searchRepo, fetchRepo] = await Promise.all([
       discoverRepository(
@@ -1845,7 +1903,7 @@ describe("包级三态与逐能力可用性", () => {
     const { runtime } = await loadBeforeInstall(root);
 
     const ack = await runtime.install("local:no-capability");
-    expect(ack).toMatchObject({ available: "none", installed: true, loaded: true });
+    expect(ack).toMatchObject({ availability: "none", installed: true, loaded: true });
     expect(ack).not.toHaveProperty("missing");
     expect(runtime.loaded.get("no-capability")?.availableCapabilities.size).toBe(0);
 
@@ -1895,7 +1953,7 @@ describe("包级三态与逐能力可用性", () => {
 
     const ack = await runtime.install(`local:${id}`);
     expect(ack).toMatchObject({
-      available: "none",
+      availability: "none",
       missing: { commands: [], credentials: ["APICK_API_KEY"], configuration: [] },
     });
 

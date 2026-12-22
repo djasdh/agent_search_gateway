@@ -479,7 +479,7 @@ describe("asg extensions install 仓库适配器", () => {
       packageSha256: "b".repeat(64),
       installed: true,
       loaded: false,
-      available: "none",
+      availability: "none",
       changed: true,
       requires: { commands: ["npx"], credentials: ["API_KEY"] },
       restarted: false,

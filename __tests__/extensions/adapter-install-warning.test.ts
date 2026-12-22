@@ -57,7 +57,7 @@ describe("安装路径仓库刷新回退告警", () => {
     expect(stdout()).toBe("");
     reporter.result({ schema_version: 1, ok: true, command: "extensions install", data: result.data });
     expect(JSON.parse(stdout())).toMatchObject({
-      ok: true, data: { id, installed: true, changed: true, loaded: false, available: "none" },
+      ok: true, data: { id, installed: true, changed: true, loaded: false, availability: "none" },
     });
     expect(stdout()).not.toContain("刷新失败");
     assertWarning(stderr());
@@ -69,7 +69,7 @@ describe("安装路径仓库刷新回退告警", () => {
     const host = createPythonHost({ root, cwd: process.cwd() });
     try {
       const ack = await host.call("install", { target }, new AbortController().signal);
-      expect(ack).toMatchObject({ id, installed: true, loaded: true, changed: true, available: "full" });
+      expect(ack).toMatchObject({ id, installed: true, loaded: true, changed: true, availability: "full" });
       assertWarning(stderr());
     } finally {
       await host.close();

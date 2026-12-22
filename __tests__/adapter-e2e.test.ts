@@ -80,7 +80,8 @@ def install_new(ident, record):
     require_ok(ack["id"] == ident["adapterId"] and ack["repository"] == "local" and ack["version"] == "1.0.0",
                "ack identity", ack)
     require_ok(ack["packageSha256"] == ident["packageSha256"] and ack["changed"] is True, "ack sha", ack)
-    require_ok(ack["installed"] is True and ack["loaded"] is True and ack["available"] == "full", "ack flags", ack)
+    require_ok(ack["installed"] is True and ack["loaded"] is True and ack["availability"] == "full", "ack flags", ack)
+    require_ok("available" not in ack, "ack has no legacy available", ack)
     require_ok(not ack.get("missing"), "ack missing", ack)
     return ack
 
@@ -89,7 +90,8 @@ def assert_reused(ack, ident, expected_changed):
                "reuse identity", ack)
     require_ok(ack["packageSha256"] == ident["packageSha256"] and ack["changed"] == expected_changed,
                "reuse sha/changed", ack)
-    require_ok(ack["installed"] is True and ack["loaded"] is True and ack["available"] == "full", "reuse flags", ack)
+    require_ok(ack["installed"] is True and ack["loaded"] is True and ack["availability"] == "full", "reuse flags", ack)
+    require_ok("available" not in ack, "reuse has no legacy available", ack)
 
 def local_records(ident):
     records = discover(ident["engineId"], tool="search", match="exact")

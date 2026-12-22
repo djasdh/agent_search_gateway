@@ -752,13 +752,13 @@ asg --root /path/to/asg-root extensions install local:open-meteo-cmer81
 
 ```python
 ack = install("local:open-meteo-cmer81")
-print(ack["id"], ack["version"], ack["changed"], ack["available"])
-if ack["available"] == "full":
+print(ack["id"], ack["version"], ack["changed"], ack["availability"])
+if ack["availability"] == "full":
     place = fetch("open-meteo-cmer81@geocoding=Berlin")
     print(resolve(place["links"]["forecast"])["data"]["daily"])
 ```
 
-Python `install` 的 `available` 为 `"full"`（全部可用）、`"partial"`（部分可用）或 `"none"`（均不可用）。安装后用 `discover` 查看各项能力的布尔值。`asg extensions install` 只持久化，不装配运行时，JSON 中为 `loaded: false`、`available: "none"`。Python `install` 成功返回即对当前脚本与同一 Node 宿主的后续脚本可见；`install` 返回值不能传给 `search`。完整 Python 说明见 [Python MCP 与脚本](python.md)。
+Python `install` 的 `availability` 为 `"full"`（全部可用）、`"partial"`（部分可用）或 `"none"`（均不可用）。安装后用 `discover` 查看各项能力的布尔值。`asg extensions install` 只持久化，不装配运行时，JSON 中为 `loaded: false`、`availability: "none"`。Python `install` 成功返回即对当前脚本与同一 Node 宿主的后续脚本可见；`install` 返回值不能传给 `search`。完整 Python 说明见 [Python MCP 与脚本](python.md)。
 
 ### 6.2 私有 `gateway.yaml` 与用户绑定
 

@@ -76,7 +76,7 @@ install(target)
 | `packageSha256` | string | 磁盘实际包摘要 |
 | `installed` | bool | 磁盘安装成立（成功返回为 `true`） |
 | `loaded` | bool | 当前 Node 宿主已加载（成功返回为 `true`） |
-| `available` | string | 包级运行时状态：`full` 全部能力可用，`partial` 仅部分能力可用，`none` 没有可用能力。与仓库业务验收 `verification` 相互独立。 |
+| `availability` | string | 包级运行时状态：`full` 全部能力可用，`partial` 仅部分能力可用，`none` 没有可用能力。与仓库业务验收 `verification` 相互独立。 |
 | `changed` | bool | 本次是否首次写入磁盘安装；复用为 `false`，并发同包仅一个为 `true` |
 | `missing?` | object | 有缺失条件时报告 `{"commands": string[], "credentials": string[], "configuration": string[]}`，三个数组可分别为空。提供方也可能因自身状态不可用。 |
 
@@ -94,8 +94,8 @@ install(target)
 ```sh
 asg --root "$HOME/.local/share/asg" python -c '
 ack = install("official:open-meteo-cmer81")
-print(ack["id"], ack["version"], ack["changed"], ack["available"])
-if ack["available"] == "full":
+print(ack["id"], ack["version"], ack["changed"], ack["availability"])
+if ack["availability"] == "full":
     place = fetch("open-meteo-cmer81@geocoding=Berlin")
     print(resolve(place["links"]["forecast"])["data"]["daily"])
 '
@@ -248,7 +248,7 @@ extensions:
 | 编号 | 验收内容 |
 | --- | --- |
 | C01 | 仓库发现：`repository=False` 返回字段与本地发现完全一致；`True/<name>` 返回扩展字段；支持 `query/tool/match/limit`；多仓按 `(repository, adapterId, tool, sourceId, capabilityKey)` 去重（`capabilityKey` 为内部键、非返回字段）；每仓独立失败、有效缓存回退、部分失败仍返回其他候选并记录日志、全部失败抛错；禁用/未配置仓库抛 `REPOSITORY_NOT_FOUND`，声明 schema 非法抛 `REPOSITORY_INVALID`；索引能力非空、search sourceId/category 来自正式能力目录、object sourceId=adapterId；静态字段读索引（含有效缓存），本地状态读收据/宿主状态，不执行包、不探测上游。 |
-| C02 | 精确安装：`install("[repo:]adapterId")` 默认 `official`，拒绝模糊/别名/搜索源 ID；`install(record)` 只取 `repository`/`adapterId`/`packageSha256` 并按配置索引重解析；返回值含 `id/repository/version/packageSha256/installed/loaded/available/changed` 与可选 `missing` 对象 `{commands,credentials,configuration}`。 |
+| C02 | 精确安装：`install("[repo:]adapterId")` 默认 `official`，拒绝模糊/别名/搜索源 ID；`install(record)` 只取 `repository`/`adapterId`/`packageSha256` 并按配置索引重解析；返回值含 `id/repository/version/packageSha256/installed/loaded/availability/changed` 与可选 `missing` 对象 `{commands,credentials,configuration}`。 |
 | C03 | 幂等与冲突：先查现有有效安装，字符串命中同源安装可离线复用且不下载、`changed=False`、不隐式升级；不按 ID 盲复用；同别名指向不同 origin、跨来源或不同包冲突；当前宿主已加载另一版本时不得返回成功；记录仅绑定 `packageSha256`，摘要不符 `ADAPTER_SNAPSHOT_CHANGED`；无关仓库提交变化/失败不影响复用。 |
 | C04 | 即时使用：安装 ACK 后同脚本立即 `discover`/`search`/`fetch`/`resolve` 新能力，同一 HTTP/stdio 宿主的后续脚本亦可见；同脚本可安装多个；`search` 的 `engines`/`categories` 使用 `discover(tool="search")` 记录并同时传入，或使用字符串，绝不传 `install` 返回值。 |
 | C05 | 进程区分：Node 宿主持有加载状态；HTTP/stdio 多脚本共享宿主，Python 子进程每次新建；另一 Node 宿主进程 B 已加载版本不受进程 A 更新/卸载影响，新 Node 宿主进程 C 使用磁盘最新事实；CLI 新命令新宿主；无全局 IPC/快照/generation；业务调用不扫描目录。 |
@@ -256,7 +256,7 @@ extensions:
 | C07 | 无同步成本：`search`/`fetch`/`resolve`/`publish` 不读仓库、不扫描安装目录、不重建注册表、不获取提交锁；`discover` 不执行包代码。 |
 | C08 | 失败完整性：`packageSha256`/`files` 摘要、缺/多文件、路径/符号链接、manifest/entry 身份失败报 `ADAPTER_INTEGRITY_FAILED`；包不兼容报 `ADAPTER_INCOMPATIBLE`；配置/绑定非法报 `ADAPTER_CONFIG_INVALID`；失败保留旧有效安装与仓库缓存；入口/包结构失败生产端不发布。 |
 | C09 | 非 MCP 包不声明、不安装私有 `gateway.yaml`；`services` 含 `mcp` 时必须提供非空私有配置，仅允许 `search.sources` 与 `extensions.<id>.mcp_sources`，来源 `type: mcp`、`adapter_only: true`；来源键只做包内冲突检查、跨包同名隔离；用户 `bindings.<source>.transport` 完整替换传输、不改主配置与包文件，未知来源/字段报错。 |
-| C10 | 按需加载：`EnsureLoaded` 按需/同包合并加载；注册前统一冲突检查（不把私有来源当跨包冲突）、提交无部分状态；已有闭包立即可见新增对象命名空间；注册失败保留磁盘安装且注册表不变；包级 `available` 为 `full` / `partial` / `none`，逐能力 `discover` 返回对应布尔值；缺少命令/凭据/配置时 `missing` 为三数组对象，不自动安装外部条件。 |
+| C10 | 按需加载：`EnsureLoaded` 按需/同包合并加载；注册前统一冲突检查（不把私有来源当跨包冲突）、提交无部分状态；已有闭包立即可见新增对象命名空间；注册失败保留磁盘安装且注册表不变；包级 `availability` 为 `full` / `partial` / `none`，逐能力 `discover` 返回对应布尔值；缺少命令/凭据/配置时 `missing` 为三数组对象，不自动安装外部条件。 |
 | C11 | 错误与取消：错误码符合第 4 节（禁用仓库 `REPOSITORY_NOT_FOUND`、仓库 schema `REPOSITORY_INVALID`、包不兼容 `ADAPTER_INCOMPATIBLE` 等）；通过 `AsgError.code` 或捕获 `RuntimeError` 获取；取消沿用现有取消错误且不改写成 `ADAPTER_*`；失败/取消后磁盘与内存状态符合契约。 |
 | C12 | 旧版兼容：无 `.installation.json` 的旧 V2 与旧 GitHub Release 安装继续发现、加载并使用主配置 `gateway.yaml`（含 `extensions.<id>.config`/`routing`/`storage_account`/`mcp_sources`、`search.sources`）及 `secrets.yaml` `extensions.<id>.<name>`；V1 不静默覆盖旧目录；纯配置来源与既有函数参数返回不变。 |
 | C13 | 三入口一致：CLI、HTTP MCP、stdio 的 `discover`/`install` 字段、错误码、严格参数校验与宿主/脚本关系符合第 5 节；桥接新增 `install` 并透传 `repository`，`engines`/`categories` 均正确投影并传递，拒绝将 `install` 返回值传入 `search` 的误用。 |
