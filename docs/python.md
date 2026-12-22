@@ -87,7 +87,7 @@ summary.write_excel('sales.xlsx')
 print(summary)
 ```
 
-这三个函数只在 Python 进程内运行，无需网关配置。`fuzzy_search(query, items, key=None, threshold=70, limit=10)` 按相似度降序返回原对象，`key` 可指定字段名或取值函数；规范化后完全相等得 100 分，包含完整查询词至少得 90 分，阈值超过 90 时仍要求整体相似度达标。`fuzzy_match` 不接收 `limit`，只返回唯一最高分对象；无匹配返回 `None`，最高分并列抛出 `ValueError`。例如对上表用 `fuzzy_match` 查找键盘会遇到两条同名记录，应使用 `fuzzy_search` 保留两行。
+这三个函数只在 Python 进程内运行，无需网关配置。`fuzzy_search(query, items, key=None, threshold=70, limit=10)` 按相似度降序返回原对象，`key` 可指定字段名或取值函数；默认对字符串取自身，对 Mapping 记录匹配 `title`、`text`、`ref` 中存在的字符串字段，缺失或 `None` 的字段忽略（列表输入只匹配这些字段，映射输入另匹配外层关系名），显式指定 `key` 时只匹配该字段或取值函数的结果。规范化后完全相等得 100 分，包含完整查询词至少得 90 分，阈值超过 90 时仍要求整体相似度达标。`fuzzy_match` 不接收 `limit`，只返回唯一最高分对象；无匹配返回 `None`，最高分并列抛出 `ValueError`。例如对上表用 `fuzzy_match` 查找键盘会遇到两条同名记录，应使用 `fuzzy_search` 保留两行。
 
 `parse_text(text, kind)` 需要明确指定目标类型，解析失败抛出 `ValueError`。脚本也可以直接导入以下预装库使用完整 API：
 
@@ -293,7 +293,7 @@ if 'next' in page.get('links', {}):
     print(following['ref'])
 ```
 
-模糊匹配映射时，关系名和记录的 `text`、`ref` 均可命中，返回原始值。不同记录最高分并列时单选失败；读取时精确引用优先。已知关系名也可直接用 `fetch(page['links']['next'])`。
+模糊匹配映射时，关系名和记录的 `title`、`text`、`ref` 均可命中，返回原始值。不同记录最高分并列时单选失败；读取时精确引用优先。已知关系名也可直接用 `fetch(page['links']['next'])`。
 
 ### `publish(path, **kwargs)`
 

@@ -44,10 +44,17 @@ def test_fuzzy_search_default_mapping_fields():
     text_item = {"id": 1, "text": "Apple"}
     ref_item = {"id": 2, "ref": "banana"}
     both_item = {"id": 3, "text": "cherry", "ref": "date"}
+    title_item = {"id": 4, "title": "Keyboard"}
+    null_item = {"id": 5, "title": None, "text": "Mouse", "ref": None}
     assert fuzzy_search("apple", [text_item], threshold=100) == [text_item]
     assert fuzzy_search("apple", [text_item], threshold=100)[0] is text_item
     assert fuzzy_search("banana", [ref_item], threshold=100)[0] is ref_item
     assert fuzzy_search("cherry", [both_item], threshold=100)[0] is both_item
+    assert fuzzy_search("keyboard", [title_item], threshold=100)[0] is title_item
+    assert fuzzy_search("mouse", [null_item], threshold=100)[0] is null_item
+    links = {"following": {"title": "Next Page", "text": "下一页", "ref": "chain@page=2"}}
+    assert fuzzy_search("following", links, threshold=100)[0] is links["following"]
+    assert fuzzy_search("Next Page", links, threshold=100)[0] is links["following"]
 
 
 def test_fuzzy_search_key_field_and_callable():
@@ -59,6 +66,17 @@ def test_fuzzy_search_key_field_and_callable():
     by_field = fuzzy_search("apple", rows, key="name", threshold=80)
     assert [row["id"] for row in by_field] == [2, 3]
     assert by_field[0] is rows[1] and by_field[1] is rows[2]
+
+    split = [
+        {"id": 1, "title": "alpha", "text": "beta", "ref": "gamma"},
+        {"id": 2, "title": "beta", "text": "alpha", "ref": "alpha"},
+    ]
+    assert [row["id"] for row in fuzzy_search("alpha", split, key="title", threshold=100)] == [1]
+    assert [row["id"] for row in fuzzy_search("alpha", split, key="text", threshold=100)] == [2]
+    assert fuzzy_search("alpha", split, key="ref", threshold=100)[0] is split[1]
+    links = {"following": {"title": "Next Page", "text": "下一页", "ref": "chain@page=2"}}
+    assert fuzzy_search("following", links, key="title", threshold=100) == []
+    assert fuzzy_match("Next Page", links, key="title", threshold=100) is links["following"]
 
     records = [
         SimpleNamespace(label="banana"),

@@ -62,11 +62,18 @@ def _normalize_text(value):
     return unicodedata.normalize("NFKC", value).casefold()
 
 
+_DEFAULT_RECORD_FIELDS = ("title", "text", "ref")
+
+
 def _value_fields(value):
     if isinstance(value, str):
         return [value]
     if isinstance(value, Mapping):
-        return [value[name] for name in ("text", "ref") if name in value]
+        fields = []
+        for name in _DEFAULT_RECORD_FIELDS:
+            if name in value and isinstance(value[name], str):
+                fields.append(value[name])
+        return fields
     return []
 
 
@@ -74,7 +81,7 @@ def _default_fields(item):
     fields = _value_fields(item)
     if fields:
         return fields
-    raise TypeError("默认 key 仅支持字符串或含 text/ref 的 Mapping")
+    raise TypeError("默认 key 仅支持字符串或含 title/text/ref 字符串字段的 Mapping")
 
 
 def _key_value(item, key):
@@ -171,9 +178,12 @@ def fuzzy_search(query, items, *, key=None, threshold=70, limit=10):
 
     参数:
         query: 要匹配的查询字符串。
-        items: 可迭代对象或映射；元素可为字符串或 Mapping，Mapping 输入按键名及
-            记录的 text/ref 字段匹配，返回其中原始值。
-        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 取 text 和 ref。
+        items: 可迭代对象或映射；元素可为字符串或 Mapping。Mapping 记录默认
+            匹配 title、text、ref 中存在的字符串字段（缺失或 None 忽略），
+            映射输入另匹配外层键名，返回其中原始值。
+        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 记录取 title、
+            text、ref 中存在的字符串字段（映射输入另含外层键名）；显式指定时
+            只匹配该字段。
         threshold: 最低相似度分数（0-100），默认 70。
         limit: 最多返回条数，默认 10。
 
@@ -181,6 +191,10 @@ def fuzzy_search(query, items, *, key=None, threshold=70, limit=10):
         按相似度从高到低排列的原对象列表，同分保持输入顺序。
         规范化后完全相等按 100 分、作为完整子串出现至少按 90 分处理，
         完全相等优先于包含子串，长摘要也能命中完整标题。
+
+    示例:
+        print(fuzzy_search('keyboard', [{'title': 'Keyboard'}], key='title'))
+        # 预期结果: [{'title': 'Keyboard'}]
     """
     return [item for _, item in _rank(query, items, key, threshold, limit)]
 
@@ -190,9 +204,12 @@ def fuzzy_match(query, items, *, key=None, threshold=70):
 
     参数:
         query: 要匹配的查询字符串。
-        items: 可迭代对象或映射；元素可为字符串或 Mapping，Mapping 输入按键名及
-            记录的 text/ref 字段匹配，返回其中原始值。
-        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 取 text 和 ref。
+        items: 可迭代对象或映射；元素可为字符串或 Mapping。Mapping 记录默认
+            匹配 title、text、ref 中存在的字符串字段（缺失或 None 忽略），
+            映射输入另匹配外层键名，返回其中原始值。
+        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 记录取 title、
+            text、ref 中存在的字符串字段（映射输入另含外层键名）；显式指定时
+            只匹配该字段。
         threshold: 最低相似度分数（0-100），默认 70。
 
     返回:
@@ -200,6 +217,10 @@ def fuzzy_match(query, items, *, key=None, threshold=70):
         规范化后完全相等按 100 分、作为完整子串出现至少按 90 分处理，
         完全相等优先于包含子串，长摘要也能命中完整标题；
         同等匹配最高分并列时抛出 ValueError，请改用 fuzzy_search 查看候选。
+
+    示例:
+        print(fuzzy_match('keyboard', [{'title': 'Keyboard'}], key='title'))
+        # 预期结果: {'title': 'Keyboard'}
     """
     scored = _rank(query, items, key, threshold, 2)
     if not scored:
