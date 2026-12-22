@@ -525,4 +525,63 @@ describe("Adapter V1 仓库分页端到端", () => {
     expect(ws.upstream.alpha.calls).toHaveLength(0);
     expect(ws.upstream.beta.calls).toHaveLength(0);
   });
+
+  it("真实 CLI group_by=adapter 五项能力仅一条，匹配一项保留全部且聚合记录可直接 install", { timeout: 120_000 }, async () => {
+    const ws = addWorkspace(await createAdapterE2eWorkspace());
+    const indexPath = join(ws.repoDir, "catalog", "index.json");
+    const entries = JSON.parse(readFileSync(indexPath, "utf8")) as Array<Record<string, unknown>>;
+    const alphaId = ws.packages.alpha.id;
+    const alpha = entries.find((entry) => entry.adapterId === alphaId)!;
+    const originalCaps = alpha.capabilities as Array<Record<string, unknown>>;
+    const searchCap = originalCaps.find((item) => item.tool === "search")!;
+    const baseCapability = searchCap.capability as Record<string, unknown>;
+    alpha.capabilities = [
+      ...originalCaps,
+      ...Array.from({ length: 3 }, (_, index) => ({
+        tool: "search",
+        sourceId: searchCap.sourceId,
+        capability: {
+          category: `alpha_extra_${index + 1}`,
+          requiresQuery: true,
+          description: `alpha 扩展能力 ${index + 1}`,
+        },
+      })),
+    ];
+    expect((alpha.capabilities as unknown[]).length).toBe(5);
+    expect(baseCapability.category).toBe("general");
+    writeFileSync(indexPath, JSON.stringify(entries), "utf8");
+
+    const result = await runCliPython(
+      ws.root,
+      ws.work,
+      [
+        "import json",
+        "from asg import discover, install",
+        `ALPHA = ${JSON.stringify(alphaId)}`,
+        `BETA = ${JSON.stringify(ws.packages.beta.id)}`,
+        `SHA = ${JSON.stringify(ws.packages.alpha.packageSha256)}`,
+        "rows = discover(repository='local', group_by='adapter', limit=50)",
+        "assert rows['page'] == 1 and rows['total'] == 2 and rows['total_pages'] == 1, rows",
+        "assert len(rows) == 2, rows",
+        "alpha = next(r for r in rows if r['adapterId'] == ALPHA)",
+        "beta = next(r for r in rows if r['adapterId'] == BETA)",
+        "assert len(alpha['capabilities']) == 5, alpha",
+        "assert len(beta['capabilities']) == 2, beta",
+        "assert alpha['repository'] == 'local' and alpha['version'] == '1.0.0', alpha",
+        "assert alpha['packageSha256'] == SHA and alpha['verification'] == 'passed', alpha",
+        "matched = discover('alpha_extra_2', repository='local', match='exact', tool='search', group_by='adapter', limit=50)",
+        "assert matched['total'] == 1 and len(matched['results'][0]['capabilities']) == 5, matched",
+        "ack = install(alpha)",
+        "assert ack['id'] == ALPHA and ack['version'] == '1.0.0' and ack['packageSha256'] == SHA, ack",
+        "assert ack['installed'] is True and ack['loaded'] is True, ack",
+        "print(json.dumps({'stage': 'grouped-install', 'caps': len(alpha['capabilities'])}, ensure_ascii=False))",
+      ].join("\n"),
+    );
+    expectSuccess(result);
+    expect(JSON.parse(result.stdout.trim())).toEqual({ stage: "grouped-install", caps: 5 });
+    expectInstalledAudit(ws, "alpha");
+    expect(ws.upstream.alpha.calls).toHaveLength(0);
+    expect(ws.upstream.beta.calls).toHaveLength(0);
+  });
+
 });

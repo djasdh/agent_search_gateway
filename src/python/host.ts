@@ -30,6 +30,7 @@ interface HostRuntime {
 
 function isRepositoryDiscovery(method: string, params: Record<string, unknown>): boolean {
   if (method !== "discover") return false;
+  if (params.group_by !== undefined) return true;
   const repository = params.repository;
   return repository !== undefined && repository !== false;
 }

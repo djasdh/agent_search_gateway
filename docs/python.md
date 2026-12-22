@@ -147,7 +147,7 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 
 每个函数同步执行一次主机调用；参数按 JSON 序列化后交给宿主的固定白名单桥接层。除下表和各自小节列出的字段外，**其他关键字参数会被严格校验拒绝**，不会透传给后端。返回值转换为 Python 原生 JSON 类型（`dict` / `list` / `str` / `bool` / `int` / `float` / `None`）；主机拒绝或调用失败时抛出 `RuntimeError`，带稳定错误码时抛出其子类 `AsgError`，可直接读取 `exc.code`（例如 `PYTHON_BRIDGE_INVALID_PARAMS`），仅捕获 `RuntimeError` 仍兼容。
 
-### `discover(query="", *, tool=None, match="fuzzy", limit=10, repository=False, page=None)`
+### `discover(query="", *, tool=None, match="fuzzy", limit=10, repository=False, page=None, group_by=None)`
 
 发现搜索、抓取和对象能力。`repository=False`（默认）只读本地能力目录，不调用上游、不读取仓库；`repository=True` 查询所有已启用仓库，`repository="<name>"` 查询指定仓库，只读取仓库索引/有效缓存与本地收据、宿主状态，不下载或执行包代码、不探测上游。
 
@@ -159,6 +159,7 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 | `limit` | `int` | 否 | 每页条数 1–50，默认 10；自动迭代时按该页宽逐页读取 |
 | `repository` | `bool` 或 `str` | 否 | `False` 只查本地；`True` 查所有已启用仓库；非空字符串为仓库名 |
 | `page` | `int` | 否 | 从 1 开始的正整数；省略时返回第 1 页并允许按需跨页迭代；显式指定时只读取并只迭代该页 |
+| `group_by` | `str` | 否 | 仅仓库查询支持 `"adapter"`；按 `(repository, adapterId)` 聚合适配器并按其分页；本地 discover 与 MCP 不支持 |
 
 先按原规则筛选、匹配、排序和去重，再做分页。返回当前页结果对象（`dict` 形状），不再是裸列表：
 
@@ -184,6 +185,8 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 
 `repository=True` 或字符串时，每条结果在能力字段之外还包含 `repository`（仓库名）、`adapterId`、`version`、`packageSha256`、`verification`（仓库业务实测状态 `passed`/`partial`/`failed`/`untested`）、`requires`、`installed`、`loaded`、`available`。静态字段取自仓库索引，`installed` / `loaded` / `available` 取自本地收据与当前宿主状态；多仓结果按仓库与能力去重。未配置或禁用仓库报 `REPOSITORY_NOT_FOUND`，`repositories.yaml` 声明非法报 `REPOSITORY_INVALID`；每个仓库独立读取，单仓失败时回退有效缓存并记录日志，全部失败才抛错，部分失败仍返回其他仓库候选。
 
+仓库查询可额外传 `group_by="adapter"` 按 `(repository, adapterId)` 聚合：先按同一匹配规则筛选适配器，再按适配器分页（`total` 为匹配适配器数）；每条聚合记录含 `repository`、`adapterId`、`displayName`、`description?`、`available`、`version`、`packageSha256`、`verification`、`requires`、`installed`、`loaded` 及 `capabilities`（该适配器全部能力，含 `tool`、`sourceId`、`displayName`、`description?`、`available`、`capability`）。即使查询只命中其中一项能力也保留其余能力；跨仓库同名适配器不合并。聚合记录可直接传给 `install(record)`；省略 `group_by` 时保持按能力返回。本地 discover 或 MCP 不支持该模式。
+
 ```python
 # 自动按 limit=50 逐页遍历全部记录（break 不预读下一页）
 for record in discover(repository=True, limit=50):
@@ -192,6 +195,11 @@ for record in discover(repository=True, limit=50):
 # 显式读取第 2 页，只迭代该页
 page = discover("shared", tool="search", limit=20, page=2)
 print(page["page"], page["total_pages"], len(page), page["results"])
+
+# 按适配器聚合：一个适配器一条记录，保留其全部能力并可直接安装
+for adapter in discover(repository="official", group_by="adapter", query="gpw", limit=20):
+    print(adapter["repository"], adapter["adapterId"], len(adapter["capabilities"]))
+    install(adapter)
 ```
 
 ### `install(target)`

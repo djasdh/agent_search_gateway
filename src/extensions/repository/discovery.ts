@@ -2,6 +2,7 @@
 
 import { readdir } from "node:fs/promises";
 import {
+  CapabilityPageError,
   collectCapabilityMatchFields,
   matchCapabilityCandidates,
   type CapabilityMatchCandidate,
@@ -29,6 +30,43 @@ export interface RepositoryDiscoverParams {
   limit?: number;
   page?: number;
   match?: "fuzzy" | "exact" | "regex";
+  group_by?: "adapter";
+}
+
+type RepositoryCapabilityItem = CapabilitySearchResult["results"][number];
+
+/** 仓库按适配器聚合视图中的单项能力摘要（保留能力类型、来源、可用性与完整声明）。 */
+export interface AggregatedAdapterCapability {
+  tool: RepositoryCapabilityItem["tool"];
+  sourceId: string;
+  displayName: string;
+  description?: string;
+  available: boolean;
+  capability: RepositoryCapabilityItem["capability"];
+}
+
+/** 仓库按 (repository, adapterId) 聚合的适配器记录；顶层字段可直接交给 install(record)。 */
+export interface AggregatedAdapterRecord {
+  repository: string;
+  adapterId: string;
+  displayName: string;
+  description?: string;
+  available: boolean;
+  version: string;
+  packageSha256: string;
+  verification: string;
+  requires: { commands: string[]; credentials: string[] };
+  installed: boolean;
+  loaded: boolean;
+  capabilities: AggregatedAdapterCapability[];
+}
+
+export interface AdapterDiscoveryResult {
+  page: number;
+  page_size: number;
+  total: number;
+  total_pages: number;
+  results: AggregatedAdapterRecord[];
 }
 
 type Receipt = Awaited<ReturnType<typeof readAdapterReceipt>>;
@@ -411,14 +449,184 @@ async function expandSnapshot(
   return groups.flat();
 }
 
+const ADAPTER_DEFAULT_LIMIT = 10;
+const ADAPTER_MAX_LIMIT = 50;
+
+function adapterLimitOf(limit: number | undefined): number {
+  if (typeof limit !== "number" || !Number.isFinite(limit)) return ADAPTER_DEFAULT_LIMIT;
+  return Math.min(ADAPTER_MAX_LIMIT, Math.max(1, Math.trunc(limit)));
+}
+
+function adapterPageOf(page: number | undefined): number {
+  if (page === undefined) return 1;
+  if (!Number.isSafeInteger(page) || page < 1) {
+    throw new RangeError("page 必须为从 1 开始的正整数。");
+  }
+  return page;
+}
+
+function capabilityMatchOptions(
+  params: RepositoryDiscoverParams,
+  page: number,
+): {
+  query?: string;
+  tool?: "search" | "fetch" | "object";
+  match?: "fuzzy" | "exact" | "regex";
+  limit: number;
+  page: number;
+} {
+  return {
+    ...(params.query !== undefined ? { query: params.query } : {}),
+    ...(params.tool !== undefined ? { tool: params.tool } : {}),
+    ...(params.match !== undefined ? { match: params.match } : {}),
+    limit: ADAPTER_MAX_LIMIT,
+    page,
+  };
+}
+
+/** 复用原有筛选、匹配、去重与排序规则收集全部匹配能力，再在适配器层分页。 */
+function allMatchedCapabilities(
+  inputs: readonly CapabilityMatchCandidate[],
+  params: RepositoryDiscoverParams,
+): RepositoryCapabilityItem[] {
+  const first = matchCapabilityCandidates(inputs, capabilityMatchOptions(params, 1));
+  const items = [...first.results];
+  for (let page = 2; page <= first.total_pages; page += 1) {
+    items.push(...matchCapabilityCandidates(inputs, capabilityMatchOptions(params, page)).results);
+  }
+  return items;
+}
+
+function adapterKeyOf(item: RepositoryCapabilityItem): string | undefined {
+  const { repository, adapterId } = item;
+  if (typeof repository !== "string" || typeof adapterId !== "string") return undefined;
+  return `${repository}\u0000${adapterId}`;
+}
+
+function collectAdapterCapabilities(
+  candidates: readonly CapabilityMatchCandidate[],
+): Map<string, RepositoryCapabilityItem[]> {
+  const byAdapter = new Map<string, RepositoryCapabilityItem[]>();
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const key = adapterKeyOf(candidate.item);
+    if (!key) continue;
+    const dedupe = candidate.dedupeKey ?? key;
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+    const list = byAdapter.get(key);
+    if (list) list.push(candidate.item);
+    else byAdapter.set(key, [candidate.item]);
+  }
+  return byAdapter;
+}
+
+function matchedAdapterOrder(
+  matched: readonly RepositoryCapabilityItem[],
+): { order: string[]; representative: Map<string, RepositoryCapabilityItem> } {
+  const order: string[] = [];
+  const representative = new Map<string, RepositoryCapabilityItem>();
+  for (const item of matched) {
+    const key = adapterKeyOf(item);
+    if (!key || representative.has(key)) continue;
+    representative.set(key, item);
+    order.push(key);
+  }
+  return { order, representative };
+}
+
+function projectAdapterCapability(
+  item: RepositoryCapabilityItem,
+): AggregatedAdapterCapability {
+  return {
+    tool: item.tool,
+    sourceId: item.sourceId,
+    displayName: item.displayName,
+    ...(item.description !== undefined ? { description: item.description } : {}),
+    available: item.available,
+    capability: item.capability,
+  };
+}
+
+function textOr(value: string | undefined, fallback = ""): string {
+  return value ?? fallback;
+}
+
+function requiresOf(item: RepositoryCapabilityItem): { commands: string[]; credentials: string[] } {
+  const requires = item.requires;
+  if (!requires) return { commands: [], credentials: [] };
+  return { commands: [...requires.commands], credentials: [...requires.credentials] };
+}
+
+function descriptionField(item: RepositoryCapabilityItem): { description?: string } {
+  return item.description !== undefined ? { description: item.description } : {};
+}
+
+function aggregateAdapterRecord(
+  item: RepositoryCapabilityItem,
+  capabilities: readonly RepositoryCapabilityItem[],
+): AggregatedAdapterRecord {
+  const projected = capabilities.map(projectAdapterCapability);
+  return {
+    repository: textOr(item.repository),
+    adapterId: textOr(item.adapterId),
+    displayName: item.displayName,
+    ...descriptionField(item),
+    available: projected.some((capability) => capability.available),
+    version: textOr(item.version),
+    packageSha256: textOr(item.packageSha256),
+    verification: textOr(item.verification, "untested"),
+    requires: requiresOf(item),
+    installed: item.installed === true,
+    loaded: item.loaded === true,
+    capabilities: projected,
+  };
+}
+
+function discoverAdapters(
+  candidates: readonly CapabilityMatchCandidate[],
+  params: RepositoryDiscoverParams,
+): AdapterDiscoveryResult {
+  const allByAdapter = collectAdapterCapabilities(candidates);
+  const matched = allMatchedCapabilities(candidates, params);
+  const { order, representative } = matchedAdapterOrder(matched);
+  const pageSize = adapterLimitOf(params.limit);
+  const page = adapterPageOf(params.page);
+  const total = order.length;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  if (page > totalPages) throw new CapabilityPageError(page, totalPages, total, "适配器");
+  const offset = (page - 1) * pageSize;
+  const results = order.slice(offset, offset + pageSize).map((key) =>
+    aggregateAdapterRecord(
+      representative.get(key)!,
+      allByAdapter.get(key) ?? [],
+    ),
+  );
+  return { page, page_size: pageSize, total, total_pages: totalPages, results };
+}
+
 /** 按仓库索引与本地状态发现能力；单仓失败不影响其他仓库，全部失败才抛错。 */
+export function discoverRepository(
+  root: string,
+  params: RepositoryDiscoverParams & { group_by: "adapter" },
+  loaded?: ReadonlyMap<string, AdapterState>,
+  signal?: AbortSignal,
+  warn?: (message: string) => void,
+): Promise<AdapterDiscoveryResult>;
+export function discoverRepository(
+  root: string,
+  params: RepositoryDiscoverParams,
+  loaded?: ReadonlyMap<string, AdapterState>,
+  signal?: AbortSignal,
+  warn?: (message: string) => void,
+): Promise<CapabilitySearchResult>;
 export async function discoverRepository(
   root: string,
   params: RepositoryDiscoverParams,
   loaded?: ReadonlyMap<string, AdapterState>,
   signal?: AbortSignal,
   warn?: (message: string) => void,
-): Promise<CapabilitySearchResult> {
+): Promise<CapabilitySearchResult | AdapterDiscoveryResult> {
   const repositories = await resolveRepositories(root, params.repository);
   const reads = await Promise.all(
     repositories.map((repository) => readOneRepository(root, repository, signal, warn)),
@@ -431,5 +639,7 @@ export async function discoverRepository(
     reads.filter(isSuccess).map((read) => expandSnapshot(read, loaded, receiptOf)),
   );
   ensureNotAborted(signal);
-  return matchCapabilityCandidates(groups.flat(), params);
+  const candidates = groups.flat();
+  if (params.group_by === "adapter") return discoverAdapters(candidates, params);
+  return matchCapabilityCandidates(candidates, params);
 }

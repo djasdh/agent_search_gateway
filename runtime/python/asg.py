@@ -23,7 +23,7 @@ __all__ = [
 ]
 
 
-def _discover_params(query, tool, match, limit, repository, page, extra):
+def _discover_params(query, tool, match, limit, repository, page, group_by, extra):
     """按显式关键字构造 discover 参数；缺省值不转发，tool=None 明确省略。"""
     params = {"query": query, **extra}
     if tool is not None:
@@ -36,11 +36,14 @@ def _discover_params(query, tool, match, limit, repository, page, extra):
         params["repository"] = repository
     if page is not None:
         params["page"] = page
+    if group_by is not None:
+        params["group_by"] = group_by
     return params
 
 
 def discover(
-    query="", *, tool=None, match="fuzzy", limit=10, repository=False, page=None, **kwargs
+    query="", *, tool=None, match="fuzzy", limit=10, repository=False, page=None,
+    group_by=None, **kwargs
 ):
     """发现本地或适配器仓库中的搜索、抓取与对象能力，不调用上游或执行包代码。
 
@@ -55,11 +58,18 @@ def discover(
             version、packageSha256、verification、requires、installed、loaded。
             静态字段来自仓库索引，本地字段来自收据与宿主状态。
         page: 可选整数，从 1 开始的页码。省略时先返回第 1 页，直接迭代结果会
-            保留查询、工具、匹配、页宽与仓库参数按需跨页遍历全部记录，break
-            立即停止且不预读下一页；显式 page 只读取并只迭代该指定页。先在
-            筛选匹配排序去重后分页；空目录第 1 页返回空列表，越界时抛出
+            保留查询、工具、匹配、页宽、仓库与聚合参数按需跨页遍历全部记录，
+            break 立即停止且不预读下一页；显式 page 只读取并只迭代该指定页。
+            先在筛选匹配排序去重后分页；空目录第 1 页返回空列表，越界时抛出
             AsgError（code 为 CAPABILITY_PAGE_OUT_OF_RANGE）。不创建搜索 ID
             或额外快照，每页重新读取当前目录/仓库索引。
+        group_by: 可选，仅支持 repository 查询（True 或仓库名）且值为
+            "adapter"：按 (repository, adapterId) 聚合，一个适配器占一条记录，
+            capabilities 列出该适配器全部能力（即使查询只命中其中一项）。
+            跨仓库同名不合并；先筛选匹配适配器再按适配器分页。聚合记录保留
+            repository、adapterId、version、packageSha256、verification、requires、
+            installed、loaded、available 等字段，可直接传给 install(record)。
+            本地 discover 或 MCP 不支持该参数；默认不传时保持按能力返回。
 
     其他关键字参数会被严格拒绝。
 
@@ -69,13 +79,17 @@ def discover(
         支持 result["results"] 取当前页记录、result[0]、len(result)、bool(result)、
         切片与 json.dumps(result)；每条记录含 tool、sourceId、displayName、
         available、capability 及可选 description（仓库记录另含上述仓库/本地
-        状态字段）。记录可继续传给 search(engines=...)/(categories=...) 与
-        install(record)；把整个分页结果传给 search 时只使用当前页记录，不会
-        自动跨页扩大来源。available 是该项能力是否可用的布尔值。
-        tool="search" 时 capability 含 category、requiresQuery；tool="fetch" 时
-        capability 含 name；tool="object" 时 capability 含 type、searchable 及
-        可选 description、refSyntax、examples。仓库发现失败时抛出 RuntimeError，
-        带稳定错误码时为 AsgError（可用 .code 读取，例如 REPOSITORY_NOT_FOUND、
+        状态字段；group_by="adapter" 时每条记录为适配器记录，含 repository、
+        adapterId、version、packageSha256、verification、requires、installed、
+        loaded、available、capabilities，total 为匹配适配器数，每项能力含
+        tool、sourceId、displayName、available、capability）。记录可继续传给
+        search(engines=...)/(categories=...) 与 install(record)；聚合适配器记录
+        可直接 install(record)。把整个分页结果传给 search 时只使用当前页记录，
+        不会自动跨页扩大来源。available 是布尔值；tool="search" 时 capability
+        含 category、requiresQuery；tool="fetch" 时 capability 含 name；
+        tool="object" 时 capability 含 type、searchable 及可选 description、
+        refSyntax、examples。仓库发现失败时抛出 RuntimeError，带稳定错误码时为
+        AsgError（可用 .code 读取，例如 REPOSITORY_NOT_FOUND、
         REPOSITORY_UNAVAILABLE、REPOSITORY_INVALID）。
 
     示例:
@@ -84,8 +98,10 @@ def discover(
         for item in discover(repository=True, limit=50):
             print(item["adapterId"])
         page_two = discover(tool="search", limit=50, page=2)
+        for adapter in discover(repository=True, limit=20, group_by="adapter"):
+            print(adapter["repository"], adapter["adapterId"], len(adapter["capabilities"]))
     """
-    params = _discover_params(query, tool, match, limit, repository, page, kwargs)
+    params = _discover_params(query, tool, match, limit, repository, page, group_by, kwargs)
     explicit_page = "page" in params
     base_params = {key: value for key, value in params.items() if key != "page"}
     return _wrap_discover_result(

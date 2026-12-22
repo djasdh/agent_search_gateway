@@ -13,7 +13,10 @@ import type { FetchStore } from "../fetch/store.js";
 import type { Logger } from "../logger.js";
 import process from "node:process";
 import type { InstallTarget } from "../extensions/adapter-install.js";
-import { discoverRepository } from "../extensions/repository/discovery.js";
+import {
+  discoverRepository,
+  type AdapterDiscoveryResult,
+} from "../extensions/repository/discovery.js";
 import type { AdapterInstallAck, AdapterRuntime } from "../extensions/runtime.js";
 import { publicCandidate } from "../search/clean.js";
 import type { SearchService, SearchServiceCall } from "../search/service-types.js";
@@ -98,6 +101,7 @@ const discoverSchema = z.strictObject({
   limit: positiveInt.max(50, "不能超过 50").optional(),
   page: positiveInt.optional(),
   repository: z.union([z.boolean(), nonBlank]).optional(),
+  group_by: z.enum(["adapter"]).optional(),
 });
 const installRecordSchema = z.object({
   repository: nonBlank,
@@ -324,10 +328,21 @@ function createBridgeExecutor(handlers: ReadonlyMap<string, Handler>): PythonBri
   };
 }
 
+function parseDiscoverInput(raw: unknown): z.infer<typeof discoverSchema> {
+  const input = parseParams(discoverSchema, raw);
+  if (input.group_by !== undefined && (input.repository === undefined || input.repository === false)) {
+    throw new PythonBridgeError(
+      PythonBridgeErrorCodes.INVALID_PARAMS,
+      "参数无效：group_by='adapter' 仅支持 repository 查询（repository=True 或仓库名）",
+    );
+  }
+  return input;
+}
+
 function repositoryDiscoverInput(
   raw: unknown,
 ): { repository: true | string; local: Omit<z.infer<typeof discoverSchema>, "repository"> } {
-  const input = parseParams(discoverSchema, raw);
+  const input = parseDiscoverInput(raw);
   const { repository, ...local } = input;
   if (repository === undefined || repository === false) {
     throw new PythonBridgeError(
@@ -366,7 +381,7 @@ export function createPythonBridge(deps: {
   discover(
     params: z.infer<typeof discoverSchema>,
     signal?: AbortSignal,
-  ): Promise<CapabilitySearchResult>;
+  ): Promise<CapabilitySearchResult | AdapterDiscoveryResult>;
   install?: (target: InstallTarget, signal: AbortSignal) => Promise<AdapterInstallAck>;
   publish: (path: string, signal: AbortSignal) => Promise<unknown>;
 }): PythonBridgeCall {
@@ -403,7 +418,7 @@ export function createPythonBridge(deps: {
       return outcome;
     }],
     ["discover", async (raw, signal) => {
-      const input = parseParams(discoverSchema, raw);
+      const input = parseDiscoverInput(raw);
       const repository = input.repository;
       return repository === undefined || repository === false
         ? await deps.discover(input)

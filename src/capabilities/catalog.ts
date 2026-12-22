@@ -57,8 +57,8 @@ export class CapabilityPageError extends Error {
   readonly totalPages: number;
   readonly total: number;
 
-  constructor(page: number, totalPages: number, total: number) {
-    super(`页码 ${page} 超出能力目录范围：共 ${totalPages} 页（${total} 条能力）。`);
+  constructor(page: number, totalPages: number, total: number, unit = "能力") {
+    super(`页码 ${page} 超出能力目录范围：共 ${totalPages} 页（${total} 条${unit}）。`);
     this.name = "CapabilityPageError";
     this.page = page;
     this.totalPages = totalPages;
