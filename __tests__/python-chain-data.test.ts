@@ -212,5 +212,26 @@ describe("Python 真实进程：fuzzy_search/fuzzy_match 映射与多语", () =>
 
     expectDataOk(await runData(code), "long_title_ok\n");
   });
+
+  it("规范化完全相等优先于包含子串，同等完整匹配仍按约定抛歧义", async () => {
+    const code = [
+      "from asg import fuzzy_match, fuzzy_search",
+      "assert fuzzy_match('exa', ['exa', 'example']) == 'exa'",
+      "assert fuzzy_match('exa', ['example', 'exa']) == 'exa'",
+      "assert fuzzy_match('ＥＸＡ', ['example', 'exa']) == 'exa'",
+      "hits = fuzzy_search('exa', ['example', 'exa', 'example2'], limit=2)",
+      "assert hits == ['exa', 'example'], hits",
+      "for items in (['exa', 'exa'], ['example', 'example2']):",
+      "    try:",
+      "        fuzzy_match('exa', items)",
+      "    except ValueError:",
+      "        pass",
+      "    else:",
+      "        raise AssertionError(('同等完整匹配未抛歧义', items))",
+      "print('exact_priority_ok')",
+    ].join("\n");
+
+    expectDataOk(await runData(code), "exact_priority_ok\n");
+  });
 });
 

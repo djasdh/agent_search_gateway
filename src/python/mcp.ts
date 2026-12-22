@@ -13,7 +13,6 @@ const PYTHON_DESCRIPTION =
   "按需用 discover 查本地来源或仓库能力（repository=True/<name>），用 install(target) 安装仓库适配器，help(search)/help(fetch)/help(discover)/help(install) 查参数。" +
   "fetch 可用 source 指定优先抓取源（sourceId 或 discover(tool='fetch') 记录），省略时按 URL 自动选择。" +
   "install 返回的 available 是 full/partial/none 字符串，须显式比较；discover 每项的 available 是布尔值。" +
-  "stdout/stderr 会直接进入模型上下文（各保留前 1 MiB），批处理请裁剪后再打印，超限时查看结构化结果的 truncated/total_chars/returned_chars。" +
   "每次使用新解释器，以运行网关或 CLI 的用户权限运行，非沙箱，仅限可信客户端。";
 
 const pythonInputSchema = z.strictObject({
@@ -46,9 +45,15 @@ const pythonOutputSchema = z.strictObject({
 });
 const TEXT_LIMIT = 4096;
 const TRUNCATED_HINT = "\n…（输出已截断，完整内容见 structuredContent）";
+const STRUCTURED_TRUNCATED_HINT =
+  "\n…（输出已截断，structuredContent 也受 1 MiB 上限截断，详见 truncated/total_chars/returned_chars）";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : String(error);
+}
+
+function truncatedHint(result: PythonRunResult): string {
+  return result.truncated ? STRUCTURED_TRUNCATED_HINT : TRUNCATED_HINT;
 }
 
 function renderText(result: PythonRunResult): string {
@@ -60,7 +65,8 @@ function renderText(result: PythonRunResult): string {
   }
   const full = chunks.join("\n") || (result.exitCode === 0 ? "Python 执行完成（无输出）" : "");
   if (full.length <= TEXT_LIMIT) return full;
-  return `${full.slice(0, TEXT_LIMIT - TRUNCATED_HINT.length)}${TRUNCATED_HINT}`;
+  const hint = truncatedHint(result);
+  return `${full.slice(0, TEXT_LIMIT - hint.length)}${hint}`;
 }
 
 export function registerPythonTool(

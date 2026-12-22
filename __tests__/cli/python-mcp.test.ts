@@ -157,6 +157,7 @@ describe("asg python --mcp", () => {
     expect(result.text.length).toBeLessThanOrEqual(4096);
     expect(result.text.startsWith("HEAD-")).toBe(true);
     expect(result.text).not.toContain("TAIL-END");
+    expect(result.text).toContain("完整内容见 structuredContent");
   });
 
   it("超过 1 MiB 的 stdout/stderr 以结构化字段报告截断与真实字符数", { timeout: TIMEOUT }, async () => {
@@ -172,6 +173,8 @@ describe("asg python --mcp", () => {
     expect(outSc.stdout_returned_chars).toBe(1_048_576);
     expect(out.stdout.length).toBe(1_048_576);
     expect(out.text).toContain("输出已截断");
+    expect(out.text).toContain("structuredContent");
+    expect(out.text).not.toContain("完整内容");
     expect(out.text.length).toBeLessThanOrEqual(4096);
 
     const err = await callPython({ code: "import sys\nsys.stderr.write('错' * 400000)" });
@@ -185,6 +188,8 @@ describe("asg python --mcp", () => {
     expect(errSc.returned_chars).toBe([...err.stderr].length);
     expect(errSc.stderr_returned_chars).toBe([...err.stderr].length);
     expect(err.text).toContain("输出已截断");
+    expect(err.text).toContain("structuredContent");
+    expect(err.text).not.toContain("完整内容");
   });
 
   it("未知参数与非法包名拒绝且不执行脚本", { timeout: TIMEOUT }, async () => {

@@ -99,8 +99,10 @@ def _rank(query, items, key, threshold, limit):
     fuzz, process = _rapidfuzz()
 
     def score(s1, s2, *, score_cutoff=None):
-        if s1 and s1 in s2:
+        if s1 == s2:
             return 100.0
+        if s1 and s1 in s2:
+            return 99.0
         return fuzz.WRatio(s1, s2, score_cutoff=score_cutoff)
 
     entries = _entries(items, key)
@@ -141,7 +143,8 @@ def fuzzy_search(query, items, *, key=None, threshold=70, limit=10):
 
     返回:
         按相似度从高到低排列的原对象列表，同分保持输入顺序。
-        查询规范化后作为完整子串出现时按 100 分处理，长摘要也能命中完整标题。
+        规范化后完全相等按 100 分、作为完整子串出现按 99 分处理，
+        完全相等优先于包含子串，长摘要也能命中完整标题。
     """
     return [item for _, item in _rank(query, items, key, threshold, limit)]
 
@@ -158,8 +161,9 @@ def fuzzy_match(query, items, *, key=None, threshold=70):
 
     返回:
         唯一最高分的原对象；无分数达到 threshold 时返回 None；
-        查询规范化后作为完整子串出现时按 100 分处理，长摘要也能命中完整标题；
-        最高分并列时抛出 ValueError，请改用 fuzzy_search 查看候选。
+        规范化后完全相等按 100 分、作为完整子串出现按 99 分处理，
+        完全相等优先于包含子串，长摘要也能命中完整标题；
+        同等匹配最高分并列时抛出 ValueError，请改用 fuzzy_search 查看候选。
     """
     scored = _rank(query, items, key, threshold, 2)
     if not scored:

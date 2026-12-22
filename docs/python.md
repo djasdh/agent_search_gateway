@@ -74,7 +74,7 @@ summary.write_excel('sales.xlsx')
 print(summary)
 ```
 
-这三个函数只在 Python 进程内运行，无需网关配置。`fuzzy_search(query, items, key=None, threshold=70, limit=10)` 按相似度降序返回原对象，`key` 可指定字段名或取值函数；规范化后完整包含查询词的候选按 100 分处理，因此长摘要仍能命中完整标题。`fuzzy_match` 不接收 `limit`，只返回唯一最高分对象；无匹配返回 `None`，最高分并列抛出 `ValueError`。例如对上表用 `fuzzy_match` 查找键盘会遇到两条同名记录，应使用 `fuzzy_search` 保留两行。
+这三个函数只在 Python 进程内运行，无需网关配置。`fuzzy_search(query, items, key=None, threshold=70, limit=10)` 按相似度降序返回原对象，`key` 可指定字段名或取值函数；规范化后完整相等按 100 分、包含查询词按 99 分处理，因此完全相等优先于包含子串，长摘要仍能命中完整标题；同等匹配并列时按原规则处理。`fuzzy_match` 不接收 `limit`，只返回唯一最高分对象；无匹配返回 `None`，最高分并列抛出 `ValueError`。例如对上表用 `fuzzy_match` 查找键盘会遇到两条同名记录，应使用 `fuzzy_search` 保留两行。
 
 `parse_text(text, kind)` 需要明确指定目标类型，解析失败抛出 `ValueError`。脚本也可以直接导入以下预装库使用完整 API：
 
