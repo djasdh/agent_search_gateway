@@ -10,7 +10,12 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const CSV = "k,v\n1,2\n";
 const CODE = [
   "help(search)",
-  'assert any(x["sourceId"] == "builtin:web" for x in discover("pdf", tool="fetch", match="exact"))',
+  'found = discover("pdf", tool="fetch", match="exact")',
+  'assert isinstance(found, dict) and found["page"] == 1, found',
+  'assert isinstance(found.get("page_size"), int) and found["page_size"] >= 1, found',
+  'assert isinstance(found.get("total"), int) and found["total"] >= 1, found',
+  'assert isinstance(found.get("total_pages"), int) and found["total_pages"] >= 1, found',
+  'assert isinstance(found.get("results"), list) and any(x["sourceId"] == "builtin:web" for x in found["results"]), found',
   `with open("out.csv", "wb") as f: f.write(${JSON.stringify(CSV)}.encode("utf-8"))`,
   'print(publish("out.csv")["ref"])',
 ].join("\n");
