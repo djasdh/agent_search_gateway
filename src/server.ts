@@ -591,7 +591,11 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "search",
     {
       description:
-        "搜索网页，返回 markdown 文本结果。先调用 search_capabilities 并指定 tool=\"search\" 查看可用源与类别，再把结果的 sourceId 填入 engines、capability.category 填入 categories（多个用逗号分隔）；扩展注册的源与类别同样生效。支持以图搜图、自动过滤广告/垃圾域名，并置顶直接回答/建议等元数据。参数细节见各字段说明。",
+        `搜索网页及其他资源。普通搜索直接传 query，网关自动选择搜索来源。
+
+示例：{"query":"Python 教程"}
+
+需要指定来源、搜索类别或特殊搜索能力时，使用 search_capabilities 查询可用能力。`,
       inputSchema: {
         query: z
           .string()
