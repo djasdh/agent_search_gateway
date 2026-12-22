@@ -1,7 +1,7 @@
 import { dot } from "../../utils/vector.js";
 import type { CleanedResult } from "../clean.js";
 import { AUTHORITY_UNKNOWN, authorityScore, combineAuthority } from "./authority.js";
-import { mmrSelect, registeredDomainOfUrl } from "./diversity.js";
+import { mmrSelect, mmrSelectWithTail, registeredDomainOfUrl } from "./diversity.js";
 import type { EmbeddingProvider } from "./provider.js";
 import type { EmbedResult, Vector } from "./types.js";
 
@@ -27,6 +27,8 @@ export interface SemanticOptions {
    * 契约不变：失败（或未提供且自身嵌入失败）只退回本批入参顺序。
    */
   queryEmbed?: Promise<EmbedResult>;
+  /** 额外返回完整可遍历排序结果（不增加嵌入调用；结果前缀与缺省模式一致）。 */
+  includeAll?: boolean;
 }
 
 /** 候选内 min-max 归一化；非有限值（缺向量）记 0，全同分记 1。 */
@@ -49,6 +51,8 @@ function minMaxNormalize(scores: number[]): number[] {
 export interface SemanticResult {
   /** 排序、按 limit 截断后的结果（仅来自当前传入候选）。 */
   results: CleanedResult[];
+  /** 完整可遍历排序结果；仅 includeAll=true 时提供，results 为其前 limit 条。 */
+  allRanked?: CleanedResult[];
   /** true = embedding 未配置/不可用/失败，结果保持入参顺序（已有融合顺序）。 */
   degraded: boolean;
   /** 分阶段耗时（毫秒）；仅用于打点观测，不影响结果。 */
@@ -232,6 +236,23 @@ function selectWithDiversity(
   return chosen.map(toReranked);
 }
 
+function selectWithDiversityAndTail(
+  ranked: ScoredCandidate[],
+  limit: number,
+  diversity: NonNullable<SemanticOptions["diversity"]>,
+  timings: SemanticTimings,
+): CleanedResult[] {
+  const started = performance.now();
+  const { ordered } = mmrSelectWithTail(
+    ranked,
+    limit,
+    { mmrLambda: diversity.mmrLambda, maxPerDomain: diversity.maxPerDomain },
+    domainOfCandidate,
+  );
+  timings.mmrMs = performance.now() - started;
+  return ordered.map(toReranked);
+}
+
 /**
  * 对当次传入候选做纯语义重排（与历史向量索引相互独立）。
  *
@@ -252,12 +273,22 @@ export async function mergeAndRank(
     ...r,
     timings: { ...t, totalMs: performance.now() - t0 },
   });
-  const fallback = (): SemanticResult =>
-    finish({
+  const fallback = (): SemanticResult => {
+    if (opts.includeAll) {
+      const allRanked = upstream.map((r) => ({ ...r }));
+      return finish({
+        results: allRanked.slice(0, limit),
+        allRanked,
+        degraded: true,
+        total: upstream.length,
+      });
+    }
+    return finish({
       results: upstream.slice(0, limit).map((r) => ({ ...r })),
       degraded: true,
       total: upstream.length,
     });
+  };
   const provider = opts.provider;
   if (!canStart(provider, opts.signal)) return fallback();
 
@@ -281,8 +312,26 @@ export async function mergeAndRank(
   // 5) 多样性；关闭时严格等于综合分取前 k
   const diversity = opts.diversity;
   if (isDiversityEnabled(diversity)) {
+    if (opts.includeAll) {
+      const allRanked = selectWithDiversityAndTail(ranked, limit, diversity, t);
+      return finish({
+        results: allRanked.slice(0, limit),
+        allRanked,
+        degraded: false,
+        total: ranked.length,
+      });
+    }
     return finish({
       results: selectWithDiversity(ranked, limit, diversity, t),
+      degraded: false,
+      total: ranked.length,
+    });
+  }
+  if (opts.includeAll) {
+    const allRanked = ranked.map(toReranked);
+    return finish({
+      results: allRanked.slice(0, limit),
+      allRanked,
       degraded: false,
       total: ranked.length,
     });

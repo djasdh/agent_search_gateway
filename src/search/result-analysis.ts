@@ -18,6 +18,7 @@ import {
   canceledOutcome,
   isSearchFailure,
   selectImageResults,
+  selectImageResultsWithAll,
 } from "./service-helpers.js";
 import type {
   RequestScope,
@@ -196,6 +197,7 @@ function collectDisplay(successful: readonly ScheduledSourceOutcome[]): SearchDi
 interface RankedCandidates {
   ranked: CleanedResult[];
   candidateCount: number;
+  allRanked?: CleanedResult[];
 }
 
 function applySemanticMetrics(
@@ -218,11 +220,30 @@ function finishDisabledRank(
   prepared: PreparedSearch,
   cleaned: CleanedResult[],
   tMerge: number,
+  includeAll: boolean,
 ): RankedCandidates {
   const limit = prepared.limit;
-  const ranked = prepared.shape.imageQuery
-    ? selectImageResults(cleaned, limit, scope.runtime.diversity)
-    : cleaned.slice(0, limit);
+  if (prepared.shape.imageQuery) {
+    if (includeAll) {
+      const { ranked, allRanked } = selectImageResultsWithAll(
+        cleaned,
+        limit,
+        scope.runtime.diversity,
+      );
+      applySemanticMetrics(scope, performance.now() - tMerge, null, false, "disabled");
+      return { ranked, allRanked, candidateCount: allRanked.length };
+    }
+    const ranked = selectImageResults(cleaned, limit, scope.runtime.diversity);
+    applySemanticMetrics(scope, performance.now() - tMerge, null, false, "disabled");
+    return { ranked, candidateCount: cleaned.length };
+  }
+  if (includeAll) {
+    const allRanked = cleaned.slice();
+    const ranked = allRanked.slice(0, limit);
+    applySemanticMetrics(scope, performance.now() - tMerge, null, false, "disabled");
+    return { ranked, allRanked, candidateCount: allRanked.length };
+  }
+  const ranked = cleaned.slice(0, limit);
   applySemanticMetrics(scope, performance.now() - tMerge, null, false, "disabled");
   return { ranked, candidateCount: cleaned.length };
 }
@@ -239,6 +260,13 @@ function finishMergedRank(
     merged.degraded,
     merged.degraded ? "degraded" : "ok",
   );
+  if (merged.allRanked !== undefined) {
+    return {
+      ranked: merged.results,
+      allRanked: merged.allRanked,
+      candidateCount: merged.allRanked.length,
+    };
+  }
   return { ranked: merged.results, candidateCount: merged.total };
 }
 
@@ -248,9 +276,18 @@ function finishFailedRank(
   cleaned: CleanedResult[],
   tMerge: number,
   err: unknown,
+  includeAll: boolean,
 ): RankedCandidates {
   scope.runtime.logger.warn(`语义重排失败，保留本次融合顺序: ${String(err)}`);
   applySemanticMetrics(scope, performance.now() - tMerge, null, true, "failed");
+  if (includeAll) {
+    const allRanked = cleaned.slice();
+    return {
+      ranked: allRanked.slice(0, prepared.limit),
+      allRanked,
+      candidateCount: allRanked.length,
+    };
+  }
   return {
     ranked: cleaned.slice(0, prepared.limit),
     candidateCount: cleaned.length,
@@ -262,11 +299,12 @@ async function rankSemantic(
   prepared: PreparedSearch,
   execution: ScheduledExecution,
   cleaned: CleanedResult[],
+  includeAll: boolean,
 ): Promise<RankedCandidates | SearchFailure> {
   const { runtime, metrics, budget } = scope;
   const tMerge = performance.now();
   if (execution.skipSemantic || cleaned.length === 0 || budget.exhausted) {
-    return finishDisabledRank(scope, prepared, cleaned, tMerge);
+    return finishDisabledRank(scope, prepared, cleaned, tMerge, includeAll);
   }
   try {
     const merged = await raceWithAbort(
@@ -276,13 +314,14 @@ async function rankSemantic(
         authority: runtime.authority,
         queryEmbed: execution.queryEmbed,
         signal: budget.signal,
+        ...(includeAll ? { includeAll: true } : {}),
       }),
       budget.signal,
     );
     return finishMergedRank(scope, merged, tMerge);
   } catch (err) {
     if (budget.canceled) return canceledOutcome("cancelled", budget.totalMs, metrics.extra);
-    return finishFailedRank(scope, prepared, cleaned, tMerge, err);
+    return finishFailedRank(scope, prepared, cleaned, tMerge, err, includeAll);
   }
 }
 
@@ -290,6 +329,8 @@ async function rankSemantic(
 
 export interface RankedHits {
   ranked: CleanedResult[];
+  /** 完整可遍历排序结果；仅当 SearchDeps.pageStore 存在时提供，ranked 为其第一页。 */
+  allRanked?: CleanedResult[];
   candidateCount: number;
   blockedCount: number;
   rawCount: number;
@@ -326,10 +367,12 @@ export async function rankHits(
   metrics.extra.filterMs = execution.cleanDurationMs;
   metrics.extra.engineCounts = engineCounts;
   const display = collectDisplay(view.successful);
-  const semantic = await rankSemantic(scope, prepared, execution, available);
+  const includeAll = Boolean(runtime.searchDeps.pageStore);
+  const semantic = await rankSemantic(scope, prepared, execution, available, includeAll);
   if (isSearchFailure(semantic)) return semantic;
   return {
     ranked: semantic.ranked,
+    ...(semantic.allRanked === undefined ? {} : { allRanked: semantic.allRanked }),
     candidateCount: semantic.candidateCount,
     blockedCount,
     rawCount,

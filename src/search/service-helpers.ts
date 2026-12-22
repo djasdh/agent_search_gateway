@@ -1,7 +1,7 @@
 import { ErrorCodes, withCode } from "../utils/errors.js";
 import type { GatewaySearchError } from "../engines/provider.js";
 import type { CleanedResult } from "./clean.js";
-import { mmrSelect, registeredDomainOfUrl } from "./embedding/diversity.js";
+import { mmrSelect, mmrSelectWithTail, registeredDomainOfUrl } from "./embedding/diversity.js";
 import type { RoutePlanMetric } from "./metrics.js";
 import type { RequestBudget } from "./budget.js";
 import type { RoutePlan } from "./routing.js";
@@ -204,6 +204,28 @@ export function canonicalizeCategories(categories: string | undefined, canonical
     .join(",");
 }
 
+interface ScoredImageCandidate {
+  score: number;
+  item: CleanedResult;
+}
+
+function imageCandidates(
+  results: readonly CleanedResult[],
+): ScoredImageCandidate[] | undefined {
+  const scored: ScoredImageCandidate[] = [];
+  for (const item of results) {
+    const score = item.rerankScore ?? item.fusionScore ?? item.score;
+    // 缺失分不按 0 参与 MMR 比较；没有可比值时保留上游顺序和上限截取。
+    if (score === undefined) return undefined;
+    scored.push({ score, item });
+  }
+  return scored;
+}
+
+function imageCandidateDomain(candidate: ScoredImageCandidate): string | undefined {
+  return candidate.item.url ? registeredDomainOfUrl(candidate.item.url) : undefined;
+}
+
 /**
  * 图片查询的排序：不 embedding、不召回语料；沿用 rerank 的 `score × boost` 顺序；
  * 多样性开启时只保留同注册域上限。
@@ -214,19 +236,42 @@ export function selectImageResults(
   diversity: { enabled: boolean; mmrLambda: number; maxPerDomain: number },
 ): CleanedResult[] {
   if (!diversity.enabled) return results.slice(0, limit);
-  const scored: Array<{ score: number; item: CleanedResult }> = [];
-  for (const item of results) {
-    const score = item.rerankScore ?? item.fusionScore ?? item.score;
-    // 缺失分不按 0 参与 MMR 比较；没有可比值时保留上游顺序和上限截取。
-    if (score === undefined) return results.slice(0, limit);
-    scored.push({ score, item });
-  }
+  const scored = imageCandidates(results);
+  if (!scored) return results.slice(0, limit);
   return mmrSelect(
     scored,
     limit,
     { mmrLambda: diversity.mmrLambda, maxPerDomain: diversity.maxPerDomain },
-    (c) => c.item.url ? registeredDomainOfUrl(c.item.url) : undefined,
+    imageCandidateDomain,
   ).map((c) => c.item);
+}
+
+/**
+ * 带完整可遍历排序快照的图片选择：第一页严格沿用 selectImageResults；
+ * 后续候选按原顺序补齐且继续遵守同域上限，不做全量 MMR。
+ */
+export function selectImageResultsWithAll(
+  results: CleanedResult[],
+  limit: number,
+  diversity: { enabled: boolean; mmrLambda: number; maxPerDomain: number },
+): { ranked: CleanedResult[]; allRanked: CleanedResult[] } {
+  if (!diversity.enabled) {
+    const allRanked = results.slice();
+    return { ranked: allRanked.slice(0, limit), allRanked };
+  }
+  const scored = imageCandidates(results);
+  if (!scored) {
+    const allRanked = results.slice();
+    return { ranked: allRanked.slice(0, limit), allRanked };
+  }
+  const { ordered } = mmrSelectWithTail(
+    scored,
+    limit,
+    { mmrLambda: diversity.mmrLambda, maxPerDomain: diversity.maxPerDomain },
+    imageCandidateDomain,
+  );
+  const allRanked = ordered.map((c) => c.item);
+  return { ranked: allRanked.slice(0, limit), allRanked };
 }
 
 /** query 里给出的图源地址是否可用：`new URL` 能解析且协议是 http/https。 */
