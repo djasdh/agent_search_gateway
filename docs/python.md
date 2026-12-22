@@ -81,7 +81,7 @@ print(summary)
 | `kind` | 预装模块 | 解析结果 |
 |---|---|---|
 | `json` | `json_repair`、`mistune` | JSON 对象或数组，优先解析标记为 JSON 的 Markdown 围栏，允许部分格式错误 |
-| `date` | `dateutil` | 中文或 ISO 日历日期，返回 `datetime.date` |
+| `date` | `dateutil` | 年月日、ISO 日期、英文月份及年月日顺序的斜线或点号分隔格式，返回 `datetime.date` |
 | `number` | `babel.numbers` | 可带千分位的数字，返回 `Decimal` |
 | `table` | `mistune` | Markdown 表格，返回字典列表 |
 
