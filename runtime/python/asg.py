@@ -383,7 +383,9 @@ def search(query, **kwargs):
         搜索结果对象：可按 result["results"] 取当前页候选列表，按
         result["search_id"] 等读取分页元数据（page、page_size、total、total_pages、
         partial：部分源失败/未完成或预算耗尽时为 True，完整结果与正常空命中为 False，
-        翻页读取同一快照沿用该标记）；结果顶层另含 "answers"（直接回答）、
+        翻页读取同一快照沿用该标记）；存在部分成功提示时顶层另含非空 "warnings"
+        字符串数组，无提示时省略该键，首次、显式 page 与 fields 投影均保留。
+        结果顶层另含 "answers"（直接回答）、
         "corrections"（拼写纠正）、"suggestions"（搜索建议）、"infoboxes"（信息框）
         四个列表：第一页携带本次来源已校验的展示元数据，未提供时为空数组 []；后续页
         不重复附加内容，四项均为 []。不暴露逐条展示、内部调度或诊断字段。支持

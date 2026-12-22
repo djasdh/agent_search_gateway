@@ -378,9 +378,13 @@ export function createPythonBridge(deps: {
       );
       const results = (outcome.results ?? []).map(publicCandidate);
       if (outcome.pagination) {
+        const warnings = Array.isArray(outcome.warnings) && outcome.warnings.length > 0
+          ? outcome.warnings
+          : undefined;
         return {
           ...outcome.pagination,
           ...(outcome.partial !== undefined ? { partial: outcome.partial } : {}),
+          ...(warnings !== undefined ? { warnings } : {}),
           results,
         };
       }

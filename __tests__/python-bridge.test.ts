@@ -229,6 +229,44 @@ describe("python bridge", () => {
     });
   });
 
+  it("search 分页仅在非空 warnings 时返回字符串数组，空或无警告保持原样", async () => {
+    const { bridge, search } = createBridge();
+    const signal = new AbortController().signal;
+    const pagination = { search_id: "srch_warn", page: 1, page_size: 2, total: 2, total_pages: 1 };
+    const warnings = [
+      "本次结果不完整（部分源失败或未完成）。",
+      "已执行 site: 主机名约束（example.com）。",
+    ];
+
+    search.mockResolvedValueOnce({
+      ok: true,
+      text: "",
+      pagination,
+      partial: true,
+      warnings,
+      results: [],
+    });
+    const withWarnings = await bridge("search", { query: "警告" }, signal);
+    expect(withWarnings).toEqual({ ...pagination, partial: true, warnings, results: [] });
+
+    search.mockResolvedValueOnce({
+      ok: true,
+      text: "",
+      pagination,
+      partial: false,
+      warnings: [],
+      results: [],
+    });
+    const emptyWarnings = await bridge("search", { query: "空警告" }, signal);
+    expect(emptyWarnings).toEqual({ ...pagination, partial: false, results: [] });
+    expect(emptyWarnings).not.toHaveProperty("warnings");
+
+    search.mockResolvedValueOnce({ ok: true, text: "", pagination, results: [] });
+    const noWarnings = await bridge("search", { query: "无警告" }, signal);
+    expect(noWarnings).toEqual({ ...pagination, results: [] });
+    expect(noWarnings).not.toHaveProperty("warnings");
+  });
+
   it("search 显式 page 拒绝非法值和其它搜索参数且不调用后端", async () => {
     const { bridge, search } = createBridge();
     const signal = new AbortController().signal;

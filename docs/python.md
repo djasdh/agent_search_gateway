@@ -245,8 +245,11 @@ if any(item["available"] and item["capability"]["category"] == "videos"
     "infoboxes": [],       # 信息框
     "results": [...],      # 当前页候选列表
     "partial": False,      # 部分源失败/未完成或预算耗尽时为 True；正常空命中为 False，翻页沿用同一标记
+    "warnings": [...],     # 部分成功/结果提示；仅存在提示时为非空字符串数组，无提示时省略该键
 }
 ```
+
+`warnings` 在存在部分成功或结果提示（如部分源失败、预算耗尽、`site:` 约束）时为非空字符串数组，无提示时省略该键；首次、显式 `page` 与 `fields` 投影均保留，翻页读取沿用首次保存的提示。
 
 `answers`、`corrections`、`suggestions`、`infoboxes` 是第一页顶层的已校验展示元数据数组，未提供时为空数组；第一页快照跨重启保留这些字段。后续页不重复附加内容，四项均为空数组；逐条展示对齐（`display.items`）、内部调度与诊断字段不会暴露。
 
