@@ -750,9 +750,9 @@ function expectSearchToolContract(tool: { description?: string; inputSchema: unk
     "fields",
     "image_path",
     "language",
+    "limit",
     "match",
     "min_score",
-    "num_results",
     "page",
     "query",
     "recall_limit",
@@ -761,6 +761,9 @@ function expectSearchToolContract(tool: { description?: string; inputSchema: unk
     "timeout_ms",
     "variants",
   ]);
+  expect(props.engines).toMatchObject({ type: "array", minItems: 1, items: { type: "string" } });
+  expect(props.categories).toMatchObject({ type: "array", minItems: 1, items: { type: "string" } });
+  expect(props.limit).toMatchObject({ type: "integer", minimum: 1 });
   const description = tool.description ?? "";
   expect(description).toContain("search_capabilities");
   expect(description).not.toMatch(
@@ -1231,8 +1234,8 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
 
     const mcpSearch = await callGatewaySearch(fixture.gateway.client, {
       query: "cap-mcp",
-      categories: mcpRow.capability.category,
-      engines: mcpRow.sourceId,
+      categories: [mcpRow.capability.category],
+      engines: [mcpRow.sourceId],
     });
     expect(mcpSearch.isError, mcpSearch.text).toBe(false);
     expect(mcpSearch.text).toContain("vendor summary cap-mcp");
@@ -1244,8 +1247,8 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
 
     const searxSearch = await callGatewaySearch(fixture.gateway.client, {
       query: "cap-searx",
-      categories: searxRow.capability.category,
-      engines: searxRow.sourceId,
+      categories: [searxRow.capability.category],
+      engines: [searxRow.sourceId],
     });
     expect(searxSearch.isError, searxSearch.text).toBe(false);
     expect(searxSearch.text).toContain("searx summary cap-searx");
@@ -1253,8 +1256,8 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
 
     const pluginSearch = await callGatewaySearch(fixture.gateway.client, {
       query: "cap-plugin",
-      categories: pluginRow.capability.category,
-      engines: pluginRow.sourceId,
+      categories: [pluginRow.capability.category],
+      engines: [pluginRow.sourceId],
     });
     expect(pluginSearch.isError, pluginSearch.text).toBe(false);
     expect(pluginSearch.text).toContain("GUIDE_HIT:cap-plugin:couple_date");

@@ -437,7 +437,7 @@ const searchZhihuSchema = z
 export const searchSchema = z
   .object({
     max_results: z.number().int().positive().max(50).default(10),
-    // num_results 的单一上限：agent 请求超过即按此截断（不报错），末尾附加说明
+    // limit 的单一上限：agent 请求超过即按此截断（不报错），末尾附加说明
     max_results_cap: z.number().int().positive().max(1000).default(50),
     // 仅供未声明默认数量的计数型源使用，独立于最终输出上限。
     recall_limit: z.number().int().positive().max(1000).default(10),

@@ -86,7 +86,7 @@ function searchId(text: string) {
 }
 
 it("MCP 通过显式页码跨重启读取固定结果，Python 复用其 ID，无页码的 ID 是新查询", async () => {
-  const first = await search({ query: "sample", engines: "local", num_results: 3 });
+  const first = await search({ query: "sample", engines: ["local"], limit: 3 });
   const query = searchId(first);
   expect(first).toContain("第 1/3 页 · 共 7 条 · 每页 3 条");
   expect(first).not.toContain("条目3");
@@ -118,10 +118,13 @@ print(json.dumps({"refs": [row["ref"] for row in rows], "page": rows["page"], "t
   expect(second).toContain("4. [条目3]");
   expect(second).not.toContain("条目6");
   expect(await search({ query, page: 4 }, true)).toContain("SEARCH_PAGE_OUT_OF_RANGE");
-  expect(await search({ query, page: 2, num_results: 4 }, true)).toContain("SEARCH_INVALID");
+  expect(await search({ query, page: 2, limit: 4 }, true)).toContain("SEARCH_INVALID");
+  const oldParam = await search({ query, page: 2, num_results: 4 }, true);
+  expect(oldParam).toContain("num_results");
+  expect(oldParam).toContain("limit");
   expect(await search({ query: "missing", page: 1 }, true)).toContain("SEARCH_PAGE_NOT_FOUND");
   expect(queries).toEqual(["sample"]);
-  expect(searchId(await search({ query, engines: "local" }))).not.toBe(query);
+  expect(searchId(await search({ query, engines: ["local"] }))).not.toBe(query);
   expect(queries).toEqual(["sample", query]);
 });
 
@@ -166,7 +169,7 @@ print('ok')`;
 it("每页 5 条时连续两页拼出同一冻结结果集的前十条且不重新请求上游", async () => {
   const resultIndexes = (text: string) =>
     [...text.matchAll(/^\d+\. \[条目(\d+)\]/gm)].map((match) => Number(match[1]));
-  const first = await search({ query: "many", engines: "local", num_results: 5 });
+  const first = await search({ query: "many", engines: ["local"], limit: 5 });
   const query = searchId(first);
   expect(first).toContain("第 1/3 页 · 共 12 条 · 每页 5 条");
   expect(resultIndexes(first)).toEqual([0, 1, 2, 3, 4]);
@@ -181,7 +184,7 @@ it("每页 5 条时连续两页拼出同一冻结结果集的前十条且不重�
 });
 
 it("空结果也有唯一 ID，可重读第一页", async () => {
-  const first = await search({ query: "empty", engines: "local" });
+  const first = await search({ query: "empty", engines: ["local"] });
   expect(first).toContain("第 1/1 页 · 共 0 条");
   expect(await search({ query: searchId(first), page: 1 })).toBe(first);
   expect(queries).toEqual(["empty"]);
@@ -189,7 +192,7 @@ it("空结果也有唯一 ID，可重读第一页", async () => {
 
 
 it("Python 第一页顶层与 MCP 展示同一份已校验元数据，跨重启重读有效且后续页为空数组", async () => {
-  const first = await search({ query: "meta", engines: "local", num_results: 3 });
+  const first = await search({ query: "meta", engines: ["local"], limit: 3 });
   const query = searchId(first);
   for (const fragment of [
     "## 直接回答", "- 直接回答", "- 带链接回答", "  - 来源: https://answer.example/doc",

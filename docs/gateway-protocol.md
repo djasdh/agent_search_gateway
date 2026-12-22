@@ -342,7 +342,7 @@ search(query: string, options: SourceSearchOptions, ctx)
 
 ### 4.1 显式模糊搜索
 
-`search` 可用 `match: "fuzzy"` 近似解析 `engines` 和 `categories`。优先使用精确标识；无法唯一确定时拒绝本次请求，可通过 `search_capabilities` 检查候选并改用精确标识。Python 示例：`search('pyhton', match='fuzzy', variants=['python'])`。
+`search` 可用 `match: "fuzzy"` 近似解析 `engines` 和 `categories` 数组。优先使用精确标识；无法唯一确定时拒绝本次请求，可通过 `search_capabilities` 检查候选并改用精确标识。Python 示例：`search('pyhton', match='fuzzy', variants=['python'])`。
 
 对普通文本查询，模糊模式会尝试规范化文本变体。也可独立指定 `variants`（最多三个非空字符串），把纠错词、别称或同义表达直接送往上游。例如 `{"query":"pyhton", "variants":["python"]}`。不同查询可能产生额外的上游调用和费用；最多追加三个变体，结果共用最终条数上限。网关不会假定上游支持特定搜索引擎的模糊查询语法。
 
@@ -365,7 +365,7 @@ search(query: string, options: SourceSearchOptions, ctx)
 - 两者都省略时，每个非空白行生成一个单元。空白行占行号，不独立产出命中。
 - `ranges` 只选取指定范围，保留段内原文和换行。范围必须有序、不重叠且不越界；非法范围会报告来源和位置，不回退到默认分行。
 - `range` 表示已分段的单元，行号指向原集合。网关不再拆分，也不按当前片段的长度重算行号。
-- 以 `(key ?? ref, version, range)` 区分命中。跨源合并保留各自的原始引用；同一对象的不同版本、不同分段分别交付。`num_results` 固定本次搜索的每页条数，不改变单源召回目标。
+- 以 `(key ?? ref, version, range)` 区分命中。跨源合并保留各自的原始引用；同一对象的不同版本、不同分段分别交付。`limit` 固定本次搜索的每页条数，不改变单源召回目标。
 - 翻页只传 `query`（搜索 ID）及 `page`（从 1 开始的整数），不重新调用来源；同时传其他搜索参数返回 `SEARCH_INVALID`。搜索 ID 不存在或过期返回 `SEARCH_PAGE_NOT_FOUND`，页码越界返回 `SEARCH_PAGE_OUT_OF_RANGE`，存储故障返回 `SEARCH_PAGE_STORAGE`。
 
 **普通网页搜索：**
@@ -564,7 +564,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 | 字段 | 类型 | 必填 | 含义 |
 | --- | --- | --- | --- |
 | `tool` | string | 是 | 能力类型：`search`、`fetch` 或 `object` |
-| `sourceId` | string | 是 | 搜索源标识、抓取 provider ID 或对象命名空间。仅搜索源标识可直接填入 `search` 的 `engines` |
+| `sourceId` | string | 是 | 搜索源标识、抓取 provider ID 或对象命名空间。仅搜索源标识可直接填入 `search` 的 `engines` 数组 |
 | `displayName` | string | 是 | 源或 provider 展示名（最多 500 字） |
 | `description` | string | 否 | 源或 provider 说明（最多 500 字） |
 | `available` | boolean | 是 | 当前本地目录判定可用（已启用、可用且无跳过原因；非上游实时探测） |
@@ -578,7 +578,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 | `search` | `{ category, requiresQuery, description?, aliases?, examples? }` |
 | `fetch` | `{ name, description?, aliases?, examples? }` |
 
-- `search` 的 `capability.category` 可直接填入 `search` 的 `categories` 参数，或按现有规则配合 `sourceId` 限定；`capability.description` 为该能力声明的说明（能力未提供说明时可回退到类别定义说明）。
+- `search` 的 `capability.category` 可直接填入 `search` 的 `categories` 数组（如 `["general"]`），或按现有规则配合 `sourceId` 限定；`capability.description` 为该能力声明的说明（能力未提供说明时可回退到类别定义说明）。
 - `fetch` 的 `capability.name` 仅用于发现。普通 URL 优先匹配平台插件，显式插件来源沿用旧规则；插件未接管时依次尝试启用的原生商业抓取源（`native:tavily` / `native:firecrawl`），最后内置 Web 兜底；显式 `native:` 来源优先，显式 `source: "builtin:web"`、`web@` 与 `ctx.fetch.page` 直达内置 Web。回退成功只附 `errorCounts`，全部失败才逐项报告；所有尝试共用取消与 `fetch.timeout_ms` 总预算。详见[使用指南](usage.md)与[普通 URL 的选源与回退](fetch-plugin-contract.md#普通-url-的选源与回退)。
 - `search` 的 `capability.aliases` 仅用于本地能力目录发现，不参与类别路由；`fetch` 的 `aliases` 同属能力元数据。
 

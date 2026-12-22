@@ -835,7 +835,7 @@ describe("单源与正式搜索的对外错误分类", () => {
           await client.connect(outbound);
           const result = await client.callTool({
             name: "search",
-            arguments: { query: "mcp classification", categories: "general", engines: spec.sourceId },
+            arguments: { query: "mcp classification", categories: ["general"], engines: [spec.sourceId] },
           });
           expect(result.isError).toBe(true);
           const content = result.content as Array<{ type: string; text?: string }>;

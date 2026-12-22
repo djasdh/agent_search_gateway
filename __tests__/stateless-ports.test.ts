@@ -163,8 +163,8 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
 
     const ok = await callGatewaySearch(gateway.client, {
       query: "http-normal",
-      categories: "general",
-      engines: "demo",
+      categories: ["general"],
+      engines: ["demo"],
       recall_limit: 7,
     });
     expect(ok.isError, ok.text).toBe(false);
@@ -175,8 +175,8 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
 
     const failed = await callGatewaySearch(gateway.client, {
       query: "tool-fail",
-      categories: "general",
-      engines: "demo",
+      categories: ["general"],
+      engines: ["demo"],
     });
     expect(failed.isError).toBe(true);
     expect(failed.text.startsWith("[SEARCH_UPSTREAM]")).toBe(true);
@@ -202,8 +202,8 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
 
     const ok = await callGatewaySearch(gateway.client, {
       query: "stdio-normal",
-      categories: "general",
-      engines: "demo",
+      categories: ["general"],
+      engines: ["demo"],
       recall_limit: 5,
     });
     expect(ok.isError, ok.text).toBe(false);
@@ -214,8 +214,8 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
 
     const failed = await callGatewaySearch(gateway.client, {
       query: "tool-fail",
-      categories: "general",
-      engines: "demo",
+      categories: ["general"],
+      engines: ["demo"],
     });
     expect(failed.isError).toBe(true);
     expect(failed.text.startsWith("[SEARCH_UPSTREAM]")).toBe(true);
@@ -241,15 +241,22 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
     });
     const loaded = loadGatewayConfig(root, config);
     const { service, metrics } = createMetricsSearchService(loaded, plugin.engines);
-    const baseArgs = {
+    const serviceArgs = {
       query: "trio-normal",
       categories: "general",
       engines: "web,demo,gateway.search:trio",
-      num_results: 20,
+      numResults: 20,
+      recallLimit: 10,
+    };
+    const mcpArgs = {
+      query: "trio-normal",
+      categories: ["general"],
+      engines: ["web", "demo", "gateway.search:trio"],
+      limit: 20,
       recall_limit: 10,
     };
 
-    const fused = await service.search(baseArgs);
+    const fused = await service.search(serviceArgs);
     expect(fused.ok, fused.text).toBe(true);
     expect(resultUrls(fused)).toEqual(TRIO_URLS);
     expect(renderedResultHeader(fused.text)).toMatchObject({ count: 5 });
@@ -269,7 +276,7 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
     searx.clear();
     mcp.clear();
     clearTrioPluginLog(plugin.logPath);
-    const incomplete = await service.search({ ...baseArgs, query: "trio-bad-json" });
+    const incomplete = await service.search({ ...serviceArgs, query: "trio-bad-json" });
     expect(incomplete.ok, incomplete.text).toBe(true);
     expect(resultUrls(incomplete)).toEqual(TRIO_URLS.slice(0, 4));
     const incompleteMetric = metrics.at(-1)!;
@@ -285,7 +292,7 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
     searx.clear();
     mcp.clear();
     clearTrioPluginLog(plugin.logPath);
-    const viaMcp = await callGatewaySearch(gateway.client, baseArgs);
+    const viaMcp = await callGatewaySearch(gateway.client, mcpArgs);
     expect(viaMcp.isError, viaMcp.text).toBe(false);
     expect(renderedResultHeader(viaMcp.text)).toMatchObject({ count: 5 });
     expect(parseRenderedResults(viaMcp.text).map((item) => item.url).sort()).toEqual(TRIO_URLS);
@@ -297,7 +304,7 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
     mcp.clear();
     clearTrioPluginLog(plugin.logPath);
     const badViaMcp = await callGatewaySearch(gateway.client, {
-      ...baseArgs,
+      ...mcpArgs,
       query: "trio-bad-json",
     });
     expect(badViaMcp.isError, badViaMcp.text).toBe(false);
@@ -331,8 +338,8 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
 
     const fromA = await callGatewaySearch(gateway.client, {
       query: "dual-a",
-      categories: "general",
-      engines: "webA",
+      categories: ["general"],
+      engines: ["webA"],
     });
     expect(fromA.isError, fromA.text).toBe(false);
     expect(fromA.text).toContain("Alpha Hit");
@@ -342,8 +349,8 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
 
     const fromB = await callGatewaySearch(gateway.client, {
       query: "dual-b",
-      categories: "general",
-      engines: "webB",
+      categories: ["general"],
+      engines: ["webB"],
     });
     expect(fromB.isError, fromB.text).toBe(false);
     expect(fromB.text).toContain("Beta Hit");
@@ -353,8 +360,8 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
 
     const fromBoth = await callGatewaySearch(gateway.client, {
       query: "dual-both",
-      categories: "general",
-      engines: "webA,webB",
+      categories: ["general"],
+      engines: ["webA", "webB"],
     });
     expect(fromBoth.isError, fromBoth.text).toBe(false);
     expect(fromBoth.text).toContain("Alpha Hit");
@@ -393,7 +400,7 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
     await health.text();
     const reply = await callGatewaySearch(gateway.client, {
       query: "only-mcp",
-      categories: "general",
+      categories: ["general"],
     });
     expect(reply.isError, reply.text).toBe(false);
     expectVendorWebMarkdown(reply.text, "https://vendor.example/only-mcp", "vendor summary only-mcp");
@@ -444,8 +451,8 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
 
     const reply = await callGatewaySearch(gateway.client, {
       query: "unknown-id",
-      categories: "general",
-      engines: "missing",
+      categories: ["general"],
+      engines: ["missing"],
     });
     expect(reply.isError).toBe(true);
     expect(reply.text.startsWith("[SEARCH_INVALID]")).toBe(true);

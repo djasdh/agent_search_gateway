@@ -63,7 +63,7 @@ echo "===== 1. 搜索压测（并发 2，5 个查询） ====="
 for i in 1 2 3 4 5; do
   Q="test query $i"
   T0=$(date +%s%N)
-  mcp_call "$SID" $((100+i)) search "{\"query\":\"$Q\",\"num_results\":5}" >/dev/null
+  mcp_call "$SID" $((100+i)) search "{\"query\":\"$Q\",\"limit\":5}" >/dev/null
   T1=$(date +%s%N)
   echo "  search[$i]: $(( (T1-T0)/1000000 ))ms"
 done

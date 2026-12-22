@@ -39,10 +39,10 @@ function fakeMcpServer(): McpServer {
         image_path: z.string().optional(),
         language: z.string().optional(),
         safesearch: z.string().optional(),
-        categories: z.string().optional(),
-        engines: z.string().optional(),
+        categories: z.array(z.string()).optional(),
+        engines: z.array(z.string()).optional(),
         min_score: z.number().optional(),
-        num_results: z.number().optional(),
+        limit: z.number().optional(),
         recall_limit: z.number().optional(),
         fanout: z.number().optional(),
         match: z.enum(["fuzzy"]).optional(),
@@ -185,9 +185,9 @@ describe("asg search / fetch 数据面命令", () => {
     const result = await asSearch(root, [
       "hello world",
       "--categories",
-      "news",
+      "news,general",
       "--engines",
-      "google",
+      "google,bing",
       "--language",
       "zh-CN",
       "--safesearch",
@@ -214,11 +214,11 @@ describe("asg search / fetch 数据面命令", () => {
     expect(typeof data.elapsed_ms).toBe("number");
     expect(JSON.parse(data.text)).toEqual({
       query: "hello world",
-      categories: "news",
-      engines: "google",
+      categories: ["news", "general"],
+      engines: ["google", "bing"],
       language: "zh-CN",
       safesearch: "1",
-      num_results: 5,
+      limit: 5,
       recall_limit: 20,
       fanout: 2,
       min_score: 0.4,
@@ -266,6 +266,22 @@ describe("asg search / fetch 数据面命令", () => {
         code: "UNEXPECTED",
         exitCode: 2,
         message: expect.stringContaining("--variants"),
+      });
+    }
+    expect(lastCall).toBeUndefined();
+  });
+
+  it("search 拒绝 --categories / --engines 的空项", async () => {
+    const root = makeRoot();
+    for (const [flag, value] of [
+      ["--categories", "news,"],
+      ["--engines", ",google"],
+      ["--engines", "google, "],
+    ] as const) {
+      await expect(asSearch(root, ["x", flag, value])).rejects.toMatchObject({
+        code: "UNEXPECTED",
+        exitCode: 2,
+        message: expect.stringContaining(flag),
       });
     }
     expect(lastCall).toBeUndefined();
@@ -390,7 +406,7 @@ describe("asg search / fetch 数据面命令", () => {
     expect(JSON.parse(data.text)).toEqual({
       query: "",
       image_path: path.resolve("./test.jpg"),
-      categories: "search_by_image",
+      categories: ["search_by_image"],
     });
   });
 
@@ -414,7 +430,7 @@ describe("asg search / fetch 数据面命令", () => {
   it("只有 --categories 时允许空 query（如 weibo_hot）", async () => {
     const root = makeRoot();
     await asSearch(root, ["--categories", "weibo_hot"]);
-    expect(lastCall).toEqual({ tool: "search", args: { query: "", categories: "weibo_hot" } });
+    expect(lastCall).toEqual({ tool: "search", args: { query: "", categories: ["weibo_hot"] } });
   });
 
   it("-- 之后的 token 当作 query，不按选项解析", async () => {
@@ -515,7 +531,7 @@ describe("asg search / fetch 数据面命令", () => {
     await asSearch(root, ["x", "--fanout", "2", "--num-results", "3"]);
     expect(lastCall).toEqual({
       tool: "search",
-      args: { query: "x", num_results: 3, fanout: 2 },
+      args: { query: "x", limit: 3, fanout: 2 },
     });
   });
 

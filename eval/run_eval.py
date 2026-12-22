@@ -269,7 +269,7 @@ def main() -> None:
     rows = []
     for i, case in enumerate(cases, 1):
         params = case.get("params", {})
-        arguments = {"query": case["query"], "num_results": args.num_results}
+        arguments = {"query": case["query"], "limit": args.num_results}
         arguments.update(params)
         text, wall_ms, ok = mcp_search(arguments)
         hosts = extract_domains(text, args.k)

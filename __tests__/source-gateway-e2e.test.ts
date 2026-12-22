@@ -695,9 +695,9 @@ describe("来源网关真实入口：Tavily/Firecrawl 本地协议与共享预�
       name: "search",
       arguments: {
         query: "firecrawl local query",
-        engines: firecrawlSearchId,
-        categories: "general",
-        num_results: 1,
+        engines: [firecrawlSearchId],
+        categories: ["general"],
+        limit: 1,
       },
     });
     expect(firecrawlSearch.isError).not.toBe(true);
@@ -761,9 +761,9 @@ describe("来源网关真实入口：Tavily/Firecrawl 本地协议与共享预�
       name: "search",
       arguments: {
         query: "shared firecrawl",
-        engines: firecrawlSearchId,
-        categories: "general",
-        num_results: 1,
+        engines: [firecrawlSearchId],
+        categories: ["general"],
+        limit: 1,
       },
     });
     expect(firecrawlSearch.isError).not.toBe(true);

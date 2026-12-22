@@ -57,7 +57,7 @@ search:
     #     billing: billing
     #   timeout_ms: 15000
   max_results: 10
-  # num_results 的单一上限：agent 请求超过即按此截断（不报错），并在结果末尾附加说明。
+  # limit 的单一上限：agent 请求超过即按此截断（不报错），并在结果末尾附加说明。
   max_results_cap: 50
   recall_limit: 10        # 计数型源未声明默认值时的召回量，与最终返回条数独立
   max_result_chars: 500

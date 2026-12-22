@@ -123,8 +123,76 @@ it("search schema 将 fields 声明为可选非空枚举数组", async () => {
   expect(tool!.description).toContain("fields");
 });
 
+it("search schema 使用 limit 与非空字符串数组 engines/categories，不保留旧字段", async () => {
+  const { tools } = await client.listTools();
+  const tool = tools.find((item) => item.name === "search");
+  expect(tool).toBeTruthy();
+  const schema = tool!.inputSchema as unknown as {
+    properties: Record<string, { type?: string; minItems?: number; items?: { type?: string } }>;
+    additionalProperties?: boolean;
+  };
+  expect(Object.keys(schema.properties).sort()).toEqual([
+    "categories",
+    "engines",
+    "fanout",
+    "fields",
+    "image_path",
+    "language",
+    "limit",
+    "match",
+    "min_score",
+    "page",
+    "query",
+    "recall_limit",
+    "safesearch",
+    "scope",
+    "timeout_ms",
+    "variants",
+  ]);
+  expect(schema.properties).not.toHaveProperty("num_results");
+  expect(schema.additionalProperties).toBe(false);
+  for (const field of ["engines", "categories"] as const) {
+    expect(schema.properties[field]).toMatchObject({
+      type: "array",
+      minItems: 1,
+      items: { type: "string" },
+    });
+  }
+  expect(schema.properties.limit).toMatchObject({ type: "integer", minimum: 1 });
+});
+
+it("旧搜索参数与非法数组元素在参数校验阶段被明确拒绝", async () => {
+  const cases: Array<Record<string, unknown>> = [
+    { num_results: 3 },
+    { engines: "local" },
+    { categories: "general" },
+    { engines: [] },
+    { categories: [] },
+    { engines: ["local", "exa,news"] },
+    { categories: ["general", "  "] },
+  ];
+  for (const args of cases) {
+    const result = await callSearch({ query: "invalid-params", ...args });
+    const text = textOf(result);
+    expect(result.isError, JSON.stringify(args)).toBe(true);
+    expect(text, JSON.stringify(args)).toContain("Input validation error");
+  }
+  const renamed = await callSearch({ query: "old-limit", num_results: 3 });
+  expect(textOf(renamed)).toContain("num_results");
+  expect(textOf(renamed)).toContain("limit");
+  const oldEngines = await callSearch({ query: "old-engines", engines: "local" });
+  expect(textOf(oldEngines)).toContain('["exa"]');
+  const oldCategories = await callSearch({ query: "old-categories", categories: "general" });
+  expect(textOf(oldCategories)).toContain('["general"]');
+  const comma = await callSearch({ query: "comma", engines: ["local,web"] });
+  expect(textOf(comma)).toContain("不能包含逗号");
+  const blank = await callSearch({ query: "blank", categories: ["   "] });
+  expect(textOf(blank)).toContain("不能为空");
+  expect(requests).toEqual([]);
+});
+
 it("新查询未传 fields 保持默认 Markdown，指定 fields 只展示所选字段与分页信息", async () => {
-  const plain = await searchOk({ query: "plain", engines: "local", num_results: 3 });
+  const plain = await searchOk({ query: "plain", engines: ["local"], limit: 3 });
   expect(plain).toContain("# Search: plain");
   expect(plain).toContain("## 结果");
   expect(plain).toContain("1. [HeadlineAlpha0](https://fixture.test/item-0?token=Delta0)");
@@ -133,8 +201,8 @@ it("新查询未传 fields 保持默认 Markdown，指定 fields 只展示所选
 
   const selected = await searchOk({
     query: "selected",
-    engines: "local",
-    num_results: 3,
+    engines: ["local"],
+    limit: 3,
     fields: ["title"],
   });
   expect(selected).toContain("HeadlineAlpha0");
@@ -149,7 +217,7 @@ it("新查询未传 fields 保持默认 Markdown，指定 fields 只展示所选
 });
 
 it("fields 可与显式 page 组合读取快照，不重新请求上游", async () => {
-  const first = await searchOk({ query: "paged", engines: "local", num_results: 3 });
+  const first = await searchOk({ query: "paged", engines: ["local"], limit: 3 });
   const id = searchIdOf(first);
   expect(requests).toEqual(["paged"]);
 
@@ -167,8 +235,8 @@ it("fields 可与显式 page 组合读取快照，不重新请求上游", async 
 
   const fieldsFirst = await searchOk({
     query: "paged-fields",
-    engines: "local",
-    num_results: 3,
+    engines: ["local"],
+    limit: 3,
     fields: ["title"],
   });
   const fieldsId = searchIdOf(fieldsFirst);
@@ -180,7 +248,7 @@ it("fields 可与显式 page 组合读取快照，不重新请求上游", async 
   expect(defaultSecond).toContain("第 2/3 页 · 共 7 条 · 每页 3 条");
   expect(requests).toEqual(["paged", "paged-fields"]);
 
-  const empty = await searchOk({ query: "empty", engines: "local", fields: ["title"] });
+  const empty = await searchOk({ query: "empty", engines: ["local"], fields: ["title"] });
   expect(empty).toContain("第 1/1 页 · 共 0 条");
 });
 
@@ -189,7 +257,7 @@ it("非法 fields 在参数校验阶段被拒绝且不访问上游", async () =>
   for (const fields of invalidValues) {
     const result = await callSearch({
       query: "invalid-fields",
-      engines: "local",
+      engines: ["local"],
       fields,
     });
     const text = textOf(result);
@@ -201,8 +269,8 @@ it("非法 fields 在参数校验阶段被拒绝且不访问上游", async () =>
 });
 
 it("失败页保持原错误，不被 fields 渲染替换", async () => {
-  const plain = await callSearch({ query: "fail", engines: "local" });
-  const withFields = await callSearch({ query: "fail", engines: "local", fields: ["ref"] });
+  const plain = await callSearch({ query: "fail", engines: ["local"] });
+  const withFields = await callSearch({ query: "fail", engines: ["local"], fields: ["ref"] });
   expect(plain.isError).toBe(true);
   expect(withFields.isError).toBe(true);
   expect(textOf(withFields)).toBe(textOf(plain));
@@ -216,8 +284,8 @@ it("失败页保持原错误，不被 fields 渲染替换", async () => {
 it("指定 fields 时保留必要警告", async () => {
   const text = await searchOk({
     query: "site-sample site:fixture.test",
-    engines: "local",
-    num_results: 3,
+    engines: ["local"],
+    limit: 3,
     fields: ["title"],
   });
   expect(text).toContain("HeadlineAlpha0");

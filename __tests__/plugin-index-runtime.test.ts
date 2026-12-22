@@ -103,7 +103,7 @@ function textOf(result: unknown): string {
 async function searchVia(client: Client, query: string, id: string): Promise<unknown> {
   return await client.callTool({
     name: "search",
-    arguments: { query, categories: id, engines: `gateway.search:${id}` },
+    arguments: { query, categories: [id], engines: [`gateway.search:${id}`] },
   });
 }
 
@@ -180,8 +180,8 @@ describe("插件向量索引配置与入口契约", () => {
     const searchTool = listed.tools.find((tool) => tool.name === "search")!;
     const searchProps = (searchTool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
     expect(Object.keys(searchProps).sort()).toEqual([
-      "categories", "engines", "fanout", "fields", "image_path", "language", "match",
-      "min_score", "num_results", "page", "query", "recall_limit", "safesearch", "scope",
+      "categories", "engines", "fanout", "fields", "image_path", "language", "limit",
+      "match", "min_score", "page", "query", "recall_limit", "safesearch", "scope",
       "timeout_ms", "variants",
     ]);
     const fetchTool = listed.tools.find((tool) => tool.name === "fetch")!;

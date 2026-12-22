@@ -135,7 +135,7 @@ afterEach(async () => {
 
 describe("搜索 timeout_ms 与部分完成", () => {
   it("MCP 搜索预算到期保留快源结果，翻页复用同一快照并拒绝显式页携带 timeout_ms", async () => {
-    const first = await callSearch({ query: "partial", num_results: 2, timeout_ms: 120 });
+    const first = await callSearch({ query: "partial", limit: 2, timeout_ms: 120 });
     expect(first.response.isError, first.text).toBe(false);
     expect(first.text).toContain("快源1");
     expect(first.text).toContain("快源2");
@@ -180,7 +180,7 @@ describe("搜索 timeout_ms 与部分完成", () => {
     await closeGatewayRuntime();
     await connect({ search: { request_timeout_ms: 120 } });
 
-    const result = await callSearch({ query: "partial", num_results: 2 });
+    const result = await callSearch({ query: "partial", limit: 2 });
     expect(result.response.isError, result.text).toBe(false);
     expect(result.text).toContain("快源1");
     expect(result.text).toContain("请求预算已耗尽，结果可能不完整。");

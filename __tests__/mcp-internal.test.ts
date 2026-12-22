@@ -453,8 +453,8 @@ describe("内部 MCP 调用服务", () => {
       name: "search",
       arguments: {
         query: JSON.stringify({ op: "call", sourceId: "vendor", args: internalArgs }),
-        categories: "mcpbridge",
-        engines: "gateway.search:mcp_bridge",
+        categories: ["mcpbridge"],
+        engines: ["gateway.search:mcp_bridge"],
       },
     });
     const internalText = callToolText(internal);
@@ -464,7 +464,7 @@ describe("内部 MCP 调用服务", () => {
 
     const generic = await gateway.client.callTool({
       name: "search",
-      arguments: { query: "search-query", categories: "general", engines: "vendor", recall_limit: 5 },
+      arguments: { query: "search-query", categories: ["general"], engines: ["vendor"], recall_limit: 5 },
     });
     const genericText = callToolText(generic);
     expect(generic.isError, genericText).not.toBe(true);

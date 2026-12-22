@@ -23,7 +23,7 @@ source_state:
 
 ### 搜索翻页
 
-首次调用 `search` 传 `{"query":"Python asyncio","num_results":5}`。MCP `search` 仍返回 Markdown 文本，页尾给出搜索 ID、当前页/总页数、总条数、每页条数与 7 天有效期。翻页时只传 `query`（替换为返回的搜索 ID）和 `page`（可另传 `fields` 限定展示字段），例如 `{"query":"上次返回的搜索 ID","page":2}`。CLI 对应 `asg search <搜索ID> --page 2`。
+首次调用 `search` 传 `{"query":"Python asyncio","limit":5}`；`engines`、`categories` 为非空字符串数组（每项非空且不含逗号），例如 `{"query":"Python asyncio","limit":5,"engines":["web"],"categories":["general"]}`。旧参数 `num_results` 与字符串形式的 `engines`/`categories` 会被拒绝并提示正确写法。MCP `search` 仍返回 Markdown 文本，页尾给出搜索 ID、当前页/总页数、总条数、每页条数与 7 天有效期。翻页时只传 `query`（替换为返回的搜索 ID）和 `page`（可另传 `fields` 限定展示字段），例如 `{"query":"上次返回的搜索 ID","page":2}`。CLI 对应 `asg search <搜索ID> --page 2`。
 
 页码从 1 开始，可跳页或重读，页宽按首次搜索实际生效的数量固定。传 `page` 只读同一批已排序结果，不请求上游、不推进轮换。省略 `page` 始终发起新搜索，即使 `query` 是一个搜索 ID。同时传其他搜索参数（显式翻页仅可额外携带 `fields`）、ID 不存在或过期、页码越界时返回错误。
 

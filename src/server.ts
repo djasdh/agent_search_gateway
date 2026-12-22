@@ -94,6 +94,85 @@ const SEARCH_RESULT_FIELDS = [
   "image_source",
 ] as const;
 
+const SEARCH_LIST_EXAMPLES = { engines: "exa", categories: "general" } as const;
+
+function searchListSchema(label: "engines" | "categories") {
+  const item = z
+    .string(`${label} 的每一项必须是字符串`)
+    .refine((value) => value.trim().length > 0, `${label} 的每一项不能为空`)
+    .refine((value) => !value.includes(","), `${label} 的每一项不能包含逗号`);
+  return z
+    .array(item, `${label} 必须是字符串数组，例如 ["${SEARCH_LIST_EXAMPLES[label]}"]`)
+    .min(1, `${label} 至少包含一项`);
+}
+
+function searchInputError(issue: { code: string; keys?: readonly string[] }): string | undefined {
+  if (issue.code !== "unrecognized_keys" || !issue.keys?.includes("num_results")) {
+    return undefined;
+  }
+  return 'num_results 已更名为 limit，请改用 {"limit": 5}';
+}
+
+const searchInputSchema = z.strictObject(
+  {
+    query: z
+      .string()
+      .optional()
+      .describe("搜索关键词；翻页时填搜索 ID。以图搜图时可直接给图片 URL（http/https）或 file@ 引用，与 image_path 二选一"),
+    page: z.number().int().positive().optional()
+      .describe("从 1 开始的页码。翻页只传 query（搜索 ID）和 page（可另传 fields），沿用首次搜索的每页条数，不重新请求来源。"),
+    timeout_ms: z
+      .number()
+      .int()
+      .positive()
+      .max(MAX_TIMER_DELAY_MS)
+      .optional()
+      .describe("本次搜索的总时间预算（毫秒），默认使用网关配置。超时后返回已完成的结果。"),
+    image_path: z
+      .string()
+      .optional()
+      .describe("以图搜图：网关可读取的本地图片路径，无需预先调用 publish()，与 query 里的图片 URL / file@ 引用二选一；需配合 search_capabilities（tool=\"search\"）中无需关键词的以图搜图类别；仅 publish 启用且实际选中需要公网图床的源时发布"),
+    language: z.string().optional().describe("语言代码，如 en/zh-CN，省略时使用源默认值"),
+    safesearch: z.enum(["0", "1", "2"]).optional().describe("安全搜索：0 无/1 中/2 严"),
+    categories: searchListSchema("categories")
+      .optional()
+      .describe("搜索类别数组，使用 search_capabilities 返回的 capability.category 或“源标识:类别”"),
+    engines: searchListSchema("engines")
+      .optional()
+      .describe("显式源标识数组，使用 search_capabilities 返回的 sourceId（支持具名子源）"),
+    scope: searchScopeSchema
+      .optional()
+      .describe("限定在该对象内搜索；依赖已加载且该类型声明 searchable:true 的对象插件，不支持、版本不符或选源冲突时拒绝且不回退全局搜索"),
+    match: z.enum(["fuzzy"]).optional().describe("可选匹配模式：fuzzy 按能力目录近似匹配 engines/categories 并自动生成安全的查询变体；省略时保持精确"),
+    variants: z.array(z.string().refine((v) => v.trim().length > 0, "不能为空")).max(3).optional().describe("可选额外查询变体（最多 3 个非空字符串），与原 query 去重后真实多次检索并统一融合/计费/limit"),
+    min_score: z.number().min(0).max(1).optional().describe("最低相关度分数 0-1"),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .optional()
+      .describe("每页条数，超过 search.max_results_cap 时截断；翻页沿用首次页宽"),
+    recall_limit: z.number().int().min(1).max(1000).optional()
+      .describe("单个搜索源的召回目标，省略时使用源默认行为；是否可调及实际数量取决于源能力"),
+    fanout: z
+      .number()
+      .int()
+      .min(1)
+      .max(4)
+      .optional()
+      .describe("轮换批次宽度：每批同时查询的 rotating 源数量（默认 1；无结果/不可用时自动静默降级换下一批，不影响常驻/兜底）"),
+    fields: z
+      .array(z.enum(SEARCH_RESULT_FIELDS))
+      .min(1)
+      .optional()
+      .describe(
+        "可选非空字段列表，仅用于最终展示，不发送给来源/上游，不影响排序、去重与分页快照；未传时保持默认 Markdown。可选字段：" +
+        SEARCH_RESULT_FIELDS.join(","),
+      ),
+  },
+  { error: searchInputError },
+);
+
 /** 按字段展示成功页：只用公开投影行渲染，附加分页页尾与结构化警告。 */
 function selectedFieldsText<Result extends SearchResultCandidate>(
   result: SearchOutcome<Result>,
@@ -704,58 +783,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
 按需字段展示：传 fields（非空数组，可选项见参数说明），例如 {"query":"Python 教程","fields":["ref","title","url"]}；仅影响最终展示，可与 page 组合，不传时保持默认 Markdown。
 
 需要指定来源、搜索类别或特殊搜索能力时，使用 search_capabilities 查询可用能力。`,
-      inputSchema: {
-        query: z
-          .string()
-          .optional()
-          .describe("搜索关键词；翻页时填搜索 ID。以图搜图时可直接给图片 URL（http/https）或 file@ 引用，与 image_path 二选一"),
-        page: z.number().int().positive().optional()
-          .describe("从 1 开始的页码。翻页只传 query（搜索 ID）和 page（可另传 fields），沿用首次搜索的每页条数，不重新请求来源。"),
-        timeout_ms: z
-          .number()
-          .int()
-          .positive()
-          .max(MAX_TIMER_DELAY_MS)
-          .optional()
-          .describe("本次搜索的总时间预算（毫秒），默认使用网关配置。超时后返回已完成的结果。"),
-        image_path: z
-          .string()
-          .optional()
-          .describe("以图搜图：网关可读取的本地图片路径，无需预先调用 publish()，与 query 里的图片 URL / file@ 引用二选一；需配合 search_capabilities（tool=\"search\"）中无需关键词的以图搜图类别；仅 publish 启用且实际选中需要公网图床的源时发布"),
-        language: z.string().optional().describe("语言代码，如 en/zh-CN，省略时使用源默认值"),
-        safesearch: z.enum(["0", "1", "2"]).optional().describe("安全搜索：0 无/1 中/2 严"),
-        categories: z.string().optional().describe("搜索类别，逗号分隔；使用 search_capabilities 返回的 capability.category，或“源标识:类别”限定显式源；扩展注册的类别也可直接使用"),
-        engines: z.string().optional().describe("显式源集合，逗号分隔，使用 search_capabilities 返回的 sourceId（支持具名子源）；未知或歧义源在出站前报错，不回退到同名引擎"),
-        scope: searchScopeSchema
-          .optional()
-          .describe("限定在该对象内搜索；依赖已加载且该类型声明 searchable:true 的对象插件，不支持、版本不符或选源冲突时拒绝且不回退全局搜索"),
-        match: z.enum(["fuzzy"]).optional().describe("可选匹配模式：fuzzy 按能力目录近似匹配 engines/categories 并自动生成安全的查询变体；省略时保持精确"),
-        variants: z.array(z.string().refine((v) => v.trim().length > 0, "不能为空")).max(3).optional().describe("可选额外查询变体（最多 3 个非空字符串），与原 query 去重后真实多次检索并统一融合/计费/limit"),
-        min_score: z.number().min(0).max(1).optional().describe("最低相关度分数 0-1"),
-        num_results: z
-          .number()
-          .int()
-          .min(1)
-          .optional()
-          .describe("首次搜索指定每页条数，超过 search.max_results_cap 时截断，翻页沿用首次页宽；不影响各源召回数量"),
-        recall_limit: z.number().int().min(1).max(1000).optional()
-          .describe("单个搜索源的召回目标，省略时使用源默认行为；是否可调及实际数量取决于源能力"),
-        fanout: z
-          .number()
-          .int()
-          .min(1)
-          .max(4)
-          .optional()
-          .describe("轮换批次宽度：每批同时查询的 rotating 源数量（默认 1；无结果/不可用时自动静默降级换下一批，不影响常驻/兜底）"),
-        fields: z
-          .array(z.enum(SEARCH_RESULT_FIELDS))
-          .min(1)
-          .optional()
-          .describe(
-            "可选非空字段列表，仅用于最终展示，不发送给来源/上游，不影响排序、去重与分页快照；未传时保持默认 Markdown。可选字段：" +
-            SEARCH_RESULT_FIELDS.join(","),
-          ),
-      },
+      inputSchema: searchInputSchema,
     },
     async (args, { signal }) => {
       const result = await searchService.search({
@@ -766,14 +794,14 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         imagePath: args.image_path,
         language: args.language,
         safeSearch: args.safesearch,
-        categories: args.categories,
-        engines: args.engines,
+        categories: args.categories?.join(","),
+        engines: args.engines?.join(","),
         scope: args.scope,
         match: args.match,
         variants: args.variants,
         fanout: args.fanout,
         minScore: args.min_score,
-        numResults: args.num_results,
+        numResults: args.limit,
         recallLimit: args.recall_limit,
       });
       const text = result.ok && args.fields

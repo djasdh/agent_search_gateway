@@ -12,6 +12,7 @@
 
 ### 搜索与抓取
 
+- **破坏性对齐 MCP `search` 参数**：`num_results` 更名为 `limit`；`engines`、`categories` 改为非空字符串数组（每项非空且不能包含逗号）。不提供旧别名，旧 `num_results` 及字符串形式的 `engines`/`categories` 会被明确拒绝并提示正确写法。内部服务类型、适配器协议、Python `search` 与 `fetch` 不变；CLI 的 `--num-results`/`--engines`/`--categories` 选项保留，向网关发送新格式。
 - `search.routing.distribution` 和 `fetch.distribution` 使用同一套规则：`0` 等概率随机，`1` 严格轮询，`2` 按顺序优先用完靠前来源的额度（默认）。搜索保留类别路由、常驻来源、分批并发和结果融合。
 - 用 `asg engines status` 查看来源状态与本地预算。`quota.limit`、`period` 和 `retry_interval` 按来源配置。上游明确报告耗尽时，默认等待 24 小时再试；重试不重置本地预算。Tavily 和 Firecrawl 各自按同一密钥共享搜索与抓取预算。
 - 普通 URL 优先使用匹配的平台插件；无人接管时依次尝试启用的 Tavily Extract 和 Firecrawl Scrape，失败后由内置 Web 兜底。`fetch(url, source=...)` 支持指定优先来源，`builtin:web` 直达内置抓取。回退成功仅附错误码计数，全部失败才逐项报告。

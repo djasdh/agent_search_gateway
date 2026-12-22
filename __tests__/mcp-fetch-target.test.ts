@@ -312,7 +312,7 @@ describe("MCP fetch target 契约", () => {
       try {
         const searched = contentText(await gateway.client.callTool({
           name: "search",
-          arguments: { query: "hello", engines: "gateway.search:chain-a", num_results: 1 },
+          arguments: { query: "hello", engines: ["gateway.search:chain-a"], limit: 1 },
         }));
         expect(searched.isError, searched.text).toBe(false);
         expect(searched.text).toContain("chain-a@item=1");

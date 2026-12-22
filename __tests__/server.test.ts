@@ -205,7 +205,7 @@ describe("MCP HTTP server", () => {
     expect(second).toBeGreaterThanOrEqual(first + 1);
   });
 
-  it("tools/call search 的 num_results 超过旧上限 20 不再被参数校验拒绝", async () => {
+  it("tools/call search 的 limit 超过旧上限 20 不再被参数校验拒绝", async () => {
     const init = await fetch(`${base}/mcp`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
@@ -219,12 +219,44 @@ describe("MCP HTTP server", () => {
     const sessionId = init.headers.get("mcp-session-id")!;
     const { text } = await mcpRequest(
       base,
-      { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "search", arguments: { query: "x", num_results: 999 } } },
+      { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "search", arguments: { query: "x", limit: 999 } } },
       { sessionId },
     );
     // 参数通过校验并走到服务层：searxng 不可达 → 返回「搜索失败」而非参数校验错误
     expect(text).toContain("搜索失败");
     expect(parseMcpMessage(text).result.isError).toBe(true);
+  });
+
+  it("tools/call search 明确拒绝旧 num_results 与字符串来源并提示正确写法", async () => {
+    const sessionId = await initSession(base);
+    const legacy = await mcpRequest(
+      base,
+      {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: { name: "search", arguments: { query: "x", num_results: 3 } },
+      },
+      { sessionId },
+    );
+    const legacyResult = parseMcpMessage(legacy.text).result;
+    expect(legacyResult.isError).toBe(true);
+    expect(legacyResult.content[0].text).toContain("num_results");
+    expect(legacyResult.content[0].text).toContain("limit");
+
+    const engines = await mcpRequest(
+      base,
+      {
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: { name: "search", arguments: { query: "x", engines: "searxng" } },
+      },
+      { sessionId },
+    );
+    const enginesText = parseMcpMessage(engines.text).result.content[0].text;
+    expect(parseMcpMessage(engines.text).result.isError).toBe(true);
+    expect(enginesText).toContain('["exa"]');
   });
 
   it("tools/call fetch 失败时带 isError 标记", async () => {

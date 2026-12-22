@@ -170,7 +170,7 @@ loader 对 `provides: ["search"]` 的入口只接受 `gateway.search` / `gateway
 
 ### 2.1 召回与最终返回（0.6.0）
 
-`num_results` 只控制最终选择。调度器按源、按类别解析 `recall_limit`，将目标放入 `options.recallLimit`。插件可以在 `config_schema` 定义私有配置，例如整数 `page_size`，由 `capabilities(ctx)` 读取已校验的 `ctx.pluginConfig`：
+`limit`（MCP 每页条数）只控制最终选择。调度器按源、按类别解析 `recall_limit`，将目标放入 `options.recallLimit`。插件可以在 `config_schema` 定义私有配置，例如整数 `page_size`，由 `capabilities(ctx)` 读取已校验的 `ctx.pluginConfig`：
 
 ```ts
 capabilities(ctx) {
@@ -439,7 +439,7 @@ search:
 
 ### 6.5 本地能力目录与 `search_capabilities`
 
-网关 MCP 暴露只读工具 `search_capabilities`（参数、返回结构和匹配规则的完整契约见 [网关协议](gateway-protocol.md) 6.3）。它按当前设置与已加载 provider / 扩展重建只读搜索源与抓取能力目录，不修改目录、不调用 `runtime.search` 或源预检；`query` 可选（省略/空白时列出全部，所有模式统一最长 256 字符），`match` 可选 `fuzzy`（默认，Fuse.js 多词 AND）/ `exact`（忽略大小写 NFKC 完整字段）/ `regex`（`iu`，限时 50ms），`tool` 可选 `search` / `fetch`（省略时两类都返回），`limit` 为 1–50 的整数默认 10。返回 `structuredContent: { total, results }` 与单个精简 `text` 内容块（不回显 `query` 原文；超出文本预算时省略其余条目并提示查看 `structuredContent`）。每个结果项为 `{ tool, sourceId, displayName, description?, available, capability }`：`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`，`sourceId` 可直接填入 `search` 的 `engines`、`capability.category` 可直接填入 `categories`；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`。空白查询与所有匹配均按稳定顺序输出；`total` 是 `limit` 截断前的匹配总数。
+网关 MCP 暴露只读工具 `search_capabilities`（参数、返回结构和匹配规则的完整契约见 [网关协议](gateway-protocol.md) 6.3）。它按当前设置与已加载 provider / 扩展重建只读搜索源与抓取能力目录，不修改目录、不调用 `runtime.search` 或源预检；`query` 可选（省略/空白时列出全部，所有模式统一最长 256 字符），`match` 可选 `fuzzy`（默认，Fuse.js 多词 AND）/ `exact`（忽略大小写 NFKC 完整字段）/ `regex`（`iu`，限时 50ms），`tool` 可选 `search` / `fetch`（省略时两类都返回），`limit` 为 1–50 的整数默认 10。返回 `structuredContent: { total, results }` 与单个精简 `text` 内容块（不回显 `query` 原文；超出文本预算时省略其余条目并提示查看 `structuredContent`）。每个结果项为 `{ tool, sourceId, displayName, description?, available, capability }`：`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`，`sourceId` 可直接填入 `search` 的 `engines` 数组、`capability.category` 可直接填入 `categories` 数组；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`。空白查询与所有匹配均按稳定顺序输出；`total` 是 `limit` 截断前的匹配总数。
 
 **元数据来源（均为本地声明，不向上游发现）：**
 

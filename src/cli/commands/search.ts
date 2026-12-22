@@ -65,6 +65,13 @@ function parseVariants(raw: string | undefined): string[] | undefined {
   return variants;
 }
 
+function parseListOption(raw: string | undefined, flag: string): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const items = raw.split(",").map((item) => item.trim());
+  if (items.some((item) => item === "")) usage(`${flag} 不能包含空项`);
+  return items;
+}
+
 function compactArgs(entries: Array<[string, unknown]>): Record<string, unknown> {
   const args: Record<string, unknown> = {};
   for (const [key, value] of entries) {
@@ -79,8 +86,8 @@ function parseSearchRequest(rest: string[]): { args: Record<string, unknown>; ti
 
   const query = positionals[0] ?? "";
   const page = optionInteger(values, "--page", 1, Number.MAX_SAFE_INTEGER);
-  const categories = optionString(values, "--categories");
-  const engines = optionString(values, "--engines");
+  const categories = parseListOption(optionString(values, "--categories"), "--categories");
+  const engines = parseListOption(optionString(values, "--engines"), "--engines");
   const language = optionString(values, "--language");
   const safesearch = optionString(values, "--safesearch");
   const numResults = optionInteger(values, "--num-results", 1, 1000);
@@ -106,7 +113,7 @@ function parseSearchRequest(rest: string[]): { args: Record<string, unknown>; ti
     ["engines", engines],
     ["language", language],
     ["safesearch", safesearch],
-    ["num_results", numResults],
+    ["limit", numResults],
     ["recall_limit", recallLimit],
     ["fanout", fanout],
     ["min_score", minScore],
