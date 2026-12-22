@@ -8,10 +8,10 @@ import type { PythonRunResult } from "./runner.js";
 import { createPythonSession, REQUIREMENT_PATTERN, TIMEOUT_MS, type PythonSession } from "./session.js";
 
 const PYTHON_DESCRIPTION =
-  "直接运行 Python，用 print 返回结果，如 print(search('量子计算'))。" +
-  "可直接用 search、fetch、resolve、publish、discover、install、fuzzy_search、fuzzy_match、parse_text。" +
-  "按需用 discover 查本地来源或仓库能力（repository=True/<name>），用 install(target) 安装仓库适配器，help(search)/help(fetch)/help(discover)/help(install) 查参数。" +
-  "fetch 可用 source 指定优先抓取源（sourceId 或 discover(tool='fetch') 记录），省略时按 URL 自动选择。" +
+  "执行 Python 代码，适合批量搜索、抓取、数据清洗、分析和适配器管理。通过 print 输出所需结果。\n\n" +
+  "示例：print(fetch(\"https://example.com\")[\"text\"][:200])\n\n" +
+  "内置函数无需导入：search、fetch、resolve、publish、discover、install、fuzzy_search、fuzzy_match、parse_text。使用 help(函数名) 查看详细用法。\n\n" +
+  "discover() 查询本地能力，discover(repository=True) 查询已启用仓库，install(target) 接受仓库发现记录并安装适配器。" +
   "install 返回的 available 是 full/partial/none 字符串，须显式比较；discover 每项的 available 是布尔值。" +
   "每次使用新解释器，以运行网关或 CLI 的用户权限运行，非沙箱，仅限可信客户端。";
 
