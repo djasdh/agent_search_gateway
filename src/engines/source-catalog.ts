@@ -24,6 +24,7 @@ import {
   normalizeCategory,
 } from "../search/categories.js";
 import { isGatewaySource } from "../settings/gateway-sources.js";
+import { secretEnvNameForPath } from "../settings/secrets.js";
 import {
   buildConfiguredSourceProviders,
   createNamedConfiguredProvider,
@@ -78,6 +79,8 @@ export interface SourceDescriptor {
   /** 未参与调度时的原因（disabled / missing_credentials / unavailable / no_runtime）。 */
   skipReason?: string;
   requires?: readonly string[];
+  /** 缺失凭据名（skipReason=missing_credentials 时用于显式错误提示）。 */
+  missingCredentials?: readonly string[];
   authHint?: string;
   /** 源默认超时（ms）；由适配器设置/配置决定。 */
   timeoutMs?: number;
@@ -87,6 +90,8 @@ export interface SourceDescriptor {
   requiresPublicImage?: boolean;
   /** 具名源/子源指向的父源 id（例如 `web:google` → `web`）。 */
   parentId?: string;
+  /** 仅公开能力目录使用：路由配置显式引用的类别（不代表上游已验支持）；内部调度/召回仍看 capabilities。 */
+  configuredRoutingCategories?: readonly string[];
 }
 
 export interface SourceCatalog {
@@ -241,23 +246,56 @@ interface ProviderState {
   enabled: boolean;
   available: boolean;
   skipReason?: string;
+  missingCredentials?: readonly string[];
   warning?: string;
 }
 
-function resolveSkipReason(
+function credentialDisplayName(provider: EngineProvider, requirement: string): string | undefined {
+  if (requirement.startsWith("secrets.")) {
+    const path = requirement.slice("secrets.".length);
+    if (!path) return undefined;
+    const env = secretEnvNameForPath(path.split("."));
+    return env ? `${path}（${env}）` : path;
+  }
+  if (requirement.startsWith("secret:")) {
+    const name = requirement.slice("secret:".length);
+    if (!name) return undefined;
+    return provider.pluginId ? `extensions.${provider.pluginId}.${name}` : name;
+  }
+  return undefined;
+}
+
+function missingCredentialNames(provider: EngineProvider): string[] {
+  if (provider.missingCredentials !== undefined) {
+    return [...new Set(
+      provider.missingCredentials
+        .map((name) => name.trim())
+        .filter((name) => name.length > 0),
+    )];
+  }
+  const names: string[] = [];
+  for (const requirement of provider.requires ?? []) {
+    const display = credentialDisplayName(provider, requirement);
+    if (display && !names.includes(display)) names.push(display);
+  }
+  return names;
+}
+
+function resolveSkipState(
   provider: EngineProvider,
   enabled: boolean,
   available: boolean,
-): string | undefined {
-  if (!enabled) return "disabled";
+): Pick<ProviderState, "skipReason" | "missingCredentials"> {
+  if (!enabled) return { skipReason: "disabled" };
   if (!available) {
-    const requiresSecret = (provider.requires ?? []).some(
-      (item) => item.startsWith("secrets.") || item.startsWith("secret:"),
-    );
-    return requiresSecret ? "missing_credentials" : "unavailable";
+    const missingCredentials = missingCredentialNames(provider);
+    if (missingCredentials.length > 0) {
+      return { skipReason: "missing_credentials", missingCredentials };
+    }
+    return { skipReason: "unavailable" };
   }
-  if (!provider.runtime) return "no_runtime";
-  return undefined;
+  if (!provider.runtime) return { skipReason: "no_runtime" };
+  return {};
 }
 
 function providerState(provider: EngineProvider, ctx: EngineProviderContext): ProviderState {
@@ -276,7 +314,7 @@ function providerState(provider: EngineProvider, ctx: EngineProviderContext): Pr
     warning ??= `provider ${provider.id} available 抛错：${messageOf(err)}`;
     available = false;
   }
-  return { enabled, available, warning, skipReason: resolveSkipReason(provider, enabled, available) };
+  return { enabled, available, warning, ...resolveSkipState(provider, enabled, available) };
 }
 
 function resolveProviderTimeout(
@@ -450,6 +488,9 @@ function providerStateFields(state: ProviderState): Partial<SourceDescriptor> {
     available: state.available,
   };
   if (state.skipReason) fields.skipReason = state.skipReason;
+  if (state.skipReason === "missing_credentials" && state.missingCredentials?.length) {
+    fields.missingCredentials = [...state.missingCredentials];
+  }
   return fields;
 }
 
@@ -574,6 +615,23 @@ function collectRoutingSourceRefs(config: Record<string, unknown>): string[] {
   return refs;
 }
 
+function configuredNamedRoutingCategories(
+  config: Record<string, unknown>,
+  sourceId: string,
+): string[] {
+  const policies = asObject(asObject(asObject(config.search).routing).categories);
+  const categories: string[] = [];
+  for (const [rawCategory, rawPolicy] of Object.entries(policies)) {
+    const category = normalizeCategory(rawCategory);
+    if (!category || categories.includes(category)) continue;
+    const policy = asObject(rawPolicy);
+    const refs = (["resident", "rotating", "fallback", "order"] as const)
+      .flatMap((key) => stringArray(policy[key]));
+    if (refs.some((ref) => ref.trim() === sourceId)) categories.push(category);
+  }
+  return categories;
+}
+
 function findNamedParent(catalog: SourceCatalog, id: string): SourceDescriptor | undefined {
   let parent: SourceDescriptor | undefined;
   for (const source of catalog.sources) {
@@ -609,6 +667,7 @@ function parentOptionalFields(parent: SourceDescriptor): Partial<SourceDescripto
   if (parent.skipReason) fields.skipReason = parent.skipReason;
   if (parent.requires) fields.requires = parent.requires;
   if (parent.authHint) fields.authHint = parent.authHint;
+  if (parent.missingCredentials?.length) fields.missingCredentials = [...parent.missingCredentials];
   if (parent.timeoutMs !== undefined) fields.timeoutMs = parent.timeoutMs;
   return fields;
 }
@@ -711,6 +770,10 @@ export function buildSourceCatalog(
     warnings,
   };
   for (const ref of collectRoutingSourceRefs(ctx.config)) addNamedSource(catalog, ref);
+  for (const source of catalog.sources) {
+    if (source.kind !== "searxng" || !source.parentId) continue;
+    source.configuredRoutingCategories = configuredNamedRoutingCategories(ctx.config, source.id);
+  }
   return catalog;
 }
 

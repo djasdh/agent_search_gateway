@@ -180,6 +180,8 @@ export interface EngineProvider {
   /** 源默认超时（ms）；服务层再与全局预算取最小值。 */
   timeoutMs?: (ctx: EngineProviderContext) => number | undefined;
   requires?: readonly string[];
+  /** 适配器宿主已确认缺失的凭据名；供源目录判定鉴权类跳过并列出凭据。 */
+  missingCredentials?: readonly string[];
   /** 前置条件是否满足（密钥 / 上游能力开关）；不包含引擎自身的 enabled。 */
   available(ctx: EngineProviderContext): boolean;
   /** 引擎自身的启用状态；缺省视为 true（如以图搜图源由 sources 数组决定）。 */

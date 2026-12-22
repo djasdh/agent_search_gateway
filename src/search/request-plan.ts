@@ -384,7 +384,12 @@ function createProviderContext(scope: RequestScope, params: SearchParams): Engin
   return {
     config: {
       search: runtime.deps.search,
-      request: { language: params.language, safeSearch: params.safeSearch },
+      request: {
+        language: params.language,
+        safeSearch: params.safeSearch,
+        categoriesExplicit: typeof params.categories === "string" &&
+          params.categories.trim().length > 0,
+      },
       ...fetchMetadata,
     },
     secrets: { search: runtime.deps.secrets.search },

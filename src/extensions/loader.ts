@@ -1214,9 +1214,14 @@ function assertNoRegistrationConflicts(
 function withEngineAdapterAvailability(
   provider: EngineProvider,
   available: boolean,
+  missingCredentials: readonly string[],
 ): EngineProvider {
   if (available) return provider;
-  return { ...provider, available: () => false };
+  return {
+    ...provider,
+    available: () => false,
+    missingCredentials: [...missingCredentials],
+  };
 }
 
 function withFetchAdapterAvailability(
@@ -1232,6 +1237,7 @@ function decorateStagedAvailability(
   staged: StagedExports,
   commonAvailable: boolean,
   engineDependenciesAvailable: boolean,
+  missingCredentials: readonly string[],
 ): StagedExports {
   return {
     ...(staged.object
@@ -1246,7 +1252,13 @@ function decorateStagedAvailability(
       ? { fetch: withFetchAdapterAvailability(staged.fetch, commonAvailable) }
       : {}),
     ...(staged.engine
-      ? { engine: withEngineAdapterAvailability(staged.engine, engineDependenciesAvailable) }
+      ? {
+          engine: withEngineAdapterAvailability(
+            staged.engine,
+            engineDependenciesAvailable,
+            missingCredentials,
+          ),
+        }
       : {}),
   };
 }
@@ -1474,7 +1486,12 @@ async function loadDirectory(
   }
   const { commonAvailable, engineDependenciesAvailable, missing } =
     evaluateAdapterDependencies(load, persisted, prepared, staged);
-  const committed = decorateStagedAvailability(staged, commonAvailable, engineDependenciesAvailable);
+  const committed = decorateStagedAvailability(
+    staged,
+    commonAvailable,
+    engineDependenciesAvailable,
+    missing.credentials,
+  );
   const state: AdapterState = {
     receipt: persisted.receipt,
     ...adapterAvailability(committed, load.opts),

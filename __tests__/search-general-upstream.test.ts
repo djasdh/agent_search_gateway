@@ -543,7 +543,7 @@ describe("DeepSeek 通用上游参与条件", () => {
     expect(mock.harnessRequests).toBe(0);
   });
 
-  it("启用但不可用的 DeepSeek 只在参与当前类别计划时给出跳过提示", async () => {
+  it("启用但缺凭据的 DeepSeek 默认跳过，不写入普通结果提示", async () => {
     vi.stubEnv("DEEPSEEK_API_KEY", "");
     try {
       const deps = makeDeps({}, makeSecrets());
@@ -552,7 +552,8 @@ describe("DeepSeek 通用上游参与条件", () => {
 
       const general = await svc.search({ query: "general unavailable upstream" });
       expect(general.ok).toBe(true);
-      expect(general.text).toContain("DeepSeek 上游已启用但不可用");
+      expect(general.text).not.toContain("DeepSeek 上游已启用但不可用");
+      expect(general.text).not.toContain("本次结果不完整");
 
       resetMock();
       mock.searxngResults = [searchResult("https://searxng.example/image", "Searxng Image", { score: 0.9 })];

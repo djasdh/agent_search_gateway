@@ -658,9 +658,11 @@ function unknownCategoryTokens(
   ctx: EngineProviderContext,
   options: SourceSearchOptions,
   config: SearxngConfigSnapshot,
+  extraKnown: readonly string[] = [],
 ): string[] {
   const known = new Set([...config.categories].map((category) => normalizeCategory(category)));
   known.add(normalizedReverseCategory(ctx));
+  for (const category of extraKnown) known.add(normalizeCategory(category));
   const unknown: string[] = [];
   const seen = new Set<string>();
   for (const token of options.categories) {
@@ -677,9 +679,10 @@ function categoryNoteFor(
   ctx: EngineProviderContext,
   options: SourceSearchOptions,
   config: SearxngConfigSnapshot | undefined,
+  extraKnown: readonly string[] = [],
 ): string | undefined {
   if (!config || config.categories.size === 0) return undefined;
-  const unknown = unknownCategoryTokens(ctx, options, config);
+  const unknown = unknownCategoryTokens(ctx, options, config, extraKnown);
   if (unknown.length === 0) return undefined;
   return `> 注：类别 ${unknown.join(", ")} 未被 ${instance.baseId} 声明，已按普通搜索处理；若为扩展类别，请先安装对应扩展。`;
 }
@@ -690,8 +693,9 @@ function withCategoryNote(
   options: SourceSearchOptions,
   config: SearxngConfigSnapshot | undefined,
   prepared: SearchPreparation,
+  extraKnown: readonly string[] = [],
 ): SearchPreparation {
-  const note = categoryNoteFor(instance, ctx, options, config);
+  const note = categoryNoteFor(instance, ctx, options, config, extraKnown);
   return note ? { ...prepared, note } : prepared;
 }
 
@@ -699,14 +703,36 @@ function namedUnsupportedCategories(
   ctx: EngineProviderContext,
   options: SourceSearchOptions,
   config: SearxngConfigSnapshot,
+  engineName: string,
 ): string[] {
-  const known = new Set([...config.categories].map((category) => normalizeCategory(category)));
-  known.add(normalizedReverseCategory(ctx));
+  const engineDeclared = config.engineCategories?.get(engineName);
   const unsupported: string[] = [];
   const seen = new Set<string>();
+  if (engineDeclared !== undefined) {
+    // /config 的 engines[].categories 是该具名引擎的真实支持类别；未知或未声明的请求类别直接拒绝。
+    const supported = new Set(engineDeclared.map((category) => normalizeCategory(category)));
+    for (const token of options.categories) {
+      const normalized = normalizeCategory(token);
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      if (!supported.has(normalized)) unsupported.push(token.trim());
+    }
+    return unsupported;
+  }
+  const known = new Set([...config.categories].map((category) => normalizeCategory(category)));
+  if (known.size > 0) {
+    known.add(normalizedReverseCategory(ctx));
+    for (const token of options.categories) {
+      const normalized = normalizeCategory(token);
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      if (!known.has(normalized)) unsupported.push(token.trim());
+    }
+    return unsupported;
+  }
   for (const token of options.categories) {
     const normalized = normalizeCategory(token);
-    if (!normalized || known.has(normalized) || isNativeCategoryCategory(normalized) || seen.has(normalized)) {
+    if (!normalized || isNativeCategoryCategory(normalized) || seen.has(normalized)) {
       continue;
     }
     seen.add(normalized);
@@ -717,6 +743,11 @@ function namedUnsupportedCategories(
 
 function isNativeCategoryCategory(category: string): boolean {
   return NATIVE_CATEGORIES.some((def) => def.name === category);
+}
+
+function categoriesRequestedExplicitly(ctx: EngineProviderContext): boolean {
+  const request = asObject(asObject(ctx.config).request);
+  return request.categoriesExplicit !== false;
 }
 
 function namedRuntimePreparation(
@@ -731,8 +762,10 @@ function namedRuntimePreparation(
 ): SearchPreparation {
   const invalid = invalidNamedMessage(config, engineName);
   if (invalid) return { invalid: `${displayName}：${invalid}` };
-  if (config) {
-    const unsupported = namedUnsupportedCategories(ctx, options, config);
+  const engineCategories = config?.engineCategories?.get(engineName);
+  const explicitCategories = categoriesRequestedExplicitly(ctx);
+  if (config && explicitCategories) {
+    const unsupported = namedUnsupportedCategories(ctx, options, config, engineName);
     if (unsupported.length > 0) {
       return { invalid: `${displayName}：不支持请求类别 ${unsupported.join(", ")}` };
     }
@@ -743,9 +776,16 @@ function namedRuntimePreparation(
   }
   const selection = selectionFromRestriction(restriction, engineName);
   const input = runtimeInputFor(instance, ctx, options, timeoutMs, selection);
-  return withCategoryNote(instance, ctx, options, config, {
-    runtime: createSearxngRuntime(input),
-  });
+  const prepared: SearchPreparation = { runtime: createSearxngRuntime(input) };
+  if (!explicitCategories) return prepared;
+  return withCategoryNote(
+    instance,
+    ctx,
+    options,
+    config,
+    prepared,
+    engineCategories,
+  );
 }
 
 function aggregateRuntimePreparation(
@@ -760,9 +800,9 @@ function aggregateRuntimePreparation(
   if (!restriction) return { skipReason: "no_free_engine" };
   const selection = selectionFromRestriction(restriction);
   const input = runtimeInputFor(instance, ctx, options, timeoutMs, selection);
-  return withCategoryNote(instance, ctx, options, config, {
-    runtime: createSearxngRuntime(input),
-  });
+  const prepared: SearchPreparation = { runtime: createSearxngRuntime(input) };
+  if (!categoriesRequestedExplicitly(ctx)) return prepared;
+  return withCategoryNote(instance, ctx, options, config, prepared);
 }
 
 function fixedRuntime(result: GatewaySearchResult): EngineRuntime {

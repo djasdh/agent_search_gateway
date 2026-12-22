@@ -148,11 +148,18 @@ function firstText(...values: unknown[]): string | undefined {
 function mergeAliases(capability: { aliases?: readonly string[] }, definition: CategoryInfo | undefined): string[] | undefined {
   return boundedList([...new Set([...(capability.aliases ?? []), ...(definition?.aliases ?? [])])]);
 }
-function searchCapabilityResult(capability: ResolvedSourceCapability, definition: CategoryInfo | undefined): SearchCapabilityResult {
+function searchCapabilityResult(
+  capability: ResolvedSourceCapability,
+  definition: CategoryInfo | undefined,
+  pluginDescription?: string,
+): SearchCapabilityResult {
   return {
     category: capability.category,
     requiresQuery: capability.requiresQuery ?? definition?.requiresQuery ?? true,
-    ...optionalField("description", firstText(capability.description, definition?.description)),
+    ...optionalField(
+      "description",
+      firstText(capability.description, pluginDescription, definition?.description),
+    ),
     ...optionalField("aliases", mergeAliases(capability, definition)),
     ...optionalField("examples", boundedList(capability.examples)),
   };
@@ -204,16 +211,39 @@ function addCandidate(seen: Map<string, Candidate>, candidate: Candidate): void 
 export function isSearchSourceAvailable(source: SourceDescriptor): boolean {
   return source.enabled !== false && source.available === true && !source.skipReason;
 }
+
+const CONFIGURED_NAMED_ROUTE_DESCRIPTION = "配置路由类别（未验证上游引擎支持）";
+
+/** 具名 SearXNG 子源在公开目录只展示路由配置显式列出的类别；内部调度与召回保留全量能力。 */
+function catalogCapabilities(
+  source: SourceDescriptor,
+  catalog: SourceCatalog,
+): readonly ResolvedSourceCapability[] {
+  if (source.kind !== "searxng" || !source.parentId) return source.capabilities;
+  return (source.configuredRoutingCategories ?? []).map((category) => {
+    const internal = source.capabilities.find((cap) => cap.category === category);
+    const definition = catalog.categoryByName.get(category);
+    return {
+      category,
+      own: internal?.own ?? false,
+      requiresQuery: internal?.requiresQuery ?? definition?.requiresQuery ?? true,
+      multiCategory: internal?.multiCategory ?? false,
+      description: CONFIGURED_NAMED_ROUTE_DESCRIPTION,
+    };
+  });
+}
+
 function addSearchSource(source: SourceDescriptor, catalog: SourceCatalog, seen: Map<string, Candidate>): void {
   const description = boundedText(source.description);
   const displayName = clipText(source.displayName || source.id);
   const available = isSearchSourceAvailable(source);
-  for (const capability of source.capabilities) {
+  const pluginDescription = source.pluginId ? description : undefined;
+  for (const capability of catalogCapabilities(source, catalog)) {
     const definition = categoryDefinition(catalog, capability.category);
     const item = {
       tool: "search", sourceId: source.id, displayName,
       ...optionalField("description", description), available,
-      capability: searchCapabilityResult(capability, definition),
+      capability: searchCapabilityResult(capability, definition, pluginDescription),
     } as ResultItem;
     addCandidate(seen, makeCandidate(item, capability.category, searchFields(source, capability, definition)));
   }
