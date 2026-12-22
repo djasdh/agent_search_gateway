@@ -33,7 +33,7 @@ afterEach(() => {
 });
 
 describe("SearXNG 具名子源能力与类别校验", () => {
-  it("离线能力目录不探测 /config，也不为具名子源虚报父源全部类别", async () => {
+  it("离线能力目录不探测 /config，只列出显式配置的具名路由类别并标明未验证上游支持", async () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
     const settings = makeSettings({
@@ -60,10 +60,97 @@ describe("SearXNG 具名子源能力与类别校验", () => {
     const rows = result.structuredContent.results.filter(
       (item) => item.tool === "search" && item.sourceId === "web:bilibili",
     );
+    expect(rows).toHaveLength(1);
+    const row = rows[0]!;
+    expect(row.tool).toBe("search");
+    if (row.tool !== "search") return;
+    expect(row.capability.category).toBe("general");
+    expect(row.capability.description ?? "").toContain("配置路由");
+    expect(row.capability.description ?? "").toContain("未验证上游");
+  });
+
+  it("仅被路由排除或未配置路由类别的具名子源不在目录声称支持类别", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const settings = makeSettings({
+      search: {
+        sources: {
+          web: { type: "searxng", url: "http://searxng.test", timeout_ms: 1000 },
+        },
+        routing: {
+          categories: {
+            general: { mode: "auto", exclude: ["web:bilibili"] },
+          },
+        },
+      },
+    });
+    const result = await searchCapabilityCatalog({
+      settings,
+      secrets: makeSecrets(),
+      logger,
+      sourceState: createSourceState(),
+      tool: "search",
+      limit: 50,
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    const rows = result.structuredContent.results.filter(
+      (item) => item.tool === "search" && item.sourceId === "web:bilibili",
+    );
     expect(rows).toEqual([]);
   });
 
-  it("具名引擎不支持请求类别时返回 SEARCH_INVALID 且不出站搜索", async () => {
+  it("具名引擎未显式传类别时不把缺省 general 当作显式要求，仍可正常搜索", async () => {
+    const searchCalls: string[] = [];
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("http://searxng.test/config")) {
+        return jsonResponse({
+          categories: ["videos"],
+          engines: [{ name: "bilibili", enabled: true, categories: ["videos"] }],
+        });
+      }
+      searchCalls.push(url);
+      return jsonResponse({
+        results: [
+          {
+            url: "https://bilibili.example/default",
+            title: "Default Hit",
+            content: "default",
+            engine: "bilibili",
+            score: 0.9,
+          },
+        ],
+      });
+    });
+    const svc = createSearchService(
+      searchServiceDeps(
+        makeSettings({
+          search: {
+            sources: {
+              web: { type: "searxng", url: "http://searxng.test", timeout_ms: 1000 },
+            },
+          },
+        }),
+        makeSecrets(),
+      ),
+      domainFilter,
+      logger,
+    );
+    const outcome = await svc.search({
+      query: "Python",
+      engines: "web:bilibili",
+      numResults: 3,
+    });
+    expect(outcome.ok, outcome.text).toBe(true);
+    expect(outcome.text).toContain("Default Hit");
+    expect(outcome.text).not.toContain("未被");
+    expect(searchCalls).toHaveLength(1);
+    const params = new URL(searchCalls[0]!).searchParams;
+    expect(params.get("engines")).toBe("bilibili");
+    expect(params.get("categories")).toBeNull();
+  });
+
+  it("具名引擎不支持显式请求类别时返回 SEARCH_INVALID 且不出站搜索", async () => {
     const searchCalls: string[] = [];
     vi.stubGlobal("fetch", async (input: string | URL | Request) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;

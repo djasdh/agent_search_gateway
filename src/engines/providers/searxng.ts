@@ -745,6 +745,11 @@ function isNativeCategoryCategory(category: string): boolean {
   return NATIVE_CATEGORIES.some((def) => def.name === category);
 }
 
+function categoriesRequestedExplicitly(ctx: EngineProviderContext): boolean {
+  const request = asObject(asObject(ctx.config).request);
+  return request.categoriesExplicit !== false;
+}
+
 function namedRuntimePreparation(
   instance: SearxngInstance,
   ctx: EngineProviderContext,
@@ -758,7 +763,8 @@ function namedRuntimePreparation(
   const invalid = invalidNamedMessage(config, engineName);
   if (invalid) return { invalid: `${displayName}：${invalid}` };
   const engineCategories = config?.engineCategories?.get(engineName);
-  if (config) {
+  const explicitCategories = categoriesRequestedExplicitly(ctx);
+  if (config && explicitCategories) {
     const unsupported = namedUnsupportedCategories(ctx, options, config, engineName);
     if (unsupported.length > 0) {
       return { invalid: `${displayName}：不支持请求类别 ${unsupported.join(", ")}` };
@@ -770,12 +776,14 @@ function namedRuntimePreparation(
   }
   const selection = selectionFromRestriction(restriction, engineName);
   const input = runtimeInputFor(instance, ctx, options, timeoutMs, selection);
+  const prepared: SearchPreparation = { runtime: createSearxngRuntime(input) };
+  if (!explicitCategories) return prepared;
   return withCategoryNote(
     instance,
     ctx,
     options,
     config,
-    { runtime: createSearxngRuntime(input) },
+    prepared,
     engineCategories,
   );
 }
@@ -792,9 +800,9 @@ function aggregateRuntimePreparation(
   if (!restriction) return { skipReason: "no_free_engine" };
   const selection = selectionFromRestriction(restriction);
   const input = runtimeInputFor(instance, ctx, options, timeoutMs, selection);
-  return withCategoryNote(instance, ctx, options, config, {
-    runtime: createSearxngRuntime(input),
-  });
+  const prepared: SearchPreparation = { runtime: createSearxngRuntime(input) };
+  if (!categoriesRequestedExplicitly(ctx)) return prepared;
+  return withCategoryNote(instance, ctx, options, config, prepared);
 }
 
 function fixedRuntime(result: GatewaySearchResult): EngineRuntime {

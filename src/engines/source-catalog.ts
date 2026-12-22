@@ -90,6 +90,8 @@ export interface SourceDescriptor {
   requiresPublicImage?: boolean;
   /** 具名源/子源指向的父源 id（例如 `web:google` → `web`）。 */
   parentId?: string;
+  /** 仅公开能力目录使用：路由配置显式引用的类别（不代表上游已验支持）；内部调度/召回仍看 capabilities。 */
+  configuredRoutingCategories?: readonly string[];
 }
 
 export interface SourceCatalog {
@@ -613,6 +615,23 @@ function collectRoutingSourceRefs(config: Record<string, unknown>): string[] {
   return refs;
 }
 
+function configuredNamedRoutingCategories(
+  config: Record<string, unknown>,
+  sourceId: string,
+): string[] {
+  const policies = asObject(asObject(asObject(config.search).routing).categories);
+  const categories: string[] = [];
+  for (const [rawCategory, rawPolicy] of Object.entries(policies)) {
+    const category = normalizeCategory(rawCategory);
+    if (!category || categories.includes(category)) continue;
+    const policy = asObject(rawPolicy);
+    const refs = (["resident", "rotating", "fallback", "order"] as const)
+      .flatMap((key) => stringArray(policy[key]));
+    if (refs.some((ref) => ref.trim() === sourceId)) categories.push(category);
+  }
+  return categories;
+}
+
 function findNamedParent(catalog: SourceCatalog, id: string): SourceDescriptor | undefined {
   let parent: SourceDescriptor | undefined;
   for (const source of catalog.sources) {
@@ -682,7 +701,7 @@ function createNamedDescriptor(
     provider,
     account: parent.account,
     aliases: [],
-    capabilities: parent.kind === "searxng" ? [] : parent.capabilities.map((cap) => ({ ...cap })),
+    capabilities: parent.capabilities.map((cap) => ({ ...cap })),
     enabled: parent.enabled,
     available: parent.available,
     ...parentOptionalFields(parent),
@@ -751,6 +770,10 @@ export function buildSourceCatalog(
     warnings,
   };
   for (const ref of collectRoutingSourceRefs(ctx.config)) addNamedSource(catalog, ref);
+  for (const source of catalog.sources) {
+    if (source.kind !== "searxng" || !source.parentId) continue;
+    source.configuredRoutingCategories = configuredNamedRoutingCategories(ctx.config, source.id);
+  }
   return catalog;
 }
 
