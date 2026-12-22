@@ -107,6 +107,13 @@ function singleResultSearxngReply(
     });
 }
 
+function expectVendorWebMarkdown(text: string, url: string, title: string): void {
+  expect(text).toContain(`[${title}](${url})`);
+  expect(text.split(url)).toHaveLength(2);
+  expect(text).not.toContain(`web@${url}`);
+  expect(parseRenderedResults(text)).toContainEqual(expect.objectContaining({ url, title }));
+}
+
 function trioSearxngReply(record: HttpRequestRecord): SearxngReply {
   if (record.query.includes("bad-json")) {
     return {
@@ -161,8 +168,7 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
       recall_limit: 7,
     });
     expect(ok.isError, ok.text).toBe(false);
-    expect(ok.text).toContain("web@https://vendor.example/http-normal");
-    expect(ok.text).toContain("vendor summary http-normal");
+    expectVendorWebMarkdown(ok.text, "https://vendor.example/http-normal", "vendor summary http-normal");
     expect(mcp.calls).toEqual([
       { name: "lookup", arguments: { q: "http-normal", count: 7 } },
     ]);
@@ -201,8 +207,7 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
       recall_limit: 5,
     });
     expect(ok.isError, ok.text).toBe(false);
-    expect(ok.text).toContain("web@https://vendor.example/stdio-normal");
-    expect(ok.text).toContain("vendor summary stdio-normal");
+    expectVendorWebMarkdown(ok.text, "https://vendor.example/stdio-normal", "vendor summary stdio-normal");
     expect(vendor.calls()).toEqual([
       { name: "lookup", arguments: { q: "stdio-normal", count: 5 } },
     ]);
@@ -391,7 +396,7 @@ describe("无状态搜索端口 T3/T6/G2/G3", () => {
       categories: "general",
     });
     expect(reply.isError, reply.text).toBe(false);
-    expect(reply.text).toContain("web@https://vendor.example/only-mcp");
+    expectVendorWebMarkdown(reply.text, "https://vendor.example/only-mcp", "vendor summary only-mcp");
     expect(mcp.calls).toHaveLength(1);
     expect(mcp.calls[0]?.arguments).toMatchObject({ q: "only-mcp" });
     const allowedOrigins = [new URL(gateway.url).origin, new URL(mcp.url).origin];

@@ -114,6 +114,8 @@ describe("精简 Markdown 回归", () => {
     expect(text).toContain("命中正文");
     expect(text).not.toContain("web@");
     expect(text).not.toContain("0–0");
+    const legacy = `1. [长链接标题](${url}) · ddg · score 0.80\n   \`web@${url}\` · 0–0\n   命中正文`;
+    expect(text.length).toBeLessThan(legacy.length);
   });
 
   it("对象结果保留与 URL 无关的对象引用、版本、来源与显式有效首行", () => {

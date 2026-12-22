@@ -35,6 +35,7 @@ function fakeMcpServer(): McpServer {
     {
       inputSchema: {
         query: z.string().optional(),
+        page: z.number().int().positive().optional(),
         image_path: z.string().optional(),
         language: z.string().optional(),
         safesearch: z.string().optional(),
@@ -370,6 +371,23 @@ describe("asg search / fetch 数据面命令", () => {
       image_path: path.resolve("./test.jpg"),
       categories: "search_by_image",
     });
+  });
+
+  it("search 将显式页码与搜索 ID 一同交给网关", async () => {
+    await asSearch(makeRoot(), ["saved-id", "--page", "3"]);
+    expect(lastCall).toEqual({ tool: "search", args: { query: "saved-id", page: 3 } });
+  });
+
+  it("search 拒绝非正或非整数 --page 且不调用网关", async () => {
+    const root = makeRoot();
+    for (const page of ["0", "-1", "1.5", "abc"]) {
+      await expect(asSearch(root, ["saved-id", "--page", page])).rejects.toMatchObject({
+        code: "UNEXPECTED",
+        exitCode: 2,
+        message: expect.stringContaining("--page"),
+      });
+    }
+    expect(lastCall).toBeUndefined();
   });
 
   it("只有 --categories 时允许空 query（如 weibo_hot）", async () => {

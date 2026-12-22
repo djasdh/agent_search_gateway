@@ -468,8 +468,9 @@ describe("内部 MCP 调用服务", () => {
     });
     const genericText = callToolText(generic);
     expect(generic.isError, genericText).not.toBe(true);
-    expect(genericText).toContain("web@https://vendor.example/search-query");
-    expect(genericText).toContain("vendor summary search-query");
+    expect(genericText).toContain("[vendor summary search-query](https://vendor.example/search-query)");
+    expect(genericText.split("https://vendor.example/search-query")).toHaveLength(2);
+    expect(genericText).not.toContain("web@https://vendor.example/search-query");
     expect(fixture.calls[1]).toEqual({
       name: "lookup",
       arguments: { q: "search-query", count: 5 },

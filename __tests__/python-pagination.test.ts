@@ -67,7 +67,7 @@ function createHarness() {
       return paginated("srch_jump", 3, 2, 8, 4, JUMP_PAGE);
     }
     if (params.query === "空查询") {
-      return paginated("srch_empty", 1, 5, 0, 0, []);
+      return paginated("srch_empty", 1, 5, 0, 1, []);
     }
     if (params.query === "过期查询") {
       return paginated("srch_expired", 1, 2, 3, 2, [candidate(1, 0, "过期第一页")]);
@@ -75,8 +75,8 @@ function createHarness() {
     if (params.query === "srch_expired" && params.page === 2) {
       return {
         ok: false,
-        code: "SEARCH_CURSOR_EXPIRED",
-        text: "[SEARCH_CURSOR_EXPIRED] 翻页 ID 已过期",
+        code: "SEARCH_PAGE_NOT_FOUND",
+        text: "[SEARCH_PAGE_NOT_FOUND] 搜索 ID 不存在或已过期（有效期 7 天），请重新搜索。",
       } as unknown as SearchOutcome;
     }
     if (params.query === "旧查询") {
@@ -296,7 +296,7 @@ describe("Python 真实桥接：search 分页结果与懒加载", () => {
         "from asg import search, AsgError",
         "empty = search('空查询', limit=5)",
         "assert empty['search_id'] == 'srch_empty' and empty['total'] == 0, empty",
-        "assert empty['total_pages'] == 0 and len(empty) == 0 and bool(empty) is False, empty",
+        "assert empty['total_pages'] == 1 and len(empty) == 0 and bool(empty) is False, empty",
         "assert list(empty) == [] and empty['results'] == [], empty",
         "rows = search('过期查询', limit=2)",
         "it = iter(rows)",
@@ -304,7 +304,7 @@ describe("Python 真实桥接：search 分页结果与懒加载", () => {
         "try:",
         "    next(it)",
         "except AsgError as exc:",
-        "    assert exc.code == 'SEARCH_CURSOR_EXPIRED', exc.code",
+        "    assert exc.code == 'SEARCH_PAGE_NOT_FOUND', exc.code",
         "else:",
         "    raise AssertionError('过期异常未抛出')",
         "print('edge_ok')",

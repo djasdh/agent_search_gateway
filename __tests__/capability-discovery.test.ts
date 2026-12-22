@@ -752,6 +752,7 @@ function expectSearchToolContract(tool: { description?: string; inputSchema: unk
     "match",
     "min_score",
     "num_results",
+    "page",
     "query",
     "recall_limit",
     "safesearch",

@@ -111,7 +111,12 @@ def installed_repo_record(ident):
 
 def search_object(ident, engine_record, query):
     hits = search(query, engines=[engine_record], categories=[engine_record], limit=2)
-    require_ok(isinstance(hits, list) and hits, "hits", hits)
+    require_ok(isinstance(hits, dict), "hits mapping", hits)
+    require_ok(isinstance(hits.get("search_id"), str) and hits["search_id"], "hits search_id", hits)
+    require_ok(hits.get("page") == 1 and hits.get("page_size") == 2, "hits page metadata", hits)
+    require_ok(hits.get("total_pages") == 1 and hits.get("total") == 2, "hits totals", hits)
+    require_ok(isinstance(hits.get("results"), list) and len(hits["results"]) == 2, "hits results", hits)
+    require_ok(len(hits) == 2 and hits[0] == hits["results"][0], "hits indexing", hits)
     hit = hits[0]
     require_ok(hit["ref"].startswith(ident["adapterId"] + "@note="), "hit ref", hit)
     require_ok(ident["marker"] in hit.get("text", ""), "hit text", hit)
