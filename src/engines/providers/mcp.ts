@@ -39,11 +39,12 @@ interface FailureClass {
   retryAfterMs?: number;
   retryable?: boolean;
   upstreamCode?: string;
+  networkStage?: string;
 }
 
 export type McpErrorClassification = FailureClass;
 
-type BaseFailureClass = Pick<FailureClass, "category" | "kind" | "retryable">;
+type BaseFailureClass = Pick<FailureClass, "category" | "kind" | "retryable" | "networkStage">;
 
 type McpGatewayError = GatewaySearchError & {
   category?: SourceErrorCategory;
@@ -68,6 +69,24 @@ const MCP_CODE_CLASS: Record<number, BaseFailureClass> = {
   [-32601]: { category: "unsupported", kind: "api", retryable: false },
   [-32700]: { category: "protocol_error", kind: "api", retryable: false },
   [-32600]: { category: "protocol_error", kind: "api", retryable: false },
+};
+
+const TRANSPORT_CODE_CLASS: Record<string, BaseFailureClass> = {
+  ECONNREFUSED: { category: "network", kind: "network", retryable: true, networkStage: "connect" },
+  EHOSTUNREACH: { category: "network", kind: "network", retryable: true, networkStage: "connect" },
+  ENETUNREACH: { category: "network", kind: "network", retryable: true, networkStage: "connect" },
+  ENETDOWN: { category: "network", kind: "network", retryable: true, networkStage: "connect" },
+  ENOTFOUND: { category: "network", kind: "network", retryable: true, networkStage: "dns" },
+  EAI_AGAIN: { category: "network", kind: "network", retryable: true, networkStage: "dns" },
+  ECONNRESET: { category: "network", kind: "network", retryable: true, networkStage: "reset" },
+  EPIPE: { category: "network", kind: "network", retryable: true, networkStage: "reset" },
+  ECONNABORTED: { category: "network", kind: "network", retryable: true, networkStage: "reset" },
+  ETIMEDOUT: { category: "timeout", kind: "timeout", retryable: true, networkStage: "connect" },
+  UND_ERR_CONNECT_TIMEOUT: { category: "timeout", kind: "timeout", retryable: true, networkStage: "connect" },
+  UND_ERR_HEADERS_TIMEOUT: { category: "timeout", kind: "timeout", retryable: true, networkStage: "read" },
+  UND_ERR_BODY_TIMEOUT: { category: "timeout", kind: "timeout", retryable: true, networkStage: "read" },
+  UND_ERR_SOCKET: { category: "network", kind: "network", retryable: true, networkStage: "reset" },
+  UND_ERR_CLOSED: { category: "network", kind: "network", retryable: true, networkStage: "reset" },
 };
 
 const FAILURE_TEXT: Record<SourceErrorCategory, string> = {
@@ -117,14 +136,93 @@ function mcpErrorCode(error: unknown): number | undefined {
   return typeof code === "number" && Number.isInteger(code) ? code : undefined;
 }
 
-function isNodeTransportError(error: unknown): boolean {
-  if (error instanceof TypeError) return true;
-  if (!(error instanceof Error)) return false;
-  const code = (error as NodeJS.ErrnoException).code;
-  return typeof code === "string" && code.length > 0;
+interface ErrorSignals {
+  codes: Set<string>;
+  names: Set<string>;
 }
 
-function tableEntry<T>(table: Record<number, T>, key: number): T | undefined {
+function addErrorSignals(
+  record: { code?: unknown; name?: unknown },
+  signals: ErrorSignals,
+): void {
+  if (typeof record.code === "string" && record.code.trim().length > 0) {
+    signals.codes.add(record.code.trim());
+  }
+  if (typeof record.name === "string" && record.name.length > 0) {
+    signals.names.add(record.name);
+  }
+}
+
+function visitCauses(
+  record: { cause?: unknown; errors?: unknown },
+  signals: ErrorSignals,
+  depth: number,
+  seen: Set<object>,
+  visit: (value: unknown, signals: ErrorSignals, depth: number, seen: Set<object>) => void,
+): void {
+  if (Array.isArray(record.errors)) {
+    for (const item of record.errors) visit(item, signals, depth + 1, seen);
+  }
+  visit(record.cause, signals, depth + 1, seen);
+}
+
+function collectErrorSignals(
+  value: unknown,
+  signals: ErrorSignals,
+  depth = 0,
+  seen = new Set<object>(),
+): void {
+  if (depth > 4 || typeof value !== "object" || value === null || seen.has(value)) return;
+  seen.add(value);
+  const record = value as { code?: unknown; name?: unknown; cause?: unknown; errors?: unknown };
+  addErrorSignals(record, signals);
+  visitCauses(record, signals, depth, seen, collectErrorSignals);
+}
+
+const SAFE_UPSTREAM_CODE_RE = /^[A-Za-z0-9._:\-\[\]]{1,64}$/;
+
+function safeUpstreamCode(code: string): string | undefined {
+  return SAFE_UPSTREAM_CODE_RE.test(code) ? code : undefined;
+}
+
+function classifyKnownCode(signals: ErrorSignals): FailureClass | undefined {
+  for (const code of signals.codes) {
+    const entry = tableEntry(TRANSPORT_CODE_CLASS, code);
+    const upstreamCode = safeUpstreamCode(code);
+    if (entry && upstreamCode !== undefined) return { ...entry, upstreamCode };
+  }
+  return undefined;
+}
+
+function classifyNamedFailure(signals: ErrorSignals): FailureClass | undefined {
+  if (signals.names.has("TimeoutError")) {
+    return { category: "timeout", kind: "timeout", retryable: true };
+  }
+  if (signals.names.has("AbortError")) {
+    return { category: "cancelled", kind: "timeout", retryable: false };
+  }
+  return undefined;
+}
+
+function isTransportTypeError(error: unknown): boolean {
+  return error instanceof TypeError
+    && /fetch failed|network|socket|terminated/i.test(error.message);
+}
+
+function transportFailure(error: unknown): FailureClass | undefined {
+  const signals: ErrorSignals = { codes: new Set(), names: new Set() };
+  collectErrorSignals(error, signals);
+  const classified = classifyKnownCode(signals) ?? classifyNamedFailure(signals);
+  if (classified) return classified;
+  return isTransportTypeError(error)
+    ? { category: "network", kind: "network", retryable: true }
+    : undefined;
+}
+
+function tableEntry<T>(
+  table: Record<number | string, T>,
+  key: number | string,
+): T | undefined {
   return Object.hasOwn(table, String(key)) ? table[key] : undefined;
 }
 
@@ -160,11 +258,10 @@ function classifySdkError(error: unknown): FailureClass | undefined {
   }
   const code = mcpErrorCode(error);
   if (code !== undefined) return classifyMcpCode(code);
-  if (isNodeTransportError(error)) {
-    return { category: "network", kind: "network", retryable: true };
-  }
+  const transport = transportFailure(error);
+  if (transport) return transport;
   if (error instanceof Error) {
-    return { category: "protocol_error", kind: "api", retryable: false };
+    return { category: "unknown", kind: "api" };
   }
   return undefined;
 }
@@ -194,7 +291,13 @@ function makeFailure(
     source: id,
     message: failureMessage(id, classification.category, detail),
   };
-  const optionalKeys = ["status", "retryAfterMs", "retryable", "upstreamCode"] as const;
+  const optionalKeys = [
+    "status",
+    "retryAfterMs",
+    "retryable",
+    "upstreamCode",
+    "networkStage",
+  ] as const;
   for (const key of optionalKeys) {
     const value = classification[key];
     if (value !== undefined) (error as unknown as Record<string, unknown>)[key] = value;

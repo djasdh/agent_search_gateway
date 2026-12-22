@@ -1676,4 +1676,43 @@ describe("对象读取 resolve", () => {
     expect(file.ok).toBe(false);
     expect(file.code).toBe("OBJECT_NOT_FOUND");
   });
+
+  it("对象插件错误保留 MCP 重试状态与安全诊断字段", async () => {
+    const cfg = makeConfig();
+    const fake = {
+      pluginId: "demo-mcp",
+      objects: [{ type: "note", schema: { type: "object" } }],
+      resolve: async () => {
+        const error = Object.assign(new Error("MCP 上游调用失败（network）；阶段：connect；可重试"), {
+          code: "MCP_UPSTREAM",
+          category: "network",
+          status: 503,
+          retryable: true,
+          retryAfterMs: 1200,
+          upstreamCode: "ECONNREFUSED",
+          networkStage: "connect",
+          secret: "MUST_NOT_ESCAPE",
+        });
+        throw error;
+      },
+    };
+    cfg.plugins.objects = new Map([["demo-mcp", fake]]) as never;
+    const svc = createFetchService(cfg, silentLogger);
+    const result = await svc.resolve("demo-mcp@note=1", {
+      signal: new AbortController().signal,
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      code: "MCP_UPSTREAM",
+      category: "network",
+      status: 503,
+      retryable: true,
+      retryAfterMs: 1200,
+      upstreamCode: "ECONNREFUSED",
+      networkStage: "connect",
+      text: expect.stringContaining("可重试"),
+    });
+    expect(result.text).not.toContain("MUST_NOT_ESCAPE");
+    expect(JSON.stringify(result)).not.toContain("MUST_NOT_ESCAPE");
+  });
 });

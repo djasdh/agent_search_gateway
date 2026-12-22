@@ -1,6 +1,6 @@
 """运行本地 Python 脚本，并通过隔离的标准流与宿主进行双向控制。"""
 
-import base64, json, os, site, sys, sysconfig, threading, types
+import base64, json, os, re, site, sys, sysconfig, threading, types
 
 sys.dont_write_bytecode = True
 MAX_CONTROL_BYTES = 1024 * 1024
@@ -8,12 +8,74 @@ MAX_OUTPUT_BYTES = 1024 * 1024
 READ_CHUNK = 32768
 
 
-class AsgError(RuntimeError):
-    """带稳定错误码的主机调用异常（RuntimeError 子类）。"""
+_CATEGORIES = frozenset((
+    "invalid_request", "authentication", "permission_denied", "rate_limited",
+    "quota_exhausted", "timeout", "cancelled", "network", "unsupported",
+    "unavailable", "protocol_error", "invalid_response", "unknown",
+))
+_UPSTREAM_CODE_RE = re.compile(r"^[A-Za-z0-9._:\-\[\]]{1,64}$")
+_STAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 
-    def __init__(self, message, code):
+
+def _meta_bool(value):
+    return value if isinstance(value, bool) else None
+
+
+def _meta_int(value, minimum, maximum):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if minimum <= value <= maximum else None
+
+
+def _meta_category(value):
+    return value if isinstance(value, str) and value in _CATEGORIES else None
+
+
+def _meta_upstream_code(value):
+    if not isinstance(value, str):
+        return None
+    return value if _UPSTREAM_CODE_RE.fullmatch(value) else None
+
+
+def _meta_stage(value):
+    if not isinstance(value, str):
+        return None
+    return value if _STAGE_RE.fullmatch(value) else None
+
+
+def _meta_text(value, max_length=128):
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(
+        " " if ord(char) < 32 or ord(char) == 127 else char for char in value
+    ).strip()
+    if not cleaned:
+        return None
+    return cleaned[:max_length]
+
+
+class AsgError(RuntimeError):
+    """带稳定错误码与安全诊断字段的主机调用异常（RuntimeError 子类）。"""
+
+    def __init__(self, message, code, metadata=None):
         super().__init__(message)
         self.code = code
+        meta = metadata if isinstance(metadata, dict) else {}
+        self.category = _meta_category(meta.get("category"))
+        self.status = _meta_int(meta.get("status"), 100, 599)
+        self.retryable = _meta_bool(meta.get("retryable"))
+        self.retry_after_ms = _meta_int(meta.get("retryAfterMs"), 0, 2**53 - 1)
+        self.upstream_code = _meta_upstream_code(meta.get("upstreamCode"))
+        self.network_stage = _meta_stage(meta.get("networkStage"))
+        self.stage = _meta_text(meta.get("stage"))
+        self.file = _meta_text(meta.get("file"))
+        self.repository = _meta_text(meta.get("repository"))
+        self.adapter_id = _meta_text(meta.get("adapterId"))
+        self.completed_files = _meta_int(meta.get("completedFiles"), 0, 2**53 - 1)
+        self.total_files = _meta_int(meta.get("totalFiles"), 0, 2**53 - 1)
+        self.timeout_ms = _meta_int(meta.get("timeoutMs"), 0, 2**53 - 1)
+        self.elapsed_ms = _meta_int(meta.get("elapsedMs"), 0, 2**53 - 1)
+        self.attempts = _meta_int(meta.get("attempts"), 1, 2**53 - 1)
 
 
 def _write_all(fd, data):
@@ -101,7 +163,7 @@ class _Bridge:
             code = reply.get("code")
             message = str(reply.get("error", "主机调用失败"))
             if isinstance(code, str) and code:
-                raise AsgError(message, code)
+                raise AsgError(message, code, reply)
             raise RuntimeError(message)
 
 

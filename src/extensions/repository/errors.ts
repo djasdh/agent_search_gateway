@@ -2,15 +2,60 @@
 
 import { abortError, isAbortLikeError } from "../../utils/timeout.js";
 
+export interface AdapterErrorOptions {
+  retryable?: boolean;
+  repository?: string;
+  adapterId?: string;
+  stage?: string;
+  file?: string;
+  completedFiles?: number;
+  totalFiles?: number;
+  timeoutMs?: number;
+  elapsedMs?: number;
+  attempts?: number;
+}
+
 /** 仓库/适配器消费错误：对外只暴露稳定错误码与脱敏说明。 */
 export class AdapterError extends Error {
   readonly code: string;
+  readonly retryable?: boolean;
+  readonly repository?: string;
+  readonly adapterId?: string;
+  readonly stage?: string;
+  readonly file?: string;
+  readonly completedFiles?: number;
+  readonly totalFiles?: number;
+  readonly timeoutMs?: number;
+  readonly elapsedMs?: number;
+  readonly attempts?: number;
+  readonly details: Readonly<Record<string, string | number | boolean>>;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, options: AdapterErrorOptions = {}) {
     super(message);
     this.name = "AdapterError";
     this.code = code;
+    this.retryable = options.retryable;
+    this.repository = options.repository;
+    this.adapterId = options.adapterId;
+    this.stage = options.stage;
+    this.file = options.file;
+    this.completedFiles = options.completedFiles;
+    this.totalFiles = options.totalFiles;
+    this.timeoutMs = options.timeoutMs;
+    this.elapsedMs = options.elapsedMs;
+    this.attempts = options.attempts;
+    this.details = buildDetails(options);
   }
+}
+
+function buildDetails(
+  options: AdapterErrorOptions,
+): Readonly<Record<string, string | number | boolean>> {
+  const details: Record<string, string | number | boolean> = {};
+  for (const [key, value] of Object.entries(options)) {
+    if (value !== undefined) details[key] = value as string | number | boolean;
+  }
+  return details;
 }
 
 export const REPOSITORY_NOT_FOUND = "REPOSITORY_NOT_FOUND";
@@ -19,20 +64,24 @@ export const REPOSITORY_INVALID = "REPOSITORY_INVALID";
 export const ADAPTER_NOT_FOUND = "ADAPTER_NOT_FOUND";
 export const ADAPTER_INTEGRITY_FAILED = "ADAPTER_INTEGRITY_FAILED";
 
-export function fail(code: string, message: string): never {
-  throw new AdapterError(code, message);
+export function fail(
+  code: string,
+  message: string,
+  options: AdapterErrorOptions = {},
+): never {
+  throw new AdapterError(code, message, options);
 }
 
-export function failInvalid(message: string): never {
-  return fail(REPOSITORY_INVALID, message);
+export function failInvalid(message: string, options: AdapterErrorOptions = {}): never {
+  return fail(REPOSITORY_INVALID, message, options);
 }
 
-export function failUnavailable(message: string): never {
-  return fail(REPOSITORY_UNAVAILABLE, message);
+export function failUnavailable(message: string, options: AdapterErrorOptions = {}): never {
+  return fail(REPOSITORY_UNAVAILABLE, message, options);
 }
 
-export function failIntegrity(message: string): never {
-  return fail(ADAPTER_INTEGRITY_FAILED, message);
+export function failIntegrity(message: string, options: AdapterErrorOptions = {}): never {
+  return fail(ADAPTER_INTEGRITY_FAILED, message, options);
 }
 
 export function errorMessage(error: unknown): string {

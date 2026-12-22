@@ -5,6 +5,10 @@ import { invalidRefMessage, parseRef } from "../engines/ref.js";
 import { ObjectResolveError, type ObjectLinks, type ObjectPlugin } from "../extensions/objects.js";
 import { ErrorCodes, withCode } from "../utils/errors.js";
 import {
+  extractSafeErrorMetadata,
+  type SafeErrorMetadata,
+} from "../utils/error-diagnostics.js";
+import {
   abortError,
   raceWithAbort,
   startDeadline,
@@ -100,7 +104,7 @@ export interface FetchResolveParams {
 }
 
 /** 对象读取结果：成功时含网关补齐的 ref 与插件 data，失败时沿用 FetchOutcome 错误格式。 */
-export interface FetchResolveOutcome extends FetchOutcome {
+export interface FetchResolveOutcome extends FetchOutcome, SafeErrorMetadata {
   ref: string;
   type?: string;
   data?: unknown;
@@ -141,8 +145,19 @@ function errorMessageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function resolveFailure(ref: string, code: string, message: string): FetchResolveOutcome {
-  return { ok: false, ref, code, text: withCode(code, message) };
+function resolveFailure(
+  ref: string,
+  code: string,
+  message: string,
+  metadata: SafeErrorMetadata = {},
+): FetchResolveOutcome {
+  return {
+    ok: false,
+    ref,
+    code,
+    text: withCode(code, message),
+    ...metadata,
+  };
 }
 
 /** 抓取请求被调用方中止：不改 MCP 契约，沿用 FETCH_TIMEOUT 错误码与取消文本。 */
@@ -158,11 +173,18 @@ function timedOutFetchOutcome(timeoutMs: number): FetchOutcome {
 }
 
 function abortFailure(ref: string): FetchResolveOutcome {
-  return resolveFailure(ref, "OBJECT_ABORTED", "对象读取已取消");
+  return resolveFailure(ref, "OBJECT_ABORTED", "对象读取已取消", {
+    category: "cancelled",
+    retryable: false,
+  });
 }
 
 function resolveTimeoutFailure(ref: string, timeoutMs: number): FetchResolveOutcome {
-  return resolveFailure(ref, "OBJECT_TIMEOUT", `对象读取超时 (>${timeoutMs}ms)`);
+  return resolveFailure(ref, "OBJECT_TIMEOUT", `对象读取超时 (>${timeoutMs}ms)`, {
+    category: "timeout",
+    retryable: true,
+    timeoutMs,
+  });
 }
 
 function resolveWebTimeoutFailure(ref: string, timeoutMs: number): FetchResolveOutcome {
@@ -359,15 +381,16 @@ function resolvedPluginOutcome(
 }
 
 function pluginErrorFailure(ref: string, error: unknown): FetchResolveOutcome {
+  const metadata = extractSafeErrorMetadata(error);
   if (error instanceof ObjectResolveError) {
-    return resolveFailure(ref, error.code, error.message);
+    return resolveFailure(ref, error.code, error.message, metadata);
   }
   const rawCode = (error as { code?: unknown } | null | undefined)?.code;
   const code =
     typeof rawCode === "string" && rawCode.trim().length > 0
       ? rawCode.trim()
       : "OBJECT_RESOLVE_FAILED";
-  return resolveFailure(ref, code, `对象 ${ref} 读取失败：${errorMessageOf(error)}`);
+  return resolveFailure(ref, code, `对象 ${ref} 读取失败：${errorMessageOf(error)}`, metadata);
 }
 
 function textOfData(data: unknown): string {

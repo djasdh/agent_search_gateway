@@ -3,6 +3,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import {
+  extractSafeErrorMetadata,
+  type SafeErrorMetadata,
+} from "../utils/error-diagnostics.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 /** Node.js setTimeout 支持的最大延迟（2^31-1 毫秒）；超过会溢出为 1ms。 */
@@ -166,13 +170,31 @@ function parseMessage(line: string): ChildMessage {
   throw new Error("Python 控制消息格式非法");
 }
 
+function failureText(value: unknown, metadata: SafeErrorMetadata): string {
+  const text = errorText(value);
+  if (text.includes("重试")) return text;
+  const parts: string[] = [];
+  if (metadata.retryable === true) parts.push("可重试");
+  else if (metadata.retryable === false) parts.push("不可重试");
+  if (metadata.retryable !== false && metadata.retryAfterMs !== undefined) {
+    parts.push(`建议等待 ${metadata.retryAfterMs} 毫秒后重试`);
+  }
+  return parts.length > 0 ? `${text}；${parts.join("；")}` : text;
+}
+
 function composeReply(id: number, ok: boolean, value: unknown): object {
   if (!ok) {
-    const error = errorText(value);
+    const metadata = extractSafeErrorMetadata(value);
+    const error = failureText(value, metadata);
     const code = errorCode(value);
-    return code
-      ? { type: "reply", id, ok: false, error, code }
-      : { type: "reply", id, ok: false, error };
+    return {
+      type: "reply",
+      id,
+      ok: false,
+      error,
+      ...(code ? { code } : {}),
+      ...metadata,
+    };
   }
   return { type: "reply", id, ok: true, result: value === undefined ? null : value };
 }

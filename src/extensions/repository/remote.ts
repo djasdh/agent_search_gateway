@@ -74,11 +74,34 @@ function metadataStatusFailure(status: number, label: string): never {
   return failUnavailable(`${label} 读取失败（HTTP ${status}）`);
 }
 
+function retryOptions(
+  error: TransportError,
+  stage: string,
+  file: string,
+): {
+  retryable: boolean;
+  stage: string;
+  file: string;
+  timeoutMs?: number;
+  elapsedMs?: number;
+} {
+  return {
+    retryable: error.kind === "network" || error.kind === "timeout",
+    stage,
+    file,
+    ...(error.timeoutMs !== undefined ? { timeoutMs: error.timeoutMs } : {}),
+    ...(error.elapsedMs !== undefined ? { elapsedMs: error.elapsedMs } : {}),
+  };
+}
+
 function metadataTransportFailure(error: unknown, label: string): never {
   if (isCancellation(error)) throw error;
   if (error instanceof AdapterError) throw error;
   if (error instanceof TransportError) {
-    failUnavailable(`${label} 读取失败：${error.message}`);
+    failUnavailable(
+      `${label} 读取失败：${error.message}`,
+      retryOptions(error, "读取仓库元数据", label),
+    );
   }
   return failUnavailable(`${label} 读取失败：${errorMessage(error)}`);
 }
@@ -105,7 +128,10 @@ function commitTransportFailure(error: unknown): never {
   if (isCancellation(error)) throw error;
   if (error instanceof AdapterError) throw error;
   if (error instanceof TransportError) {
-    failUnavailable(`GitHub 提交解析失败：${error.message}`);
+    failUnavailable(
+      `GitHub 提交解析失败：${error.message}`,
+      retryOptions(error, "解析仓库提交", "GitHub 提交"),
+    );
   }
   return failUnavailable("GitHub 提交解析失败");
 }
@@ -216,11 +242,20 @@ function packageTransportFailure(error: unknown, file: string): never {
   if (error instanceof AdapterError) throw error;
   if (error instanceof TransportError) {
     if (error.kind === "network" || error.kind === "timeout") {
-      failUnavailable(`读取包文件失败：${error.message}`);
+      failUnavailable(
+        `读取包文件失败：${error.message}`,
+        retryOptions(error, "读取包文件", file),
+      );
     }
-    return failIntegrity(`包文件读取被拒绝：${error.message}`);
+    return failIntegrity(
+      `包文件读取被拒绝：${error.message}`,
+      { stage: "读取包文件", file },
+    );
   }
-  return failUnavailable(`读取包文件失败：${errorMessage(error)}`);
+  return failUnavailable(`读取包文件失败：${errorMessage(error)}`, {
+    stage: "读取包文件",
+    file,
+  });
 }
 
 function packageStatusFailure(status: number, file: string): never {
