@@ -527,8 +527,11 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
   server.registerTool(
     "search_capabilities",
     {
-      description:
-        "只读查询本地搜索、抓取与对象能力目录（不访问上游、不执行搜索或抓取、不预检）。query 可选且最多 256 字符；match 支持 fuzzy 模糊（默认，多关键词需全部命中）、exact 精确与 regex 正则；省略或空白时按 limit 列出能力。tool 可选 search、fetch 或 object 限定目录，省略时同时检索搜索、抓取与对象能力。limit 为 1-50 的整数，默认 10。返回结构化结果与精简文本；search 结果的 sourceId 用于 search 的 engines、capability.category 用于 categories；fetch 结果展示已注册扩展与通用抓取能力；object 结果展示 V2 对象类型、searchable 与引用元数据。",
+      description: `查询当前可用的搜索来源、抓取来源及对象能力。支持关键词模糊匹配、精确匹配和正则匹配。
+
+示例：{"query":"图片","tool":"search"}
+
+关键词搜索图片使用 images 类别；使用已有图片查找相似内容或出处时，查询“以图搜图”，使用 search_by_image 类别。`,
       inputSchema: {
         query: z
           .string()
