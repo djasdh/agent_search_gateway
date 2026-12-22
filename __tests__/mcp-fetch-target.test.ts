@@ -17,6 +17,10 @@ interface ToolText {
   text: string;
 }
 
+function bodyText(text: string): string {
+  return text.split("\n\n来源：")[0]!.split("\n\n…（内容已截断")[0]!;
+}
+
 function contentText(raw: unknown): ToolText {
   const result = raw as { content?: unknown; isError?: boolean };
   const content = Array.isArray(result.content)
@@ -131,7 +135,7 @@ describe("MCP fetch target 契约", () => {
         expect(fetchTool!.description).toContain("HTML 转为 Markdown");
         expect(fetchTool!.description).not.toContain('{"url"');
         const props = (fetchTool!.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
-        expect(Object.keys(props).sort()).toEqual(["max_chars", "render", "source", "target"]);
+        expect(Object.keys(props).sort()).toEqual(["max_chars", "offset", "render", "source", "target"]);
 
         const oldField = contentText(await gateway.client.callTool({
           name: "fetch",
@@ -214,14 +218,14 @@ describe("MCP fetch target 契约", () => {
       try {
         const auto = await callFetch(gateway.client, { target: `${http.base}/page` });
         expect(auto.isError).toBe(false);
-        expect(auto.text).toBe("PLUGIN_BODY");
+        expect(bodyText(auto.text)).toBe("PLUGIN_BODY");
 
         const withAtUrl = await callFetch(gateway.client, {
           target: `${http.base}/@user?email=a@b`,
           render: "never",
         });
         expect(withAtUrl.isError).toBe(false);
-        expect(withAtUrl.text).toBe("PLUGIN_BODY");
+        expect(bodyText(withAtUrl.text)).toBe("PLUGIN_BODY");
         expect(readFileSync(logPath, "utf8")).toContain("/@user?email=a@b");
 
         const builtin = await callFetch(gateway.client, {
@@ -230,17 +234,24 @@ describe("MCP fetch target 契约", () => {
           max_chars: 6,
         });
         expect(builtin.isError).toBe(false);
-        expect(builtin.text).toBe("DIRECT");
+        expect(bodyText(builtin.text)).toBe("DIRECT");
 
         const web = await callFetch(gateway.client, { target: `web@${http.base}/web` });
         expect(web.isError).toBe(false);
-        expect(web.text).toBe("DIRECT_WEB");
+        expect(bodyText(web.text)).toBe("DIRECT_WEB");
         const pluginLog = readFileSync(logPath, "utf8");
         expect(pluginLog).not.toContain("/web");
 
+        const webSliced = await callFetch(gateway.client, {
+          target: `web@${http.base}/web`,
+          max_chars: 6,
+          offset: 0,
+        });
+        expect(webSliced.isError).toBe(false);
+        expect(bodyText(webSliced.text).startsWith("DIRECT")).toBe(true);
+
         for (const conflict of [
           { source: "target-fetch" },
-          { max_chars: 10 },
           { render: "never" },
         ]) {
           const result = await callFetch(gateway.client, {
@@ -274,7 +285,7 @@ describe("MCP fetch target 契约", () => {
         expect(fileRef).toBeDefined();
         const file = await callFetch(gateway.client, { target: fileRef! });
         expect(file.isError).toBe(false);
-        expect(JSON.parse(file.text)).toMatchObject({
+        expect(JSON.parse(bodyText(file.text))).toMatchObject({
           ref: fileRef,
           contentType: "application/octet-stream",
           size: 4,
@@ -283,6 +294,9 @@ describe("MCP fetch target 契约", () => {
         const fileConflict = await callFetch(gateway.client, { target: fileRef!, max_chars: 10 });
         expect(fileConflict.isError).toBe(true);
         expect(fileConflict.text).toMatch(/^\[FETCH_PARAM_INVALID\]/);
+        const fileOffsetConflict = await callFetch(gateway.client, { target: fileRef!, offset: 1 });
+        expect(fileOffsetConflict.isError).toBe(true);
+        expect(fileOffsetConflict.text).toMatch(/^\[FETCH_PARAM_INVALID\]/);
       } finally {
         await gateway.close();
       }

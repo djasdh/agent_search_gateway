@@ -78,7 +78,7 @@ it("MCP fetch schema 暴露 offset 范围并拒绝非法参数，说明页面更
     for (const args of invalid) {
       const result = await client.callTool({
         name: "fetch",
-        arguments: { url: "https://example.com/", ...args },
+        arguments: { target: "https://example.com/", ...args },
       }) as CallToolResult;
       expect(Boolean(result.isError), JSON.stringify(args)).toBe(true);
     }

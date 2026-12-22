@@ -425,7 +425,7 @@ describe("Python 真实桥接：fetch 公开参数 target", () => {
 describe("Python 真实桥接：web@ 内置语义与续读字段", () => {
   it("fetch(web@, offset/max_chars) 与 web@ 映射仍走 resolve 并透传实际来源和续读字段", async () => {
     const harness = createHarness();
-    const webOutcome = {
+    const webOutcome: FetchResolveOutcome & Record<string, unknown> = {
       ok: true,
       ref: "web@https://example.org/article",
       type: "web.page",
@@ -440,8 +440,8 @@ describe("Python 真实桥接：web@ 内置语义与续读字段", () => {
     };
     harness.resolve
       .mockResolvedValueOnce(webOutcome)
-      .mockResolvedValueOnce({ ...webOutcome, next_offset: null, truncated: false, offset: 1300 })
-      .mockResolvedValueOnce({ ...webOutcome, offset: 0 });
+      .mockResolvedValueOnce({ ...webOutcome, next_offset: null, truncated: false, offset: 1300 } as FetchResolveOutcome)
+      .mockResolvedValueOnce({ ...webOutcome, offset: 0 } as FetchResolveOutcome);
     const code = [
       "from asg import fetch, resolve",
       "first = fetch('web@https://example.org/article', offset=650, max_chars=650)",

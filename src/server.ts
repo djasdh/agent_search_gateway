@@ -154,19 +154,6 @@ const searchCapabilitySchema = z
   })
   .strict();
 
-/** 仅 MCP 文本在还有下一段时附续读位置；正文本身保持纯切片。 */
-export function fetchContinuationText(result: {
-  ok: boolean;
-  text: string;
-  truncated?: boolean;
-  next_offset?: number | null;
-}): string {
-  if (result.ok && typeof result.next_offset === "number") {
-    return `${result.text}\n\n…（内容已截断，下一段 offset=${result.next_offset}）`;
-  }
-  return result.text;
-}
-
 const fetchCapabilitySchema = z
   .object({
     name: z.string(),
@@ -626,6 +613,39 @@ function formatResolvedFetchText(outcome: FetchApiResolveOutcome): string {
   return fetchContinuationText({ ...outcome, text: body });
 }
 
+function resolveFetchParams(
+  target: string,
+  args: { offset?: number; max_chars?: number },
+  signal: AbortSignal,
+): FetchApiResolveParams {
+  if (parseRef(target)?.pluginId !== "web") return { signal };
+  const params: FetchApiResolveParams = { signal };
+  if (args.offset !== undefined) params.offset = args.offset;
+  if (args.max_chars !== undefined) params.maxChars = args.max_chars;
+  return params;
+}
+
+function urlFetchParams(
+  target: string,
+  args: {
+    offset?: number;
+    max_chars?: number;
+    render?: "auto" | "always" | "never";
+    source?: string;
+  },
+  signal: AbortSignal,
+): FetchApiParams {
+  const params: FetchApiParams = {
+    signal,
+    url: target,
+    maxChars: args.max_chars,
+    render: args.render,
+    source: args.source,
+  };
+  if (args.offset !== undefined) params.offset = args.offset;
+  return params;
+}
+
 function fetchResultContent(result: FetchApiOutcome): FetchFailureResult {
   const content: Array<{ type: "text"; text: string }> = [
     { type: "text", text: fetchContinuationText(result) },
@@ -905,19 +925,9 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         if (conflict !== undefined) {
           return fetchFailureResult(ErrorCodes.FETCH_PARAM_INVALID, conflict);
         }
-        const isWeb = parseRef(classified.target)?.pluginId === "web";
-        const resolveParams: FetchApiResolveParams = {
-          signal,
-          ...(isWeb
-            ? {
-                ...(args.offset !== undefined ? { offset: args.offset } : {}),
-                ...(args.max_chars !== undefined ? { maxChars: args.max_chars } : {}),
-              }
-            : {}),
-        };
         const resolved: FetchApiResolveOutcome = await fetchService.resolve(
           classified.target,
-          resolveParams,
+          resolveFetchParams(classified.target, args, signal),
         );
         return {
           content: [{
@@ -927,15 +937,9 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           isError: !resolved.ok,
         };
       }
-      const fetchParams: FetchApiParams = {
-        signal,
-        url: classified.target,
-        ...(args.offset !== undefined ? { offset: args.offset } : {}),
-        maxChars: args.max_chars,
-        render: args.render,
-        source: args.source,
-      };
-      const result: FetchApiOutcome = await fetchService.fetch(fetchParams);
+      const result: FetchApiOutcome = await fetchService.fetch(
+        urlFetchParams(classified.target, args, signal),
+      );
       return fetchResultContent(result);
     },
   );
