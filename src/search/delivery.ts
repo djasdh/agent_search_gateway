@@ -309,10 +309,19 @@ function skipDescription(metric: SourceExecutionMetric): string {
   return skipReasonText(metric.skipReason);
 }
 
+function missingCredentialsHint(catalog: SourceCatalog, sourceId: string): string {
+  const names = catalog.byId.get(sourceId)?.missingCredentials;
+  if (!names || names.length === 0) return "";
+  return `，缺少凭据：${names.join("、")}`;
+}
+
 function skippedReasonLine(catalog: SourceCatalog, metric: SourceExecutionMetric): string {
   const label = catalog.byId.get(metric.sourceId)?.displayName ?? metric.sourceId;
   const category = metric.status === "timeout" ? "timeout" : skipCategory(metric.skipReason);
-  return `${label}：${skipDescription(metric)}（${category}，已跳过）`;
+  const credentials = metric.skipReason === "missing_credentials"
+    ? missingCredentialsHint(catalog, metric.sourceId)
+    : "";
+  return `${label}：${skipDescription(metric)}${credentials}（${category}，已跳过）`;
 }
 
 function failureReasons(
@@ -483,7 +492,10 @@ function sourceNotes(outcomes: readonly ScheduledSourceOutcome[]): string[] {
 function participationNote(catalog: SourceCatalog, metric: SourceExecutionMetric): string {
   const label = catalog.byId.get(metric.sourceId)?.displayName ?? metric.sourceId;
   const category = metric.status === "timeout" ? "timeout" : skipCategory(metric.skipReason);
-  return `${label} 未参与本次搜索（${skipDescription(metric)}，${category}）；以下结果不含 ${label}。`;
+  const credentials = metric.skipReason === "missing_credentials"
+    ? missingCredentialsHint(catalog, metric.sourceId)
+    : "";
+  return `${label} 未参与本次搜索（${skipDescription(metric)}${credentials}，${category}）；以下结果不含 ${label}。`;
 }
 
 function failedSuccessNote(
@@ -517,12 +529,21 @@ function skippedRelevantSuccessNote(
   return participationNote(catalog, metric);
 }
 
+function optionalAutoSkip(metric: SourceExecutionMetric): boolean {
+  if (metric.role === "explicit") return false;
+  return metric.skipReason === "missing_credentials" || metric.skipReason === "unavailable";
+}
+
+function reportedSkippedRelevant(view: ScheduledView): SourceExecutionMetric[] {
+  return view.skippedRelevant.filter((metric) => !optionalAutoSkip(metric));
+}
+
 function buildSuccessNotes(catalog: SourceCatalog, view: ScheduledView): string[] {
   return [
     ...view.failed
       .map((outcome) => failedSuccessNote(catalog, outcome))
       .filter((note): note is string => note !== undefined),
-    ...view.skippedRelevant
+    ...reportedSkippedRelevant(view)
       .map((metric) => skippedRelevantSuccessNote(catalog, metric))
       .filter((note): note is string => note !== undefined),
     ...view.timedOutUncalled.map((metric) => participationNote(catalog, metric)),
@@ -602,7 +623,7 @@ function allResultsFiltered(
 
 function deliveryIncomplete(view: ScheduledView, timedOut: boolean): boolean {
   if (view.failed.length > 0) return true;
-  if (view.skippedRelevant.length > 0) return true;
+  if (reportedSkippedRelevant(view).length > 0) return true;
   if (view.timedOutUncalled.length > 0) return true;
   return timedOut;
 }
@@ -636,7 +657,6 @@ async function deliverSuccess(state: DeliveryState): Promise<SearchOutcome> {
   if (budget.canceled) return canceledOutcome("cancelled", budget.totalMs, metrics.extra);
   if (budget.timedOut) notes.unshift("请求预算已耗尽，结果可能不完整。");
   else if (deliveryIncomplete(view, false)) notes.unshift("本次结果不完整（部分源失败或未完成）。");
-  notes.push(...state.unavailableUpstreamNotes);
   notes.push(...state.reverseNotes);
   const displayQuery = displayQueryFor(prepared);
   metrics.extra.query = displayQuery;

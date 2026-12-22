@@ -172,7 +172,7 @@ describe("source-catalog recall 声明", () => {
     expect(catalog.sources.some((source) => source.kind === "searxng")).toBe(false);
   });
 
-  it("显式注册 SearXNG 后虚拟源与具名虚拟源声明 page", () => {
+  it("显式注册 SearXNG 后聚合源声明 page，具名子源不虚报离线类别", () => {
     const catalog = buildSourceCatalog({
       config: {
         search: {
@@ -193,8 +193,7 @@ describe("source-catalog recall 声明", () => {
     const named = catalog.byId.get("searxng:brave")!;
     expect(named.parentId).toBe("searxng");
     expect(named.kind).toBe("searxng");
-    expect(named.capabilities.length).toBeGreaterThan(0);
-    expect(named.capabilities.every((cap) => cap.recall?.mode === "page")).toBe(true);
+    expect(named.capabilities).toEqual([]);
     expect(catalog.byId.has("searxng:")).toBe(false);
   });
 

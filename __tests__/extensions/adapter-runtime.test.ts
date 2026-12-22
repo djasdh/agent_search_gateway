@@ -1862,4 +1862,57 @@ describe("包级三态与逐能力可用性", () => {
       available: false,
     });
   });
+
+  it("包级凭据缺失时显式搜索报 SEARCH_AUTH_REQUIRED 并列出凭据名，不提示稍后重试", async () => {
+    const root = tempRoot();
+    const id = "apick-b2b-356eb698";
+    const entry = [
+      "export const engine = {",
+      `  id: 'gateway.search:${id}',`,
+      "  group: 'gateway.search',",
+      `  name: '${id}',`,
+      "  kind: 'gateway',",
+      "  capabilities: () => [{ category: 'general', requiresQuery: true }],",
+      "  available: () => true,",
+      "  runtime: {",
+      "    kind: 'search',",
+      "    async search() { return { ok: true, results: [{ ref: 'web@https://example.com/a', text: 'should not run' }], latencyMs: 0 }; },",
+      "  },",
+      "};",
+      "",
+    ].join("\n");
+    setupRepo(root, [
+      {
+        id,
+        provides: ["search"],
+        entry,
+        requires: { credentials: ["APICK_API_KEY"] },
+      },
+    ]);
+    const { runtime } = await loadBeforeInstall(root, {
+      env: envWithout("APICK_API_KEY"),
+    });
+
+    const ack = await runtime.install(`local:${id}`);
+    expect(ack).toMatchObject({
+      available: "none",
+      missing: { commands: [], credentials: ["APICK_API_KEY"], configuration: [] },
+    });
+
+    const searchService = createRuntimeSearchService(
+      defaultSettings(),
+      defaultSecrets(),
+      createSilentLogger(),
+    );
+    const outcome = await searchService.search({
+      query: "삼성전자",
+      categories: "general",
+      engines: `gateway.search:${id}`,
+      numResults: 1,
+    });
+    expect(outcome.ok).toBe(false);
+    expect(outcome.code).toBe("SEARCH_AUTH_REQUIRED");
+    expect(outcome.text).toContain("APICK_API_KEY");
+    expect(outcome.text).not.toContain("稍后重试");
+  });
 });

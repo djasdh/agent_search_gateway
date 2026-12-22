@@ -148,11 +148,18 @@ function firstText(...values: unknown[]): string | undefined {
 function mergeAliases(capability: { aliases?: readonly string[] }, definition: CategoryInfo | undefined): string[] | undefined {
   return boundedList([...new Set([...(capability.aliases ?? []), ...(definition?.aliases ?? [])])]);
 }
-function searchCapabilityResult(capability: ResolvedSourceCapability, definition: CategoryInfo | undefined): SearchCapabilityResult {
+function searchCapabilityResult(
+  capability: ResolvedSourceCapability,
+  definition: CategoryInfo | undefined,
+  pluginDescription?: string,
+): SearchCapabilityResult {
   return {
     category: capability.category,
     requiresQuery: capability.requiresQuery ?? definition?.requiresQuery ?? true,
-    ...optionalField("description", firstText(capability.description, definition?.description)),
+    ...optionalField(
+      "description",
+      firstText(capability.description, pluginDescription, definition?.description),
+    ),
     ...optionalField("aliases", mergeAliases(capability, definition)),
     ...optionalField("examples", boundedList(capability.examples)),
   };
@@ -208,12 +215,13 @@ function addSearchSource(source: SourceDescriptor, catalog: SourceCatalog, seen:
   const description = boundedText(source.description);
   const displayName = clipText(source.displayName || source.id);
   const available = isSearchSourceAvailable(source);
+  const pluginDescription = source.pluginId ? description : undefined;
   for (const capability of source.capabilities) {
     const definition = categoryDefinition(catalog, capability.category);
     const item = {
       tool: "search", sourceId: source.id, displayName,
       ...optionalField("description", description), available,
-      capability: searchCapabilityResult(capability, definition),
+      capability: searchCapabilityResult(capability, definition, pluginDescription),
     } as ResultItem;
     addCandidate(seen, makeCandidate(item, capability.category, searchFields(source, capability, definition)));
   }
