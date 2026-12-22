@@ -25,7 +25,7 @@ function image(overrides: SearchDisplayItem = {}): CleanedResult {
 }
 
 describe("renderResults 图片结果", () => {
-  it("图片结果输出 markdown 图片 + 来源页 + 尺寸/格式/引擎", () => {
+  it("图片结果输出 markdown 图片 + 来源页 + 尺寸/格式/引擎，且不重复来源 URL 或默认范围", () => {
     const text = renderResults([
       image({ resolution: "1920 x 1080", imgFormat: "jpg", imgSource: "Example" }),
     ]);
@@ -36,6 +36,9 @@ describe("renderResults 图片结果", () => {
     expect(text).toContain("Example");
     expect(text).toContain("bing images");
     expect(text).toContain("score 3.00");
+    expect(text.match(/https:\/\/page\.example\/photo/g)).toHaveLength(1);
+    expect(text).not.toContain("web@https://page.example/photo");
+    expect(text).not.toContain("0–0");
   });
 
   it("只有缩略图时标注「缩略图」并沿用缩略图直链", () => {
@@ -62,18 +65,20 @@ describe("renderResults 图片结果", () => {
     expect(text).toContain("[Cat Photo](https://page.example/photo)");
   });
 
-  it("网页结果保留标题、链接、元数据、原始定位与命中正文且不重复标题", () => {
+  it("网页结果保留标题、链接、元数据、来源与命中正文，不重复标题、URL 或默认 0–0", () => {
     const text = renderResults([web()]);
     expect(text).toBe(
       "1. [Web Title](https://page.example/a) · ddg · score 0.90\n" +
-      "   `web@https://page.example/a` · 0–0\n" +
       "   web content",
     );
     expect(text.match(/Web Title/g)).toHaveLength(1);
     expect(text.match(/web content/g)).toHaveLength(1);
+    expect(text.match(/https:\/\/page\.example\/a/g)).toHaveLength(1);
+    expect(text).not.toContain("web@");
+    expect(text).not.toContain("0–0");
   });
 
-  it("网页结果交付原始 ref/range/version 与实际命中，不让 display.content 代替命中", () => {
+  it("网页结果交付有效范围（零基转一基）与版本、实际命中，不让 display.content 代替命中", () => {
     const text = renderResults([{
       ref: "web@https://page.example/a",
       text: "Web Title 实际命中正文",
@@ -84,14 +89,113 @@ describe("renderResults 图片结果", () => {
       display: { title: "Web Title", content: "展示摘要不能替代命中", engines: ["ddg"] },
       score: 0.9,
     }]);
-    expect(text).toContain("`web@https://page.example/a` · 2–3 · v2");
+    expect(text).toContain("第 3–4 行 · v2");
     expect(text).toContain("实际命中正文");
+    expect(text).not.toContain("web@https://page.example/a");
+    expect(text).not.toContain("2–3");
     expect(text).not.toContain("展示摘要不能替代命中");
   });
 });
 
+describe("精简 Markdown 回归", () => {
+  it("普通网页的长 URL 只出现一次，保留标题链接与可读正文", () => {
+    const url = `https://page.example/${"long-segment/".repeat(20)}article`;
+    const text = renderResults([{
+      ref: `web@${url}`,
+      text: "长链接标题 命中正文",
+      range: [0, 0],
+      origins: [],
+      url,
+      display: { title: "长链接标题", content: "命中正文", engines: ["ddg"] },
+      score: 0.8,
+    }]);
+    expect(text.split(url)).toHaveLength(2);
+    expect(text).toContain(`[长链接标题](${url})`);
+    expect(text).toContain("命中正文");
+    expect(text).not.toContain("web@");
+    expect(text).not.toContain("0–0");
+  });
+
+  it("对象结果保留与 URL 无关的对象引用、版本、来源与显式有效首行", () => {
+    const text = renderResults([{
+      ref: "example@item=42",
+      text: "对象正文",
+      range: [0, 0],
+      version: "v7",
+      origins: [],
+      display: { title: "对象标题", content: "对象正文", engines: ["video"] },
+    }]);
+    expect(text).toContain("`example@item=42`");
+    expect(text).toContain("第 1 行");
+    expect(text).toContain("v7");
+    expect(text).toContain("video");
+    expect(text).toContain("对象正文");
+    expect(text).not.toContain("0–0");
+  });
+
+  it("不同于链接 URL 的引用仍保留，仅省略与 URL 完全相同的 web@ 引用", () => {
+    const text = renderResults([{
+      ref: "web@https://canonical.example/page",
+      text: "正文",
+      range: [0, 0],
+      origins: [],
+      url: "https://page.example/a",
+      display: { title: "标题", content: "正文", engines: ["ddg"] },
+    }]);
+    expect(text).toContain("[标题](https://page.example/a)");
+    expect(text).toContain("`web@https://canonical.example/page`");
+    expect(text).toContain("正文");
+    expect(text).not.toContain("0–0");
+  });
+
+  it("有效范围从首行开始时仍按一基注明完整行号", () => {
+    const text = renderResults([{
+      ref: "web@https://page.example/a",
+      text: "标题 正文",
+      range: [0, 2],
+      origins: [],
+      url: "https://page.example/a",
+      display: { title: "标题", content: "正文", engines: ["ddg"] },
+    }]);
+    expect(text).toContain("第 1–3 行");
+    expect(text).not.toContain("0–2");
+  });
+
+  it("无标题网页仍输出可打开的正文链接且不重复 URL 或默认范围", () => {
+    const url = "https://page.example/no-title";
+    const text = renderResults([{
+      ref: `web@${url}`,
+      text: "没有标题的命中正文",
+      range: [0, 0],
+      origins: [],
+      url,
+      display: { content: "没有标题的命中正文", engines: ["ddg"] },
+    }]);
+    expect(text).toContain(`[没有标题的命中正文](${url})`);
+    expect(text.split(url)).toHaveLength(2);
+    expect(text).not.toContain("web@");
+    expect(text).not.toContain("0–0");
+  });
+
+  it("非网页图片保留对象引用、版本与首行范围，图片直链保持可打开", () => {
+    const text = renderResults([{
+      ref: "example@image=123",
+      text: "图片描述",
+      range: [0, 0],
+      version: "snap-1",
+      origins: [],
+      display: { title: "日落", content: "图片描述", engines: ["reverse"], imgSrc: "https://img.example/sun.jpg" },
+    }]);
+    expect(text).toContain("1. ![日落](https://img.example/sun.jpg)");
+    expect(text).toContain("`example@image=123`");
+    expect(text).toContain("第 1 行");
+    expect(text).toContain("snap-1");
+    expect(text).not.toContain("0–0");
+  });
+});
+
 describe("带图片分段与截断展示", () => {
-  it("多个图片分段分别交付原始 ref/range/version 与各自命中文本", () => {
+  it("多个图片分段分别交付有效范围/版本与各自命中文本，并省略重复来源 URL", () => {
     const base = {
       ref: "web@https://page.example/img",
       origins: [],
@@ -109,17 +213,20 @@ describe("带图片分段与截断展示", () => {
       { ...base, text: "第一段命中", range: [0, 0], score: 0.8 },
       { ...base, text: "第二段命中", range: [1, 2], score: 0.7 },
     ]);
-    expect(text).toContain("`web@https://page.example/img` · 0–0 · v3");
-    expect(text).toContain("`web@https://page.example/img` · 1–2 · v3");
+    expect(text).toContain("   v3");
+    expect(text).toContain("第 2–3 行 · v3");
     expect(text).toContain("第一段命中");
     expect(text).toContain("第二段命中");
+    expect(text).not.toContain("web@https://page.example/img");
+    expect(text).not.toContain("0–0");
     expect(text).not.toContain("多个分段共用的展示摘要");
     expect(text.match(/!\[Cat\]\(https:\/\/img\.example\/cat\.jpg\)/g)).toHaveLength(2);
     expect(text.match(/\[来源页\]\(https:\/\/page\.example\/img\)/g)).toHaveLength(2);
+    expect(text.match(/https:\/\/page\.example\/img/g)).toHaveLength(2);
     expect(text).toContain("800 x 600");
   });
 
-  it("非网页图片分段同样交付原始定位与命中文本", () => {
+  it("非网页图片分段同样交付对象引用、有效行范围与命中文本", () => {
     const base = {
       ref: "example@image=123",
       origins: [],
@@ -130,10 +237,12 @@ describe("带图片分段与截断展示", () => {
       { ...base, text: "描述第一行", range: [0, 0] },
       { ...base, text: "描述第二行", range: [1, 1] },
     ]);
-    expect(text).toContain("`example@image=123` · 0–0 · snap-1");
-    expect(text).toContain("`example@image=123` · 1–1 · snap-1");
+    expect(text).toContain("`example@image=123` · 第 1 行 · snap-1");
+    expect(text).toContain("`example@image=123` · 第 2 行 · snap-1");
     expect(text).toContain("描述第一行");
     expect(text).toContain("描述第二行");
+    expect(text).not.toContain("0–0");
+    expect(text).not.toContain("1–1");
     expect(text).not.toContain("共用展示");
   });
 
@@ -148,7 +257,7 @@ describe("带图片分段与截断展示", () => {
       display: { title: "长文本", content: "display 摘要" },
     };
     const text = renderResults([result], 8);
-    expect(text).toContain("`obj@item=1` · 4–4 · v9");
+    expect(text).toContain("`obj@item=1` · 第 5 行 · v9");
     expect(text).toContain("AAAAAAAA…");
     expect(text).not.toContain(longText);
     expect(result.text).toBe(longText);
@@ -165,7 +274,7 @@ describe("带图片分段与截断展示", () => {
       origins: [],
       display: { title: "第二条", content: "独立摘要不能替代命中", engines: ["video"] },
     }]);
-    expect(text).toContain("`obj@collection=42` · 1–2 · v7");
+    expect(text).toContain("`obj@collection=42` · 第 2–3 行 · v7");
     expect(text).toContain("\n   第二条");
     expect(text).not.toContain("独立摘要不能替代命中");
   });
@@ -181,12 +290,13 @@ describe("带图片分段与截断展示", () => {
       url: "https://page.example/seg",
       display: { title: "标题", content: "独立摘要", engines: ["ddg"] },
     }]);
-    expect(text).toContain("`web@https://page.example/seg` · 1–2 · v4");
+    expect(text).toContain("第 2–3 行 · v4");
+    expect(text).not.toContain("web@https://page.example/seg");
     expect(text).toContain(`\n   ${hit}`);
     expect(text).not.toContain("独立摘要");
   });
 
-  it("普通网页仅标题与正文精确拼接时省略重复标题，其余情况完整展示命中", () => {
+  it("普通网页仅标题与正文精确拼接时省略重复标题与默认定位，其余情况完整展示命中", () => {
     const text = renderResults([{
       ref: "web@https://page.example/exact",
       text: "标题 正文内容",
@@ -195,7 +305,8 @@ describe("带图片分段与截断展示", () => {
       url: "https://page.example/exact",
       display: { title: "标题", content: "正文内容", engines: ["ddg"] },
     }]);
-    expect(text).toContain("`web@https://page.example/exact` · 0–0");
+    expect(text).not.toContain("web@https://page.example/exact");
+    expect(text).not.toContain("0–0");
     expect(text.match(/标题/g)).toHaveLength(1);
     expect(text).toContain("正文内容");
   });

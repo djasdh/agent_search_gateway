@@ -29,8 +29,13 @@ function validatedPage(value: unknown): SearchPage {
 function unitFields(unit: SearchUnit): Pick<SearchUnit, "ref" | "key" | "version" | "text" | "range"> {
   return { ref: unit.ref, key: unit.key, version: unit.version, text: unit.text, range: unit.range };
 }
+function rangeLabel([start, end]: LineRange): string {
+  const first = start + 1;
+  const last = end + 1;
+  return first === last ? `第 ${first} 行` : `第 ${first}–${last} 行`;
+}
 function assertRenderedHit(markdown: string, hit: { ref: string; version: string; range: LineRange; text: string }) {
-  expect(markdown).toContain(`\`${hit.ref}\` · ${hit.range[0]}–${hit.range[1]} · ${hit.version}`);
+  expect(markdown).toContain(`\`${hit.ref}\` · ${rangeLabel(hit.range)} · ${hit.version}`);
   expect(markdown).toContain(hit.text);
 }
 function okPrefix(id: string, count: number) {
@@ -220,7 +225,7 @@ function checkIdentity(input: CaseOf<"identity">): void {
     [1, 1], [3 / 4, 3 / 4], [1 / 2, 1 / 2], [1 / 4, 1 / 4],
   ]);
   const markdown = renderResults(merged, 10_000);
-  expect(markdown).toContain(`\`${m.refA}\` · 0–0 · ${m.v0}`);
+  expect(markdown).toContain(`\`${m.refA}\` · 第 1 行 · ${m.v0}`);
   expect(markdown).toContain(m.sharedText);
 }
 function checkGallery(input: CaseOf<"gallery">): void {

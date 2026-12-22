@@ -109,9 +109,27 @@ function excerpt(text: string, maxResultChars: number): string {
   return text.slice(0, maxResultChars) + "…";
 }
 
+/** 与网页/图片结果已有的 URL 链接指向同一地址时，不再重复显示 web@ 引用。 */
+function isDuplicateWebRef(r: CleanedResult): boolean {
+  return Boolean(r.url) && r.ref === `web@${r.url}`;
+}
+
+/** 普通网页单行的默认 0–0 无信息量；对象结果的显式行范围（含第 1 行）需保留并转一基。 */
+function lineRangeLabel(r: CleanedResult): string {
+  const [start, end] = r.range;
+  if (r.url && start === 0 && end === 0) return "";
+  const first = start + 1;
+  const last = end + 1;
+  return first === last ? `第 ${first} 行` : `第 ${first}–${last} 行`;
+}
+
 function locatorOf(r: CleanedResult): string {
-  const version = r.version ? ` · ${r.version}` : "";
-  return `\`${r.ref}\` · ${r.range[0]}–${r.range[1]}${version}`;
+  const parts: string[] = [];
+  if (!isDuplicateWebRef(r)) parts.push(`\`${r.ref}\``);
+  const range = lineRangeLabel(r);
+  if (range) parts.push(range);
+  if (r.version) parts.push(r.version);
+  return parts.join(" · ");
 }
 
 /** 网页命中只有标题时，在其链接下补充其它来源提供的摘要。 */
@@ -159,7 +177,7 @@ function renderImageResult(context: ResultRenderContext): string {
   const lines = [imageHeading(view, index)];
   const details = imageDetailLine(context);
   if (details) lines.push(`   ${details}`);
-  lines.push(`   ${locator}`);
+  if (locator) lines.push(`   ${locator}`);
   if (body) lines.push(`   ${body}`);
   return lines.join("\n");
 }
@@ -167,7 +185,8 @@ function renderImageResult(context: ResultRenderContext): string {
 function renderWebResult(context: ResultRenderContext): string {
   const { r, view, index, meta, locator, body } = context;
   const labelText = view.title || body;
-  const lines = [`${index + 1}. [${escapeLabel(labelText)}](${r.url})${meta}`, `   ${locator}`];
+  const lines = [`${index + 1}. [${escapeLabel(labelText)}](${r.url})${meta}`];
+  if (locator) lines.push(`   ${locator}`);
   if (view.title && body) lines.push(`   ${body}`);
   return lines.join("\n");
 }

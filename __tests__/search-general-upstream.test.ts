@@ -327,14 +327,13 @@ describe("searxng + DeepSeek 通用上游融合", () => {
       "web@https://dup.example/page",
     ]));
     expect(results[0]!.origins).toHaveLength(2);
-    // 仅 1 条 Markdown 标题链接与 1 条 locator，不再按 URL 出现次数计数。
+    // 标题链接已含同一 URL，不再重复输出 web@ 引用、0–0 或额外 locator 行。
     const lines = r.text.split(/\r?\n/);
     const titleLines = lines.filter((line) => /^\d+\. \[Dup Searxng\]\(https:\/\/dup\.example\/page/.test(line));
-    const locatorLines = lines.filter((line) =>
-      line.includes("`web@https://dup.example/page?utm_source=searxng` · 0–0"),
-    );
     expect(titleLines).toHaveLength(1);
-    expect(locatorLines).toHaveLength(1);
+    expect(r.text.match(/https:\/\/dup\.example\/page/g)).toHaveLength(1);
+    expect(r.text).not.toContain("web@");
+    expect(r.text).not.toContain("0–0");
     // engines 并集（searxng 的 mock + deepseek）。
     const dupLine = titleLines[0]!;
     expect(dupLine.includes("mock/deepseek") || dupLine.includes("deepseek/mock")).toBe(true);
