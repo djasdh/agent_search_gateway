@@ -414,7 +414,8 @@ def parse_text(text, kind):
     参数:
         text: 待解析的字符串。
         kind: 目标类型，必须是 "json"、"date"、"number" 或 "table"。
-            json 返回对象或数组；date 返回 datetime.date；number 返回 Decimal；
+            json 返回对象或数组；date 返回 datetime.date；
+            number 提取首个数字并返回 Decimal，不进行单位换算。
             table 返回由 Markdown 表格得到的字典列表。
 
     返回:
