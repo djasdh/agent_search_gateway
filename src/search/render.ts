@@ -20,6 +20,18 @@ function engineLabel(engines: string[]): string {
   return engines.length > 0 ? ` · ${engines.join("/")}` : "";
 }
 
+function uniqueLabels(labels: readonly (string | undefined)[]): string[] {
+  return [...new Set(labels.filter((label): label is string => Boolean(label)))];
+}
+
+function provenanceLabel(r: CleanedResult, view: SearchDisplayItem): string {
+  const displayEngines = uniqueLabels(view.engines ?? []);
+  const engines = displayEngines.length > 0 ? displayEngines : uniqueLabels(resultEngines(r));
+  const sources = uniqueLabels(r.origins.map((origin) => origin.sourceId))
+    .filter((source) => !engines.includes(source));
+  return [engineLabel(engines), engineLabel(sources)].filter(Boolean).join("");
+}
+
 function dateLabel(publishedDate?: string): string {
   if (!publishedDate) return "";
   const d = new Date(publishedDate);
@@ -33,8 +45,7 @@ function scoreLabel(score?: number): string {
 }
 
 function metaOf(r: CleanedResult, view: SearchDisplayItem): string {
-  const engines = view.engines?.length ? view.engines : resultEngines(r);
-  return `${engineLabel(engines)}${dateLabel(view.publishedDate)}${scoreLabel(r.fusionScore ?? r.score)}`;
+  return `${provenanceLabel(r, view)}${dateLabel(view.publishedDate)}${scoreLabel(r.fusionScore ?? r.score)}`;
 }
 
 function answerText(a: string | { answer: string; url?: string }): string {
@@ -116,12 +127,15 @@ function isDuplicateWebRef(r: CleanedResult): boolean {
 }
 
 /** 0–0 仅为内部默认范围，对所有候选都不展示；其余有效范围转一基并标注行号。 */
-function lineRangeLabel(r: CleanedResult): string {
-  const [start, end] = r.range;
+function lineRangeText(start: number, end: number): string {
   if (start === 0 && end === 0) return "";
   const first = start + 1;
   const last = end + 1;
   return first === last ? `第 ${first} 行` : `第 ${first}–${last} 行`;
+}
+
+function lineRangeLabel(r: CleanedResult): string {
+  return lineRangeText(r.range[0], r.range[1]);
 }
 
 function locatorOf(r: CleanedResult): string {
@@ -155,11 +169,17 @@ interface ResultRenderContext {
   body: string;
 }
 
+function imageThumbMarker(view: SearchDisplayItem): string {
+  if (view.imgSrc && view.thumbnailSrc && view.imgSrc !== view.thumbnailSrc) {
+    return ` · [缩略图](${view.thumbnailSrc})`;
+  }
+  return !view.imgSrc && view.thumbnailSrc ? " · 缩略图" : "";
+}
+
 function imageHeading(view: SearchDisplayItem, index: number): string {
   const src = view.imgSrc ?? view.thumbnailSrc ?? "";
   const label = escapeLabel(view.title || "图片");
-  const thumbNote = !view.imgSrc && view.thumbnailSrc ? " · 缩略图" : "";
-  return `${index + 1}. ![${label}](${src})${thumbNote}`;
+  return `${index + 1}. ![${label}](${src})${imageThumbMarker(view)}`;
 }
 
 function imageDetailLine({ r, view, meta }: ResultRenderContext): string {
@@ -215,12 +235,104 @@ function renderResult(r: CleanedResult, index: number, maxResultChars: number): 
   return renderObjectResult(context);
 }
 
+const NO_RESULTS = "*没有找到结果。*\n\n可以尝试：\n- 换更短或更宽泛的关键词\n- 去掉时间/语言过滤\n- 检查拼写";
+
 /** 渲染本次搜索的结果列表。 */
 export function renderResults(results: CleanedResult[], maxResultChars = 500, offset = 0): string {
-  if (results.length === 0) {
-    return "*没有找到结果。*\n\n可以尝试：\n- 换更短或更宽泛的关键词\n- 去掉时间/语言过滤\n- 检查拼写";
-  }
+  if (results.length === 0) return NO_RESULTS;
   return results.map((r, index) => renderResult(r, offset + index, maxResultChars)).join("\n\n");
+}
+
+function inlineText(value: string): string {
+  return value.replace(/[\u0000-\u001F\u007F]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function linkDestination(url: string): string {
+  return inlineText(url).replace(/[ <>()]/g, (char) =>
+    `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
+}
+
+function selectedRange(value: readonly unknown[]): string | undefined {
+  const [start, end] = value;
+  if (typeof start !== "number" || typeof end !== "number") return undefined;
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return undefined;
+  return lineRangeText(start, end) || undefined;
+}
+
+function primitiveText(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    const text = inlineText(value);
+    return text || undefined;
+  }
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : undefined;
+  if (typeof value === "boolean") return String(value);
+  return undefined;
+}
+
+function listText(value: readonly unknown[]): string | undefined {
+  const parts = value.map(primitiveText).filter((part): part is string => part !== undefined);
+  return parts.length > 0 ? parts.join("/") : undefined;
+}
+
+function selectedValue(field: string, value: unknown): string | undefined {
+  if (field === "range" && Array.isArray(value)) return selectedRange(value);
+  if (Array.isArray(value)) return listText(value);
+  return primitiveText(value);
+}
+
+function selectedFieldEntry(field: string, value: unknown): string[] {
+  const text = selectedValue(field, value);
+  return text === undefined ? [] : [`${inlineText(field)}: ${text}`];
+}
+
+function selectedTitleUrl(
+  row: Record<string, unknown>,
+  fields: readonly string[],
+): { title?: string; url?: string; linked: boolean } {
+  const title = fields.includes("title") ? selectedValue("title", row.title) : undefined;
+  const url = fields.includes("url") ? selectedValue("url", row.url) : undefined;
+  return { title, url, linked: Boolean(title && url) };
+}
+
+function selectedEntries(row: Record<string, unknown>, fields: readonly string[]): string[] {
+  const { title, url, linked } = selectedTitleUrl(row, fields);
+  const anchor = linked ? fields.find((field) => field === "title" || field === "url") : undefined;
+  return fields.flatMap((field) => {
+    if (!linked || (field !== "title" && field !== "url")) {
+      return selectedFieldEntry(field, row[field]);
+    }
+    if (field !== anchor) return [];
+    return [`[${escapeLabel(title!)}](${linkDestination(url!)})`];
+  });
+}
+
+function renderSelectedRow(
+  row: Record<string, unknown>,
+  index: number,
+  fields: readonly string[],
+): string | undefined {
+  const entries = selectedEntries(row, fields);
+  if (entries.length === 0) return undefined;
+  const [first, ...rest] = entries;
+  return [`${index + 1}. ${first}`, ...rest.map((entry) => `   ${entry}`)].join("\n");
+}
+
+/**
+ * 渲染已对齐的公开候选（snake_case）中所选字段。
+ * 只读取 fields 指定字段并按请求顺序展示，空值省略，不展示内部字段或默认 0–0 范围。
+ */
+export function renderSelectedResults(
+  rows: readonly Record<string, unknown>[],
+  fields: readonly string[],
+  offset: number,
+): string {
+  if (rows.length === 0) return NO_RESULTS;
+  if (fields.length === 0) return "";
+  const rendered = rows.flatMap((row, index) => {
+    const text = renderSelectedRow(row, offset + index, fields);
+    return text === undefined ? [] : [text];
+  });
+  return rendered.join("\n\n");
 }
 
 function headerLine(resultCount: number, skipped: number | undefined, latencyMs: number): string {

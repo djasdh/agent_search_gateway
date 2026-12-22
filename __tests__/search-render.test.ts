@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CleanedResult } from "../src/search/clean.js";
-import { renderResults, renderSearchMarkdown } from "../src/search/render.js";
+import { renderResults, renderSearchMarkdown, renderSelectedResults } from "../src/search/render.js";
 import type { SearchDisplayItem } from "../src/engines/provider.js";
 
 function web(overrides: SearchDisplayItem = {}): CleanedResult {
@@ -314,6 +314,165 @@ describe("带图片分段与截断展示", () => {
     expect(text).not.toContain("0–0");
     expect(text.match(/标题/g)).toHaveLength(1);
     expect(text).toContain("正文内容");
+  });
+});
+
+describe("来源与底层引擎展示", () => {
+  it("按 origins.sourceId 稳定去重并结合 display.engines，避免重复标签", () => {
+    const text = renderResults([{
+      ref: "web@https://page.example/src",
+      text: "正文",
+      range: [0, 0],
+      origins: [
+        { sourceId: "local_sx", rank: 0, ref: "web@https://page.example/src", engines: ["local_sx"] },
+        { sourceId: "gateway.search:exa", rank: 0, ref: "web@https://page.example/src", engines: ["exa"] },
+        { sourceId: "local_sx", rank: 1, ref: "web@https://page.example/src", engines: ["local_sx"] },
+      ],
+      url: "https://page.example/src",
+      display: { title: "标题", content: "正文", engines: ["local_sx", "ddg", "ddg"] },
+      score: 0.9,
+    }]);
+    expect(text).toContain("· local_sx/ddg · gateway.search:exa · score 0.90");
+    expect(text.match(/local_sx/g)).toHaveLength(1);
+    expect(text.match(/gateway\.search:exa/g)).toHaveLength(1);
+    expect(text.match(/ddg/g)).toHaveLength(1);
+  });
+
+  it("display.engines 缺失时回退 origins 的真实引擎标签并稳定去重", () => {
+    const text = renderResults([{
+      ref: "web@https://page.example/fallback",
+      text: "正文",
+      range: [0, 0],
+      origins: [
+        { sourceId: "news", rank: 0, ref: "web@https://page.example/fallback", engines: ["searx-a", "searx-b"] },
+        { sourceId: "news", rank: 1, ref: "web@https://page.example/fallback", engines: ["searx-b", "searx-c"] },
+      ],
+      url: "https://page.example/fallback",
+      display: { title: "标题", content: "正文" },
+    }]);
+    expect(text).toContain("· searx-a/searx-b/searx-c · news");
+    expect(text.match(/news/g)).toHaveLength(1);
+    expect(text.match(/searx-b/g)).toHaveLength(1);
+  });
+});
+
+describe("图片原图与缩略图", () => {
+  it("原图与缩略图同时存在且不同时都输出，URL 各出现一次", () => {
+    const text = renderResults([
+      image({ imgSrc: "https://img.example/full.jpg", thumbnailSrc: "https://img.example/thumb.jpg" }),
+    ]);
+    expect(text).toContain("![Cat Photo](https://img.example/full.jpg)");
+    expect(text).toContain("[缩略图](https://img.example/thumb.jpg)");
+    expect(text.match(/https:\/\/img\.example\/full\.jpg/g)).toHaveLength(1);
+    expect(text.match(/https:\/\/img\.example\/thumb\.jpg/g)).toHaveLength(1);
+  });
+
+  it("原图与缩略图同 URL 时只展示一次", () => {
+    const url = "https://img.example/same.jpg";
+    const text = renderResults([image({ imgSrc: url, thumbnailSrc: url })]);
+    expect(text.match(/https:\/\/img\.example\/same\.jpg/g)).toHaveLength(1);
+    expect(text).not.toContain("缩略图");
+  });
+});
+
+describe("搜索附加结果与公开元数据保留", () => {
+  it("保留发布时间、公开评分、直接回答、拼写纠正、建议与信息框", () => {
+    const text = renderSearchMarkdown({
+      query: "cat",
+      latencyMs: 12,
+      results: [web({ publishedDate: "2026-12-21T10:00:00Z", engines: ["ddg"] })],
+      display: {
+        answers: ["回答内容"],
+        corrections: [" cats "],
+        suggestions: ["再试试"],
+        infoboxes: [{ infobox: "信息框", content: "说明", urls: [{ title: "链接", url: "https://info.example" }] }],
+      },
+    });
+    expect(text).toContain("2026-12-21");
+    expect(text).toContain("score 0.90");
+    expect(text).toContain("## 直接回答");
+    expect(text).toContain("- 回答内容");
+    expect(text).toContain("## 拼写纠正");
+    expect(text).toContain("你是不是想搜「 cats 」?");
+    expect(text).toContain("## 建议");
+    expect(text).toContain("- 再试试");
+    expect(text).toContain("## 信息框");
+    expect(text).toContain("- [链接](https://info.example)");
+  });
+});
+
+describe("renderSelectedResults", () => {
+  it("只按请求顺序展示所选字段，不泄露未请求字段与默认零范围", () => {
+    const text = renderSelectedResults([
+      {
+        ref: "web@https://page.example/a",
+        url: "https://page.example/a",
+        text: "未请求正文",
+        key: "hidden-key",
+        title: "标题",
+        snippet: "摘要",
+        source: "local",
+        engines: ["ddg", "brave"],
+        published_date: "2026-12-22",
+        score: 0.9,
+        range: [0, 0],
+        version: "v2",
+      },
+    ], ["snippet", "title", "source", "engines", "published_date", "score"], 0);
+    expect(text).toBe(
+      "1. snippet: 摘要\n" +
+      "   title: 标题\n" +
+      "   source: local\n" +
+      "   engines: ddg/brave\n" +
+      "   published_date: 2026-12-22\n" +
+      "   score: 0.9",
+    );
+    expect(text).not.toContain("https://page.example");
+    expect(text).not.toContain("未请求正文");
+    expect(text).not.toContain("web@");
+    expect(text).not.toContain("hidden-key");
+    expect(text).not.toContain("0–0");
+    expect(text).not.toContain("v2");
+  });
+
+  it("title 与 url 同时选中时用标准链接且 URL 不重复", () => {
+    const text = renderSelectedResults([
+      { title: "A [b]", url: "https://page.example/a", snippet: "摘要" },
+    ], ["snippet", "title", "url"], 0);
+    expect(text).toBe(
+      "1. snippet: 摘要\n" +
+      "   [A \\[b\\]](https://page.example/a)",
+    );
+    expect(text.match(/page\.example/g)).toHaveLength(1);
+    expect(text).not.toContain("title:");
+    expect(text).not.toContain("url:");
+  });
+
+  it("保留有效范围、偏移编号，省略默认零范围与空值且不编造", () => {
+    const text = renderSelectedResults([
+      { title: "", snippet: null, source: undefined, score: 0, range: [0, 0] },
+      { title: "有范围", range: [2, 3], score: undefined, snippet: "   " },
+    ], ["title", "range", "snippet", "source", "score"], 4);
+    expect(text.startsWith("5. score: 0\n")).toBe(true);
+    expect(text).not.toContain("snippet:");
+    expect(text).not.toContain("source:");
+    expect(text).not.toContain("0–0");
+    expect(text).not.toContain("null");
+    expect(text).not.toContain("undefined");
+    expect(text).toContain("6. title: 有范围");
+    expect(text).toContain("   range: 第 3–4 行");
+  });
+
+  it("空行与控制字符折叠为安全单行，不破坏 Markdown 结构", () => {
+    const text = renderSelectedResults([
+      { title: "标题\n第二行\u0000", snippet: "摘要\r\n内容" },
+    ], ["title", "snippet"], 0);
+    expect(text).toBe("1. title: 标题 第二行\n   snippet: 摘要 内容");
+  });
+
+  it("未选字段时返回空串，无结果时沿用无结果提示", () => {
+    expect(renderSelectedResults([{ title: "标题", url: "https://page.example/a" }], [], 0)).toBe("");
+    expect(renderSelectedResults([], ["title"], 0)).toContain("没有找到结果");
   });
 });
 
