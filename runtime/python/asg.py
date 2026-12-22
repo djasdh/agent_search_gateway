@@ -262,6 +262,11 @@ def fetch(url, **kwargs):
         dict：URL 抓取返回后端抓取结果对象（含 ok=True 与 text 等字段）；发生
         回退且最终成功时额外含 errorCounts 映射（错误码 -> 次数），text 仍为
         纯正文；对象读取返回 resolve 结果。读取 file@ 引用仅返回文件元数据，不返回原始文件内容。
+        可选字段 links 包含关联对象映射，其值可直接传给 fetch() 或 resolve() 读取。
+        示例（obj 是已读取的对象）:
+            links = obj.get("links", {})
+            if "price" in links:
+                price = fetch(links["price"])
         失败时抛出 RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取，例如 FETCH_SOURCE_INVALID）。
     """
     if _fetch_uses_resolve(url, kwargs):
@@ -358,6 +363,11 @@ def resolve(ref, **kwargs):
 
     返回:
         dict：对象结果，含 ok=True、ref、type、data、可选 version 与 text；读取 file@ 引用仅返回文件元数据，不返回原始文件内容。
+        可选字段 links 包含关联对象映射，其值可直接传给 fetch() 或 resolve() 读取。
+        示例（obj 是已读取的对象）:
+            links = obj.get("links", {})
+            if "price" in links:
+                price = fetch(links["price"])
         对象不存在或指定版本不匹配时抛出 RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取，例如 OBJECT_NOT_FOUND、OBJECT_VERSION_MISMATCH）。
     """
     ref = _resolve_ref(ref, kwargs)
