@@ -12,6 +12,8 @@ interface StoredPage {
   text: string;
   /** 只保存公开候选字段，避免把出处/展示等内部对象持久化。 */
   results: SearchUnit[];
+  /** 保存时结果是否部分完成；旧快照缺省按完整处理。 */
+  partial?: boolean;
 }
 
 function failure(code: NonNullable<SearchOutcome["code"]>, message: string): SearchFailure {
@@ -20,13 +22,15 @@ function failure(code: NonNullable<SearchOutcome["code"]>, message: string): Sea
 
 function present(search_id: string, stored: StoredPage): SearchOutcome {
   const { text, results, page, total_pages, page_size, total } = stored;
+  const partial = stored.partial === true;
   const footer = `搜索 ID：\`${search_id}\` · 第 ${page}/${total_pages} 页 · 共 ${total} 条 · 每页 ${page_size} 条 · 有效期 7 天`;
   return {
     ok: true,
     // 分页读取只暴露公开候选；MCP 只交付 text，Python 桥接也只投影公开字段。
     results: results as CleanedResult[],
     text: `${text}\n\n${footer}`,
-    pagination: { search_id, page, page_size, total, total_pages },
+    partial,
+    pagination: { search_id, page, page_size, total, total_pages, partial },
   };
 }
 
@@ -36,6 +40,7 @@ export function saveSearchPages(
   ranked: CleanedResult[],
   pageSize: number,
   render: (results: CleanedResult[], offset: number) => string,
+  partial?: boolean,
 ): SearchOutcome {
   if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
     return failure(ErrorCodes.SEARCH_INVALID, "每页条数必须是正整数。");
@@ -52,6 +57,7 @@ export function saveSearchPages(
       total_pages: totalPages,
       results: pageResults.map(publicCandidate),
       text: render(pageResults, offset),
+      partial,
     };
   };
   const first = makePage(1);
@@ -94,7 +100,8 @@ function isStoredPage(value: unknown): value is StoredPage {
   if (!isPlainRecord(value)) return false;
   return PAGE_NUMBER_FIELDS.every(([key, minimum]) => isIntAtLeast(value[key], minimum)) &&
     typeof value.text === "string" &&
-    Array.isArray(value.results);
+    Array.isArray(value.results) &&
+    (value.partial === undefined || typeof value.partial === "boolean");
 }
 
 /** 只有显式 page 进入此路径；任何读取失败都不能回退到一次新的付费查询。 */

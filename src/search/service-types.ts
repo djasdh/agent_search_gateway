@@ -43,9 +43,19 @@ export interface SearchParams {
 
 export interface SearchOutcome {
   ok: boolean;
-  pagination?: { search_id: string; page: number; page_size: number; total: number; total_pages: number };
+  pagination?: {
+    search_id: string;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+    /** 部分源失败/未完成或预算耗尽时为 true；完整结果与正常空命中为 false。 */
+    partial?: boolean;
+  };
   code?: (typeof ErrorCodes)[keyof typeof ErrorCodes];
   text: string;
+  /** 与 metrics.incomplete 同口径：本次结果不完整；成功结果始终给出布尔值。 */
+  partial?: boolean;
   /** 内部命中保留原文与出处；MCP/CLI 仍只交付本次渲染的文本。 */
   results?: CleanedResult[];
 }

@@ -637,12 +637,15 @@ function renderDelivery(
   prepared: PreparedSearch,
   hits: RankedHits,
   presentation: Presentation,
+  partial: boolean,
 ): SearchOutcome {
   const render = (results: RankedHits["ranked"], offset: number) =>
     renderPage(scope, prepared, hits, presentation, results, offset);
   const store = scope.runtime.searchDeps.pageStore;
-  if (!store) return { ok: true, text: render(hits.ranked, 0), results: hits.ranked };
-  const stored = saveSearchPages(store, hits.allRanked ?? hits.ranked, prepared.limit, render);
+  if (!store) {
+    return { ok: true, text: render(hits.ranked, 0), results: hits.ranked, partial };
+  }
+  const stored = saveSearchPages(store, hits.allRanked ?? hits.ranked, prepared.limit, render, partial);
   return stored.ok ? { ...stored, results: hits.ranked } : stored;
 }
 
@@ -690,21 +693,21 @@ async function deliverSuccess(state: DeliveryState): Promise<SearchOutcome> {
   }
   const notes = buildSuccessNotes(catalog, view);
   if (budget.canceled) return canceledOutcome("cancelled", budget.totalMs, metrics.extra);
+  const incomplete = deliveryIncomplete(view, budget.timedOut);
   if (budget.timedOut) notes.unshift("请求预算已耗尽，结果可能不完整。");
-  else if (deliveryIncomplete(view, false)) notes.unshift("本次结果不完整（部分源失败或未完成）。");
+  else if (incomplete) notes.unshift("本次结果不完整（部分源失败或未完成）。");
   notes.push(...state.reverseNotes);
   notes.push(...siteConstraintNotes(hits));
   const displayQuery = displayQueryFor(prepared);
   metrics.extra.query = displayQuery;
   const tRender = performance.now();
-  const rendered = renderDelivery(scope, prepared, hits, { displayQuery, notes });
+  const rendered = renderDelivery(scope, prepared, hits, { displayQuery, notes }, incomplete);
   metrics.extra.renderMs = performance.now() - tRender;
   if (!rendered.ok) {
     metrics.extra.outcome = "exception";
     metrics.extra.errorCode = rendered.code;
     return rendered;
   }
-  const incomplete = deliveryIncomplete(view, budget.timedOut);
   const allFiltered = allResultsFiltered(hits, view.successful);
   metrics.extra.finalCount = hits.ranked.length;
   metrics.extra.resultSources = resultSourcesOf(hits.ranked);
@@ -745,7 +748,7 @@ export async function deliverSearch(
   if (scheduled.canceled) {
     return canceledOutcome("cancelled", budget.totalMs, metrics.extra);
   }
-  if (scheduled.timedOut && view.successful.length === 0 && deadlineOnlyFailure(view)) {
+  if (scheduled.timedOut && !view.usable && deadlineOnlyFailure(view)) {
     return canceledOutcome("budget", budget.totalMs, metrics.extra);
   }
   if (shouldReportFailure(view)) return deliverFailure(state);

@@ -25,7 +25,7 @@ import {
   type SafeErrorMetadata,
 } from "../utils/error-diagnostics.js";
 import { collectSecretStrings, redactString } from "../utils/redact.js";
-import { raceWithAbort } from "../utils/timeout.js";
+import { raceWithAbort, MAX_TIMER_DELAY_MS } from "../utils/timeout.js";
 import { publishFile } from "./publish.js";
 
 export const PythonBridgeErrorCodes = {
@@ -83,6 +83,7 @@ const searchSchema = z.strictObject({
   variants: z.array(searchVariant, "必须是字符串数组").max(3, "最多包含 3 项").optional(),
   scope: resolveSchema.optional(),
   page: positiveInt.optional(),
+  timeout_ms: positiveInt.max(MAX_TIMER_DELAY_MS, "不能超过 2147483647").optional(),
 });
 const fetchSchema = z.strictObject({ url: nonBlank, source: nonBlank.optional() });
 const discoverSchema = z.strictObject({
@@ -133,7 +134,7 @@ function parseSearchParams(raw: unknown): z.infer<typeof searchSchema> {
   const input = parseParams(searchSchema, raw);
   if (input.page !== undefined) {
     const extra = (
-      ["engines", "categories", "limit", "match", "variants", "scope"] as const
+      ["engines", "categories", "limit", "match", "variants", "scope", "timeout_ms"] as const
     ).filter((key) => input[key] !== undefined);
     if (extra.length > 0) {
       throw new PythonBridgeError(
@@ -150,10 +151,11 @@ function toSearchParams(
   input: z.infer<typeof searchSchema>,
   signal: AbortSignal,
 ) {
-  const { limit, ...params } = input;
+  const { limit, timeout_ms, ...params } = input;
   return {
     ...params,
     ...(limit !== undefined ? { numResults: limit } : {}),
+    ...(timeout_ms !== undefined ? { timeoutMs: timeout_ms } : {}),
     signal,
   };
 }
@@ -323,7 +325,11 @@ export function createPythonBridge(deps: {
       );
       const results = (outcome.results ?? []).map(publicCandidate);
       if (outcome.pagination) {
-        return { ...outcome.pagination, results };
+        return {
+          ...outcome.pagination,
+          ...(outcome.partial !== undefined ? { partial: outcome.partial } : {}),
+          results,
+        };
       }
       return results;
     }],

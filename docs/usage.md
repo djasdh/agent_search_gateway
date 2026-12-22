@@ -29,6 +29,12 @@ source_state:
 
 结果保存在 `<root>/data/search-results.sqlite`，自搜索起保留 7 天，翻页不续期。同一安装根的 MCP 和 Python 可共用搜索 ID，重启后仍能读取。Python 中 `for row in search("关键词", limit=5): print(row["ref"])` 按需遍历所有页；只取当前页用 `result["results"]`，详见 [Python 使用说明](python.md)。
 
+### 搜索时间预算
+
+MCP `search` 与 Python `search` 支持可选正整数 `timeout_ms`（上限 2147483647）：本次搜索的总时间预算（毫秒），默认使用网关配置。超时后返回已完成的结果。未传入时沿用 `search.request_timeout_ms`；该参数只约束本次搜索，不改变 Python 脚本自身执行期限。
+
+预算到期时保留已完成来源的结果：MCP 文本保留预算耗尽与未完成源提示，Python 分页元数据带 `"partial": true`（完整结果与正常空命中为 `false`；按搜索 ID 读取保存的后续页沿用同一标记，与首次入库结果一致）。没有任何可用结果且预算耗尽时返回 `SEARCH_TIMEOUT`；各源在预算内正常返回空命中不视为超时。显式 `page` 翻页只接受 `query`（搜索 ID）与 `page`，传入 `timeout_ms` 会被拒绝。详见 [Python 使用说明](python.md)。
+
 查看来源状态：
 
 ```sh

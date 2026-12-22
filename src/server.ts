@@ -45,6 +45,7 @@ import { searchScopeSchema } from "./search/object-scope.js";
 import type { EmbeddingProvider } from "./search/embedding/provider.js";
 import { collectSecretStrings, redactString } from "./utils/redact.js";
 import { mcpSessionContext } from "./utils/session-context.js";
+import { MAX_TIMER_DELAY_MS } from "./utils/timeout.js";
 import { GATEWAY_VERSION } from "./version.js";
 
 export { GATEWAY_VERSION };
@@ -623,6 +624,13 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           .describe("搜索关键词；翻页时填搜索 ID。以图搜图时可直接给图片 URL（http/https）或 file@ 引用，与 image_path 二选一"),
         page: z.number().int().positive().optional()
           .describe("从 1 开始的页码。翻页只传 query（搜索 ID）和 page，沿用首次搜索的每页条数，不重新请求来源。"),
+        timeout_ms: z
+          .number()
+          .int()
+          .positive()
+          .max(MAX_TIMER_DELAY_MS)
+          .optional()
+          .describe("本次搜索的总时间预算（毫秒），默认使用网关配置。超时后返回已完成的结果。"),
         image_path: z
           .string()
           .optional()
@@ -659,6 +667,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         signal: toolSignal(signal),
         query: args.query ?? "",
         page: args.page,
+        ...(args.timeout_ms !== undefined ? { timeoutMs: args.timeout_ms } : {}),
         imagePath: args.image_path,
         language: args.language,
         safeSearch: args.safesearch,

@@ -273,14 +273,17 @@ def search(query, **kwargs):
             返回的对象）；仅提取 ref/version 并作为页内检索作用域转发，额外字段留在
             本地。ref 须为非空白字符串；version 若提供须为非空白字符串。
         page: 可选正整数（>=1）；显式翻页时只接受 query=search_id 与 page，不能
-            同时传入 engines/categories/limit/match/variants/scope。返回该指定页，
+            同时传入 engines/categories/limit/match/variants/scope/timeout_ms。返回该指定页，
             且默认只迭代该指定页，不自动续读其它页。
+        timeout_ms: 可选正整数（1-2147483647）。本次搜索的总时间预算（毫秒），默认使用网关配置。超时后返回已完成的结果。显式 page 时不能传入。
 
     其他关键字参数会被严格拒绝。
 
     返回:
         搜索结果对象：可按 result["results"] 取当前页候选列表，按
-        result["search_id"] 等读取分页元数据（page、page_size、total、total_pages）；
+        result["search_id"] 等读取分页元数据（page、page_size、total、total_pages、
+        partial：部分源失败/未完成或预算耗尽时为 True，完整结果与正常空命中为 False，
+        翻页读取同一快照沿用该标记）；
         支持 rows[0]、len(rows)、bool(rows)、切片与 json.dumps(result)（序列化当前页
         及分页元数据）。直接 for row in search(...) 按需逐页迭代全部结果，每页数量由
         limit 控制；break 会立即停止且不预读下一页。翻页只按 search_id 继续读取已
