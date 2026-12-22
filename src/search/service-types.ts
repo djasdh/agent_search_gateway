@@ -1,5 +1,5 @@
 import type { DomainFilter } from "../filter/domain-filter.js";
-import type { EngineProviderContext, SearchScope } from "../engines/provider.js";
+import type { EngineProviderContext, SearchDisplay, SearchScope } from "../engines/provider.js";
 import type { Logger } from "../logger.js";
 import type { FetchSettings, RerankSettings, SearchSettings, Secrets, Settings } from "../settings/index.js";
 import type { SourceState } from "../sources/state.js";
@@ -41,17 +41,24 @@ export interface SearchParams {
   variants?: string[];
 }
 
+export interface SearchPagination {
+  search_id: string;
+  page: number;
+  page_size: number;
+  total: number;
+  total_pages: number;
+  /** 部分源失败/未完成或预算耗尽时为 true；完整结果与正常空命中为 false。 */
+  partial?: boolean;
+  /** 以下四项仅第一页携带已校验的返回级展示元数据；其它页均为空数组。 */
+  answers?: NonNullable<SearchDisplay["answers"]>;
+  corrections?: string[];
+  suggestions?: string[];
+  infoboxes?: NonNullable<SearchDisplay["infoboxes"]>;
+}
+
 export interface SearchOutcome {
   ok: boolean;
-  pagination?: {
-    search_id: string;
-    page: number;
-    page_size: number;
-    total: number;
-    total_pages: number;
-    /** 部分源失败/未完成或预算耗尽时为 true；完整结果与正常空命中为 false。 */
-    partial?: boolean;
-  };
+  pagination?: SearchPagination;
   code?: (typeof ErrorCodes)[keyof typeof ErrorCodes];
   text: string;
   /** 与 metrics.incomplete 同口径：本次结果不完整；成功结果始终给出布尔值。 */

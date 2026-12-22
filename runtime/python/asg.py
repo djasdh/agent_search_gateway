@@ -283,9 +283,12 @@ def search(query, **kwargs):
         搜索结果对象：可按 result["results"] 取当前页候选列表，按
         result["search_id"] 等读取分页元数据（page、page_size、total、total_pages、
         partial：部分源失败/未完成或预算耗尽时为 True，完整结果与正常空命中为 False，
-        翻页读取同一快照沿用该标记）；
-        支持 rows[0]、len(rows)、bool(rows)、切片与 json.dumps(result)（序列化当前页
-        及分页元数据）。直接 for row in search(...) 按需逐页迭代全部结果，每页数量由
+        翻页读取同一快照沿用该标记）；结果顶层另含 "answers"（直接回答）、
+        "corrections"（拼写纠正）、"suggestions"（搜索建议）、"infoboxes"（信息框）
+        四个列表：第一页携带本次来源已校验的展示元数据，未提供时为空数组 []；后续页
+        不重复附加内容，四项均为 []。不暴露逐条展示、内部调度或诊断字段。支持
+        rows[0]、len(rows)、bool(rows)、切片与 json.dumps(result)（序列化当前页及
+        分页元数据）。直接 for row in search(...) 按需逐页迭代全部结果，每页数量由
         limit 控制；break 会立即停止且不预读下一页。翻页只按 search_id 继续读取已
         召回结果，不写入新查询；原始空结果、末页与过期异常不会静默重查。每项候选含
         必填 "ref"、"text"，以及可选 "key"、"version"、"score" 与二元 "range"。

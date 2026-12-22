@@ -41,7 +41,24 @@ beforeEach(async () => {
     const results = Array.from({ length: count }, (_, i) => ({
       url: `https://fixture.test/${i}`, title: `条目${i}`, content: `摘要${i}`, engine: "fixture",
     }));
-    return Response.json({ results });
+    const metadata = query === "meta"
+      ? {
+        answers: [
+          "直接回答",
+          { answer: "带链接回答", url: "https://answer.example/doc", template: "不得透传" },
+        ],
+        corrections: ["量子 纠错"],
+        suggestions: ["量子 建议"],
+        infoboxes: [{
+          infobox: "量子信息框",
+          content: "信息框正文",
+          urls: [{ title: "参考链接", url: "https://info.example/ref", extra: "不得透传" }],
+          extra: "不得透传",
+        }],
+        unresponsive_engines: [["fixture", "不得透传"]],
+      }
+      : {};
+    return Response.json({ results, ...metadata });
   });
   await connect();
 });
@@ -166,5 +183,114 @@ it("空结果也有唯一 ID，可重读第一页", async () => {
   const first = await search({ query: "empty", engines: "local" });
   expect(first).toContain("第 1/1 页 · 共 0 条");
   expect(await search({ query: searchId(first), page: 1 })).toBe(first);
+  expect(queries).toEqual(["empty"]);
+});
+
+
+it("Python 第一页顶层与 MCP 展示同一份已校验元数据，跨重启重读有效且后续页为空数组", async () => {
+  const first = await search({ query: "meta", engines: "local", num_results: 3 });
+  const query = searchId(first);
+  for (const fragment of [
+    "## 直接回答", "- 直接回答", "- 带链接回答", "  - 来源: https://answer.example/doc",
+    "## 拼写纠正", "- 你是不是想搜「量子 纠错」?", "## 建议", "- 量子 建议",
+    "## 量子信息框", "信息框正文", "- [参考链接](https://info.example/ref)",
+  ]) {
+    expect(first).toContain(fragment);
+  }
+  expect(first).not.toContain("不得透传");
+
+  const pageScript = `
+import json
+first = search("meta", engines=["local"], limit=3)
+second = search(first["search_id"], page=2)
+third = search(first["search_id"], page=3)
+keys = ("answers", "corrections", "suggestions", "infoboxes")
+print(json.dumps({
+    "first": {key: first[key] for key in keys},
+    "second": {key: second[key] for key in keys},
+    "third": {key: third[key] for key in keys},
+    "page": first["page"],
+    "refs": [row["ref"] for row in first["results"]],
+    "forbidden": [key for key in ("items", "display", "diagnostics", "origins") if key in first],
+    "serialized_ok": all(
+        json.loads(json.dumps(first))[key] == first[key]
+        for key in (*keys, "search_id", "page", "results")
+    ),
+}, ensure_ascii=False))`;
+  const pythonFirst = await client.callTool({ name: "python", arguments: { code: pageScript } }) as CallToolResult;
+  expect(pythonFirst.isError, JSON.stringify(pythonFirst.content)).not.toBe(true);
+  const parsedFirst = JSON.parse(String(pythonFirst.structuredContent?.stdout).trim());
+  const expectedExtras = {
+    answers: ["直接回答", { answer: "带链接回答", url: "https://answer.example/doc" }],
+    corrections: ["量子 纠错"],
+    suggestions: ["量子 建议"],
+    infoboxes: [{
+      infobox: "量子信息框",
+      content: "信息框正文",
+      urls: [{ title: "参考链接", url: "https://info.example/ref" }],
+    }],
+  };
+  const emptyExtras = { answers: [], corrections: [], suggestions: [], infoboxes: [] };
+  expect(parsedFirst).toEqual({
+    first: expectedExtras,
+    second: emptyExtras,
+    third: emptyExtras,
+    page: 1,
+    refs: ["web@https://fixture.test/0", "web@https://fixture.test/1", "web@https://fixture.test/2"],
+    forbidden: [],
+    serialized_ok: true,
+  });
+
+  await client.close();
+  await closeGatewayRuntime();
+  await connect();
+
+  expect(await search({ query, page: 1 })).toBe(first);
+  const secondPage = await search({ query, page: 2 });
+  expect(secondPage).not.toContain("直接回答");
+  expect(secondPage).not.toContain("量子 纠错");
+  expect(secondPage).not.toContain("量子信息框");
+
+  const reread = await client.callTool({
+    name: "python",
+    arguments: {
+      code: `import json
+page = search(${JSON.stringify(query)}, page=1)
+second = search(${JSON.stringify(query)}, page=2)
+keys = ("answers", "corrections", "suggestions", "infoboxes")
+print(json.dumps({
+    "first": {key: page[key] for key in keys},
+    "second": {key: second[key] for key in keys},
+}, ensure_ascii=False))`,
+    },
+  }) as CallToolResult;
+  expect(reread.isError, JSON.stringify(reread.content)).not.toBe(true);
+  expect(JSON.parse(String(reread.structuredContent?.stdout).trim())).toEqual({
+    first: expectedExtras,
+    second: emptyExtras,
+  });
+  expect(queries).toEqual(["meta", "meta"]);
+});
+
+it("第一页没有展示元数据时 Python 四项为空数组且可重读", async () => {
+  const result = await client.callTool({
+    name: "python",
+    arguments: {
+      code: `import json
+rows = search("empty", engines=["local"])
+keys = ("answers", "corrections", "suggestions", "infoboxes")
+again = search(rows["search_id"], page=1)
+print(json.dumps({
+    "first": {key: rows[key] for key in keys},
+    "again": {key: again[key] for key in keys},
+}, ensure_ascii=False))`,
+    },
+  }) as CallToolResult;
+  expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+  const empty = { answers: [], corrections: [], suggestions: [], infoboxes: [] };
+  expect(JSON.parse(String(result.structuredContent?.stdout).trim())).toEqual({
+    first: empty,
+    again: empty,
+  });
   expect(queries).toEqual(["empty"]);
 });

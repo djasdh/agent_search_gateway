@@ -233,10 +233,16 @@ if any(item["available"] and item["capability"]["category"] == "videos"
     "page_size": 5,        # 每页数量
     "total": 12,           # 总命中数
     "total_pages": 3,      # 总页数
+    "answers": [],         # 直接回答；仅第一页携带来源展示元数据
+    "corrections": [],     # 拼写纠正
+    "suggestions": [],     # 搜索建议
+    "infoboxes": [],       # 信息框
     "results": [...],      # 当前页候选列表
     "partial": False,      # 部分源失败/未完成或预算耗尽时为 True；正常空命中为 False，翻页沿用同一标记
 }
 ```
+
+`answers`、`corrections`、`suggestions`、`infoboxes` 是第一页顶层的已校验展示元数据数组，未提供时为空数组；第一页快照跨重启保留这些字段。后续页不重复附加内容，四项均为空数组；逐条展示对齐（`display.items`）、内部调度与诊断字段不会暴露。
 
 当前页候选只投影公开字段：
 

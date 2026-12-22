@@ -645,7 +645,7 @@ function renderDelivery(
   if (!store) {
     return { ok: true, text: render(hits.ranked, 0), results: hits.ranked, partial };
   }
-  const stored = saveSearchPages(store, hits.allRanked ?? hits.ranked, prepared.limit, render, partial);
+  const stored = saveSearchPages(store, hits.allRanked ?? hits.ranked, prepared.limit, render, partial, hits.display);
   return stored.ok ? { ...stored, results: hits.ranked } : stored;
 }
 

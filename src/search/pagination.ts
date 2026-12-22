@@ -1,8 +1,17 @@
+import type { SearchDisplay } from "../engines/provider.js";
 import { ErrorCodes, withCode } from "../utils/errors.js";
 import type { SearchUnit } from "./candidate.js";
 import { publicCandidate, type CleanedResult } from "./clean.js";
 import type { SearchPageStore } from "./page-store.js";
 import type { SearchFailure, SearchOutcome, SearchParams } from "./service-types.js";
+
+/** 第一页响应级展示元数据；仅保留已校验的四个业务字段，缺省为空数组。 */
+export interface SearchPageExtras {
+  answers: NonNullable<SearchDisplay["answers"]>;
+  corrections: string[];
+  suggestions: string[];
+  infoboxes: NonNullable<SearchDisplay["infoboxes"]>;
+}
 
 interface StoredPage {
   page: number;
@@ -14,6 +23,72 @@ interface StoredPage {
   results: SearchUnit[];
   /** 保存时结果是否部分完成；旧快照缺省按完整处理。 */
   partial?: boolean;
+  /** 仅第一页保存已校验的响应级展示元数据；其它页不重复写入。 */
+  answers?: SearchPageExtras["answers"];
+  corrections?: SearchPageExtras["corrections"];
+  suggestions?: SearchPageExtras["suggestions"];
+  infoboxes?: SearchPageExtras["infoboxes"];
+}
+
+function emptyPageExtras(): SearchPageExtras {
+  return { answers: [], corrections: [], suggestions: [], infoboxes: [] };
+}
+
+function projectAnswer(value: unknown): SearchPageExtras["answers"][number] | undefined {
+  if (typeof value === "string") return value;
+  if (!isPlainRecord(value) || typeof value.answer !== "string") return undefined;
+  return typeof value.url === "string"
+    ? { answer: value.answer, url: value.url }
+    : { answer: value.answer };
+}
+
+function projectStringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+function projectInfoboxUrl(value: unknown): { title?: string; url?: string } | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const url: { title?: string; url?: string } = {};
+  if (typeof value.title === "string") url.title = value.title;
+  if (typeof value.url === "string") url.url = value.url;
+  return url;
+}
+
+function projectInfobox(value: unknown): SearchPageExtras["infoboxes"][number] | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const infobox: SearchPageExtras["infoboxes"][number] = {};
+  if (typeof value.infobox === "string") infobox.infobox = value.infobox;
+  if (typeof value.content === "string") infobox.content = value.content;
+  if (Array.isArray(value.urls)) {
+    const urls = value.urls
+      .map(projectInfoboxUrl)
+      .filter((item): item is { title?: string; url?: string } => item !== undefined);
+    infobox.urls = urls;
+  }
+  return infobox;
+}
+
+/** 仅投影四个已校验业务字段，不透传 display.items、内部调度或诊断数据。 */
+export function projectPageExtras(display: unknown): SearchPageExtras {
+  if (!isPlainRecord(display)) return emptyPageExtras();
+  const answers = Array.isArray(display.answers)
+    ? display.answers
+      .map(projectAnswer)
+      .filter((item): item is SearchPageExtras["answers"][number] => item !== undefined)
+    : [];
+  const infoboxes = Array.isArray(display.infoboxes)
+    ? display.infoboxes
+      .map(projectInfobox)
+      .filter((item): item is SearchPageExtras["infoboxes"][number] => item !== undefined)
+    : [];
+  return {
+    answers,
+    corrections: projectStringList(display.corrections),
+    suggestions: projectStringList(display.suggestions),
+    infoboxes,
+  };
 }
 
 function failure(code: NonNullable<SearchOutcome["code"]>, message: string): SearchFailure {
@@ -24,13 +99,14 @@ function present(search_id: string, stored: StoredPage): SearchOutcome {
   const { text, results, page, total_pages, page_size, total } = stored;
   const partial = stored.partial === true;
   const footer = `搜索 ID：\`${search_id}\` · 第 ${page}/${total_pages} 页 · 共 ${total} 条 · 每页 ${page_size} 条 · 有效期 7 天`;
+  const extras = page === 1 ? projectPageExtras(stored) : emptyPageExtras();
   return {
     ok: true,
     // 分页读取只暴露公开候选；MCP 只交付 text，Python 桥接也只投影公开字段。
     results: results as CleanedResult[],
     text: `${text}\n\n${footer}`,
     partial,
-    pagination: { search_id, page, page_size, total, total_pages, partial },
+    pagination: { search_id, page, page_size, total, total_pages, partial, ...extras },
   };
 }
 
@@ -41,12 +117,14 @@ export function saveSearchPages(
   pageSize: number,
   render: (results: CleanedResult[], offset: number) => string,
   partial?: boolean,
+  display?: SearchDisplay,
 ): SearchOutcome {
   if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
     return failure(ErrorCodes.SEARCH_INVALID, "每页条数必须是正整数。");
   }
   const total = ranked.length;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const firstExtras = projectPageExtras(display);
   const makePage = (page: number): StoredPage => {
     const offset = (page - 1) * pageSize;
     const pageResults = ranked.slice(offset, offset + pageSize);
@@ -55,6 +133,7 @@ export function saveSearchPages(
       page_size: pageSize,
       total,
       total_pages: totalPages,
+      ...(page === 1 ? firstExtras : {}),
       results: pageResults.map(publicCandidate),
       text: render(pageResults, offset),
       partial,
@@ -96,12 +175,15 @@ const PAGE_NUMBER_FIELDS: ReadonlyArray<readonly [keyof StoredPage, number]> = [
   ["total_pages", 1],
 ];
 
+const EXTRA_FIELDS = ["answers", "corrections", "suggestions", "infoboxes"] as const;
+
 function isStoredPage(value: unknown): value is StoredPage {
   if (!isPlainRecord(value)) return false;
   return PAGE_NUMBER_FIELDS.every(([key, minimum]) => isIntAtLeast(value[key], minimum)) &&
     typeof value.text === "string" &&
     Array.isArray(value.results) &&
-    (value.partial === undefined || typeof value.partial === "boolean");
+    (value.partial === undefined || typeof value.partial === "boolean") &&
+    EXTRA_FIELDS.every((key) => value[key] === undefined || Array.isArray(value[key]));
 }
 
 /** 只有显式 page 进入此路径；任何读取失败都不能回退到一次新的付费查询。 */
