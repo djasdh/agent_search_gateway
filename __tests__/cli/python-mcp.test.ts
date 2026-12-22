@@ -159,6 +159,34 @@ describe("asg python --mcp", () => {
     expect(result.text).not.toContain("TAIL-END");
   });
 
+  it("超过 1 MiB 的 stdout/stderr 以结构化字段报告截断与真实字符数", { timeout: TIMEOUT }, async () => {
+    const out = await callPython({ code: "print('y' * 1500000)" });
+    expect(out.isError, out.text).toBe(false);
+    const outSc = out.sc ?? {};
+    expect(outSc.truncated).toBe(true);
+    expect(outSc.stdout_truncated).toBe(true);
+    expect(outSc.stderr_truncated).toBe(false);
+    expect(outSc.total_chars).toBe(1500001);
+    expect(outSc.stdout_total_chars).toBe(1500001);
+    expect(outSc.returned_chars).toBe(1_048_576);
+    expect(outSc.stdout_returned_chars).toBe(1_048_576);
+    expect(out.stdout.length).toBe(1_048_576);
+    expect(out.text).toContain("输出已截断");
+    expect(out.text.length).toBeLessThanOrEqual(4096);
+
+    const err = await callPython({ code: "import sys\nsys.stderr.write('错' * 400000)" });
+    expect(err.isError, err.text).toBe(false);
+    const errSc = err.sc ?? {};
+    expect(errSc.truncated).toBe(true);
+    expect(errSc.stderr_truncated).toBe(true);
+    expect(errSc.total_chars).toBe(400000);
+    expect(errSc.stderr_total_chars).toBe(400000);
+    expect(err.stderr).not.toContain("\uFFFD");
+    expect(errSc.returned_chars).toBe([...err.stderr].length);
+    expect(errSc.stderr_returned_chars).toBe([...err.stderr].length);
+    expect(err.text).toContain("输出已截断");
+  });
+
   it("未知参数与非法包名拒绝且不执行脚本", { timeout: TIMEOUT }, async () => {
     const marker = join(workspace.work, "rejected-ran.txt");
     const script = "import pathlib\npathlib.Path('rejected-ran.txt').write_text('ran')";

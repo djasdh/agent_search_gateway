@@ -1,6 +1,6 @@
 """运行本地 Python 脚本，并通过隔离的标准流与宿主进行双向控制。"""
 
-import base64, json, os, site, sys, sysconfig, threading, types
+import base64, codecs, json, os, site, sys, sysconfig, threading, types
 
 sys.dont_write_bytecode = True
 MAX_CONTROL_BYTES = 1024 * 1024
@@ -109,20 +109,37 @@ class _OutputPump(threading.Thread):
     def __init__(self, read_fd, bridge):
         super().__init__(name="asg-stdout", daemon=True)
         self._read_fd, self._bridge, self._sent = read_fd, bridge, 0
+        self._total_bytes = 0
+        self._total_chars = 0
 
     def run(self):
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
         try:
             while chunk := os.read(self._read_fd, READ_CHUNK):
+                self._total_bytes += len(chunk)
+                self._total_chars += len(decoder.decode(chunk))
                 remaining = MAX_OUTPUT_BYTES - self._sent
                 if remaining <= 0:
                     continue
-                chunk = chunk[:remaining]
-                self._sent += len(chunk)
-                data = base64.b64encode(chunk).decode("ascii")
+                part = chunk[:remaining]
+                self._sent += len(part)
+                data = base64.b64encode(part).decode("ascii")
                 self._bridge.send({"type": "out", "data": data})
+            self._total_chars += len(decoder.decode(b"", True))
         except Exception:
             pass
         finally:
+            try:
+                self._bridge.send(
+                    {
+                        "type": "out_end",
+                        "stream": "stdout",
+                        "total_bytes": self._total_bytes,
+                        "total_chars": self._total_chars,
+                    }
+                )
+            except Exception:
+                pass
             try:
                 os.close(self._read_fd)
             except OSError:
@@ -179,6 +196,7 @@ def _execute(code, bridge):
     namespace = {"__name__": "__main__", "__file__": "<asg-python>", "__package__": None}
     for name in asg.__all__:
         namespace[name] = getattr(asg, name)
+    namespace["AsgError"] = AsgError
     exec(compile(code, "<asg-python>", "exec"), namespace, namespace)
 
 

@@ -13,6 +13,7 @@ const PYTHON_DESCRIPTION =
   "按需用 discover 查本地来源或仓库能力（repository=True/<name>），用 install(target) 安装仓库适配器，help(search)/help(fetch)/help(discover)/help(install) 查参数。" +
   "fetch 可用 source 指定优先抓取源（sourceId 或 discover(tool='fetch') 记录），省略时按 URL 自动选择。" +
   "install 返回的 available 是 full/partial/none 字符串，须显式比较；discover 每项的 available 是布尔值。" +
+  "stdout/stderr 会直接进入模型上下文（各保留前 1 MiB），批处理请裁剪后再打印，超限时查看结构化结果的 truncated/total_chars/returned_chars。" +
   "每次使用新解释器，以运行网关或 CLI 的用户权限运行，非沙箱，仅限可信客户端。";
 
 const pythonInputSchema = z.strictObject({
@@ -33,6 +34,15 @@ const pythonOutputSchema = z.strictObject({
   stdout: z.string(),
   stderr: z.string(),
   exitCode: z.number().int(),
+  truncated: z.boolean().optional(),
+  total_chars: z.number().int().min(0).optional(),
+  returned_chars: z.number().int().min(0).optional(),
+  stdout_truncated: z.boolean().optional(),
+  stdout_total_chars: z.number().int().min(0).optional(),
+  stdout_returned_chars: z.number().int().min(0).optional(),
+  stderr_truncated: z.boolean().optional(),
+  stderr_total_chars: z.number().int().min(0).optional(),
+  stderr_returned_chars: z.number().int().min(0).optional(),
 });
 const TEXT_LIMIT = 4096;
 const TRUNCATED_HINT = "\n…（输出已截断，完整内容见 structuredContent）";

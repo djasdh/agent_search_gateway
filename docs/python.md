@@ -14,7 +14,7 @@
 
 从静态适配器仓库发现和安装也使用同一组函数：`discover(repository=...)` 查询已启用的仓库，`install(target)` 安装并立即在当前宿主加载。Python 只扩展这两个入口，不提供平台专用函数；搜索、抓取和对象读取等业务由脚本（agent）按需组合。仓库配置位于独立的 `<root>/repositories.yaml`，详见[适配器仓库协议](adapter-repository-contract.md)与[适配器运行时契约](adapter-runtime-contract.md)。
 
-CLI 和 MCP 的脚本入口都会把 `asg.__all__` 中的函数放进脚本全局作用域。`help(search)` 可按需查看参数和返回值。自己导入的模块仍使用正常的 Python 导入方式，例如 `from asg import search`。
+CLI 和 MCP 的脚本入口都会把 `asg.__all__` 中的函数以及 `AsgError` 异常类型放进脚本全局作用域。`help(search)` 可按需查看参数和返回值。自己导入的模块仍使用正常的 Python 导入方式，例如 `from asg import search, AsgError`。
 
 ## 定位与边界
 
@@ -47,7 +47,7 @@ CLI 和 MCP 的脚本入口都会把 `asg.__all__` 中的函数放进脚本全�
 - `install` 成功返回即表示同一脚本以及同一 Node 宿主后续脚本可立即使用新能力；它不会替换当前宿主已经加载的旧版本。已加载版本的更新或卸载只在下一个 Node 宿主进程生效（重启 HTTP/stdio 服务或新开 CLI 进程）。
 - `data/extensions/<id>/` 是各进程共享的磁盘安装事实；普通 `search` / `fetch` / `resolve` / `publish` 不读取仓库、不扫描安装目录。没有后台同步或热替换；需要其他宿主生效时由其新进程按需加载磁盘上的最新包。
 
-脚本执行期限为 5 分钟，标准输出和错误输出各保留前 1 MiB。大量数据请写文件并用 `publish` 交付。需要在脚本退出后继续运行的后台程序，应将其标准流显式重定向到文件或 `subprocess.DEVNULL`；继承脚本的管道会导致 CLI 等待管道关闭。
+脚本执行期限为 5 分钟，标准输出和错误输出各保留前 1 MiB。超限时不会静默丢弃：结构化结果会带 `truncated: true`、`total_chars`、`returned_chars` 及各路 `stdout_*` / `stderr_*` 统计，返回内容按完整 UTF-8 字符截断；MCP 文本预览仍只保留前 4096 字符并附截断提示。大量数据请写文件并用 `publish` 交付。需要在脚本退出后继续运行的后台程序，应将其标准流显式重定向到文件或 `subprocess.DEVNULL`；继承脚本的管道会导致 CLI 等待管道关闭。
 
 ## 离线数据处理
 
@@ -74,7 +74,7 @@ summary.write_excel('sales.xlsx')
 print(summary)
 ```
 
-这三个函数只在 Python 进程内运行，无需网关配置。`fuzzy_search(query, items, key=None, threshold=70, limit=10)` 按相似度降序返回原对象，`key` 可指定字段名或取值函数。`fuzzy_match` 不接收 `limit`，只返回唯一最高分对象；无匹配返回 `None`，最高分并列抛出 `ValueError`。例如对上表用 `fuzzy_match` 查找键盘会遇到两条同名记录，应使用 `fuzzy_search` 保留两行。
+这三个函数只在 Python 进程内运行，无需网关配置。`fuzzy_search(query, items, key=None, threshold=70, limit=10)` 按相似度降序返回原对象，`key` 可指定字段名或取值函数；规范化后完整包含查询词的候选按 100 分处理，因此长摘要仍能命中完整标题。`fuzzy_match` 不接收 `limit`，只返回唯一最高分对象；无匹配返回 `None`，最高分并列抛出 `ValueError`。例如对上表用 `fuzzy_match` 查找键盘会遇到两条同名记录，应使用 `fuzzy_search` 保留两行。
 
 `parse_text(text, kind)` 需要明确指定目标类型，解析失败抛出 `ValueError`。脚本也可以直接导入以下预装库使用完整 API：
 
@@ -370,7 +370,7 @@ PY
 - **HTTP**：沿用原有 Streamable HTTP 地址（默认 `http://127.0.0.1:3000/mcp`）。`tools/list` 在原有工具之外列出 `python`，直接用 `tools/call` 调用。已连接的客户端若缓存了旧工具列表，刷新列表即可。
 - **stdio**：`asg python --mcp` 只列出 `python`，通过 stdin/stdout 交换按行分隔的 JSON-RPC，日志走 stderr。关闭 stdin 会结束整个服务。
 
-客户端取消请求会终止对应脚本。脚本的 `stdout`、`stderr`、`exitCode` 作为 `structuredContent` 返回，非零退出时标记 `isError`。文本预览最多 4096 字符，结构化输出沿用上文每路 1 MiB 的上限。
+客户端取消请求会终止对应脚本。脚本的 `stdout`、`stderr`、`exitCode` 作为 `structuredContent` 返回，非零退出时标记 `isError`。文本预览最多 4096 字符，结构化输出沿用上文每路 1 MiB 的字节上限；任一路超限时附带 `truncated: true`、`total_chars`、`returned_chars` 及各路截断统计，`total_chars` 是原始输出的完整字符数，`returned_chars` 是实际返回的标准输出与错误输出字符数之和。
 
 `python` 参数：
 

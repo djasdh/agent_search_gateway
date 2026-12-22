@@ -2,6 +2,7 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -43,11 +44,21 @@ export interface PythonRunResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  truncated?: boolean;
+  total_chars?: number;
+  returned_chars?: number;
+  stdout_truncated?: boolean;
+  stdout_total_chars?: number;
+  stdout_returned_chars?: number;
+  stderr_truncated?: boolean;
+  stderr_total_chars?: number;
+  stderr_returned_chars?: number;
 }
 
 type CallFields = { id: number; method: string; params: Record<string, unknown> };
 type ChildMessage =
   | { type: "out"; data: string }
+  | { type: "out_end"; stream: "stdout"; totalBytes: number; totalChars: number }
   | ({ type: "call" } & CallFields);
 
 function childEnv(): NodeJS.ProcessEnv {
@@ -91,20 +102,84 @@ function timeoutOf(timeoutMs: number | undefined): number {
   return value;
 }
 
+function countCodePoints(text: string): number {
+  let count = 0;
+  for (const _ of text) count += 1;
+  return count;
+}
+
+function utf8LeadLength(lead: number): number {
+  if (lead < 0x80) return 1;
+  if (lead < 0xc2) return 0;
+  if (lead <= 0xdf) return 2;
+  if (lead <= 0xef) return 3;
+  if (lead <= 0xf4) return 4;
+  return 0;
+}
+
+function completeUtf8Length(bytes: Buffer): number {
+  let start = bytes.length - 1;
+  let continuation = 0;
+  while (start >= 0 && continuation < 3 && (bytes[start]! & 0xc0) === 0x80) {
+    start -= 1;
+    continuation += 1;
+  }
+  if (start < 0) return bytes.length;
+  const expected = utf8LeadLength(bytes[start]!);
+  if (expected === 0) return bytes.length;
+  return bytes.length - start < expected ? start : bytes.length;
+}
+
+interface OutputSummary {
+  text: string;
+  totalChars: number;
+  returnedChars: number;
+  truncated: boolean;
+}
+
 class OutputBuffer {
   private readonly chunks: Buffer[] = [];
   private size = 0;
+  private receivedBytes = 0;
+  private receivedChars = 0;
+  private readonly decoder = new StringDecoder("utf8");
+  private reportedTotalBytes: number | undefined;
+  private reportedTotalChars: number | undefined;
+  private summary: OutputSummary | undefined;
 
   push(chunk: Buffer): void {
+    if (chunk.length === 0) return;
+    this.receivedBytes += chunk.length;
+    this.receivedChars += countCodePoints(this.decoder.write(chunk));
     const remaining = MAX_OUTPUT_BYTES - this.size;
     if (remaining <= 0) return;
-    const part = chunk.subarray(0, remaining);
+    const part = chunk.subarray(0, Math.min(chunk.length, remaining));
     this.chunks.push(part);
     this.size += part.length;
   }
 
-  text(): string {
-    return Buffer.concat(this.chunks).toString("utf8");
+  setReportedTotals(totalBytes: number, totalChars: number): void {
+    this.reportedTotalBytes = totalBytes;
+    this.reportedTotalChars = totalChars;
+  }
+
+  finish(): OutputSummary {
+    if (this.summary) return this.summary;
+    this.receivedChars += countCodePoints(this.decoder.end());
+    const bytes = Buffer.concat(this.chunks);
+    const text = bytes.subarray(0, completeUtf8Length(bytes)).toString("utf8");
+    const totalChars = this.reportedTotalChars ?? this.receivedChars;
+    const returnedChars = countCodePoints(text);
+    const summary: OutputSummary = {
+      text,
+      totalChars,
+      returnedChars,
+      truncated:
+        (this.reportedTotalBytes ?? this.receivedBytes) > this.size
+        || totalChars > returnedChars,
+    };
+    this.summary = summary;
+    return summary;
   }
 }
 
@@ -145,7 +220,24 @@ function isCall(raw: Record<string, unknown>): raw is Record<string, unknown> & 
     && isRecord(raw.params);
 }
 
-function parseMessage(line: string): ChildMessage {
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseOutEnd(raw: Record<string, unknown>): ChildMessage | undefined {
+  if (raw.type !== "out_end" || raw.stream !== "stdout") return undefined;
+  if (!isNonNegativeSafeInteger(raw.total_bytes) || !isNonNegativeSafeInteger(raw.total_chars)) {
+    return undefined;
+  }
+  return {
+    type: "out_end",
+    stream: "stdout",
+    totalBytes: raw.total_bytes,
+    totalChars: raw.total_chars,
+  };
+}
+
+function parseRecord(line: string): Record<string, unknown> {
   let raw: unknown;
   try {
     raw = JSON.parse(line);
@@ -153,9 +245,16 @@ function parseMessage(line: string): ChildMessage {
     throw new Error("Python 控制消息不是合法 JSON");
   }
   if (!isRecord(raw)) throw new Error("Python 控制消息必须是 JSON 对象");
+  return raw;
+}
+
+function parseMessage(line: string): ChildMessage {
+  const raw = parseRecord(line);
   if (raw.type === "out" && typeof raw.data === "string") {
     return { type: "out", data: raw.data };
   }
+  const outEnd = parseOutEnd(raw);
+  if (outEnd) return outEnd;
   if (raw.type === "call" && isCall(raw)) {
     return { type: "call", id: raw.id, method: raw.method, params: raw.params };
   }
@@ -253,6 +352,10 @@ class PythonProcessRun {
       this.stdout.push(Buffer.from(message.data, "base64"));
       return;
     }
+    if (message.type === "out_end") {
+      this.stdout.setReportedTotals(message.totalBytes, message.totalChars);
+      return;
+    }
     const controller = new AbortController();
     this.calls.set(message.id, controller);
     void this.invoke(message, controller);
@@ -293,7 +396,25 @@ class PythonProcessRun {
     if (this.settled) return;
     this.settled = true;
     this.cleanup();
-    this.resolve({ exitCode: code ?? 1, stdout: this.stdout.text(), stderr: this.stderr.text() });
+    const stdout = this.stdout.finish();
+    const stderr = this.stderr.finish();
+    const result: PythonRunResult = {
+      exitCode: code ?? 1,
+      stdout: stdout.text,
+      stderr: stderr.text,
+    };
+    if (stdout.truncated || stderr.truncated) {
+      result.truncated = true;
+      result.total_chars = stdout.totalChars + stderr.totalChars;
+      result.returned_chars = stdout.returnedChars + stderr.returnedChars;
+      result.stdout_truncated = stdout.truncated;
+      result.stdout_total_chars = stdout.totalChars;
+      result.stdout_returned_chars = stdout.returnedChars;
+      result.stderr_truncated = stderr.truncated;
+      result.stderr_total_chars = stderr.totalChars;
+      result.stderr_returned_chars = stderr.returnedChars;
+    }
+    this.resolve(result);
   };
 
   private fail(error: Error): void {
