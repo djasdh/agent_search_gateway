@@ -660,8 +660,10 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "fetch",
     {
       description:
-        "抓取一个 URL。网页（HTML）转 markdown；纯文本/JSON/CSV/XML 直接返回；PDF 抽取正文；图片等二进制文件落盘并返回本地路径与 /files/<id> 下载链接（正文不注入上下文）。网页正文为空或疑似 JS 渲染时会自动升级浏览器渲染（render=auto，默认）；render=always 强制走浏览器，render=never 关闭。\n\n" +
-        "默认按 URL 自动匹配插件，可用 search_capabilities(tool=\"fetch\") 查询 sourceId。插件执行失败只尝试其他匹配插件，成功仅汇总此前错误码和次数，全部失败才逐项报告。没有插件匹配时使用内置抓取。",
+        "读取网页正文、接口数据或文件。默认自动匹配抓取来源，必要时自动渲染 JavaScript 页面。\n\n" +
+        '示例：{"url":"https://example.com"}\n\n' +
+        "HTML 转为 Markdown，PDF 提取正文，纯文本及 JSON 等直接返回，二进制文件返回本地路径和下载链接。\n\n" +
+        '指定 source="builtin:web" 可绕过插件，强制使用内置抓取。',
       inputSchema: z.strictObject({
         url: z.string().url().describe("要抓取的网页 URL；扩展可能支持额外的 URL 参数（见扩展文档）"),
         max_chars: z
