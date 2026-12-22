@@ -78,6 +78,8 @@ interface Sidecar {
 }
 
 interface AliveEntry {
+  id: string;
+  subdir: string;
   path: string;
   metaPath: string;
   size: number;
@@ -599,10 +601,19 @@ export class FetchStore {
     return createReadStream(ref.path);
   }
 
-  private removeFile(path: string, metaPath: string): number {
+  private hasOtherDataFile(subdir: string, id: string): boolean {
+    const names = readDirSafe(subdir);
+    if (!names) return false;
+    const prefix = `${id}.`;
+    return names.some((name) => this.dataCandidate(subdir, id, name, prefix) !== undefined);
+  }
+
+  private removeFile(path: string, metaPath: string, subdir: string, id: string): number {
     const size = statSafe(path)?.size ?? 0;
     removeQuietly(path);
-    removeQuietly(metaPath);
+    // 同哈希可能因多宿主并发写入不同扩展名而留下多个物理文件；只要仍有
+    // 存活数据，就必须保留共享侧车，否则残留数据将无法再按 ref 读取。
+    if (!this.hasOtherDataFile(subdir, id)) removeQuietly(metaPath);
     return size;
   }
 
@@ -618,11 +629,18 @@ export class FetchStore {
       const dot = f.lastIndexOf(".");
       const metaPath = this.sidecarPath(subdir, f.slice(0, dot));
       if (now - stat.mtimeMs > this.ttlMs) {
-        counters.freedBytes += this.removeFile(path, metaPath);
+        counters.freedBytes += this.removeFile(path, metaPath, subdir, f.slice(0, dot));
         counters.removed += 1;
         continue;
       }
-      alive.push({ path, metaPath, size: stat.size, mtimeMs: stat.mtimeMs });
+      alive.push({
+        id: f.slice(0, dot),
+        subdir,
+        path,
+        metaPath,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+      });
     }
     return counters;
   }
@@ -635,7 +653,7 @@ export class FetchStore {
     // 最旧的先删（LRU）
     alive.sort((a, b) => a.mtimeMs - b.mtimeMs);
     for (const e of alive) {
-      const freed = this.removeFile(e.path, e.metaPath);
+      const freed = this.removeFile(e.path, e.metaPath, e.subdir, e.id);
       total -= freed;
       counters.freedBytes += freed;
       counters.removed += 1;

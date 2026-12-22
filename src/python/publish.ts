@@ -5,6 +5,7 @@ import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { contentTypeForExt } from "../fetch/convert.js";
 import type { FetchStore } from "../fetch/store.js";
+import { ErrorCodes } from "../utils/errors.js";
 
 const EXT_ALIASES: Record<string, string> = {
   ".htm": "text/html",
@@ -15,10 +16,17 @@ const EXT_ALIASES: Record<string, string> = {
 };
 
 class PublishError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly code?: string,
+  ) {
     super(message);
     this.name = "PublishError";
   }
+}
+
+function fail(code: string, message: string): PublishError {
+  return new PublishError(message, code);
 }
 
 function abortError(): PublishError {
@@ -32,7 +40,9 @@ function ensureActive(signal: AbortSignal): void {
 }
 
 function ensureMaxBytes(maxBytes: number): void {
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new PublishError("发布大小上限无效");
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw fail(ErrorCodes.PUBLISH_FAILED, "发布大小上限无效");
+  }
 }
 
 function isWithin(base: string, target: string): boolean {
@@ -45,24 +55,46 @@ function contentTypeFor(path: string): string {
   return EXT_ALIASES[ext] ?? contentTypeForExt(ext);
 }
 
+function errnoCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" ? code : undefined;
+}
+
 function normalizeError(error: unknown, signal: AbortSignal): PublishError {
   if (error instanceof PublishError) return error;
   if (signal.aborted) return abortError();
-  return new PublishError("发布文件失败");
+  const code = errnoCode(error);
+  if (code === "ENOENT" || code === "ENOTDIR") {
+    return fail(ErrorCodes.PUBLISH_NOT_FOUND, "发布文件失败");
+  }
+  if (code === "ELOOP" || code === "EISDIR") {
+    return fail(ErrorCodes.PUBLISH_NOT_REGULAR_FILE, "仅允许发布工作目录内的常规文件");
+  }
+  return fail(ErrorCodes.PUBLISH_FAILED, "发布文件失败");
 }
 
 /** 校验工作目录真实路径边界与常规文件（拒绝符号链接与特殊文件），并检查大小上限。 */
 async function resolveSourcePath(cwd: string, path: string, maxBytes: number): Promise<string> {
   const root = await realpath(cwd);
   const candidate = resolve(root, path);
-  if (!isWithin(root, candidate)) throw new PublishError("路径不在允许的工作目录内");
-  const info = await lstat(candidate);
-  if (!info.isFile()) throw new PublishError("仅允许发布工作目录内的常规文件");
-  const target = await realpath(candidate);
-  if (!isWithin(root, target) || target !== candidate) {
-    throw new PublishError("仅允许发布工作目录内的常规文件");
+  if (!isWithin(root, candidate)) {
+    throw fail(ErrorCodes.PUBLISH_OUTSIDE_CWD, "路径不在允许的工作目录内");
   }
-  if (info.size > maxBytes) throw new PublishError("文件超过发布大小上限");
+  const info = await lstat(candidate);
+  if (!info.isFile()) {
+    throw fail(ErrorCodes.PUBLISH_NOT_REGULAR_FILE, "仅允许发布工作目录内的常规文件");
+  }
+  const target = await realpath(candidate);
+  if (!isWithin(root, target)) {
+    throw fail(ErrorCodes.PUBLISH_OUTSIDE_CWD, "仅允许发布工作目录内的常规文件");
+  }
+  if (target !== candidate) {
+    throw fail(ErrorCodes.PUBLISH_NOT_REGULAR_FILE, "仅允许发布工作目录内的常规文件");
+  }
+  if (info.size > maxBytes) {
+    throw fail(ErrorCodes.PUBLISH_TOO_LARGE, "文件超过发布大小上限");
+  }
   return target;
 }
 
@@ -74,8 +106,11 @@ async function openVerified(target: string, maxBytes: number): Promise<FileHandl
   );
   try {
     const opened = await handle.stat();
-    if (!opened.isFile() || opened.size > maxBytes) {
-      throw new PublishError("文件不允许发布或超过大小上限");
+    if (!opened.isFile()) {
+      throw fail(ErrorCodes.PUBLISH_NOT_REGULAR_FILE, "文件不允许发布或超过大小上限");
+    }
+    if (opened.size > maxBytes) {
+      throw fail(ErrorCodes.PUBLISH_TOO_LARGE, "文件不允许发布或超过大小上限");
     }
     return handle;
   } catch (error) {
@@ -97,7 +132,7 @@ async function readBounded(
     for await (const chunk of stream) {
       const part: Buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += part.length;
-      if (total > maxBytes) throw new PublishError("文件超过发布大小上限");
+      if (total > maxBytes) throw fail(ErrorCodes.PUBLISH_TOO_LARGE, "文件超过发布大小上限");
       chunks.push(part);
     }
   } finally {
