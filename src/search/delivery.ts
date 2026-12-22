@@ -576,7 +576,7 @@ function zeroResultFilterNote(params: SearchParams): string | undefined {
   if (engines.length > 0) parts.push(`engines=${engines.join(",")}`);
   if (categories.length > 0) parts.push(`categories=${categories.join(",")}`);
   if (parts.length === 0) return undefined;
-  return `> 注：已按 ${parts.join(" / ")} 过滤；0 结果可能是该来源未启用或无匹配。`;
+  return `注：已按 ${parts.join(" / ")} 过滤；0 结果可能是该来源未启用或无匹配。`;
 }
 
 function siteConstraintNotes(hits: RankedHits): string[] {
@@ -603,6 +603,24 @@ interface Presentation {
   notes: readonly string[];
 }
 
+function renderWarnings(warnings: readonly string[]): string {
+  return warnings.map((note) => `> ${note}`).join("\n>\n");
+}
+
+/** 必要警告统一为纯文本：展示时按原 Markdown 引用块渲染，并随结果结构化交付。 */
+function deliveryWarnings(
+  prepared: PreparedSearch,
+  hits: RankedHits,
+  notes: readonly string[],
+): string[] {
+  const warnings = [...notes];
+  if (hits.ranked.length === 0) {
+    const filterNote = zeroResultFilterNote(prepared.shape.effParams);
+    if (filterNote !== undefined) warnings.push(filterNote);
+  }
+  return warnings;
+}
+
 function renderPage(
   scope: RequestScope,
   prepared: PreparedSearch,
@@ -610,6 +628,7 @@ function renderPage(
   presentation: Presentation,
   results: RankedHits["ranked"],
   offset: number,
+  warnings: readonly string[],
 ): string {
   const rendered = renderSearchMarkdown({
     query: presentation.displayQuery,
@@ -622,14 +641,7 @@ function renderPage(
     cappedAt: prepared.requested > prepared.limit ? prepared.limit : undefined,
     availableCount: scope.runtime.searchDeps.pageStore ? undefined : hits.candidateCount,
   });
-  let text = presentation.notes.length > 0
-    ? `${rendered}\n\n${presentation.notes.map((note) => `> ${note}`).join("\n>\n")}`
-    : rendered;
-  const filterNote = hits.ranked.length === 0
-    ? zeroResultFilterNote(prepared.shape.effParams)
-    : undefined;
-  if (filterNote) text = `${text}\n\n${filterNote}`;
-  return text;
+  return warnings.length > 0 ? `${rendered}\n\n${renderWarnings(warnings)}` : rendered;
 }
 
 function renderDelivery(
@@ -639,11 +651,12 @@ function renderDelivery(
   presentation: Presentation,
   partial: boolean,
 ): SearchOutcome {
+  const warnings = deliveryWarnings(prepared, hits, presentation.notes);
   const render = (results: RankedHits["ranked"], offset: number) =>
-    renderPage(scope, prepared, hits, presentation, results, offset);
+    renderPage(scope, prepared, hits, presentation, results, offset, warnings);
   const store = scope.runtime.searchDeps.pageStore;
   if (!store) {
-    return { ok: true, text: render(hits.ranked, 0), results: hits.ranked, partial };
+    return { ok: true, text: render(hits.ranked, 0), results: hits.ranked, partial, warnings };
   }
   const stored = saveSearchPages(
     store,
@@ -652,6 +665,7 @@ function renderDelivery(
     render,
     partial,
     hits.display,
+    warnings,
   );
   if (!stored.ok) {
     return {

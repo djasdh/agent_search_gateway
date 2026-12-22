@@ -65,6 +65,8 @@ export interface SearchOutcome<Result = CleanedResult> {
   text: string;
   /** 与 metrics.incomplete 同口径：本次结果不完整；成功结果始终给出布尔值。 */
   partial?: boolean;
+  /** 成功结果的必要提示（纯文本，不含 Markdown 前缀）；随分页快照保存并在翻页时读回。 */
+  warnings?: string[];
   /** 普通搜索保留内部命中；显式 page 读取持久化公开候选。 */
   results?: Result[];
 }

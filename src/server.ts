@@ -41,7 +41,11 @@ import { createGatewayPythonBridge } from "./python/bridge.js";
 import { registerPythonTool } from "./python/mcp.js";
 import { createPythonSession } from "./python/session.js";
 import { createRuntimeSearchService } from "./search/runtime-service.js";
+import { publicCandidate } from "./search/clean.js";
 import { createSearchPageStore, type SearchPageStore } from "./search/page-store.js";
+import { paginationFooter } from "./search/pagination.js";
+import { renderSelectedResults } from "./search/render.js";
+import type { SearchOutcome, SearchResultCandidate } from "./search/service-types.js";
 import { closeSharedSourceState, sharedSourceState } from "./sources/runtime.js";
 import { searchScopeSchema } from "./search/object-scope.js";
 import type { EmbeddingProvider } from "./search/embedding/provider.js";
@@ -69,6 +73,43 @@ function toolSignal(protocolSignal: AbortSignal): AbortSignal {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+const SEARCH_RESULT_FIELDS = [
+  "ref",
+  "title",
+  "url",
+  "text",
+  "sources",
+  "engines",
+  "score",
+  "published_at",
+  "range",
+  "version",
+  "key",
+  "image_url",
+  "thumbnail_url",
+  "resolution",
+  "image_format",
+  "image_source",
+] as const;
+
+/** 按字段展示成功页：只用公开投影行渲染，附加分页页尾与结构化警告。 */
+function selectedFieldsText<Result extends SearchResultCandidate>(
+  result: SearchOutcome<Result>,
+  fields: readonly string[],
+): string {
+  const { pagination } = result;
+  const offset = pagination ? (pagination.page - 1) * pagination.page_size : 0;
+  const rows = (result.results ?? []).map((row) => ({ ...publicCandidate(row) }));
+  const selected = [...new Set(fields)];
+  const sections: string[] = [];
+  const body = renderSelectedResults(rows, selected, offset);
+  if (body) sections.push(body);
+  const warnings = result.warnings ?? [];
+  if (warnings.length > 0) sections.push(warnings.map((note) => `> ${note}`).join("\n>\n"));
+  if (pagination) sections.push(paginationFooter(pagination));
+  return sections.join("\n\n");
 }
 
 /** 日志脱敏：擦除密钥值、常见凭据形态与本地绝对路径前缀。 */
@@ -660,6 +701,8 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
 
 翻页：将返回的搜索 ID 填入 query，例如 {"query":"上次返回的搜索 ID","page":2}。结果保留 7 天，不传 page 始终执行新搜索。
 
+按需字段展示：传 fields（非空数组，可选项见参数说明），例如 {"query":"Python 教程","fields":["ref","title","url"]}；仅影响最终展示，可与 page 组合，不传时保持默认 Markdown。
+
 需要指定来源、搜索类别或特殊搜索能力时，使用 search_capabilities 查询可用能力。`,
       inputSchema: {
         query: z
@@ -667,7 +710,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           .optional()
           .describe("搜索关键词；翻页时填搜索 ID。以图搜图时可直接给图片 URL（http/https）或 file@ 引用，与 image_path 二选一"),
         page: z.number().int().positive().optional()
-          .describe("从 1 开始的页码。翻页只传 query（搜索 ID）和 page，沿用首次搜索的每页条数，不重新请求来源。"),
+          .describe("从 1 开始的页码。翻页只传 query（搜索 ID）和 page（可另传 fields），沿用首次搜索的每页条数，不重新请求来源。"),
         timeout_ms: z
           .number()
           .int()
@@ -704,6 +747,14 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           .max(4)
           .optional()
           .describe("轮换批次宽度：每批同时查询的 rotating 源数量（默认 1；无结果/不可用时自动静默降级换下一批，不影响常驻/兜底）"),
+        fields: z
+          .array(z.enum(SEARCH_RESULT_FIELDS))
+          .min(1)
+          .optional()
+          .describe(
+            "可选非空字段列表，仅用于最终展示，不发送给来源/上游，不影响排序、去重与分页快照；未传时保持默认 Markdown。可选字段：" +
+            SEARCH_RESULT_FIELDS.join(","),
+          ),
       },
     },
     async (args, { signal }) => {
@@ -725,8 +776,11 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         numResults: args.num_results,
         recallLimit: args.recall_limit,
       });
+      const text = result.ok && args.fields
+        ? selectedFieldsText(result, args.fields)
+        : result.text;
       return {
-        content: [{ type: "text" as const, text: result.text }],
+        content: [{ type: "text" as const, text }],
         isError: !result.ok,
       };
     },

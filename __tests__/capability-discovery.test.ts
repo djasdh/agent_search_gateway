@@ -747,6 +747,7 @@ function expectSearchToolContract(tool: { description?: string; inputSchema: unk
     "categories",
     "engines",
     "fanout",
+    "fields",
     "image_path",
     "language",
     "match",
@@ -757,6 +758,7 @@ function expectSearchToolContract(tool: { description?: string; inputSchema: unk
     "recall_limit",
     "safesearch",
     "scope",
+    "timeout_ms",
     "variants",
   ]);
   const description = tool.description ?? "";

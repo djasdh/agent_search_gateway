@@ -22,6 +22,8 @@ interface StoredPage {
   results: PublicSearchCandidate[];
   /** 保存时结果是否部分完成；旧快照缺省按完整处理。 */
   partial?: boolean;
+  /** 本次成功结果的必要提示；随每个分页快照保存，旧快照缺省视为无提示。 */
+  warnings?: string[];
   /** 仅第一页保存已校验的响应级展示元数据；其它页不重复写入。 */
   answers?: SearchPageExtras["answers"];
   corrections?: SearchPageExtras["corrections"];
@@ -94,18 +96,35 @@ function failure(code: NonNullable<SearchOutcome["code"]>, message: string): Sea
   return { ok: false, code, text: withCode(code, message) };
 }
 
+type SearchPagination = NonNullable<SearchOutcome["pagination"]>;
+
+/** 统一分页页尾，分页快照与按字段展示共用同一格式。 */
+export function paginationFooter(pagination: SearchPagination): string {
+  const { search_id, page, page_size, total, total_pages } = pagination;
+  return `搜索 ID：\`${search_id}\` · 第 ${page}/${total_pages} 页 · 共 ${total} 条 · 每页 ${page_size} 条 · 有效期 7 天`;
+}
+
 function present(search_id: string, stored: StoredPage): SearchOutcome<PublicSearchCandidate> {
   const { text, results, page, total_pages, page_size, total } = stored;
   const partial = stored.partial === true;
-  const footer = `搜索 ID：\`${search_id}\` · 第 ${page}/${total_pages} 页 · 共 ${total} 条 · 每页 ${page_size} 条 · 有效期 7 天`;
   const extras = page === 1 ? projectPageExtras(stored) : emptyPageExtras();
+  const pagination: SearchPagination = {
+    search_id,
+    page,
+    page_size,
+    total,
+    total_pages,
+    partial,
+    ...extras,
+  };
   return {
     ok: true,
     // 分页读取只暴露公开候选；MCP 只交付 text，Python 桥接收取同一投影。
     results,
-    text: `${text}\n\n${footer}`,
+    text: `${text}\n\n${paginationFooter(pagination)}`,
     partial,
-    pagination: { search_id, page, page_size, total, total_pages, partial, ...extras },
+    pagination,
+    warnings: stored.warnings ?? [],
   };
 }
 
@@ -117,6 +136,7 @@ export function saveSearchPages(
   render: (results: CleanedResult[], offset: number) => string,
   partial?: boolean,
   display?: SearchDisplay,
+  warnings?: readonly string[],
 ): SearchOutcome<PublicSearchCandidate> {
   if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
     return failure(ErrorCodes.SEARCH_INVALID, "每页条数必须是正整数。");
@@ -136,6 +156,7 @@ export function saveSearchPages(
       results: pageResults.map(publicCandidate),
       text: render(pageResults, offset),
       partial,
+      warnings: [...(warnings ?? [])],
     };
   };
   const first = makePage(1);
@@ -176,13 +197,22 @@ const PAGE_NUMBER_FIELDS: ReadonlyArray<readonly [keyof StoredPage, number]> = [
 
 const EXTRA_FIELDS = ["answers", "corrections", "suggestions", "infoboxes"] as const;
 
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function hasValidOptionalFields(value: Record<string, unknown>): boolean {
+  return (value.partial === undefined || typeof value.partial === "boolean") &&
+    (value.warnings === undefined || isStringArray(value.warnings)) &&
+    EXTRA_FIELDS.every((key) => value[key] === undefined || Array.isArray(value[key]));
+}
+
 function isStoredPage(value: unknown): value is StoredPage {
   if (!isPlainRecord(value)) return false;
   return PAGE_NUMBER_FIELDS.every(([key, minimum]) => isIntAtLeast(value[key], minimum)) &&
     typeof value.text === "string" &&
     Array.isArray(value.results) &&
-    (value.partial === undefined || typeof value.partial === "boolean") &&
-    EXTRA_FIELDS.every((key) => value[key] === undefined || Array.isArray(value[key]));
+    hasValidOptionalFields(value);
 }
 
 /** 只有显式 page 进入此路径；任何读取失败都不能回退到一次新的付费查询。 */
