@@ -51,7 +51,20 @@ CLI 和 MCP 的脚本入口都会把 `asg.__all__` 中的函数放进脚本全�
 
 ## 离线数据处理
 
-发行包在构建时安装 [Polars](https://docs.pola.rs/api/python/stable/reference/index.html)、[RapidFuzz](https://rapidfuzz.github.io/RapidFuzz/) 和 [XlsxWriter](https://xlsxwriter.readthedocs.io/)。CLI、HTTP MCP 和 stdio MCP 都可以直接导入，不需要 `--with` 或 `packages`。源码开发或改用 `ASG_PYTHON` 时请在自己的解释器环境中准备这些库。版本和平台 wheel 摘要见 `runtime/data-requirements.txt`。
+发行包在构建时按 `runtime/data-requirements.txt` 向随包解释器安装以下预装数据依赖：
+
+| 包 | 版本 |
+| --- | --- |
+| [Polars](https://docs.pola.rs/api/python/stable/reference/index.html)（`polars[rtcompat]`，含 `polars-runtime-32`、`polars-runtime-compat`） | 2.2.0 |
+| [RapidFuzz](https://rapidfuzz.github.io/RapidFuzz/) | 4.0.1 |
+| [XlsxWriter](https://xlsxwriter.readthedocs.io/) | 3.3.6 |
+| `json-repair` | 0.64.10 |
+| `mistune` | 3.4.0 |
+| `python-dateutil` | 4.0.0 |
+| `tzdata` | 2026.6 |
+| `Babel` | 2.19.0 |
+
+CLI、HTTP MCP 和 stdio MCP 都可以直接导入，不需要 `--with` 或 `packages`。源码开发或改用 `ASG_PYTHON` 时请在自己的解释器环境中准备这些库。完整平台 wheel 摘要见 `runtime/data-requirements.txt`。
 
 以下示例在调用目录生成 `sales.xlsx`，用 `asg python sales.py` 执行：
 

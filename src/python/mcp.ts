@@ -20,7 +20,7 @@ const pythonInputSchema = z.strictObject({
   packages: z
     .array(z.string().regex(REQUIREMENT_PATTERN, "包声明仅接受 name 或 name==version"))
     .optional()
-    .describe("可选依赖声明列表，每项为 name 或 name==version；省略时不安装依赖"),
+    .describe("额外 Python 依赖列表，每项为 name 或 name==version。首次安装可能联网，pip 安装超时 30 秒，安装结果缓存于 data/python/ 并自动复用。可通过 ASG_PYTHON_WHEELHOUSE 配置离线安装。"),
   timeout_ms: z
     .number()
     .int()
