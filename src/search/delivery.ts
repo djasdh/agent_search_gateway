@@ -2,6 +2,7 @@ import type { SourceCatalog } from "../engines/source-catalog.js";
 import type { PublishResult } from "./image-publish.js";
 import type { SourceExecutionMetric } from "./metrics.js";
 import { renderSearchMarkdown } from "./render.js";
+import { saveSearchPages } from "./pagination.js";
 import type { RoutePlan } from "./routing.js";
 import type { ScheduledSourceOutcome, ScheduleResult } from "./scheduler.js";
 import {
@@ -602,22 +603,24 @@ interface Presentation {
   notes: readonly string[];
 }
 
-function renderDelivery(
+function renderPage(
   scope: RequestScope,
   prepared: PreparedSearch,
   hits: RankedHits,
   presentation: Presentation,
-): { text: string; renderMs: number } {
-  const tRender = performance.now();
+  results: RankedHits["ranked"],
+  offset: number,
+): string {
   const rendered = renderSearchMarkdown({
     query: presentation.displayQuery,
-    display: hits.display,
+    display: offset === 0 ? hits.display : undefined,
+    offset,
     maxResultChars: scope.runtime.deps.search.max_result_chars,
-    results: hits.ranked,
+    results,
     latencyMs: hits.latencyMs,
-    skipped: hits.blockedCount > 0 ? hits.blockedCount : undefined,
+    skipped: hits.blockedCount,
     cappedAt: prepared.requested > prepared.limit ? prepared.limit : undefined,
-    availableCount: hits.candidateCount,
+    availableCount: scope.runtime.searchDeps.pageStore ? undefined : hits.candidateCount,
   });
   let text = presentation.notes.length > 0
     ? `${rendered}\n\n${presentation.notes.map((note) => `> ${note}`).join("\n>\n")}`
@@ -626,7 +629,21 @@ function renderDelivery(
     ? zeroResultFilterNote(prepared.shape.effParams)
     : undefined;
   if (filterNote) text = `${text}\n\n${filterNote}`;
-  return { text, renderMs: performance.now() - tRender };
+  return text;
+}
+
+function renderDelivery(
+  scope: RequestScope,
+  prepared: PreparedSearch,
+  hits: RankedHits,
+  presentation: Presentation,
+): SearchOutcome {
+  const render = (results: RankedHits["ranked"], offset: number) =>
+    renderPage(scope, prepared, hits, presentation, results, offset);
+  const store = scope.runtime.searchDeps.pageStore;
+  if (!store) return { ok: true, text: render(hits.ranked, 0), results: hits.ranked };
+  const stored = saveSearchPages(store, hits.allRanked ?? hits.ranked, prepared.limit, render);
+  return stored.ok ? { ...stored, results: hits.ranked } : stored;
 }
 
 function allResultsFiltered(
@@ -679,8 +696,14 @@ async function deliverSuccess(state: DeliveryState): Promise<SearchOutcome> {
   notes.push(...siteConstraintNotes(hits));
   const displayQuery = displayQueryFor(prepared);
   metrics.extra.query = displayQuery;
+  const tRender = performance.now();
   const rendered = renderDelivery(scope, prepared, hits, { displayQuery, notes });
-  metrics.extra.renderMs = rendered.renderMs;
+  metrics.extra.renderMs = performance.now() - tRender;
+  if (!rendered.ok) {
+    metrics.extra.outcome = "exception";
+    metrics.extra.errorCode = rendered.code;
+    return rendered;
+  }
   const incomplete = deliveryIncomplete(view, budget.timedOut);
   const allFiltered = allResultsFiltered(hits, view.successful);
   metrics.extra.finalCount = hits.ranked.length;
@@ -691,7 +714,7 @@ async function deliverSuccess(state: DeliveryState): Promise<SearchOutcome> {
   runtime.logger.debug(
     `search done (unified): requestId=${metrics.requestId} (${hits.ranked.length}/${hits.rawCount} results, ${hits.blockedCount} blocked)`,
   );
-  return { ok: true, text: rendered.text, results: hits.ranked };
+  return rendered;
 }
 
 // ---- 交付主入口 ----

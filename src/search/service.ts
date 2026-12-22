@@ -2,6 +2,7 @@ import type { Logger } from "../logger.js";
 import { createSourceState } from "../sources/state.js";
 import { Semaphore } from "../utils/semaphore.js";
 import { runSearchRequest, runSingleSourceRequest } from "./search-runner.js";
+import { readSearchPage } from "./pagination.js";
 import type {
   DomainFilterSource,
   SearchDeps,
@@ -61,7 +62,9 @@ export function createSearchService(
     sourceState,
   };
   return {
-    search: (params: SearchParams) => runSearchRequest(runtime, params),
+    search: async (params: SearchParams) => params.page === undefined
+      ? runSearchRequest(runtime, params)
+      : readSearchPage(searchDeps.pageStore, params),
     single: (request) => runSingleSourceRequest(runtime, request),
   };
 }

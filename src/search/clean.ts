@@ -31,6 +31,19 @@ export interface CleanResult {
   blockedCount: number;
 }
 
+/** 仅保留公开候选字段；分页快照与 Python 桥接共用，不携带出处/展示等内部对象。 */
+export function publicCandidate(item: SearchUnit): SearchUnit {
+  const { ref, text, key, version, score, range } = item;
+  return {
+    ref,
+    text,
+    ...(key !== undefined ? { key } : {}),
+    ...(version !== undefined ? { version } : {}),
+    ...(score !== undefined ? { score } : {}),
+    range: [range[0], range[1]],
+  };
+}
+
 function blocked(url: string, opts: CleanOptions): boolean {
   const { hostname, pathname } = new URL(url);
   return Boolean(opts.shouldBlock?.(hostname.toLowerCase())) || /sitemap|\.(xml|xlsx?|csv)$/i.test(pathname);

@@ -8,6 +8,7 @@ import type { Semaphore } from "../utils/semaphore.js";
 import type { BillingSummary } from "./billing.js";
 import type { RequestBudget } from "./budget.js";
 import type { CleanedResult } from "./clean.js";
+import type { SearchPageStore } from "./page-store.js";
 import type { EmbeddingProvider } from "./embedding/provider.js";
 import type { SemanticTimings } from "./embedding/semantic.js";
 import type { CriticalPathMetric, RoutePlanMetric, SourceExecutionMetric } from "./metrics.js";
@@ -16,6 +17,8 @@ export type { SearchScope } from "../engines/provider.js";
 
 export interface SearchParams {
   query: string;
+  /** 显式指定页码时 query 是搜索 ID，不再执行上游搜索。 */
+  page?: number;
   language?: string;
   safeSearch?: string;
   categories?: string;
@@ -40,6 +43,7 @@ export interface SearchParams {
 
 export interface SearchOutcome {
   ok: boolean;
+  pagination?: { search_id: string; page: number; page_size: number; total: number; total_pages: number };
   code?: (typeof ErrorCodes)[keyof typeof ErrorCodes];
   text: string;
   /** 内部命中保留原文与出处；MCP/CLI 仍只交付本次渲染的文本。 */
@@ -79,6 +83,7 @@ export type DomainFilterSource = DomainFilter | (() => DomainFilter);
 
 /** 搜索只对本次候选使用向量计算。 */
 export interface SearchDeps {
+  pageStore?: SearchPageStore;
   embeddingProvider?: EmbeddingProvider | null;
   files?: EngineProviderContext["files"];
   objectPlugins?: ReadonlyMap<string, unknown>;

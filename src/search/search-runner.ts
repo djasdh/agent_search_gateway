@@ -43,6 +43,13 @@ const CODE_FALLBACK_CATEGORY: Record<string, (typeof STANDARD_CATEGORIES)[number
   SEARCH_UPSTREAM: "unknown",
 };
 
+/** 分页读取/保存是网关本地错误，不包装成上游失败分类。 */
+const PAGE_FAILURE_CODES: ReadonlySet<string> = new Set([
+  ErrorCodes.SEARCH_PAGE_NOT_FOUND,
+  ErrorCodes.SEARCH_PAGE_OUT_OF_RANGE,
+  ErrorCodes.SEARCH_PAGE_STORAGE,
+]);
+
 function createRequestScope(runtime: SearchRuntime, params: SearchParams): RequestScope {
   const metrics = {
     requestId: randomUUID(),
@@ -106,6 +113,7 @@ function ensureInvalidAdvice(
 function withFailureCategory(outcome: SearchOutcome): SearchOutcome {
   if (outcome.ok || !outcome.code) return outcome;
   let text = withCode(outcome.code, outcome.text ?? "");
+  if (PAGE_FAILURE_CODES.has(outcome.code)) return { ...outcome, text };
   text = ensureCategory(outcome.code, text);
   text = ensureCancelledCategory(outcome.code, text);
   text = ensureInvalidAdvice(outcome.code, text);

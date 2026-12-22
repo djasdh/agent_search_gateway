@@ -15,8 +15,7 @@ import process from "node:process";
 import type { InstallTarget } from "../extensions/adapter-install.js";
 import { discoverRepository } from "../extensions/repository/discovery.js";
 import type { AdapterInstallAck, AdapterRuntime } from "../extensions/runtime.js";
-import type { SearchUnit } from "../search/candidate.js";
-import type { CleanedResult } from "../search/clean.js";
+import { publicCandidate } from "../search/clean.js";
 import type { SearchService } from "../search/service-types.js";
 import type { Secrets, Settings } from "../settings/index.js";
 import type { SourceState } from "../sources/state.js";
@@ -156,19 +155,6 @@ function toSearchParams(
     ...params,
     ...(limit !== undefined ? { numResults: limit } : {}),
     signal,
-  };
-}
-
-/** 仅投影公开候选字段，range 复制为独立二元组。 */
-function toPublicCandidate(item: CleanedResult): SearchUnit {
-  const { ref, text, key, version, score, range } = item;
-  return {
-    ref,
-    text,
-    ...(key !== undefined ? { key } : {}),
-    ...(version !== undefined ? { version } : {}),
-    ...(score !== undefined ? { score } : {}),
-    range: [range[0], range[1]] as SearchUnit["range"],
   };
 }
 
@@ -335,7 +321,7 @@ export function createPythonBridge(deps: {
         await deps.search(toSearchParams(parseSearchParams(raw), signal)),
         ErrorCodes.SEARCH_UPSTREAM,
       );
-      const results = (outcome.results ?? []).map(toPublicCandidate);
+      const results = (outcome.results ?? []).map(publicCandidate);
       if (outcome.pagination) {
         return { ...outcome.pagination, results };
       }

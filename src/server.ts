@@ -39,6 +39,7 @@ import { createGatewayPythonBridge } from "./python/bridge.js";
 import { registerPythonTool } from "./python/mcp.js";
 import { createPythonSession } from "./python/session.js";
 import { createRuntimeSearchService } from "./search/runtime-service.js";
+import { createSearchPageStore, type SearchPageStore } from "./search/page-store.js";
 import { closeSharedSourceState, sharedSourceState } from "./sources/runtime.js";
 import { searchScopeSchema } from "./search/object-scope.js";
 import type { EmbeddingProvider } from "./search/embedding/provider.js";
@@ -360,6 +361,17 @@ function closeSharedFetchStore(): void {
   runtime?.close();
 }
 
+const pageStores = new Map<string, SearchPageStore>();
+
+function sharedPageStore(root: string): SearchPageStore {
+  let store = pageStores.get(root);
+  if (!store) {
+    store = createSearchPageStore(root);
+    pageStores.set(root, store);
+  }
+  return store;
+}
+
 export async function closeGatewayRuntime(): Promise<void> {
   if (stopAdListScheduler) {
     stopAdListScheduler();
@@ -368,6 +380,8 @@ export async function closeGatewayRuntime(): Promise<void> {
   adListInit = null;
   sharedDomainFilter = null;
   closeSharedSourceState();
+  for (const store of pageStores.values()) store.close();
+  pageStores.clear();
   closeExtensionsRuntime();
   sharedSemantic = null;
   closeSharedFetchStore();
@@ -450,6 +464,7 @@ export async function createGatewayServices(
   // searchService / fetchService 仍按会话持有；
   // 但广告过滤器通过进程级 getter 现取，fetch 共享进程级 FlareSolverr 闸门。
   const searchOptions = {
+    pageStore: sharedPageStore(process.cwd()),
     domainFilter: () => getDomainFilter(settings.ad_filter, logger),
     embeddingProvider: semantic.provider,
     objectPlugins: extensions.objects,
@@ -598,12 +613,16 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
 
 示例：{"query":"Python 教程"}
 
+翻页：将返回的搜索 ID 填入 query，例如 {"query":"上次返回的搜索 ID","page":2}。结果保留 7 天，不传 page 始终执行新搜索。
+
 需要指定来源、搜索类别或特殊搜索能力时，使用 search_capabilities 查询可用能力。`,
       inputSchema: {
         query: z
           .string()
           .optional()
-          .describe("搜索关键词；以图搜图时可直接给图片 URL（http/https）或 file@ 引用，与 image_path 二选一"),
+          .describe("搜索关键词；翻页时填搜索 ID。以图搜图时可直接给图片 URL（http/https）或 file@ 引用，与 image_path 二选一"),
+        page: z.number().int().positive().optional()
+          .describe("从 1 开始的页码。翻页只传 query（搜索 ID）和 page，沿用首次搜索的每页条数，不重新请求来源。"),
         image_path: z
           .string()
           .optional()
@@ -623,7 +642,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           .int()
           .min(1)
           .optional()
-          .describe("最终返回条数上限，超过 search.max_results_cap 时截断；不影响各源召回数量"),
+          .describe("首次搜索指定每页条数，超过 search.max_results_cap 时截断，翻页沿用首次页宽；不影响各源召回数量"),
         recall_limit: z.number().int().min(1).max(1000).optional()
           .describe("单个搜索源的召回目标，省略时使用源默认行为；是否可调及实际数量取决于源能力"),
         fanout: z
@@ -639,6 +658,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
       const result = await searchService.search({
         signal: toolSignal(signal),
         query: args.query ?? "",
+        page: args.page,
         imagePath: args.image_path,
         language: args.language,
         safeSearch: args.safesearch,

@@ -1,0 +1,121 @@
+import { ErrorCodes, withCode } from "../utils/errors.js";
+import type { SearchUnit } from "./candidate.js";
+import { publicCandidate, type CleanedResult } from "./clean.js";
+import type { SearchPageStore } from "./page-store.js";
+import type { SearchFailure, SearchOutcome, SearchParams } from "./service-types.js";
+
+interface StoredPage {
+  page: number;
+  page_size: number;
+  total: number;
+  total_pages: number;
+  text: string;
+  /** 只保存公开候选字段，避免把出处/展示等内部对象持久化。 */
+  results: SearchUnit[];
+}
+
+function failure(code: NonNullable<SearchOutcome["code"]>, message: string): SearchFailure {
+  return { ok: false, code, text: withCode(code, message) };
+}
+
+function present(search_id: string, stored: StoredPage): SearchOutcome {
+  const { text, results, page, total_pages, page_size, total } = stored;
+  const footer = `搜索 ID：\`${search_id}\` · 第 ${page}/${total_pages} 页 · 共 ${total} 条 · 每页 ${page_size} 条 · 有效期 7 天`;
+  return {
+    ok: true,
+    // 分页读取只暴露公开候选；MCP 只交付 text，Python 桥接也只投影公开字段。
+    results: results as CleanedResult[],
+    text: `${text}\n\n${footer}`,
+    pagination: { search_id, page, page_size, total, total_pages },
+  };
+}
+
+/** 冻结同一次召回的顺序和页宽；保存每页渲染结果，重启后无需重建来源或重排。 */
+export function saveSearchPages(
+  store: SearchPageStore,
+  ranked: CleanedResult[],
+  pageSize: number,
+  render: (results: CleanedResult[], offset: number) => string,
+): SearchOutcome {
+  if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
+    return failure(ErrorCodes.SEARCH_INVALID, "每页条数必须是正整数。");
+  }
+  const total = ranked.length;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const makePage = (page: number): StoredPage => {
+    const offset = (page - 1) * pageSize;
+    const pageResults = ranked.slice(offset, offset + pageSize);
+    return {
+      page,
+      page_size: pageSize,
+      total,
+      total_pages: totalPages,
+      results: pageResults.map(publicCandidate),
+      text: render(pageResults, offset),
+    };
+  };
+  const first = makePage(1);
+  const pages = [JSON.stringify(first)];
+  for (let page = 2; page <= totalPages; page++) pages.push(JSON.stringify(makePage(page)));
+  try {
+    const searchId = store.save(pages);
+    if (typeof searchId !== "string" || searchId.length === 0) {
+      throw new Error("搜索结果存储未返回有效 ID");
+    }
+    return present(searchId, first);
+  } catch {
+    return failure(ErrorCodes.SEARCH_PAGE_STORAGE, "保存搜索结果失败，请检查网关数据目录和磁盘空间。");
+  }
+}
+
+function isPageRequest(params: SearchParams): boolean {
+  const allowed = new Set(["query", "page", "signal"]);
+  return typeof params.query === "string" && params.query.trim().length > 0 &&
+    Number.isSafeInteger(params.page) && Number(params.page) > 0 &&
+    Object.entries(params).every(([key, value]) => value === undefined || allowed.has(key));
+}
+
+function isIntAtLeast(value: unknown, minimum: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= minimum;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const PAGE_NUMBER_FIELDS: ReadonlyArray<readonly [keyof StoredPage, number]> = [
+  ["page", 1],
+  ["page_size", 1],
+  ["total", 0],
+  ["total_pages", 1],
+];
+
+function isStoredPage(value: unknown): value is StoredPage {
+  if (!isPlainRecord(value)) return false;
+  return PAGE_NUMBER_FIELDS.every(([key, minimum]) => isIntAtLeast(value[key], minimum)) &&
+    typeof value.text === "string" &&
+    Array.isArray(value.results);
+}
+
+/** 只有显式 page 进入此路径；任何读取失败都不能回退到一次新的付费查询。 */
+export function readSearchPage(store: SearchPageStore | undefined, params: SearchParams): SearchOutcome {
+  if (!isPageRequest(params)) {
+    return failure(ErrorCodes.SEARCH_INVALID, "翻页只接受 query（搜索 ID）和 page（从 1 开始的整数）。");
+  }
+  if (!store) return failure(ErrorCodes.SEARCH_PAGE_STORAGE, "当前宿主未启用搜索结果存储。");
+  const id = params.query.trim();
+  try {
+    const raw = store.read(id, params.page!);
+    if (raw === undefined) {
+      return failure(ErrorCodes.SEARCH_PAGE_NOT_FOUND, "搜索 ID 不存在或已过期（有效期 7 天），请重新搜索。");
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!isStoredPage(parsed)) {
+      return failure(ErrorCodes.SEARCH_PAGE_STORAGE, "读取已保存的搜索结果失败，请检查网关数据目录或稍后重试。");
+    }
+    return present(id, parsed);
+  } catch (error) {
+    if (error instanceof RangeError) return failure(ErrorCodes.SEARCH_PAGE_OUT_OF_RANGE, "页码超出搜索结果范围。");
+    return failure(ErrorCodes.SEARCH_PAGE_STORAGE, "读取已保存的搜索结果失败，请检查网关数据目录或稍后重试。");
+  }
+}

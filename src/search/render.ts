@@ -4,6 +4,7 @@ import { resultEngines } from "./fusion.js";
 
 export interface RenderInput {
   query: string;
+  offset?: number;
   display?: SearchDisplay;
   maxResultChars?: number;
   results: CleanedResult[];
@@ -215,11 +216,11 @@ function renderResult(r: CleanedResult, index: number, maxResultChars: number): 
 }
 
 /** 渲染本次搜索的结果列表。 */
-export function renderResults(results: CleanedResult[], maxResultChars = 500): string {
+export function renderResults(results: CleanedResult[], maxResultChars = 500, offset = 0): string {
   if (results.length === 0) {
     return "*没有找到结果。*\n\n可以尝试：\n- 换更短或更宽泛的关键词\n- 去掉时间/语言过滤\n- 检查拼写";
   }
-  return results.map((r, index) => renderResult(r, index, maxResultChars)).join("\n\n");
+  return results.map((r, index) => renderResult(r, offset + index, maxResultChars)).join("\n\n");
 }
 
 function headerLine(resultCount: number, skipped: number | undefined, latencyMs: number): string {
@@ -259,7 +260,7 @@ export function renderSearchMarkdown(input: RenderInput): string {
   const lines = [`# Search: ${query}`, headerLine(results.length, skipped, latencyMs), ""];
   const metadata = renderMetadata(display);
   if (metadata.length) lines.push(...metadata, "");
-  lines.push("## 结果", "", renderResults(results, input.maxResultChars));
+  lines.push("## 结果", "", renderResults(results, input.maxResultChars, input.offset));
   appendNotes(lines, truncationNotes(results.length, cappedAt, availableCount));
   return lines.join("\n");
 }

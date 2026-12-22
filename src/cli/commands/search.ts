@@ -22,9 +22,11 @@ import {
 const USAGE =
   "用法: asg search [query] [--categories <a,b>] [--engines <a,b>] [--language <code>] " +
   "[--safesearch 0|1|2] [--num-results <n>] [--recall-limit <n>] [--fanout 1-4] [--min-score 0-1] " +
-  "[--match fuzzy] [--variants <a,b,c>] [--image-path <文件>] [--timeout <秒>]";
+  "[--match fuzzy] [--variants <a,b,c>] [--image-path <文件>] [--timeout <秒>]\n" +
+  "翻页: asg search <搜索ID> --page <页码>";
 
 const VALUE_FLAGS = [
+  "--page",
   "--categories",
   "--engines",
   "--language",
@@ -76,6 +78,7 @@ function parseSearchRequest(rest: string[]): { args: Record<string, unknown>; ti
   if (positionals.length > 1) usage(`search 只接受一个 query（含空格请加引号）\n${USAGE}`);
 
   const query = positionals[0] ?? "";
+  const page = optionInteger(values, "--page", 1, Number.MAX_SAFE_INTEGER);
   const categories = optionString(values, "--categories");
   const engines = optionString(values, "--engines");
   const language = optionString(values, "--language");
@@ -98,6 +101,7 @@ function parseSearchRequest(rest: string[]): { args: Record<string, unknown>; ti
 
   const args = compactArgs([
     ["query", query],
+    ["page", page],
     ["categories", categories],
     ["engines", engines],
     ["language", language],
