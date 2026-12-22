@@ -35,8 +35,8 @@ async function main(argv) {
     assert.ok(!result.isError, `python 调用失败：${JSON.stringify(result.content)}`);
     const expected = `file@${createHash("sha256").update(CSV).digest("hex")}`;
     assert.ok(result.structuredContent, "缺少 structuredContent");
-    const { exitCode, stdout } = result.structuredContent;
-    assert.equal(exitCode, 0, `退出码非 0：${exitCode}`);
+    const { exit_code, stdout } = result.structuredContent;
+    assert.equal(exit_code, 0, `退出码非 0：${exit_code}`);
     assert.ok(stdout.includes("search"), "help(search) 缺少输出");
     assert.equal(stdout.trim().split(/\r?\n/).at(-1), expected, "发布摘要不符");
   } finally {

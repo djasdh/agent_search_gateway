@@ -507,9 +507,10 @@ describe("asg python 本地脚本命令", () => {
     expect(result.status, result.stderr).toBe(7);
     const lines = result.stdout.trim().split(/\r?\n/).filter(Boolean);
     expect(lines).toHaveLength(1);
-    const payload = JSON.parse(lines[0]!) as { ok?: unknown; data?: { exit_code?: unknown } };
+    const payload = JSON.parse(lines[0]!) as { ok?: unknown; data?: { exit_code?: unknown; exitCode?: unknown } };
     expect(payload.ok).toBe(false);
     expect(payload.data?.exit_code).toBe(7);
+    expect(payload.data).not.toHaveProperty("exitCode");
   });
 
   it("discover() 无参默认列出夹具源，非法关键字以稳定 .code 报错", () => {

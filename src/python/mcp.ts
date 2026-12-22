@@ -13,7 +13,8 @@ const PYTHON_DESCRIPTION =
   "按需遍历全部搜索结果（每页 5 条，break 可提前停止）：\nfor row in search(\"关键词\", limit=5): print(row[\"ref\"])\n\n" +
   "内置函数无需导入：search、fetch、resolve、publish、discover、install、fuzzy_search、fuzzy_match、parse_text。使用 help(函数名) 查看详细用法。\n\n" +
   "discover() 查询本地能力，discover(repository=True) 查询已启用仓库，install(target) 接受仓库发现记录并安装适配器。" +
-  "每次调用使用独立的 Python 解释器。HTTP MCP 使用临时工作目录，调用结束后自动清理，需要保留的文件请在本次调用内使用 publish() 发布。";
+  "每次调用使用独立的 Python 解释器。HTTP MCP 使用临时工作目录，调用结束后自动清理，需要保留的文件请在本次调用内使用 publish() 发布。\n\n" +
+  "脚本正常启动后，即使以非零退出码结束也返回成功工具结果（isError=false）：从 structuredContent 读取 stdout、stderr 与 exit_code，文本会提示非零退出码，未捕获异常的 traceback 保留在 stderr。只有启动失败、超时、取消或传输错误等工具失败才返回 isError=true。";
 
 const pythonInputSchema = z.strictObject({
   code: z.string().describe("要执行的 Python 源码；每次调用启动新的解释器"),
@@ -32,7 +33,7 @@ const pythonInputSchema = z.strictObject({
 const pythonOutputSchema = z.strictObject({
   stdout: z.string(),
   stderr: z.string(),
-  exitCode: z.number().int(),
+  exit_code: z.number().int(),
   truncated: z.boolean().optional(),
   total_chars: z.number().int().min(0).optional(),
   returned_chars: z.number().int().min(0).optional(),
@@ -80,10 +81,11 @@ export function registerPythonTool(
     async (args, extra) => {
       try {
         const result = await session.run(args, resolveSignal(extra.signal));
+        const { exitCode, ...rest } = result;
         return {
           content: [{ type: "text" as const, text: renderText(result) }],
-          structuredContent: { ...result },
-          isError: result.exitCode !== 0,
+          structuredContent: { ...rest, exit_code: exitCode },
+          isError: false,
         };
       } catch (error) {
         return { content: [{ type: "text" as const, text: errorMessage(error) }], isError: true };

@@ -496,7 +496,7 @@ async function callPython(root, work, code) {
     assert.ok(!result.isError, `Python 调用失败：${resultText(result)}`);
     const sc = result.structuredContent;
     assert.ok(sc, "缺少 structuredContent");
-    assert.equal(sc.exitCode, 0, `退出码非 0：${sc.stderr}`);
+    assert.equal(sc.exit_code, 0, `退出码非 0：${sc.stderr}`);
     return JSON.parse(sc.stdout.trim());
   } finally {
     await client.close();

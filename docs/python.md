@@ -445,7 +445,7 @@ PY
 - **HTTP**：沿用原有 Streamable HTTP 地址（默认 `http://127.0.0.1:3000/mcp`）。`tools/list` 在原有工具之外列出 `python`，直接用 `tools/call` 调用。已连接的客户端若缓存了旧工具列表，刷新列表即可。
 - **stdio**：`asg python --mcp` 只列出 `python`，通过 stdin/stdout 交换按行分隔的 JSON-RPC，日志走 stderr。关闭 stdin 会结束整个服务。
 
-客户端取消请求会终止对应脚本。脚本的 `stdout`、`stderr`、`exitCode` 作为 `structuredContent` 返回，非零退出时标记 `isError`。文本预览最多 4096 字符，结构化输出沿用上文每路 1 MiB 的字节上限；任一路超限时附带 `truncated: true`、`total_chars`、`returned_chars` 及各路截断统计，`total_chars` 是原始输出的完整字符数，`returned_chars` 是实际返回的标准输出与错误输出字符数之和。
+客户端取消请求会终止对应脚本。脚本正常启动后，`stdout`、`stderr`、`exit_code` 作为 `structuredContent` 返回（无旧 `exitCode` 别名）；即使脚本以非零退出码结束（包括未捕获异常），仍返回 `isError: false` 的工具结果，文本会明确提示非零退出码，异常前的 `stdout` 仍可读取，traceback 保留在 `stderr`。只有解释器启动失败、引导或依赖准备失败、超时、取消、传输错误等工具失败才返回 `isError: true`。文本预览最多 4096 字符，结构化输出沿用上文每路 1 MiB 的字节上限；任一路超限时附带 `truncated: true`、`total_chars`、`returned_chars` 及各路截断统计，`total_chars` 是原始输出的完整字符数，`returned_chars` 是实际返回的标准输出与错误输出字符数之和。
 
 `python` 参数：
 

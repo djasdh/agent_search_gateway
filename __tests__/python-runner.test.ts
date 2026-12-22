@@ -239,8 +239,52 @@ describe("runPython 真实 Python 子进程约定", () => {
     const result = await run(cwd, ["print('前')", "raise ValueError('爆炸：中文')"].join("\n"));
     expect(result.exitCode).not.toBe(0);
     expect(result.stdout).toBe("前\n");
+    expect(result.stderr).toContain("Traceback (most recent call last)");
     expect(result.stderr).toContain("ValueError");
     expect(result.stderr).toContain("爆炸：中文");
+  });
+
+  it("解释器启动失败拒绝而不是返回脚本退出码", async () => {
+    const cwd = makeCwd();
+    const pending = runPython({
+      executable: join(cwd, "missing-python"),
+      cwd,
+      code: "print('never')",
+      timeoutMs: 5000,
+      call: unusedCall,
+    });
+    await expect(pending).rejects.toThrow(/无法启动 Python 子进程/);
+  });
+
+  it("引导进程未就绪即退出按启动失败拒绝", async () => {
+    const cwd = makeCwd();
+    const pending = runPython({
+      executable: process.execPath,
+      cwd,
+      code: "print('never')",
+      timeoutMs: 5000,
+      call: unusedCall,
+    });
+    await expect(pending).rejects.toThrow(/Python 启动失败/);
+  });
+
+  it("依赖准备失败按启动失败拒绝并保留 stderr 诊断", async () => {
+    const cwd = makeCwd();
+    const pending = runPython({
+      executable: PYTHON,
+      cwd,
+      code: "print('never')",
+      timeoutMs: 5000,
+      call: unusedCall,
+      packages: { requirements: ["bad package!"], root: cwd },
+    });
+    await expect(pending).rejects.toThrow(/Python 启动失败[\s\S]*非法依赖项/);
+  });
+
+  it.skipIf(process.platform === "win32")("信号中止拒绝而不是伪装成脚本退出码", async () => {
+    const cwd = makeCwd();
+    const pending = run(cwd, "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)");
+    await expect(pending).rejects.toThrow(/信号/);
   });
 
   it("脚本主动退出时透传非零退出码", async () => {

@@ -63,6 +63,7 @@ export interface PythonRunResult {
 
 type CallFields = { id: number; method: string; params: Record<string, unknown> };
 type ChildMessage =
+  | { type: "ready" }
   | { type: "out"; data: string }
   | { type: "out_end"; stream: "stdout"; totalBytes: number; totalChars: number }
   | ({ type: "call" } & CallFields);
@@ -88,6 +89,12 @@ function runError(message: string, name: string): Error {
 function errorText(value: unknown): string {
   const text = value instanceof Error ? value.message || value.name : String(value);
   return text.length > MAX_ERROR_CHARS ? text.slice(0, MAX_ERROR_CHARS) : text;
+}
+
+function failureDetail(stderr: string): string {
+  const text = stderr.trim();
+  if (!text) return "";
+  return `：${text.length > MAX_ERROR_CHARS ? `…${text.slice(-MAX_ERROR_CHARS)}` : text}`;
 }
 
 function errorCode(value: unknown): string | undefined {
@@ -258,6 +265,9 @@ function parseRecord(line: string): Record<string, unknown> {
 
 function parseMessage(line: string): ChildMessage {
   const raw = parseRecord(line);
+  if (raw.type === "ready") {
+    return { type: "ready" };
+  }
   if (raw.type === "out" && typeof raw.data === "string") {
     return { type: "out", data: raw.data };
   }
@@ -301,6 +311,7 @@ function composeReply(id: number, ok: boolean, value: unknown): object {
 class PythonProcessRun {
   private child!: ChildProcessWithoutNullStreams;
   private settled = false;
+  private started = false;
   private timer: NodeJS.Timeout | undefined;
   private readonly stdout = new OutputBuffer();
   private readonly stderr = new OutputBuffer();
@@ -355,7 +366,8 @@ class PythonProcessRun {
   };
 
   private readonly onFailure = (error: Error): void => {
-    this.fail(new Error(`Python 子进程错误：${errorText(error)}`));
+    const prefix = this.started ? "Python 子进程错误" : "无法启动 Python 子进程";
+    this.fail(new Error(`${prefix}：${errorText(error)}`));
   };
 
   private readonly onStdout = (chunk: Buffer): void => {
@@ -374,6 +386,10 @@ class PythonProcessRun {
   private handleLine(line: string): void {
     if (line.length === 0) return;
     const message = parseMessage(line);
+    if (message.type === "ready") {
+      this.started = true;
+      return;
+    }
     if (message.type === "out") {
       this.stdout.push(Buffer.from(message.data, "base64"));
       return;
@@ -418,14 +434,42 @@ class PythonProcessRun {
     }
   }
 
-  private readonly onClose = (code: number | null): void => {
+  private closeFailure(
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    stderr: string,
+  ): Error | undefined {
+    if (signal !== null) {
+      return runError(
+        `Python 子进程被信号终止（${signal}）${failureDetail(stderr)}`,
+        "PythonSignalError",
+      );
+    }
+    if (!this.started) {
+      return runError(
+        `Python 启动失败（退出码 ${code ?? "未知"}）${failureDetail(stderr)}`,
+        "PythonStartupError",
+      );
+    }
+    if (code === null) {
+      return runError(`Python 子进程异常退出（无退出码）${failureDetail(stderr)}`, "PythonExitError");
+    }
+    return undefined;
+  }
+
+  private readonly onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
     if (this.settled) return;
     this.settled = true;
     this.cleanup();
     const stdout = this.stdout.finish();
     const stderr = this.stderr.finish();
+    const failure = this.closeFailure(code, signal, stderr.text);
+    if (failure) {
+      this.reject(failure);
+      return;
+    }
     const result: PythonRunResult = {
-      exitCode: code ?? 1,
+      exitCode: code as number,
       stdout: stdout.text,
       stderr: stderr.text,
     };

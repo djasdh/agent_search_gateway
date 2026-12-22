@@ -97,7 +97,7 @@ export interface PythonToolResult {
   isError: boolean;
   stdout: string;
   stderr: string;
-  exitCode: unknown;
+  exit_code: unknown;
 }
 
 function probePython(command: string): boolean {
@@ -633,7 +633,7 @@ export async function callPythonTool(client: Client, code: string): Promise<Pyth
     isError: raw.isError === true,
     stdout: structuredField(structured?.stdout),
     stderr: structuredField(structured?.stderr),
-    exitCode: structured?.exitCode,
+    exit_code: structured?.exit_code,
   };
 }
 

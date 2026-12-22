@@ -106,6 +106,7 @@ print(json.dumps({"refs": [row["ref"] for row in rows], "page": rows["page"], "t
     },
   }) as CallToolResult;
   expect(pythonPage.isError, JSON.stringify(pythonPage.content)).not.toBe(true);
+  expect(pythonPage.structuredContent?.exit_code).toBe(0);
   expect(JSON.parse(String(pythonPage.structuredContent?.stdout).trim())).toEqual({
     refs: ["web@https://fixture.test/6"],
     page: 3,

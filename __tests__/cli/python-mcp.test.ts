@@ -59,7 +59,7 @@ async function callPython(args: Record<string, unknown>) {
   const sc = raw.structuredContent;
   const text = (raw.content ?? []).flatMap((b) => (b.type === "text" && b.text ? [b.text] : [])).join("");
   const field = (key: string): string => (typeof sc?.[key] === "string" ? (sc[key] as string) : "");
-  return { raw, text, isError: raw.isError === true, sc, stdout: field("stdout"), stderr: field("stderr"), exitCode: sc?.exitCode };
+  return { raw, text, isError: raw.isError === true, sc, stdout: field("stdout"), stderr: field("stderr"), exit_code: sc?.exit_code };
 }
 
 beforeAll(async () => {
@@ -85,6 +85,8 @@ describe("asg python --mcp", () => {
     const description = tools[0]!.description ?? "";
     expect(description).toContain("help");
     expect(description).toContain("search");
+    expect(description).toContain("exit_code");
+    expect(description).toContain("isError=false");
     expect(description).not.toMatch(
       /from asg import\s+(discover|search|fetch|resolve|publish|fuzzy_search|fuzzy_match|parse_text)/,
     );
@@ -117,18 +119,18 @@ describe("asg python --mcp", () => {
       ].join("\n"),
     });
     expect(direct.isError, direct.text).toBe(false);
-    expect(direct.sc).toEqual({ stdout: "direct_ok\n", stderr: "", exitCode: 0 });
+    expect(direct.sc).toEqual({ stdout: "direct_ok\n", stderr: "", exit_code: 0 });
     const next = await callPython({
       code: "import asg\nassert callable(search) and search is asg.search\nprint('clean')",
     });
     expect(next.isError, next.text).toBe(false);
-    expect(next.sc).toEqual({ stdout: "clean\n", stderr: "", exitCode: 0 });
+    expect(next.sc).toEqual({ stdout: "clean\n", stderr: "", exit_code: 0 });
   });
 
   it("真实 discover('pdf', tool='fetch', match='exact') 命中内置抓取能力", { timeout: TIMEOUT }, async () => {
     const result = await callPython({ code: "from asg import discover\nitems = discover('pdf', tool='fetch', match='exact')\nassert any(i['sourceId'] == 'builtin:web' and i['capability']['name'] == 'pdf' for i in items), items\nprint('pdf-ok')" });
     expect(result.isError, result.text).toBe(false);
-    expect(result.sc).toEqual({ stdout: "pdf-ok\n", stderr: "", exitCode: 0 });
+    expect(result.sc).toEqual({ stdout: "pdf-ok\n", stderr: "", exit_code: 0 });
     expect(result.text).toContain("pdf-ok");
   });
 
@@ -139,7 +141,7 @@ describe("asg python --mcp", () => {
     expect(result.isError, result.text).toBe(false);
     const digest = createHash("sha256").update(readFileSync(join(workspace.work, "artifact.txt"))).digest("hex");
     expect(result.stdout.trim()).toBe(`file@${digest}`);
-    expect(result.exitCode).toBe(0);
+    expect(result.exit_code).toBe(0);
   });
 
   it("并发调用隔离环境与 packages，且离线包可用", { timeout: TIMEOUT }, async () => {
@@ -157,7 +159,7 @@ describe("asg python --mcp", () => {
     const full = `HEAD-${"a".repeat(5000)}\nTAIL-END\n`;
     const result = await callPython({ code: "print('HEAD-' + 'a' * 5000)\nprint('TAIL-END')" });
     expect(result.isError, result.text).toBe(false);
-    expect(result.sc).toEqual({ stdout: full, stderr: "", exitCode: 0 });
+    expect(result.sc).toEqual({ stdout: full, stderr: "", exit_code: 0 });
     expect(result.text.length).toBeLessThan(full.length);
     expect(result.text.length).toBeLessThanOrEqual(4096);
     expect(result.text.startsWith("HEAD-")).toBe(true);
@@ -214,15 +216,54 @@ describe("asg python --mcp", () => {
     expect(timed.text.length).toBeGreaterThan(0);
     const next = await callPython({ code: "print('after-timeout')" });
     expect(next.isError, next.text).toBe(false);
-    expect(next.sc).toEqual({ stdout: "after-timeout\n", stderr: "", exitCode: 0 });
+    expect(next.sc).toEqual({ stdout: "after-timeout\n", stderr: "", exit_code: 0 });
   });
 
-  it("非零退出返回 isError 与完整结构化输出", { timeout: TIMEOUT }, async () => {
+  it("非零退出返回成功工具结果与完整结构化输出", { timeout: TIMEOUT }, async () => {
     const result = await callPython({
       code: "import sys\nprint('out-line')\nprint('err-line', file=sys.stderr)\nsys.exit(7)",
     });
-    expect(result.isError).toBe(true);
-    expect(result.sc).toEqual({ stdout: "out-line\n", stderr: "err-line\n", exitCode: 7 });
-    expect(result.text.length).toBeGreaterThan(0);
+    expect(result.isError, result.text).toBe(false);
+    expect(result.sc).toEqual({ stdout: "out-line\n", stderr: "err-line\n", exit_code: 7 });
+    expect(result.sc).not.toHaveProperty("exitCode");
+    expect(result.text).toContain("Python 退出码 7");
+    expect(result.text).toContain("out-line");
+    expect(result.text).toContain("err-line");
+  });
+
+  it("未捕获异常保留 traceback 且异常前 stdout 可按字段读取", { timeout: TIMEOUT }, async () => {
+    const result = await callPython({
+      code: "print('before')\nraise ValueError('demo')",
+    });
+    expect(result.isError, result.text).toBe(false);
+    expect(result.sc).toMatchObject({ stdout: "before\n", exit_code: 1 });
+    expect(result.sc).not.toHaveProperty("exitCode");
+    expect(result.stderr).toContain("Traceback (most recent call last)");
+    expect(result.stderr).toContain("ValueError: demo");
+    expect(result.text).toContain("Python 退出码 1");
+    expect(result.text).toContain("before");
+  });
+
+  it("stdio 解释器启动失败返回工具错误而不是结构化结果", { timeout: TIMEOUT }, async () => {
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [TSX_CLI, CLI_ENTRY, "--root", workspace.root, "python", "--mcp"],
+      cwd: workspace.work,
+      env: { ...testEnv(workspace), ASG_PYTHON: join(workspace.work, "missing-python") },
+    });
+    const failed = new Client({ name: "python-mcp-launch-failure", version: "1.0.0" });
+    try {
+      await failed.connect(transport);
+      const result = (await failed.callTool({
+        name: "python",
+        arguments: { code: "print('should-not-run')" },
+      })) as RawResult;
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toBeUndefined();
+      const text = (result.content ?? []).flatMap((b) => (b.type === "text" && b.text ? [b.text] : [])).join("");
+      expect(text).toMatch(/无法启动 Python 子进程/);
+    } finally {
+      await failed.close().catch(() => undefined);
+    }
   });
 });

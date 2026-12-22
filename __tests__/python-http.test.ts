@@ -58,7 +58,8 @@ async function callPython(client: Client, code: string, timeoutMs?: number) {
 type PythonResult = Awaited<ReturnType<typeof callPython>>;
 function expectDone(result: PythonResult, stdout: string): void {
   expect(result.isError, result.text).toBe(false);
-  expect(result.structured).toEqual({ stdout, stderr: "", exitCode: 0 });
+  expect(result.structured).toEqual({ stdout, stderr: "", exit_code: 0 });
+  expect(result.structured).not.toHaveProperty("exitCode");
 }
 
 describe("HTTP /mcp python 工具", () => {
@@ -102,13 +103,41 @@ describe("HTTP /mcp python 工具", () => {
     }
   });
 
-  it("脚本异常与超时后同一会话仍可恢复执行", { timeout: 20_000 }, async () => {
-    expect((await callPython(client, "raise ValueError('boom')")).isError).toBe(true);
+  it("脚本异常仍返回成功工具结果、保留 stdout 与 traceback，超时后会话仍可恢复", { timeout: 20_000 }, async () => {
+    const failed = await callPython(client, "print('before')\nraise ValueError('boom')");
+    expect(failed.isError, failed.text).toBe(false);
+    expect(failed.structured).toMatchObject({ stdout: "before\n", exit_code: 1 });
+    expect(failed.structured).not.toHaveProperty("exitCode");
+    const stderr = String(failed.structured?.stderr ?? "");
+    expect(stderr).toContain("Traceback (most recent call last)");
+    expect(stderr).toContain("ValueError: boom");
+    expect(failed.stdout).toBe("before");
+    expect(failed.text).toContain("Python 退出码 1");
+    expect(failed.text).toContain("before");
+
+    const exited = await callPython(client, "import sys\nprint('partial')\nsys.exit(7)");
+    expect(exited.isError, exited.text).toBe(false);
+    expect(exited.structured).toEqual({ stdout: "partial\n", stderr: "", exit_code: 7 });
+    expect(exited.text).toContain("Python 退出码 7");
+
     expectDone(await callPython(client, "print('after-error')"), "after-error\n");
     const timed = await callPython(client, "import time\ntime.sleep(5)\nprint('late')", 200);
     expect(timed.isError).toBe(true);
     expect(timed.text.length).toBeGreaterThan(0);
     expectDone(await callPython(client, "print('after-timeout')"), "after-timeout\n");
+  });
+
+  it("解释器启动失败属于工具错误而不是脚本退出码", { timeout: 20_000 }, async () => {
+    try {
+      vi.stubEnv("ASG_PYTHON", join(DOWNLOAD_DIR, "missing-python"));
+      const failed = await callPython(client, "print('should-not-run')");
+      expect(failed.isError).toBe(true);
+      expect(failed.structured).toBeUndefined();
+      expect(failed.text).toMatch(/无法启动 Python 子进程/);
+    } finally {
+      vi.stubEnv("ASG_PYTHON", PYTHON);
+    }
+    expectDone(await callPython(client, "print('after-launch-failure')"), "after-launch-failure\n");
   });
 
   it("并发同名文件使用不同 cwd 且结束后清理", { timeout: 20_000 }, async () => {
@@ -117,7 +146,7 @@ describe("HTTP /mcp python 工具", () => {
     const results = await Promise.all([callPython(client, code), callPython(client, code)]);
     const cwds = results.map((result) => {
       expect(result.isError, result.text).toBe(false);
-      expect(result.structured).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(result.structured).toMatchObject({ stderr: "", exit_code: 0 });
       return result.stdout;
     });
     expect(cwds[0]).not.toBe(cwds[1]);

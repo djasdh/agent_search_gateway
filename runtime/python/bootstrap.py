@@ -259,6 +259,7 @@ def _execute(code, bridge):
     for name in asg.__all__:
         namespace[name] = getattr(asg, name)
     namespace["AsgError"] = AsgError
+    bridge.send({"type": "ready"})
     exec(compile(code, "<asg-python>", "exec"), namespace, namespace)
 
 
