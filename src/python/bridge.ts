@@ -96,6 +96,7 @@ const fetchSchema = z.strictObject({
   source: nonBlank.optional(),
   offset: z.int("必须是整数").min(0, "不能小于 0").optional(),
   max_chars: z.int("必须是整数").min(1, "必须大于等于 1").max(200000, "不能超过 200000").optional(),
+  render: z.enum(["auto", "always", "never"]).optional(),
 });
 const discoverSchema = z.strictObject({
   query: z.string("必须是字符串").max(256, "不能超过 256 个字符").optional(),

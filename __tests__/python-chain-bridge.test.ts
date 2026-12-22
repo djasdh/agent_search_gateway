@@ -415,10 +415,44 @@ describe("Python 真实桥接：fetch 公开参数 target", () => {
     expectPyOk(result, "help_target_ok\n");
     expect(seen).toEqual([]);
     const docs = readFileSync(fileURLToPath(new URL("../docs/python.md", import.meta.url)), "utf8");
-    expect(docs).toContain("### `fetch(target, *, offset=0, max_chars=None, **kwargs)`");
+    expect(docs).toContain("### `fetch(target, *, offset=0, max_chars=None, render=None, **kwargs)`");
     for (const word of ["`target=`", "旧 `url=` 不保留别名", "fetch(rows[0])", "book@123"]) {
       expect(docs).toContain(word);
     }
+  });
+
+  it("普通 URL 的 render 经真实桥接透传，对象引用拒绝 render 覆盖", async () => {
+    const harness = createHarness();
+    const code = [
+      "from asg import fetch",
+      "out = fetch('https://example.com/a', render='never', max_chars=10)",
+      "assert out['ok'] is True, out",
+      "attempts = [",
+      "    lambda: fetch('book@123', render='never'),",
+      "    lambda: fetch('web@https://example.org/a', render='always'),",
+      "    lambda: fetch({'ref': 'web@https://example.org/b'}, render='auto'),",
+      "]",
+      "for call in attempts:",
+      "    try:",
+      "        call()",
+      "    except ValueError as exc:",
+      "        assert 'render' in str(exc), exc",
+      "    else:",
+      "        raise AssertionError('对象引用未拒绝 render')",
+      "print('render_bridge_ok')",
+    ].join("\n");
+
+    const { result, seen } = await runIn(harness, code);
+
+    expectPyOk(result, "render_bridge_ok\n");
+    expect(harness.fetch).toHaveBeenCalledTimes(1);
+    expect(harness.resolve).not.toHaveBeenCalled();
+    expect(seen).toEqual([
+      {
+        method: "fetch",
+        params: { url: "https://example.com/a", render: "never", max_chars: 10 },
+      },
+    ]);
   });
 });
 
@@ -534,6 +568,7 @@ describe("Python 真实桥接：web@ 内置语义与续读字段", () => {
       "其余结构化字段保留",
       "text\"][:500]",
       "其他适配器对象",
+      "render",
     ]) {
       expect(docs).toContain(word);
     }

@@ -205,7 +205,7 @@ describe("python bridge", () => {
     expect(result).toEqual(outcome);
   });
 
-  it("fetch 转发 offset / max_chars 并保留续读结果字段", async () => {
+  it("fetch 转发 offset / max_chars / render 并保留续读结果字段", async () => {
     const { bridge, fetch } = createBridge();
     const signal = new AbortController().signal;
     const outcome = {
@@ -221,7 +221,7 @@ describe("python bridge", () => {
 
     const result = await bridge(
       "fetch",
-      { url: "https://example.com/a", offset: 650, max_chars: 650 },
+      { url: "https://example.com/a", offset: 650, max_chars: 650, render: "never" },
       signal,
     );
 
@@ -229,12 +229,13 @@ describe("python bridge", () => {
       url: "https://example.com/a",
       offset: 650,
       maxChars: 650,
+      render: "never",
       signal,
     });
     expect(result).toEqual(outcome);
   });
 
-  it("fetch 拒绝非法 offset / max_chars 且不调用后端", async () => {
+  it("fetch 拒绝非法 offset / max_chars / render 且不调用后端", async () => {
     const { bridge, fetch } = createBridge();
     const signal = new AbortController().signal;
     const url = "https://example.org/";
@@ -252,6 +253,12 @@ describe("python bridge", () => {
       { max_chars: "10" },
       { max_chars: null },
       { max_chars: true },
+      { render: "sometimes" },
+      { render: "AUTO" },
+      { render: "" },
+      { render: null },
+      { render: true },
+      { render: 1 },
     ];
     for (const params of invalid) {
       await expect(bridge("fetch", { url, ...params }, signal)).rejects.toMatchObject({
@@ -371,6 +378,7 @@ describe("python bridge", () => {
       { ref, max_chars: 200001 },
       { ref, max_chars: null },
       { ref, source: "builtin:web" },
+      { ref, render: "never" },
       { query: "q", scope: { ref, offset: 0 } },
     ];
     for (const params of invalid) {

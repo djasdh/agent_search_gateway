@@ -455,6 +455,7 @@ def _fetch_source(value):
 
 _FETCH_SAFE_INT_MAX = 2**53 - 1
 _FETCH_MAX_CHARS_LIMIT = 200000
+_FETCH_RENDER_MODES = ("auto", "always", "never")
 
 
 def _fetch_bounded_int(value, label, minimum, maximum):
@@ -466,7 +467,16 @@ def _fetch_bounded_int(value, label, minimum, maximum):
     return value
 
 
-def fetch(target, *, offset=0, max_chars=None, **kwargs):
+def _fetch_render(value):
+    """校验 fetch 的 render 为 MCP 同款渲染策略字符串。"""
+    if not isinstance(value, str):
+        raise TypeError("fetch 的 render 必须是字符串")
+    if value not in _FETCH_RENDER_MODES:
+        raise ValueError("fetch 的 render 只能是 auto、always 或 never")
+    return value
+
+
+def fetch(target, *, offset=0, max_chars=None, render=None, **kwargs):
     """按 target 抓取 URL 内容，或按 resolve 语义读取对象引用。
 
     普通 URL 自动按抓取规则选源，结果用 source 公开实际来源；web@ 引用（如
@@ -489,13 +499,16 @@ def fetch(target, *, offset=0, max_chars=None, **kwargs):
             游标；页面更新可能移动位置。
         max_chars: 可选，普通 URL 与 web@ 引用有效；输出正文最大字符数，必须是
             1-200000 的整数，按 Unicode 码点截断；省略时使用网关默认上限。
+        render: 可选，仅普通 URL 抓取有效；浏览器渲染策略，与 MCP 一致：
+            "auto"（默认，正文为空或疑似 JS 时自动升级）、"always"（强制渲染）、
+            "never"（不渲染）。省略时按 auto；对象读取不接受 render。
         version、match、candidates: 仅在对象读取路径有效，规则同 resolve；
             完整 search 候选的 version=None 按未提供处理，显式 version=None 仍拒绝。
 
-    普通 URL 抓取接受 source、offset、max_chars；web@ 引用走 resolve，接受
-    offset、max_chars 并拒绝 source；其他对象读取不接受 source，也不接受
-    offset、max_chars，其他未知关键字参数会被严格拒绝。内部桥接仍以 url 字段
-    传递普通 URL。
+    普通 URL 抓取接受 source、render、offset、max_chars；web@ 引用走 resolve，
+    接受 offset、max_chars 并拒绝 source、render；其他对象读取不接受 source、
+    render、offset、max_chars，其他未知关键字参数会被严格拒绝。内部桥接仍以
+    url 字段传递普通 URL。
 
     返回:
         dict：URL 抓取返回后端抓取结果对象（含 ok=True 与 text 等字段）；发生
@@ -513,7 +526,7 @@ def fetch(target, *, offset=0, max_chars=None, **kwargs):
         失败时抛出 RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取，例如 FETCH_SOURCE_INVALID）。
 
     示例:
-        page = fetch("https://example.com", max_chars=650)
+        page = fetch("https://example.com", render="never", max_chars=650)
         print(page["source"], page["next_offset"])
         print(page["text"][:500])
         if page.get("next_offset") is not None:
@@ -531,6 +544,8 @@ def fetch(target, *, offset=0, max_chars=None, **kwargs):
     if _fetch_uses_resolve(target, kwargs):
         if "source" in kwargs:
             raise ValueError("fetch 的对象读取不接受 source")
+        if render is not None:
+            raise ValueError("fetch 的对象读取不接受 render")
         if offset != 0:
             kwargs["offset"] = offset
         if max_chars is not None:
@@ -546,6 +561,8 @@ def fetch(target, *, offset=0, max_chars=None, **kwargs):
         params["max_chars"] = _fetch_bounded_int(
             max_chars, "max_chars", 1, _FETCH_MAX_CHARS_LIMIT
         )
+    if render is not None:
+        params["render"] = _fetch_render(render)
     return _call("fetch", params)
 
 

@@ -115,12 +115,15 @@ describe("Python discover/install 参数契约", () => {
 });
 
 describe("Python fetch 续读参数契约", () => {
-  it("fetch 转发 offset / max_chars，省略默认值并校验取值范围", async () => {
+  it("fetch 转发 offset / max_chars / render，省略默认值并校验取值范围", async () => {
     const { result, seen } = await runScript([
       "fetch('https://example.com/a')",
       "fetch('https://example.com/a', max_chars=10)",
       "fetch('https://example.com/a', offset=0, max_chars=200000)",
       "fetch('https://example.com/a', offset=9007199254740991)",
+      "fetch('https://example.com/a', render='never')",
+      "fetch('https://example.com/a', render='auto', max_chars=10)",
+      "fetch('https://example.com/a', render='always')",
     ].join("\n"));
     expect(result).toEqual({ exitCode: 0, stdout: "", stderr: "" });
     expect(seen).toEqual([
@@ -131,10 +134,22 @@ describe("Python fetch 续读参数契约", () => {
         method: "fetch",
         params: { url: "https://example.com/a", offset: 9007199254740991 },
       },
+      {
+        method: "fetch",
+        params: { url: "https://example.com/a", render: "never" },
+      },
+      {
+        method: "fetch",
+        params: { url: "https://example.com/a", render: "auto", max_chars: 10 },
+      },
+      {
+        method: "fetch",
+        params: { url: "https://example.com/a", render: "always" },
+      },
     ]);
   });
 
-  it("fetch 本地拒绝非法 offset / max_chars 且不调用宿主", async () => {
+  it("fetch 本地拒绝非法 offset / max_chars / render 且不调用宿主", async () => {
     const { result, seen } = await runScript([
       "url = 'https://example.com/a'",
       "bad = [",
@@ -149,6 +164,12 @@ describe("Python fetch 续读参数契约", () => {
       "    lambda: fetch(url, max_chars=1.5),",
       "    lambda: fetch(url, max_chars=True),",
       "    lambda: fetch(url, max_chars='10'),",
+      "    lambda: fetch(url, render='sometimes'),",
+      "    lambda: fetch(url, render='AUTO'),",
+      "    lambda: fetch(url, render=''),",
+      "    lambda: fetch(url, render=1),",
+      "    lambda: fetch(url, render=True),",
+      "    lambda: fetch(url, render=[]),",
       "]",
       "for call in bad:",
       "    try:",
@@ -160,6 +181,26 @@ describe("Python fetch 续读参数契约", () => {
       "print('invalid_ok')",
     ].join("\n"));
     expect(result).toEqual({ exitCode: 0, stdout: "invalid_ok\n", stderr: "" });
+    expect(seen).toEqual([]);
+  });
+
+  it("fetch 对象引用拒绝 render 覆盖且不调用宿主", async () => {
+    const { result, seen } = await runScript([
+      "calls = [",
+      "    lambda: fetch('book@123', render='never'),",
+      "    lambda: fetch({'ref': 'web@https://example.com/a'}, render='always'),",
+      "    lambda: fetch('web@https://example.com/a', render='auto'),",
+      "]",
+      "for call in calls:",
+      "    try:",
+      "        call()",
+      "    except ValueError as exc:",
+      "        assert 'render' in str(exc), exc",
+      "    else:",
+      "        raise AssertionError('对象引用未拒绝 render')",
+      "print('object_render_rejected')",
+    ].join("\n"));
+    expect(result).toEqual({ exitCode: 0, stdout: "object_render_rejected\n", stderr: "" });
     expect(seen).toEqual([]);
   });
 
@@ -181,9 +222,10 @@ describe("Python fetch 续读参数契约", () => {
         "with contextlib.redirect_stdout(buf):",
         "    help(fetch)",
         "text = buf.getvalue()",
-        "for word in ('offset', 'max_chars', 'next_offset', 'Unicode', 'None'):",
+        "for word in ('offset', 'max_chars', 'next_offset', 'Unicode', 'None', 'render', 'auto', 'always', 'never'):",
         "    assert word in text, (word, text)",
         "assert 'fetch(\"https://example.com\", offset=' in text, text",
+        "assert 'render=\"never\"' in text, text",
         "print('offset_ok')",
       ].join("\n"),
       call: async (method, params) => {
