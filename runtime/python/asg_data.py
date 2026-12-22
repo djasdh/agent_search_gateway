@@ -135,9 +135,11 @@ def _rank(query, items, key, threshold, limit):
     def score(s1, s2, *, score_cutoff=None):
         if s1 == s2:
             return 100.0
-        if s1 and s1 in s2:
-            return 99.0
-        return fuzz.WRatio(s1, s2, score_cutoff=score_cutoff)
+        similarity = fuzz.WRatio(s1, s2, score_cutoff=score_cutoff)
+        # 完整子串保留局部匹配分，超过 90 的阈值仍要求整体相似度达标。
+        if s1 and s1 in s2 and (score_cutoff or 0) <= 90:
+            return max(90.0, similarity)
+        return similarity
 
     entries = _entries(items, key)
     choices, owners = _flatten_fields(entries)
@@ -177,7 +179,7 @@ def fuzzy_search(query, items, *, key=None, threshold=70, limit=10):
 
     返回:
         按相似度从高到低排列的原对象列表，同分保持输入顺序。
-        规范化后完全相等按 100 分、作为完整子串出现按 99 分处理，
+        规范化后完全相等按 100 分、作为完整子串出现至少按 90 分处理，
         完全相等优先于包含子串，长摘要也能命中完整标题。
     """
     return [item for _, item in _rank(query, items, key, threshold, limit)]
@@ -195,7 +197,7 @@ def fuzzy_match(query, items, *, key=None, threshold=70):
 
     返回:
         唯一最高分的原对象；无分数达到 threshold 时返回 None；
-        规范化后完全相等按 100 分、作为完整子串出现按 99 分处理，
+        规范化后完全相等按 100 分、作为完整子串出现至少按 90 分处理，
         完全相等优先于包含子串，长摘要也能命中完整标题；
         同等匹配最高分并列时抛出 ValueError，请改用 fuzzy_search 查看候选。
     """
