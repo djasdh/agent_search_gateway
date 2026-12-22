@@ -186,7 +186,7 @@ describe("插件向量索引配置与入口契约", () => {
     ]);
     const fetchTool = listed.tools.find((tool) => tool.name === "fetch")!;
     const fetchProps = (fetchTool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
-    expect(Object.keys(fetchProps).sort()).toEqual(["max_chars", "render", "source", "target"]);
+    expect(Object.keys(fetchProps).sort()).toEqual(["max_chars", "offset", "render", "source", "target"]);
   });
 });
 

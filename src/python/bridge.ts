@@ -85,7 +85,12 @@ const searchSchema = z.strictObject({
   page: positiveInt.optional(),
   timeout_ms: positiveInt.max(MAX_TIMER_DELAY_MS, "不能超过 2147483647").optional(),
 });
-const fetchSchema = z.strictObject({ url: nonBlank, source: nonBlank.optional() });
+const fetchSchema = z.strictObject({
+  url: nonBlank,
+  source: nonBlank.optional(),
+  offset: z.int("必须是整数").min(0, "不能小于 0").optional(),
+  max_chars: z.int("必须是整数").min(1, "必须大于等于 1").max(200000, "不能超过 200000").optional(),
+});
 const discoverSchema = z.strictObject({
   query: z.string("必须是字符串").max(256, "不能超过 256 个字符").optional(),
   tool: z.enum(["search", "fetch", "object"]).optional(),
@@ -334,8 +339,15 @@ export function createPythonBridge(deps: {
       return results;
     }],
     ["fetch", async (raw, signal) => {
-      const params = parseParams(fetchSchema, raw);
-      return checkOutcome(await deps.fetch({ ...params, signal }), ErrorCodes.FETCH_NETWORK);
+      const { max_chars, ...params } = parseParams(fetchSchema, raw);
+      return checkOutcome(
+        await deps.fetch({
+          ...params,
+          ...(max_chars !== undefined ? { maxChars: max_chars } : {}),
+          signal,
+        }),
+        ErrorCodes.FETCH_NETWORK,
+      );
     }],
     ["resolve", async (raw, signal): Promise<FetchResolveOutcome> => {
       const { ref, version } = parseParams(resolveSchema, raw);

@@ -14,9 +14,15 @@ import { createFlareSolverrClient, type FlareSolverrClient } from "./fetch/flare
 import { createFetchProviderRegistry } from "./fetch/plugins/index.js";
 import type { FetchProviderRegistry } from "./fetch/plugins/registry.js";
 import { createFetchService } from "./fetch/service.js";
-import type { FetchOutcome } from "./fetch/service.js";
+import type {
+  FetchOutcome,
+  FetchParams,
+  FetchResolveOutcome,
+  FetchResolveParams,
+} from "./fetch/service.js";
 import type { FetchStore, StoredFileRef } from "./fetch/store.js";
 import { classifyFetchTarget, formatFetchObjectText } from "./fetch/target.js";
+import { parseRef } from "./engines/ref.js";
 import { ExtensionLoader, type LoadedExtensions } from "./extensions/loader.js";
 import type { ObjectPlugin } from "./extensions/objects.js";
 import { createAdapterRuntime, type AdapterRuntime } from "./extensions/runtime.js";
@@ -147,6 +153,19 @@ const searchCapabilitySchema = z
     examples: z.array(z.string()).optional(),
   })
   .strict();
+
+/** 仅 MCP 文本在还有下一段时附续读位置；正文本身保持纯切片。 */
+export function fetchContinuationText(result: {
+  ok: boolean;
+  text: string;
+  truncated?: boolean;
+  next_offset?: number | null;
+}): string {
+  if (result.ok && typeof result.next_offset === "number") {
+    return `${result.text}\n\n…（内容已截断，下一段 offset=${result.next_offset}）`;
+  }
+  return result.text;
+}
 
 const fetchCapabilitySchema = z
   .object({
@@ -535,7 +554,37 @@ export async function createGatewayServices(
   return { semantic, browserPool, fetchStore, extensions, searchService, fetchService, sourceState };
 }
 
-const URL_ONLY_FETCH_PARAMS = ["max_chars", "render", "source"] as const;
+type FetchApiOutcome = FetchOutcome & {
+  source?: string;
+  url?: string;
+  offset?: number;
+  next_offset?: number | null;
+  truncated?: boolean;
+};
+type FetchApiParams = FetchParams & { offset?: number };
+type FetchApiResolveParams = FetchResolveParams & { offset?: number; maxChars?: number };
+type FetchApiResolveOutcome = FetchResolveOutcome & FetchApiOutcome;
+
+/** 仅 MCP 文本在还有下一段/实际来源时附元信息；正文本身保持纯切片。 */
+export function fetchContinuationText(result: {
+  ok: boolean;
+  text: string;
+  source?: string;
+  next_offset?: number | null;
+  truncated?: boolean;
+}): string {
+  if (!result.ok) return result.text;
+  const notes: string[] = [];
+  if (typeof result.source === "string" && result.source.length > 0) {
+    notes.push(`来源：${result.source}`);
+  }
+  if (typeof result.next_offset === "number") {
+    notes.push(`…（内容已截断，下一段 offset=${result.next_offset}）`);
+  }
+  return notes.length === 0 ? result.text : `${result.text}\n\n${notes.join("\n\n")}`;
+}
+
+const OBJECT_FETCH_PARAMS = ["offset", "max_chars", "render", "source"] as const;
 
 type FetchFailureResult = {
   content: Array<{ type: "text"; text: string }>;
@@ -557,18 +606,30 @@ function invalidFetchTargetMessage(
 }
 
 function objectParamConflictMessage(
-  args: Partial<Record<(typeof URL_ONLY_FETCH_PARAMS)[number], unknown>>,
+  target: string,
+  args: Partial<Record<(typeof OBJECT_FETCH_PARAMS)[number], unknown>>,
 ): string | undefined {
-  const names = URL_ONLY_FETCH_PARAMS.filter((name) => args[name] !== undefined);
+  const names = OBJECT_FETCH_PARAMS.filter((name) => args[name] !== undefined);
   if (names.length === 0) return undefined;
-  const note = args.source !== undefined
-    ? "；web@ 始终使用内置 Web 抓取，不能指定 source"
-    : "";
-  return `对象引用只支持读取，不接受 URL 抓取参数：${names.join("、")}${note}`;
+  const parsed = parseRef(target);
+  if (!parsed) return undefined;
+  if (parsed.pluginId === "web") {
+    const blocked = names.filter((name) => name === "source" || name === "render");
+    if (blocked.length === 0) return undefined;
+    return `对象引用只支持读取，不接受 URL 抓取参数：${blocked.join("、")}；web@ 始终使用内置 Web 抓取，不能指定 source/render`;
+  }
+  return `对象引用只支持读取，不接受 URL 抓取参数：${names.join("、")}`;
 }
 
-function fetchResultContent(result: FetchOutcome): FetchFailureResult {
-  const content: Array<{ type: "text"; text: string }> = [{ type: "text", text: result.text }];
+function formatResolvedFetchText(outcome: FetchApiResolveOutcome): string {
+  const body = outcome.ok ? formatFetchObjectText(outcome) : outcome.text;
+  return fetchContinuationText({ ...outcome, text: body });
+}
+
+function fetchResultContent(result: FetchApiOutcome): FetchFailureResult {
+  const content: Array<{ type: "text"; text: string }> = [
+    { type: "text", text: fetchContinuationText(result) },
+  ];
   if (result.errorCounts) {
     const summary = Object.entries(result.errorCounts).map(([code, count]) => `${code} × ${count}`);
     content.push({ type: "text", text: `抓取回退成功：${summary.join("、")}` });
@@ -792,20 +853,33 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
       description:
         "读取网页正文、接口数据或文件。默认自动匹配抓取来源，必要时自动渲染 JavaScript 页面。\n\n" +
         '示例：{"target":"https://example.com"}\n\n' +
-        "target 也可传搜索结果返回的对象引用（如 web@https://…、file@… 或适配器 ref）；web@ 始终使用内置 Web 抓取，不接受 source 覆盖。\n\n" +
+        "target 也可传搜索结果返回的对象引用（如 web@https://…、file@… 或适配器 ref）；web@ 始终使用内置 Web 抓取，不接受 source/render 覆盖，并支持 max_chars 与 offset。\n\n" +
+        "续读长文：首段结果末尾会给出下一段 offset，例如 " +
+        '{"target":"https://example.com","max_chars":650,"offset":650}。' +
+        "offset 从 0 起按 Unicode 码点定位当次 URL 返回文本；页面更新可能移动位置，不保存游标或分页状态。\n\n" +
+        "成功结果标明实际使用的来源；普通 URL 与 web@ 支持 max_chars/offset，其余对象引用不接受续读参数。\n\n" +
         "HTML 转为 Markdown，PDF 提取正文，纯文本及 JSON 等直接返回，二进制文件返回本地路径和下载链接。\n\n" +
         '指定 source="builtin:web" 可绕过插件，强制使用内置抓取。',
       inputSchema: z.strictObject({
         target: z
           .string()
           .describe("要读取的 http/https URL，或搜索结果返回的对象引用（web@…、file@…、适配器 ref）"),
+        offset: z
+          .number()
+          .int()
+          .min(0)
+          .max(Number.MAX_SAFE_INTEGER)
+          .optional()
+          .describe(
+            "普通 URL 与 web@ 从 0 开始的 Unicode 码点偏移，用于续读同一 URL 的返回文本；省略为 0。示例：{\"offset\":650}。页面更新可能移动位置",
+          ),
         max_chars: z
           .number()
           .int()
           .positive()
           .max(200000)
           .optional()
-          .describe("普通 URL 输出 markdown 最大字符数（上限 200000）；对象引用不接受此参数"),
+          .describe("普通 URL 与 web@ 输出 markdown 最大字符数（上限 200000）；续读时配合 offset 使用；其余对象引用不接受此参数"),
         render: z
           .enum(["auto", "always", "never"])
           .optional()
@@ -827,26 +901,41 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         return fetchFailureResult(ErrorCodes.FETCH_INVALID_URL, invalidFetchTargetMessage(classified));
       }
       if (classified.kind === "ref") {
-        const conflict = objectParamConflictMessage(args);
+        const conflict = objectParamConflictMessage(classified.target, args);
         if (conflict !== undefined) {
           return fetchFailureResult(ErrorCodes.FETCH_PARAM_INVALID, conflict);
         }
-        const resolved = await fetchService.resolve(classified.target, { signal });
+        const isWeb = parseRef(classified.target)?.pluginId === "web";
+        const resolveParams: FetchApiResolveParams = {
+          signal,
+          ...(isWeb
+            ? {
+                ...(args.offset !== undefined ? { offset: args.offset } : {}),
+                ...(args.max_chars !== undefined ? { maxChars: args.max_chars } : {}),
+              }
+            : {}),
+        };
+        const resolved: FetchApiResolveOutcome = await fetchService.resolve(
+          classified.target,
+          resolveParams,
+        );
         return {
           content: [{
             type: "text" as const,
-            text: resolved.ok ? formatFetchObjectText(resolved) : resolved.text,
+            text: formatResolvedFetchText(resolved),
           }],
           isError: !resolved.ok,
         };
       }
-      const result = await fetchService.fetch({
+      const fetchParams: FetchApiParams = {
         signal,
         url: classified.target,
+        ...(args.offset !== undefined ? { offset: args.offset } : {}),
         maxChars: args.max_chars,
         render: args.render,
         source: args.source,
-      });
+      };
+      const result: FetchApiOutcome = await fetchService.fetch(fetchParams);
       return fetchResultContent(result);
     },
   );

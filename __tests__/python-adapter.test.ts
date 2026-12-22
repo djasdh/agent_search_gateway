@@ -114,6 +114,94 @@ describe("Python discover/install 参数契约", () => {
   });
 });
 
+describe("Python fetch 续读参数契约", () => {
+  it("fetch 转发 offset / max_chars，省略默认值并校验取值范围", async () => {
+    const { result, seen } = await runScript([
+      "fetch('https://example.com/a')",
+      "fetch('https://example.com/a', max_chars=10)",
+      "fetch('https://example.com/a', offset=0, max_chars=200000)",
+      "fetch('https://example.com/a', offset=9007199254740991)",
+    ].join("\n"));
+    expect(result).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+    expect(seen).toEqual([
+      { method: "fetch", params: { url: "https://example.com/a" } },
+      { method: "fetch", params: { url: "https://example.com/a", max_chars: 10 } },
+      { method: "fetch", params: { url: "https://example.com/a", max_chars: 200000 } },
+      {
+        method: "fetch",
+        params: { url: "https://example.com/a", offset: 9007199254740991 },
+      },
+    ]);
+  });
+
+  it("fetch 本地拒绝非法 offset / max_chars 且不调用宿主", async () => {
+    const { result, seen } = await runScript([
+      "url = 'https://example.com/a'",
+      "bad = [",
+      "    lambda: fetch(url, offset=-1),",
+      "    lambda: fetch(url, offset=1.5),",
+      "    lambda: fetch(url, offset=True),",
+      "    lambda: fetch(url, offset=2**53),",
+      "    lambda: fetch(url, offset='1'),",
+      "    lambda: fetch(url, max_chars=0),",
+      "    lambda: fetch(url, max_chars=-1),",
+      "    lambda: fetch(url, max_chars=200001),",
+      "    lambda: fetch(url, max_chars=1.5),",
+      "    lambda: fetch(url, max_chars=True),",
+      "    lambda: fetch(url, max_chars='10'),",
+      "]",
+      "for call in bad:",
+      "    try:",
+      "        call()",
+      "    except (TypeError, ValueError):",
+      "        pass",
+      "    else:",
+      "        raise AssertionError('非法参数未拒绝')",
+      "print('invalid_ok')",
+    ].join("\n"));
+    expect(result).toEqual({ exitCode: 0, stdout: "invalid_ok\n", stderr: "" });
+    expect(seen).toEqual([]);
+  });
+
+  it("Python 直接读取 next_offset，末尾为 None 且帮助含续读示例", async () => {
+    const seen: SeenCall[] = [];
+    const result = await runPython({
+      executable: PYTHON,
+      cwd: cwd(),
+      timeoutMs: 10_000,
+      code: [
+        "from asg import fetch",
+        "url = 'https://example.com/a'",
+        "first = fetch(url, max_chars=3)",
+        "assert first['text'] == '第一段' and first['next_offset'] == 3, first",
+        "second = fetch(url, offset=first['next_offset'], max_chars=3)",
+        "assert second['text'] == '第二段' and second['next_offset'] is None, second",
+        "import contextlib, io",
+        "buf = io.StringIO()",
+        "with contextlib.redirect_stdout(buf):",
+        "    help(fetch)",
+        "text = buf.getvalue()",
+        "for word in ('offset', 'max_chars', 'next_offset', 'Unicode', 'None'):",
+        "    assert word in text, (word, text)",
+        "assert 'fetch(\"https://example.com\", offset=' in text, text",
+        "print('offset_ok')",
+      ].join("\n"),
+      call: async (method, params) => {
+        seen.push({ method, params });
+        if (method === "fetch" && params.offset === 3) {
+          return { ok: true, text: "第二段", offset: 3, next_offset: null, truncated: false };
+        }
+        return { ok: true, text: "第一段", offset: 0, next_offset: 3, truncated: true };
+      },
+    });
+    expect(result).toEqual({ exitCode: 0, stdout: "offset_ok\n", stderr: "" });
+    expect(seen).toEqual([
+      { method: "fetch", params: { url: "https://example.com/a", max_chars: 3 } },
+      { method: "fetch", params: { url: "https://example.com/a", offset: 3, max_chars: 3 } },
+    ]);
+  });
+});
+
 describe("Python 桥接 discover/install", () => {
   it("仓库 discover 转发 repository 与取消信号并返回 results", async () => {
     const { bridge, discover } = createBridge();

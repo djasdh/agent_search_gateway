@@ -287,9 +287,18 @@ for row in search("关键词", limit=5):
 
 只读取指定页而不从头迭代：先保留上一页结果中的 `search_id`，再调用 `search(search_id, page=2)`；此时只返回该页并只迭代该页，并可直接与 `fields` 组合：`search(search_id, page=2, fields=["title", "url"])`。省略 `page` 时始终执行新搜索，即使 `query` 是搜索 ID。没有分页元数据的旧版桥接响应仍保持原候选列表（同样支持 `fields` 本地投影）。
 
-### `fetch(url, **kwargs)`
+### `fetch(url, *, offset=0, max_chars=None, **kwargs)`
 
 直接传入 HTTP(S) URL 时按[抓取选源规则](fetch-plugin-contract.md#普通-url-的选源与回退)分发，路径或查询中的 `@` 不改变分发。已加载的平台插件可以用 MCP、HTTP 接口或本机 CLI 完成抓取；没有平台插件接管时，网关按 `fetch.distribution` 依次尝试启用的原生商业抓取源 `native:tavily` / `native:firecrawl`，最后使用内置 Web 抓取兜底。返回后端 `FetchOutcome`（含 `ok: true` 与 `text`），失败时抛出 `RuntimeError`。
+
+普通 URL 抓取支持 `max_chars` 与 `offset`：`max_chars` 是 1-200000 的正整数，按 Unicode 码点截取输出；`offset` 是 0 到 9007199254740991 的非负安全整数，默认 0，表示从当次 URL 返回文本的第 `offset` 个码点开始读取。成功结果可含 `offset`、`next_offset`、`truncated`：有下一段时 `next_offset` 为下一段起点，可直接作为下一次 `offset`；没有后续（含已到末尾）时为 `None`。`offset` 仅对当次 URL 返回文本定位，不引入 `fetch_id`、`page` 或持久化游标；页面内容更新可能改变文本长度或排版，使旧 `offset` 落到不同位置，此时应重新从 0 读取。对象读取路径不接受 `offset`、`max_chars`。
+
+```python
+first = fetch("https://example.com/article", max_chars=650)
+print(first["text"])
+if first.get("next_offset") is not None:
+    second = fetch("https://example.com/article", offset=first["next_offset"], max_chars=650)
+```
 
 普通 URL 的 `source` 可传精确 `sourceId` 或一条 `discover(tool="fetch")` 记录：插件 `sourceId` 沿用旧规则（必须已注册、启用且匹配 URL，失败只尝试其他匹配插件，不回退原生源或内置 Web；未知/禁用/不匹配报 `FETCH_SOURCE_INVALID`）；显式 `native:tavily` / `native:firecrawl` 时该源未知、禁用或不可用（含额度耗尽）报 `FETCH_SOURCE_INVALID`，不出站也不回退；有效时优先使用该原生源，执行失败后按分发顺序尝试其余可用原生源并由内置 Web 兜底；显式 `source="builtin:web"` 只用内置 Web 抓取。禁用原生源不出现在 `discover(tool="fetch")` 结果中；缺凭据或配额耗尽/冷却中的源暂不可用（`available: false`），自动链路会跳过。原生成功不写 Web 通用缓存，回退 Web 成功沿用 Web 缓存；配置与顺序见[使用指南](usage.md)。
 

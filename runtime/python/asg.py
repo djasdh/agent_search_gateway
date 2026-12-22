@@ -453,7 +453,20 @@ def _fetch_source(value):
     return source_id
 
 
-def fetch(url, **kwargs):
+_FETCH_SAFE_INT_MAX = 2**53 - 1
+_FETCH_MAX_CHARS_LIMIT = 200000
+
+
+def _fetch_bounded_int(value, label, minimum, maximum):
+    """校验 fetch 的整数参数为非布尔整数且在闭区间内。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"fetch 的 {label} 必须是整数")
+    if not minimum <= value <= maximum:
+        raise ValueError(f"fetch 的 {label} 必须是 {minimum}-{maximum} 的整数")
+    return value
+
+
+def fetch(url, *, offset=0, max_chars=None, **kwargs):
     """按 URL 抓取内容，或按 resolve 语义读取对象引用。
 
     参数:
@@ -464,15 +477,24 @@ def fetch(url, **kwargs):
             字符串，或 discover(tool="fetch") 返回的能力记录（只提取 sourceId，
             其他字段忽略）；其他类型记录、安装回执和 None 会被明确拒绝。省略时
             按 URL 自动选择；builtin:web 可显式指定。对象读取不接受 source。
+        offset: 可选，仅普通 URL 抓取有效；从 0 开始的 Unicode 码点偏移，默认 0，
+            用于续读同一 URL 返回文本。必须是 0-9007199254740991 的安全整数。
+            offset 对当次 URL 返回文本定位，没有 fetch_id、page 或持久化游标；
+            页面更新可能移动位置。
+        max_chars: 可选，仅普通 URL 抓取有效；输出正文最大字符数，必须是
+            1-200000 的整数，按 Unicode 码点截断；省略时使用网关默认上限。
         version、match、candidates: 仅在对象读取路径有效，规则同 resolve；
             完整 search 候选的 version=None 按未提供处理，显式 version=None 仍拒绝。
 
-    普通 URL 抓取不接受其他关键字参数。
+    普通 URL 抓取接受 source、offset、max_chars；对象读取不接受 source，
+    也不接受 offset、max_chars，其他未知关键字参数会被严格拒绝。
 
     返回:
         dict：URL 抓取返回后端抓取结果对象（含 ok=True 与 text 等字段）；发生
         回退且最终成功时额外含 errorCounts 映射（错误码 -> 次数），text 仍为
         纯正文；对象读取返回 resolve 结果。读取 file@ 引用仅返回文件元数据，不返回原始文件内容。
+        URL 结果可含 offset、next_offset 与 truncated：next_offset 是下一段起点，
+        没有下一段（含已到末尾）时为 None，可直接传入下一次 offset。
         可选字段 links 包含关联对象映射，其值可直接传给 fetch() 或 resolve() 读取。
         示例（obj 是已读取的对象）:
             links = obj.get("links", {})
@@ -481,16 +503,29 @@ def fetch(url, **kwargs):
         失败时抛出 RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取，例如 FETCH_SOURCE_INVALID）。
 
     示例:
-        page = fetch("https://example.com")
-        print(page["text"][:500])
+        first = fetch("https://example.com", max_chars=650)
+        print(first["text"])
+        if first.get("next_offset") is not None:
+            second = fetch("https://example.com", offset=first["next_offset"], max_chars=650)
     """
     if _fetch_uses_resolve(url, kwargs):
         if "source" in kwargs:
             raise ValueError("fetch 的对象读取不接受 source")
+        if offset != 0:
+            kwargs["offset"] = offset
+        if max_chars is not None:
+            kwargs["max_chars"] = max_chars
         return resolve(url, **kwargs)
     params = {"url": url, **kwargs}
     if "source" in params:
         params["source"] = _fetch_source(params["source"])
+    offset = _fetch_bounded_int(offset, "offset", 0, _FETCH_SAFE_INT_MAX)
+    if offset:
+        params["offset"] = offset
+    if max_chars is not None:
+        params["max_chars"] = _fetch_bounded_int(
+            max_chars, "max_chars", 1, _FETCH_MAX_CHARS_LIMIT
+        )
     return _call("fetch", params)
 
 
