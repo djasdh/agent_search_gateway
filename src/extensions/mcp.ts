@@ -87,7 +87,7 @@ function retrySuffix(classification: McpErrorClassification): string {
   } else if (classification.retryable === false) {
     parts.push("不可重试");
   }
-  if (classification.retryAfterMs !== undefined) {
+  if (classification.retryable !== false && classification.retryAfterMs !== undefined) {
     parts.push(`建议等待 ${classification.retryAfterMs} 毫秒后重试`);
   }
   return parts.length > 0 ? `；${parts.join("；")}` : "";

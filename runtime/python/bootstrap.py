@@ -65,24 +65,16 @@ class AsgError(RuntimeError):
         self.status = _meta_int(meta.get("status"), 100, 599)
         self.retryable = _meta_bool(meta.get("retryable"))
         self.retry_after_ms = _meta_int(meta.get("retryAfterMs"), 0, 2**53 - 1)
-        self.retryAfterMs = self.retry_after_ms
         self.upstream_code = _meta_upstream_code(meta.get("upstreamCode"))
-        self.upstreamCode = self.upstream_code
         self.network_stage = _meta_stage(meta.get("networkStage"))
-        self.networkStage = self.network_stage
         self.stage = _meta_text(meta.get("stage"))
         self.file = _meta_text(meta.get("file"))
         self.repository = _meta_text(meta.get("repository"))
         self.adapter_id = _meta_text(meta.get("adapterId"))
-        self.adapterId = self.adapter_id
         self.completed_files = _meta_int(meta.get("completedFiles"), 0, 2**53 - 1)
-        self.completedFiles = self.completed_files
         self.total_files = _meta_int(meta.get("totalFiles"), 0, 2**53 - 1)
-        self.totalFiles = self.total_files
         self.timeout_ms = _meta_int(meta.get("timeoutMs"), 0, 2**53 - 1)
-        self.timeoutMs = self.timeout_ms
         self.elapsed_ms = _meta_int(meta.get("elapsedMs"), 0, 2**53 - 1)
-        self.elapsedMs = self.elapsed_ms
         self.attempts = _meta_int(meta.get("attempts"), 1, 2**53 - 1)
 
 

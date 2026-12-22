@@ -59,9 +59,11 @@ describe("Python AsgError 安全诊断透传", () => {
         "    assert exc.status == 503, getattr(exc, 'status', None)",
         "    assert exc.category == 'network', getattr(exc, 'category', None)",
         "    assert exc.retry_after_ms == 2500, getattr(exc, 'retry_after_ms', None)",
-        "    assert exc.retryAfterMs == 2500, getattr(exc, 'retryAfterMs', None)",
         "    assert exc.network_stage == 'connect', getattr(exc, 'network_stage', None)",
         "    assert exc.upstream_code == 'ECONNRESET', getattr(exc, 'upstream_code', None)",
+        "    for camel in ('retryAfterMs', 'upstreamCode', 'networkStage', 'adapterId',",
+        "                  'completedFiles', 'totalFiles', 'timeoutMs', 'elapsedMs'):",
+        "        assert not hasattr(exc, camel), camel",
         "    assert not hasattr(exc, 'secretField')",
         "    print('meta-ok')",
         "else:",
@@ -154,5 +156,41 @@ describe("Python AsgError 安全诊断透传", () => {
       },
     });
     expect(result).toEqual({ exitCode: 0, stdout: "timeout-meta-ok\n", stderr: "" });
+  });
+
+  it("不可重试且有 upstream 等待时间时不提示等待重试，仍保留等待字段", async () => {
+    const cwd = makeCwd();
+    const result = await runPython({
+      executable: PYTHON,
+      cwd,
+      timeoutMs: 10_000,
+      code: [
+        "from asg import resolve",
+        "try:",
+        "    resolve('demo@note=1')",
+        "except RuntimeError as exc:",
+        "    assert exc.code == 'MCP_UPSTREAM', exc.code",
+        "    assert exc.retryable is False",
+        "    assert exc.retry_after_ms == 400",
+        "    assert '不可重试' in str(exc), str(exc)",
+        "    assert '等待' not in str(exc), str(exc)",
+        "    assert '后重试' not in str(exc), str(exc)",
+        "    print('non-retryable-meta-ok')",
+        "else:",
+        "    raise AssertionError('预期抛出 AsgError')",
+      ].join("\n"),
+      call: async () => {
+        const error = new Error("MCP 上游调用失败") as Error & Record<string, unknown>;
+        Object.assign(error, {
+          code: "MCP_UPSTREAM",
+          retryable: false,
+          retryAfterMs: 400,
+          category: "authentication",
+          status: 401,
+        });
+        throw error;
+      },
+    });
+    expect(result).toEqual({ exitCode: 0, stdout: "non-retryable-meta-ok\n", stderr: "" });
   });
 });

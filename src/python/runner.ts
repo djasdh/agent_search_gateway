@@ -172,7 +172,7 @@ function failureText(value: unknown, metadata: SafeErrorMetadata): string {
   const parts: string[] = [];
   if (metadata.retryable === true) parts.push("可重试");
   else if (metadata.retryable === false) parts.push("不可重试");
-  if (metadata.retryAfterMs !== undefined) {
+  if (metadata.retryable !== false && metadata.retryAfterMs !== undefined) {
     parts.push(`建议等待 ${metadata.retryAfterMs} 毫秒后重试`);
   }
   return parts.length > 0 ? `${text}；${parts.join("；")}` : text;
