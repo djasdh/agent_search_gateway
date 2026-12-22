@@ -12,7 +12,7 @@
 
 ## 2. Python 接口
 
-脚本全局函数仍由 `asg.__all__` 注入。V1 扩展 `discover(repository=...)` 并新增 `install(target)`；普通 URL 抓取可以用 `fetch(url, source=...)` 指定优先实现（含插件、`native:tavily` / `native:firecrawl` 与 `builtin:web`）。逐源配额、分发与源状态由网关自动管理，不新增 Agent 函数或参数（见[使用指南](usage.md)）。Agent 组合 `discover`、`install`、`search`、`fetch`、`resolve` 与 `publish` 完成业务，网关不提供平台或站点专用函数。
+脚本全局函数仍由 `asg.__all__` 注入。V1 扩展 `discover(repository=...)` 并新增 `install(target)`；普通 URL 抓取可以用 `fetch(target, source=...)` 指定优先实现（含插件、`native:tavily` / `native:firecrawl` 与 `builtin:web`）。逐源配额、分发与源状态由网关自动管理，不新增 Agent 函数或参数（见[使用指南](usage.md)）。Agent 组合 `discover`、`install`、`search`、`fetch`、`resolve` 与 `publish` 完成业务，网关不提供平台或站点专用函数。
 
 ### 2.1 `discover`
 
@@ -168,7 +168,7 @@ data/extensions/<adapterId>/
 
 ### 3.3 `EnsureLoaded`
 
-- 插件的 `provides` / `objects` 决定注册哪些能力；`services` 只声明实现所需的宿主服务。比如声明 `provides: ["fetch"]` 的插件可通过 `ctx.http.request`、`ctx.mcp.call` 或本机 CLI 实现同一个 [FetchProvider 接口](fetch-plugin-contract.md)。Python 调用普通 `fetch(url)` 时平台插件仍按既有 URL 匹配规则优先分发，安装不改变已注册插件的优先顺序；未匹配时由网关走原生商业抓取与内置 Web 兜底链。
+- 插件的 `provides` / `objects` 决定注册哪些能力；`services` 只声明实现所需的宿主服务。比如声明 `provides: ["fetch"]` 的插件可通过 `ctx.http.request`、`ctx.mcp.call` 或本机 CLI 实现同一个 [FetchProvider 接口](fetch-plugin-contract.md)。Python 调用普通 `fetch(target)` 时平台插件仍按既有 URL 匹配规则优先分发，安装不改变已注册插件的优先顺序；未匹配时由网关走原生商业抓取与内置 Web 兜底链。
 - 按 `adapterId` 缓存已加载结果；同一包并发加载合并为一次（single-flight），失败不留半注册状态。显式再次 `install` 会用当前提供方的元数据刷新可用性，不重新导入模块。仓库发现读取最近一次加载或安装时的能力状态，本地发现按当前提供方状态判断。
 - 加载前校验磁盘包与收据/版本，动态导入入口并校验 V2 导出。**注册前统一冲突检查**：适配器 ID、对象命名空间（禁止 `web`/`file`）、搜索源 ID、抓取 provider ID 等不得与已加载扩展或内建命名空间冲突，冲突报 `ADAPTER_CONFLICT`。私有来源键只在包内检查重复与引用合法性，**不参与跨包冲突**。
 - 检查通过后一次性提交注册表/对象表/来源表，**无部分状态**；已有网关入口闭包/对象分发/来源解析动态读取共享注册表，提交后立即可见新增对象命名空间与能力。

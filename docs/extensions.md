@@ -723,7 +723,7 @@ repositories:
 
 仓库根须按协议提供 `repository.json`、`catalog/index.json` 与 `adapters/<adapterId>/`。每个包都要提供 `adapter.json`、`asg-extension.json` 和单文件 `index.mjs`。仅当 manifest 的 `services` 含 `mcp` 时，还要提供私有 `gateway.yaml` 并在 `adapter.json.files` 列出其摘要。可选的 `README.md`、`verification.json`、`generation.json` 不进入安装目录。
 
-**同一能力可以有不同实现。** 例如下面三种插件都通过 `provides: ["fetch"]` 声明抓取能力，在 `index.mjs` 导出带 `match` 和 `fetch` 的 `fetch` 对象。调用者统一使用 `fetch(url)`，由[抓取插件匹配规则](fetch-plugin-contract.md#provider-契约)选出实现。
+**同一能力可以有不同实现。** 例如下面三种插件都通过 `provides: ["fetch"]` 声明抓取能力，在 `index.mjs` 导出带 `match` 和 `fetch` 的 `fetch` 对象。调用者统一使用 `fetch(target)`，由[抓取插件匹配规则](fetch-plugin-contract.md#provider-契约)选出实现。
 
 | 插件如何抓取 | manifest 的 `services` | 实现与依赖 |
 | --- | --- | --- |

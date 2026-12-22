@@ -85,6 +85,8 @@ describe("asg python --mcp", () => {
     const description = tools[0]!.description ?? "";
     expect(description).toContain("help");
     expect(description).toContain("search");
+    expect(description).toContain("discover(repository=True, group_by='adapter')");
+    expect(description).not.toContain("repository=...");
     expect(description).toContain("exit_code");
     expect(description).toContain("isError=false");
     expect(description).not.toMatch(

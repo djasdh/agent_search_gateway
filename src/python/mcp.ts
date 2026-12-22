@@ -12,7 +12,7 @@ const PYTHON_DESCRIPTION =
   "示例：print(fetch(\"https://example.com\")[\"text\"][:200])\n\n" +
   "按需遍历全部搜索结果（每页 5 条，break 可提前停止）：\nfor row in search(\"关键词\", limit=5): print(row[\"ref\"])\n\n" +
   "内置函数无需导入：search、fetch、resolve、publish、discover、install、fuzzy_search、fuzzy_match、parse_text。使用 help(函数名) 查看详细用法。\n\n" +
-  "discover() 查询本地能力，discover(repository=True) 查询已启用仓库，discover(repository=..., group_by='adapter') 按适配器聚合仓库能力，install(target) 接受仓库发现记录并安装适配器。" +
+  "discover() 查询本地能力，discover(repository=True) 查询已启用仓库，discover(repository=True, group_by='adapter') 按适配器聚合仓库能力，install(target) 接受仓库发现记录并安装适配器。" +
   "每次调用使用独立的 Python 解释器。HTTP MCP 使用临时工作目录，调用结束后自动清理，需要保留的文件请在本次调用内使用 publish() 发布。\n\n" +
   "脚本正常启动后，即使以非零退出码结束也返回成功工具结果（isError=false）：从 structuredContent 读取 stdout、stderr 与 exit_code，文本会提示非零退出码，未捕获异常的 traceback 保留在 stderr。只有启动失败、超时、取消或传输错误等工具失败才返回 isError=true。";
 

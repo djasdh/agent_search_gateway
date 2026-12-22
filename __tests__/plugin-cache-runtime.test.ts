@@ -108,7 +108,7 @@ describe.skipIf(!cacheStoreAvailable())("网关插件持久缓存", () => {
     expect(vi.getTimerCount(), "会话运行期只保留 fetch 产物清扫计时器").toBe(1);
     const results = await Promise.all(sessions.map(fetch));
     expect(results.map((r) => r.content)).toEqual([1, 2, 3, 4, 5].map((n) => [
-      { type: "text", text: `调用${n}:加载1` },
+      { type: "text", text: `调用${n}:加载1\n\n来源：cache-probe` },
     ]));
     const probe = await import(pathToFileURL(modulePath).href) as {
       probe: { loads(): number; calls(): number };
@@ -136,19 +136,25 @@ describe.skipIf(!cacheStoreAvailable())("网关插件持久缓存", () => {
 
     const client = await session();
     expect(vi.getTimerCount()).toBe(1);
-    expect((await fetch(client)).content).toEqual([{ type: "text", text: "调用6:加载1" }]);
+    expect((await fetch(client)).content).toEqual([
+      { type: "text", text: "调用6:加载1\n\n来源：cache-probe" },
+    ]);
     expect(probe.probe.loads(), "重启后的新会话仍命中缓存").toBe(1);
     expect(vi.getTimerCount(), "新会话使用缓存后仍只保留两类后台清扫").toBe(2);
 
     await vi.advanceTimersByTimeAsync(59_999);
     expect(Date.now()).toBe(1_059_999);
-    expect((await fetch(client)).content).toEqual([{ type: "text", text: "调用7:加载1" }]);
+    expect((await fetch(client)).content).toEqual([
+      { type: "text", text: "调用7:加载1\n\n来源：cache-probe" },
+    ]);
     expect(probe.probe.loads(), "到期前一毫秒仍不得重新加载").toBe(1);
     expect(vi.getTimerCount()).toBe(2);
 
     await vi.advanceTimersByTimeAsync(1);
     expect(Date.now()).toBe(1_060_000);
-    expect((await fetch(client)).content).toEqual([{ type: "text", text: "调用8:加载2" }]);
+    expect((await fetch(client)).content).toEqual([
+      { type: "text", text: "调用8:加载2\n\n来源：cache-probe" },
+    ]);
     expect(probe.probe.loads(), "到期边界恰好触发一次真实重载").toBe(2);
     expect(probe.probe.calls()).toBe(8);
     expect(vi.getTimerCount()).toBe(2);
@@ -166,6 +172,8 @@ describe.skipIf(!cacheStoreAvailable())("网关插件持久缓存", () => {
     controller.abort();
     await expect(pending).rejects.toThrow();
     await probe.cancelled;
-    expect((await client.callTool(call)).content).toEqual([{ type: "text", text: "调用2:加载2" }]);
+    expect((await client.callTool(call)).content).toEqual([
+      { type: "text", text: "调用2:加载2\n\n来源：cache-probe" },
+    ]);
   });
 });

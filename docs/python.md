@@ -332,9 +332,23 @@ for row in search("关键词", limit=5):
 
 只读取指定页而不从头迭代：先保留上一页结果中的 `search_id`，再调用 `search(search_id, page=2)`；此时只返回该页并只迭代该页，并可直接与 `fields` 组合：`search(search_id, page=2, fields=["title", "url"])`。省略 `page` 时始终执行新搜索，即使 `query` 是搜索 ID。没有分页元数据的旧版桥接响应仍保持原候选列表（同样支持 `fields` 本地投影）。
 
-### `fetch(url, **kwargs)`
+### `fetch(target, *, offset=0, max_chars=None, render=None, **kwargs)`
 
-直接传入 HTTP(S) URL 时按[抓取选源规则](fetch-plugin-contract.md#普通-url-的选源与回退)分发，路径或查询中的 `@` 不改变分发。已加载的平台插件可以用 MCP、HTTP 接口或本机 CLI 完成抓取；没有平台插件接管时，网关按 `fetch.distribution` 依次尝试启用的原生商业抓取源 `native:tavily` / `native:firecrawl`，最后使用内置 Web 抓取兜底。返回后端 `FetchOutcome`（含 `ok: true` 与 `text`），失败时抛出 `RuntimeError`。
+`fetch` 的公开参数名为 `target`，支持位置参数或 `target=` 关键字；旧 `url=` 不保留别名并会报错。`target` 可以是普通 HTTP(S) URL 字符串、对象引用（如 `book@123` 或 `web@...`）或候选映射（如 `fetch(rows[0])`）；普通 URL 内部仍以 `url` 字段桥接。
+
+直接传入 HTTP(S) URL 时按[抓取选源规则](fetch-plugin-contract.md#普通-url-的选源与回退)分发，路径或查询中的 `@` 不改变分发。已加载的平台插件可以用 MCP、HTTP 接口或本机 CLI 完成抓取；没有平台插件接管时，网关按 `fetch.distribution` 依次尝试启用的原生商业抓取源 `native:tavily` / `native:firecrawl`，最后使用内置 Web 抓取兜底。返回后端 `FetchOutcome`（含 `ok: true` 与 `text`），失败时抛出 `RuntimeError`。普通 URL 自动选源，结果用 `source` 公开实际使用的来源 ID，并带 `url`。
+
+普通 URL 抓取还支持 `render`：`auto`（默认，正文为空或疑似 JS 时自动升级）、`always`（强制渲染）、`never`（不渲染），与 MCP 一致；仅普通 URL 有效，对象读取路径不接受 `render`。
+
+普通 URL 抓取与 `web@` 引用支持 `max_chars` 与 `offset`：`max_chars` 是 1-200000 的正整数，按 Unicode 码点截取输出；`offset` 是 0 到 9007199254740991 的非负安全整数，默认 0，表示从当次 URL 返回文本的第 `offset` 个码点开始读取。成功结果可含 `source`、`url`、`offset`、`next_offset`、`truncated`：有下一段时 `next_offset` 为下一段起点，可直接作为下一次 `offset`；没有后续（含已到末尾）时为 `None`。`offset` 仅对当次 URL 返回文本定位，不引入 `fetch_id`、`page` 或持久化游标；页面内容更新可能改变文本长度或排版，使旧 `offset` 落到不同位置，此时应重新从 0 读取。其他对象读取路径保持原契约，不接受 `render`、`offset`、`max_chars`。
+
+```python
+first = fetch("https://example.com/article", render="never", max_chars=650)
+print(first["source"], first["next_offset"])
+print(first["text"][:500])
+if first.get("next_offset") is not None:
+    second = fetch("https://example.com/article", offset=first["next_offset"], max_chars=650)
+```
 
 普通 URL 的 `source` 可传精确 `sourceId` 或一条 `discover(tool="fetch")` 记录：插件 `sourceId` 沿用旧规则（必须已注册、启用且匹配 URL，失败只尝试其他匹配插件，不回退原生源或内置 Web；未知/禁用/不匹配报 `FETCH_SOURCE_INVALID`）；显式 `native:tavily` / `native:firecrawl` 时该源未知、禁用或不可用（含额度耗尽）报 `FETCH_SOURCE_INVALID`，不出站也不回退；有效时优先使用该原生源，执行失败后按分发顺序尝试其余可用原生源并由内置 Web 兜底；显式 `source="builtin:web"` 只用内置 Web 抓取。禁用原生源不出现在 `discover(tool="fetch")` 结果中；缺凭据或配额耗尽/冷却中的源暂不可用（`available: false`），自动链路会跳过。原生成功不写 Web 通用缓存，回退 Web 成功沿用 Web 缓存；配置与顺序见[使用指南](usage.md)。
 
@@ -350,7 +364,7 @@ for code, count in result.get("errorCounts", {}).items():
 
 回退成功（含插件回退、原生源回退或 Web 兜底）只在正文外附加 `errorCounts`，正文 `text` 不混入错误信息，不列来源失败详情；全部失败时异常消息按尝试顺序列出各来源的 ID、错误码和原因。所有尝试共用调用方取消与 `fetch.timeout_ms` 整次总期限，原生源自身 `timeout_ms` 默认 5000 ms 且不能延长总期限。
 
-传入 `namespace@address`、候选映射或指定模糊候选时复用 `resolve` 的参数与返回契约，包括版本检查。对象读取失败不回退到 URL 抓取。注意：`fetch("web@https://example.org/")` 和读取含此 `ref` 的搜索候选都走保留的 `web@` 对象路径，直达内置 Web 抓取，跳过 URL 插件与原生商业抓取。
+传入 `namespace@address`（如 `book@123`、`web@https://...`）、候选映射（如 search 返回的 `rows[0]`）或指定模糊候选时复用 `resolve` 的参数与返回契约，包括版本检查；也可写 `fetch(target=...)`。对象读取失败不回退到 URL 抓取。`web@` 引用（字符串或候选映射中的 `ref`，如 `fetch("web@https://example.org/", offset=..., max_chars=...)`、`fetch({"ref": "web@https://example.org/"}, max_chars=...)`）走保留的 `web@` 对象路径，直达内置 Web 抓取，跳过 URL 插件与原生商业抓取，并拒绝 `source` 覆盖与 `render` 参数；结果同样公开实际 `source`、`url`、`offset`、`next_offset` 与 `truncated`，网关先做去重，`data` 不重复携带与 `text` 相同的网页正文，其余结构化字段保留。建议按需打印 `result["text"][:500]`，避免直接打印整份结果时重复输出正文。其他适配器对象保持原契约。
 
 ### `resolve(ref, **kwargs)`
 
@@ -360,6 +374,8 @@ for code, count in result.get("errorCounts", {}).items():
 | --- | --- | --- | --- |
 | `ref` | `str` 或 `Mapping` | 是 | 非空白引用字符串，或含该引用的映射 |
 | `version` | `str` | 否 | 非空字符串；指定后必须与对象版本精确匹配 |
+| `offset` | `int` | 否 | 仅 `web@` 引用有效；规则同 `fetch` 的 `offset` |
+| `max_chars` | `int` | 否 | 仅 `web@` 引用有效；规则同 `fetch` 的 `max_chars` |
 
 成功时返回 `FetchResolveOutcome` 对象：
 
@@ -372,6 +388,14 @@ for code, count in result.get("errorCounts", {}).items():
     "version": "...",      # 可选，对象版本
     "text": "...",         # 文本表示
 }
+```
+
+`web@` 引用直达内置 Web 抓取（不经过 URL 插件或原生商业抓取，拒绝 `source` 覆盖），除上述字段外还可返回 `source`（实际使用的内置来源 ID）、`url`、`offset`、`next_offset`、`truncated`；`next_offset` 为 `None` 表示没有下一段。网关先做去重，`data` 不重复携带与 `text` 相同的网页正文，其余结构化字段保留；建议按需打印 `web["text"][:500]`。普通 URL 自动选源请使用 `fetch()`。其他对象适配器契约不变。
+
+```python
+web = resolve("web@https://example.com/article", offset=0, max_chars=650)
+print(web["source"], web["next_offset"])
+print(web["text"][:500])
 ```
 
 失败时抛出 `RuntimeError`；带稳定错误码时为 `AsgError`，可直接读取 `exc.code`（例如 `OBJECT_NOT_FOUND`、`OBJECT_VERSION_MISMATCH`）。指定 `version` 但对象版本不匹配会失败，不会静默改读其他版本。
