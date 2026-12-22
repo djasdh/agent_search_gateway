@@ -55,35 +55,33 @@ function paginated(
   };
 }
 
+const SEARCH_OUTCOMES: Record<string, SearchOutcome> = {
+  "关键词": paginated("srch_main", 1, 5, 7, 2, PAGE_ONE),
+  "srch_main:2": paginated("srch_main", 2, 5, 7, 2, PAGE_TWO),
+  "srch_jump:3": paginated("srch_jump", 3, 2, 8, 4, JUMP_PAGE),
+  "空查询": paginated("srch_empty", 1, 5, 0, 1, []),
+  "过期查询": paginated("srch_expired", 1, 2, 3, 2, [candidate(1, 0, "过期第一页")]),
+  "srch_expired:2": {
+    ok: false,
+    code: "SEARCH_PAGE_NOT_FOUND",
+    text: "[SEARCH_PAGE_NOT_FOUND] 搜索 ID 不存在或已过期（有效期 7 天），请重新搜索。",
+  } as unknown as SearchOutcome,
+  "旧查询": { ok: true, text: "", results: OLD_RESULTS },
+};
+
+function mockSearchOutcome(params: Parameters<SearchService["search"]>[0]): SearchOutcome {
+  const key = params.page === undefined ? params.query : `${params.query}:${params.page}`;
+  return SEARCH_OUTCOMES[key] ?? {
+    ok: false,
+    code: "SEARCH_UPSTREAM",
+    text: `未模拟的查询：${JSON.stringify(params)}`,
+  };
+}
+
 function createHarness() {
-  const search = vi.fn<SearchService["search"]>(async (params): Promise<SearchOutcome> => {
-    if (params.query === "关键词") {
-      return paginated("srch_main", 1, 5, 7, 2, PAGE_ONE);
-    }
-    if (params.query === "srch_main" && params.page === 2) {
-      return paginated("srch_main", 2, 5, 7, 2, PAGE_TWO);
-    }
-    if (params.query === "srch_jump" && params.page === 3) {
-      return paginated("srch_jump", 3, 2, 8, 4, JUMP_PAGE);
-    }
-    if (params.query === "空查询") {
-      return paginated("srch_empty", 1, 5, 0, 1, []);
-    }
-    if (params.query === "过期查询") {
-      return paginated("srch_expired", 1, 2, 3, 2, [candidate(1, 0, "过期第一页")]);
-    }
-    if (params.query === "srch_expired" && params.page === 2) {
-      return {
-        ok: false,
-        code: "SEARCH_PAGE_NOT_FOUND",
-        text: "[SEARCH_PAGE_NOT_FOUND] 搜索 ID 不存在或已过期（有效期 7 天），请重新搜索。",
-      } as unknown as SearchOutcome;
-    }
-    if (params.query === "旧查询") {
-      return { ok: true, text: "", results: OLD_RESULTS };
-    }
-    return { ok: false, code: "SEARCH_UPSTREAM", text: `未模拟的查询：${JSON.stringify(params)}` };
-  });
+  const search = vi.fn<SearchService["search"]>(async (params): Promise<SearchOutcome> =>
+    mockSearchOutcome(params),
+  );
   const fetch = vi.fn<FetchService["fetch"]>(async () => ({ ok: true, text: "" }));
   const resolve = vi.fn<FetchService["resolve"]>(async (ref, params) => ({
     ok: true,
