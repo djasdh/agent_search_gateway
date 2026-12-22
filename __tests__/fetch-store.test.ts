@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -142,6 +143,42 @@ describe("FetchStore", () => {
     expect(r.removed).toBeGreaterThanOrEqual(1);
     expect(store.get(older.id)).toBeUndefined();
     expect(store.get(newer.id)).not.toBeUndefined();
+  });
+
+  it("同哈希多扩展并存时，清理旧副本不删除仍存活对象的侧车", () => {
+    const { dir, store } = tmpStore({ ttlMs: 1000 });
+    const bytes = Buffer.from("same-hash-duplicate-ext");
+    const fresh = store.put(bytes, meta);
+    const id = createHash("sha256").update(bytes).digest("hex");
+    const subdir = join(dir, id.slice(0, 2));
+    const legacy = join(subdir, `${id}.txt`);
+    writeFileSync(legacy, bytes);
+    const old = (Date.now() - 7200_000) / 1000;
+    utimesSync(legacy, old, old);
+
+    const removed = store.gc(Date.now());
+    expect(removed.removed).toBe(1);
+    expect(existsSync(legacy)).toBe(false);
+    expect(existsSync(fresh.path)).toBe(true);
+    expect(store.get(id)).toMatchObject({ id, contentType: "image/png", size: bytes.length });
+  });
+
+  it("配额清理移除同哈希旧扩展副本时保留仍存活对象的侧车", () => {
+    const { dir, store } = tmpStore({ maxTotalBytes: 30, ttlMs: 604800000 });
+    const bytes = Buffer.from("same-hash-quota-dup");
+    const fresh = store.put(bytes, meta);
+    const id = createHash("sha256").update(bytes).digest("hex");
+    const subdir = join(dir, id.slice(0, 2));
+    const legacy = join(subdir, `${id}.txt`);
+    writeFileSync(legacy, bytes);
+    const old = (Date.now() - 3600_000) / 1000;
+    utimesSync(legacy, old, old);
+
+    const removed = store.gc(Date.now());
+    expect(removed.removed).toBe(1);
+    expect(existsSync(legacy)).toBe(false);
+    expect(existsSync(fresh.path)).toBe(true);
+    expect(store.get(id)).toMatchObject({ id, contentType: "image/png", size: bytes.length });
   });
 
   it("stats 汇总文件数与字节数", () => {

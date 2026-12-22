@@ -126,6 +126,53 @@ describe("HTTP /mcp python 工具", () => {
     expect(resolved.stdout).toBe(ref);
   });
 
+  it("publish 改为不同文件名同内容仍复用同一 file@ 且可跨调用读取", { timeout: 20_000 }, async () => {
+    const first = await callPython(client, "import pathlib\n" +
+      "pathlib.Path('same.txt').write_text('hello publish', encoding='utf-8')\n" +
+      "print(publish('same.txt')['ref'])");
+    expect(first.isError, first.text).toBe(false);
+    const ref = first.stdout;
+    const second = await callPython(client, "import pathlib\n" +
+      "pathlib.Path('same-copy.png').write_text('hello publish', encoding='utf-8')\n" +
+      `published = publish('same-copy.png')\nassert published['ref'] == ${JSON.stringify(ref)}, published\n` +
+      `resolved = resolve(${JSON.stringify(ref)})\nassert resolved['type'] == 'file', resolved\nprint(published['ref'])`);
+    expect(second.isError, second.text).toBe(false);
+    expect(second.stdout).toBe(ref);
+  });
+
+  it("publish 失败向 Python 暴露稳定 AsgError.code", { timeout: 20_000 }, async () => {
+    const code = [
+      "import json, os, pathlib",
+      "from asg import publish",
+      "codes = {}",
+      "def check(label, fn):",
+      "    try:",
+      "        fn()",
+      "    except RuntimeError as exc:",
+      "        assert type(exc).__name__ == 'AsgError', (label, type(exc).__name__)",
+      "        codes[label] = exc.code",
+      "    else:",
+      "        raise AssertionError(label + ' 未失败')",
+      "pathlib.Path('folder').mkdir()",
+      "check('missing', lambda: publish('nope.txt'))",
+      "check('outside', lambda: publish('../outside.txt'))",
+      "check('directory', lambda: publish('folder'))",
+      "if hasattr(os, 'symlink'):",
+      "    pathlib.Path('real.txt').write_text('x', encoding='utf-8')",
+      "    os.symlink('real.txt', 'link.txt')",
+      "    check('symlink', lambda: publish('link.txt'))",
+      "print(json.dumps(codes, sort_keys=True))",
+    ].join("\n");
+    const result = await callPython(client, code);
+    expect(result.isError, result.text).toBe(false);
+    expect(JSON.parse(result.stdout)).toEqual({
+      directory: "PUBLISH_NOT_REGULAR_FILE",
+      missing: "PUBLISH_NOT_FOUND",
+      outside: "PUBLISH_OUTSIDE_CWD",
+      ...(process.platform === "win32" ? {} : { symlink: "PUBLISH_NOT_REGULAR_FILE" }),
+    });
+  });
+
   it("已配置 Bearer token 时 python 仍受现有鉴权保护", { timeout: 20_000 }, async () => {
     const secured = await startPythonHttp({}, "secret-token");
     let authed: Client | undefined;
