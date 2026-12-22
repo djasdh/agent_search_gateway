@@ -29,6 +29,7 @@
 | `<root>/gateway.yaml` | 网关配置；`extensions.<id>.config` 由 CLI 或 setup 配置 API 写入，`extensions.<id>.storage_account`、`extensions.<id>.bindings.<source>.transport` 与顶层 `plugin_cache` / `plugin_index` 由宿主显式配置 | 仅 config API |
 | `<root>/secrets.yaml` | 密钥；由 `asg extensions secret` 写入 | setup 无写接口 |
 | `<root>/data/source-state.sqlite` | 源配额/轮换/临时等待状态库；`source_state.persistent: true`（默认）时按需创建，`false` 使用宿主内存 | 仅网关 |
+| `<root>/data/search-results.sqlite` | 搜索分页快照，按搜索 ID 和页码读取，保留 7 天 | 仅网关 |
 | `<root>/data/plugin-cache.sqlite` | 插件缓存库；仅声明 `cache` 且实际使用 `ctx.cache` 时按需创建 | 仅通过 `ctx.cache` |
 | `<root>/data/plugin-index.sqlite` | 插件向量索引库；仅声明 `index` 且实际调用 `ctx.index` 时按需创建 | 仅通过 `ctx.index` |
 
@@ -236,7 +237,7 @@ manifest 可选 `services` 的完整清单见 [V2 契约](extension-v2-contract.
 - 仅 `runtime.search`、`fetch.fetch` 与对象 `resolve` 的实际调用注入服务；`capabilities` / `enabled` / `available` / `timeoutMs`、`match`、`setup` 不注入任何服务（也不注入 `signal`）。未声明或可用性不满足时对应字段缺省，其它服务、搜索、抓取与对象仍可正常使用。
 - 各服务句柄仅当次调用有效，不得跨调用保存；持久缓存、向量索引与文件授权/元数据共用 `manifest.id + 账户` 作用域（宿主别名 `extensions.<manifest id>.storage_account` 的规则见契约 3.6）。在 `cache.remember` 的共享 loader 内，各服务默认跟随共享任务生命周期；普通调用受请求生命周期与关闭约束，详见契约 3.8 末节。
 - `ctx.files` 私有读写仅限自身插件 + 账户作用域；`fetch.files_route` 开启时返回的 `url` 是公开 `/files/<sha256>` 链接（不按插件/账户鉴权，持有 URL 即可访问，关闭时没有 `url`）。
-- API、索引命中字段（可直接作候选，按需将 `similarity` 显式转 `score`）、超时/取消、HTTP 安全限制与文件授权等完整规则只以 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8 为准；插件须显式调用，未用不建库，网关不自动缓存/回放搜索或自动写索引。
+- API、索引命中字段（可直接作候选，按需将 `similarity` 显式转 `score`）、超时/取消、HTTP 安全限制与文件授权等完整规则只以 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8 为准；插件须显式调用，未用不建库，网关分页不依赖插件缓存或索引。
 
 ## 4. 插件私有配置（`config_schema`）
 

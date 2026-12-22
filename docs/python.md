@@ -249,14 +249,14 @@ if any(item["available"] and item["capability"]["category"] == "videos"
 
 候选中的内部字段（如来源追踪或重排细节）不会暴露给 Python。结果对象支持按当前页操作：`result["results"]` 取当前页候选，`len(rows)`、`bool(rows)`、`rows[0]` 与 `rows[1:3]` 切片都针对当前页；`json.dumps(result)` 可正确序列化当前页与分页元数据。结果对象也可以直接传给 `fuzzy_search`、`fuzzy_match` 与 `resolve(..., candidates=rows)`，按当前页候选处理，不会把元数据误当成关系映射。
 
-直接迭代结果对象会按需逐页读取全部命中：`limit` 是每页数量；`break` 会立即停止且不预读下一页；后续页只按原 `search_id` 请求已召回结果，不重新执行搜索。原始空结果、末页和过期异常都不会静默重查。显式 `page` 的结果默认只迭代该指定页。
+直接迭代结果对象会按需逐页读取全部命中：`limit` 是每页数量；`break` 会立即停止且不预读下一页；后续页只按原 `search_id` 读取已保存的分页快照（保留 7 天、跨重启），不重新执行搜索。原始空结果、末页和过期异常都不会静默重查。显式 `page` 的结果默认只迭代该指定页。
 
 ```python
 for row in search("关键词", limit=5):
     print(row["ref"])
 ```
 
-只读取指定页而不从头迭代：先保留上一页结果中的 `search_id`，再调用 `search(search_id, page=2)`；此时只返回该页并只迭代该页。没有分页元数据的旧版桥接响应仍保持原候选列表。
+只读取指定页而不从头迭代：先保留上一页结果中的 `search_id`，再调用 `search(search_id, page=2)`；此时只返回该页并只迭代该页。省略 `page` 时始终执行新搜索，即使 `query` 是搜索 ID。没有分页元数据的旧版桥接响应仍保持原候选列表。
 
 ### `fetch(url, **kwargs)`
 
@@ -302,7 +302,7 @@ for code, count in result.get("errorCounts", {}).items():
 
 失败时抛出 `RuntimeError`；带稳定错误码时为 `AsgError`，可直接读取 `exc.code`（例如 `OBJECT_NOT_FOUND`、`OBJECT_VERSION_MISMATCH`）。指定 `version` 但对象版本不匹配会失败，不会静默改读其他版本。
 
-显式传入 `resolve('近似标题', match='fuzzy', candidates=hits)` 时，先在本次提供的候选中匹配，选定后只向网关发送原对象引用和版本。没有候选或存在歧义时，请先用 `fuzzy_search('近似标题', hits)` 查看匹配列表。网关不保存历史搜索结果供下一次脚本查找；源配额/轮换等运行状态由网关单独管理，见[使用指南](usage.md)。
+显式传入 `resolve('近似标题', match='fuzzy', candidates=hits)` 时，先在本次提供的候选中匹配，选定后只向网关发送原对象引用和版本。没有候选或存在歧义时，请先用 `fuzzy_search('近似标题', hits)` 查看匹配列表。候选匹配只在本次传入的候选中进行；搜索分页快照仅按搜索 ID 与显式 `page` 读取，不参与 `resolve` 或新搜索。源配额/轮换等运行状态由网关单独管理，见[使用指南](usage.md)。
 
 ### 从关联对象继续读取
 

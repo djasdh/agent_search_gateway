@@ -4,7 +4,7 @@ HTTP `/mcp` 默认注册 `python`，与原有 `search`、`fetch`、`search_capab
 
 本文描述统一对象与搜索协议、正式支持范围与边界。以下字段表采用协议层示意命名（snake_case）；现行运行期 TypeScript 契约使用 camelCase（如 `sourceId`、`requestId`），V2 manifest 以 `asg-extension.json` 为准，详见 [Extension V2 接口契约](extension-v2-contract.md)。
 
-搜索的候选、融合与当次用量观测只取决于本次请求、显式配置、源能力、外部输入和本次执行条件；网关不保存历史搜索结果供后续请求回放。源级配额、轮换游标以及明确耗尽/限流等待由网关按显式配置管理，默认持久化于 `<root>/data/source-state.sqlite`（跨进程事务），`source_state.persistent: false` 时使用宿主内存；允许请求内排队、取消、截止、去重和连接池/重连，插件可显式使用隔离的缓存、文件和索引。配置、默认值与分发规则见[使用指南](usage.md)，厂商官方额度依据见[来源额度策略与厂商计量依据](source-quota-providers.md)。历史需求文档[无状态搜索需求](stateless-search-requirements.md)中的跨请求无状态条款已被替代。
+新搜索的候选、融合与当次用量观测只取决于本次请求、显式配置、源能力、外部输入和本次执行条件；只有显式传入 `page` 才按搜索 ID 读取 7 天内保存的结果。源级配额、轮换游标以及明确耗尽/限流等待由网关按显式配置管理，默认持久化于 `<root>/data/source-state.sqlite`（跨进程事务），`source_state.persistent: false` 时使用宿主内存；允许请求内排队、取消、截止、去重和连接池/重连，插件可显式使用隔离的缓存、文件和索引。配置、默认值与分发规则见[使用指南](usage.md)，厂商官方额度依据见[来源额度策略与厂商计量依据](source-quota-providers.md)。历史需求文档[无状态搜索需求](stateless-search-requirements.md)中的跨请求无状态条款已被替代。
 
 复杂度检查、虚拟时钟和 fuzz 反例重放见[网关回归检查](testing.md)。
 
@@ -362,7 +362,8 @@ search(query: string, options: SourceSearchOptions, ctx)
 - 两者都省略时，每个非空白行生成一个单元。空白行占行号，不独立产出命中。
 - `ranges` 只选取指定范围，保留段内原文和换行。范围必须有序、不重叠且不越界；非法范围会报告来源和位置，不回退到默认分行。
 - `range` 表示已分段的单元，行号指向原集合。网关不再拆分，也不按当前片段的长度重算行号。
-- 以 `(key ?? ref, version, range)` 区分命中。跨源合并保留各自的原始引用；同一对象的不同版本、不同分段分别交付。`num_results` 只限制最终交付的单元数，不改变单源召回目标。
+- 以 `(key ?? ref, version, range)` 区分命中。跨源合并保留各自的原始引用；同一对象的不同版本、不同分段分别交付。`num_results` 固定本次搜索的每页条数，不改变单源召回目标。
+- 翻页只传 `query`（搜索 ID）及 `page`（从 1 开始的整数），不重新调用来源；同时传其他搜索参数返回 `SEARCH_INVALID`。搜索 ID 不存在或过期返回 `SEARCH_PAGE_NOT_FOUND`，页码越界返回 `SEARCH_PAGE_OUT_OF_RANGE`，存储故障返回 `SEARCH_PAGE_STORAGE`。
 
 **普通网页搜索：**
 
@@ -482,6 +483,7 @@ interface SearchDisplayItem {
 - `source_id`、源内排名、融合分、重排分、执行状态由网关补充；各来源上报的原始名次与 `score` 保留在对应来源记录中，不被覆盖。
 - 清洗后只有一个来源提供有效候选时，关闭轻量重排保留源内顺序；开启后，有分候选按 `score × engine_boost` 稳定降序排列，缺分候选保持原位。
 - 至少两个来源提供有效候选时，所有类别（含反图）统一按源内名次计算融合分，缺少原始 `score` 的候选也参与。按融合分降序排列，只有 `rerank.enabled=true` 时才乘以真实来源的 `engine_boost`。同分按计划顺序、源内顺序排列。文本候选还可独立进行语义重排。
+- MCP `search` 仍只交付 Markdown 文本与 `isError`（不输出 `structuredContent`）。首次搜索页尾展示搜索 ID、页码/总页数、总条数、每页条数与 7 天有效期；显式 `page` 时 `query` 传搜索 ID，只读取该页且不调用来源；省略 `page` 始终执行新搜索。Python 返回分页元数据对象，见[Python 使用说明](python.md)。
 
 ### 6.1 可选用量契约
 
@@ -759,7 +761,7 @@ ctx.pluginBackends.state(id)
 
 ## 8. 基础设施数据流转图
 
-网关只排序当次返回的候选，不自动缓存或回放最终结果，不自动写入或召回历史索引；源配额用量、轮换游标与临时等待由显式配置的 `source_state` 管理（见[使用指南](usage.md)），不保存历史搜索结果。正式服务和 bench 共用运行期装配；插件服务不增加 MCP 工具或参数。
+网关只排序当次返回的候选，不自动写入或召回历史索引。分页快照与 `source_state` 管理的源配额用量、轮换游标和临时等待分开存储（见[使用指南](usage.md)）。正式服务和 bench 共用运行期装配；插件服务不增加 MCP 工具或参数。
 
 ```mermaid
 flowchart TD

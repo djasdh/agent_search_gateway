@@ -463,7 +463,7 @@ URL 输入不建立额外文件授权（未声明 `"files"` 时 `ctx.files` 缺�
 `rate_limited`/`quota_exhausted`/`network`/`unsupported`/`unavailable`/`protocol_error`/`invalid_response`/`unknown`→`SEARCH_UPSTREAM`；
 `cancelled` 是内部取消终态。插件自报的 `invalid_request` 按 `invalid_response` 处理；非法候选/畸形响应归
 `invalid_response`，不归咎调用者参数。HTTP 200 不覆盖业务失败，400/422 不自动等于调用者非法，402/429
-不凭状态或关键词推断额度耗尽。插件自身只返回当次调用结果；逐源配额、轮换游标及明确耗尽/限流等待由网关 `SourceState` 按显式 `quota`／官方默认策略统一管理（默认持久化于 `<root>/data/source-state.sqlite`，可切宿主内存），插件不读写该状态；配置与分发见 `docs/usage.md`。插件可显式使用隔离缓存/文件/索引，但核心不自动读写历史搜索结果。
+不凭状态或关键词推断额度耗尽。插件自身只返回当次调用结果；逐源配额、轮换游标及明确耗尽/限流等待由网关 `SourceState` 按显式 `quota`／官方默认策略统一管理（默认持久化于 `<root>/data/source-state.sqlite`，可切宿主内存），插件不读写该状态；配置与分发见 `docs/usage.md`。插件可显式使用隔离缓存/文件/索引。网关独立保存 7 天分页快照，仅传搜索 ID 和 `page` 时读取，不重复调用插件。
 
 `manifest.search_engines` 可选，用于本地展示名与能力目录：按 `id` 匹配入口 `engine` 补展示名和说明
 （`search_engines[].description` 优先，缺省回退入口 `description` / `manifest.description`）；运行时仍以入口

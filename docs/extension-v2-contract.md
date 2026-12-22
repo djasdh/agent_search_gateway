@@ -550,7 +550,7 @@ interface GatewaySearchError {
 - 输出项为 `{ tool, sourceId, displayName, description?, available, capability }`：`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`，结果中的 `sourceId` 可直接用于 `search` 的 `engines`、`capability.category` 可直接用于 `categories`；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`。loader 会在加载时与查询输出前对公开说明/示例/展示文本、能力 `aliases` 及 fetch `capability.name` 脱敏，但 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖；未提供说明或示例时对应字段省略；`query` 原文不回显在文本或结构化结果中。
 - MCP 标准 `tools/list` 是客户端发现网关自身工具定义的协议方法，`search_capabilities` 是通过 `tools/call` 调用的网关工具，只返回搜索源/类别与抓取能力目录；两者不是同一层概念。完整参数、匹配和输出契约见 [网关协议](gateway-protocol.md) 6.3。
 
-**执行与源状态**：一次搜索的候选、融合和当次用量观测只来自本次请求、显式配置、能力、外部输入与本次执行条件，核心不保存历史搜索结果供后续请求复用。源级配额用量、轮换游标以及明确耗尽/限流等待由网关 `SourceState` 按逐源配额和官方默认策略管理，默认持久化于 `<root>/data/source-state.sqlite`（跨进程事务），`source_state.persistent: false` 时使用宿主内存；插件本身不读取或修改该状态，由网关按策略调度或临时跳过。配置、默认值与分发见[使用指南](usage.md)。插件可显式使用隔离的 `ctx.cache` / 文件 / `ctx.index`。
+**执行与源状态**：新搜索的候选、融合和当次用量观测只来自本次请求、显式配置、能力、外部输入与本次执行条件。网关在 `<root>/data/search-results.sqlite` 保存 7 天分页快照；显式传 `page` 且 `query` 为搜索 ID 时读取，不再次调用插件；不传 `page` 仍执行新搜索。源级配额用量、轮换游标以及明确耗尽/限流等待由网关 `SourceState` 按逐源配额和官方默认策略管理，默认持久化于 `<root>/data/source-state.sqlite`（跨进程事务），`source_state.persistent: false` 时使用宿主内存；插件本身不读取或修改该状态，由网关按策略调度或临时跳过。配置、默认值与分发见[使用指南](usage.md)。插件可显式使用隔离的 `ctx.cache` / 文件 / `ctx.index`。
 
 **可选 `billing`**：成功与失败结果都可带 `billing`；源可不报告，缺失不等于零，显式零保留。`upstreamCalls` 为非负整数；`usage[]` 的 `unit` 非空、`amount` 有限且非负；`cost` 的 `currency` 非空、`amount` 有限且非负、`estimated` 必填布尔。非法字段/项由网关丢弃并记录诊断，不丢弃合法候选；旧字段（`calls` / `billedCalls` / `estimatedCostUsd` / `billingKnown` 等）不解释为已知用量。汇总只按相同单位、相同币种与相同实报/估算口径进行，部分已知时标明覆盖范围；当次观测汇总不跨请求累计，源配额用量另由网关按显式策略记录（见 [网关协议](gateway-protocol.md) 6.1）。
 
@@ -732,7 +732,7 @@ interface PluginCache {
 - `CacheError`：参数非法、序列化/存储失败、循环等待、脱离所属请求上下文的句柄操作、运行期关闭后的缓存操作（含旧句柄与新绑定）。
 - `loader` 抛出的异常按原异常传播，不包装为缓存错误。
 
-**边界**：网关不自动缓存/回放搜索结果、不自动写向量索引，MCP 对外契约不变；缓存内容与失效时机由插件自行决定。
+**边界**：插件缓存内容与失效时机由插件自行决定。网关的分页快照独立存储，不自动写入插件缓存或向量索引。
 
 ### 3.7 向量索引（`ctx.index`）
 
@@ -755,7 +755,7 @@ interface IndexHit {
 }
 ```
 
-- **存储**：`data/plugin-index.sqlite`，按 3.6 作用域隔离、跨会话/重启持久，仅显式调用时按需打开。向量按内容指纹去重，命名空间隔离 provider/模型/端点/维度/前缀/截断上限/分段规则版本；模型或配置变化时，旧分段仅在下一次显式 `search` 用已存正文重建，不在启动或后台重建。网关不自动写搜索结果或召回历史语料，MCP 不变。
+- **存储**：`data/plugin-index.sqlite`，按 3.6 作用域隔离、跨会话/重启持久，仅显式调用时按需打开。向量按内容指纹去重，命名空间隔离 provider/模型/端点/维度/前缀/截断上限/分段规则版本；模型或配置变化时，旧分段仅在下一次显式 `search` 用已存正文重建，不在启动或后台重建。插件索引不自动写入搜索结果或召回历史语料，MCP 不变。
 - **`put(candidate)`**：沿用 `SearchCandidate` 校验与引用规则，入库字符串必须为良构 Unicode 且不含 NUL。以 `key ?? ref` 为身份，整体替换该身份的全部分段与 `ref/key/version` 元数据。向量生成后事务提交，成功即可检索；失败或取消不改变已提交数据，迟到的旧提交不能覆盖更新或恢复已删除的内容。同作用域同内容分段复用向量。
 - **分段与空分段**：无 `range` / `ranges` 时按 `\n` 逐行切分（跳过空行与纯空白行，原始 0 基闭区间，保留段内 CRLF）；`range` 将 `text` 原样作单段并采用给定原始范围（不重切片）；`ranges` 按原始行范围切片并跳过空白段。没有任何非空白分段（空 `text`、全空白、`ranges: []` 或切片全空白）时 `put` 仍成功，把该身份整体替换为空（清空旧正文与向量、不调用 embedding），之后查不到该身份。
 - **`search(query, limit)`**：`query` 去除首尾空白后非空、不含 NUL 且为良构 Unicode；`limit` 须为 1–1000 的整数，否则抛 `IndexError`。返回最多 `limit` 条按相似度排序的 `IndexHit`：保留 `ref`、可选 `key`/`version`、分段 `text`、原始 `range` 与余弦 `similarity`，不含 `score`/指纹。命中可直接作为 `SearchCandidate` 返回（宿主按候选结构校验会剥掉额外的 `similarity` 字段，来源分缺省）；需保留来源语义分时显式解构 `similarity` 并设 `score: similarity`。显式 `search` 先按需重建当前命名空间缺失的向量，再生成查询向量并检索。
@@ -1161,6 +1161,7 @@ data/
 │   └── tmp/
 ├── repository-cache/          # 静态适配器仓库索引缓存
 ├── source-state.sqlite        # 源配额/轮换/临时等待状态库；source_state.persistent=true（默认）时按需创建
+├── search-results.sqlite      # 搜索分页快照；按搜索 ID 与页码读取，保留 7 天
 ├── plugin-cache.sqlite        # 插件缓存库；仅声明 cache 且实际使用 ctx.cache 时按需创建
 └── plugin-index.sqlite        # 插件向量索引库；仅声明 index 且实际调用 ctx.index 时按需创建
 ```

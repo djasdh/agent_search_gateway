@@ -19,7 +19,15 @@ source_state:
 
 - `persistent: true`（默认）：逐源额度用量、轮换游标及明确耗尽/限流等待状态保存在 `<root>/data/source-state.sqlite`，通过 SQLite 短事务跨进程共享。
 - `persistent: false`：仅保存在当前 Node 宿主内存中，不跨进程、也不跨重启；HTTP `/mcp` 与 `asg python --mcp` 这类长期宿主内的多个请求共享该内存状态，新进程互不可见。
-- 该状态用于来源选择与配额控制，不是搜索结果缓存：网关不会把历史搜索结果或最终文本自动保存下来供后续请求回放。
+- 来源状态只用于选源与配额控制。搜索分页独立存储，不参与新搜索的召回或排序。
+
+### 搜索翻页
+
+首次调用 `search` 传 `{"query":"Python asyncio","num_results":5}`。MCP `search` 仍返回 Markdown 文本，页尾给出搜索 ID、当前页/总页数、总条数、每页条数与 7 天有效期。翻页时只传 `query`（替换为返回的搜索 ID）和 `page`，例如 `{"query":"上次返回的搜索 ID","page":2}`。CLI 对应 `asg search <搜索ID> --page 2`。
+
+页码从 1 开始，可跳页或重读，页宽按首次搜索实际生效的数量固定。传 `page` 只读同一批已排序结果，不请求上游、不推进轮换。省略 `page` 始终发起新搜索，即使 `query` 是一个搜索 ID。同时传其他搜索参数、ID 不存在或过期、页码越界时返回错误。
+
+结果保存在 `<root>/data/search-results.sqlite`，自搜索起保留 7 天，翻页不续期。同一安装根的 MCP 和 Python 可共用搜索 ID，重启后仍能读取。Python 中 `for row in search("关键词", limit=5): print(row["ref"])` 按需遍历所有页；只取当前页用 `result["results"]`，详见 [Python 使用说明](python.md)。
 
 查看来源状态：
 
