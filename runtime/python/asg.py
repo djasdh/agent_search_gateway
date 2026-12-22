@@ -50,6 +50,8 @@ def discover(
     参数:
         query: 可选字符串，最多 256 字符；省略或空字符串用于枚举。
         tool: 可选，"search"、"fetch"、"object" 或 None（不按工具过滤）。
+            object 目录仅列当前宿主已加载插件声明的对象类型（不扫描未加载插件）；
+            web@ / file@ 引用不依赖对象目录，可直接用 fetch 读取。
         match: "fuzzy"（默认，模糊匹配）、"exact" 或 "regex"。
         limit: 每页条数，整数范围 1-50，默认 10；省略 page 自动迭代时按该页宽
             逐页获取。
@@ -88,16 +90,18 @@ def discover(
         不会自动跨页扩大来源。available 是布尔值；tool="search" 时 capability
         含 category、requiresQuery；tool="fetch" 时 capability 含 name；
         tool="object" 时 capability 含 type、searchable 及可选 description、
-        refSyntax、examples。仓库发现失败时抛出 RuntimeError，带稳定错误码时为
+        refSyntax、examples；本地 object 仅列已加载插件声明的类型，web@ / file@
+        引用可直接 fetch。仓库发现失败时抛出 RuntimeError，带稳定错误码时为
         AsgError（可用 .code 读取，例如 REPOSITORY_NOT_FOUND、
         REPOSITORY_UNAVAILABLE、REPOSITORY_INVALID）。
 
     示例:
         rows = discover("exa", tool="search", match="exact")
         print(rows["page"], rows["total"], rows["results"])
+        if rows["page"] < rows["total_pages"]:
+            page_two = discover("exa", tool="search", match="exact", page=2)
         for item in discover(repository=True, limit=50):
             print(item["adapterId"])
-        page_two = discover(tool="search", limit=50, page=2)
         for adapter in discover(repository=True, limit=20, group_by="adapter"):
             print(adapter["repository"], adapter["adapterId"], len(adapter["capabilities"]))
     """

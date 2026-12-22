@@ -4,6 +4,7 @@ import { readdir } from "node:fs/promises";
 import {
   CapabilityPageError,
   collectCapabilityMatchFields,
+  matchAllCapabilityCandidates,
   matchCapabilityCandidates,
   type CapabilityMatchCandidate,
   type CapabilitySearchResult,
@@ -465,36 +466,17 @@ function adapterPageOf(page: number | undefined): number {
   return page;
 }
 
-function capabilityMatchOptions(
-  params: RepositoryDiscoverParams,
-  page: number,
-): {
-  query?: string;
-  tool?: "search" | "fetch" | "object";
-  match?: "fuzzy" | "exact" | "regex";
-  limit: number;
-  page: number;
-} {
-  return {
-    ...(params.query !== undefined ? { query: params.query } : {}),
-    ...(params.tool !== undefined ? { tool: params.tool } : {}),
-    ...(params.match !== undefined ? { match: params.match } : {}),
-    limit: ADAPTER_MAX_LIMIT,
-    page,
-  };
-}
-
-/** 复用原有筛选、匹配、去重与排序规则收集全部匹配能力，再在适配器层分页。 */
+/** 复用目录匹配/排序/去重阶段一次性取全量匹配项，再在适配器层分组与分页。 */
 function allMatchedCapabilities(
   inputs: readonly CapabilityMatchCandidate[],
   params: RepositoryDiscoverParams,
 ): RepositoryCapabilityItem[] {
-  const first = matchCapabilityCandidates(inputs, capabilityMatchOptions(params, 1));
-  const items = [...first.results];
-  for (let page = 2; page <= first.total_pages; page += 1) {
-    items.push(...matchCapabilityCandidates(inputs, capabilityMatchOptions(params, page)).results);
-  }
-  return items;
+  const matchOptions = {
+    ...(params.query !== undefined ? { query: params.query } : {}),
+    ...(params.tool !== undefined ? { tool: params.tool } : {}),
+    ...(params.match !== undefined ? { match: params.match } : {}),
+  };
+  return matchAllCapabilityCandidates(inputs, matchOptions);
 }
 
 function adapterKeyOf(item: RepositoryCapabilityItem): string | undefined {

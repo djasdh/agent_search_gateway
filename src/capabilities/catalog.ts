@@ -544,13 +544,20 @@ function addMatchCandidate(
   seen.set(key, makeCandidate(input.item, input.capKey, input.fields, [], input.tieBreak));
 }
 
-function finalizeCandidates(
+function selectMatchedCandidates(
   candidates: Candidate[],
   options: CapabilityMatchOptions,
-): CapabilitySearchResult {
+): Candidate[] {
   const query = typeof options.query === "string" ? options.query.trim() : "";
   const matched = query ? applyMatch(candidates, query, options.match ?? "fuzzy") : candidates;
   matched.sort(compareCandidates);
+  return matched;
+}
+
+function paginateCandidates(
+  matched: readonly Candidate[],
+  options: CapabilityMatchOptions,
+): CapabilitySearchResult {
   const pageSize = normalizeLimit(options.limit);
   const page = normalizePage(options.page);
   const total = matched.length;
@@ -566,14 +573,36 @@ function finalizeCandidates(
   };
 }
 
+function finalizeCandidates(
+  candidates: Candidate[],
+  options: CapabilityMatchOptions,
+): CapabilitySearchResult {
+  return paginateCandidates(selectMatchedCandidates(candidates, options), options);
+}
+
+function matchInputCandidates(
+  inputs: readonly CapabilityMatchCandidate[],
+  options: CapabilityMatchOptions,
+): Candidate[] {
+  const seen = new Map<string, Candidate>();
+  for (const input of inputs) addMatchCandidate(seen, input, options.tool);
+  return selectMatchedCandidates([...seen.values()], options);
+}
+
 /** 对已投影的能力记录复用同一匹配、排序与去重规则；供仓库发现与本地目录共用。 */
 export function matchCapabilityCandidates(
   inputs: readonly CapabilityMatchCandidate[],
   options: CapabilityMatchOptions = {},
 ): CapabilitySearchResult {
-  const seen = new Map<string, Candidate>();
-  for (const input of inputs) addMatchCandidate(seen, input, options.tool);
-  return finalizeCandidates([...seen.values()], options);
+  return paginateCandidates(matchInputCandidates(inputs, options), options);
+}
+
+/** 一次性完成筛选、去重、匹配与排序并返回全量匹配项，供调用方自行分组/分页。 */
+export function matchAllCapabilityCandidates(
+  inputs: readonly CapabilityMatchCandidate[],
+  options: CapabilityMatchOptions = {},
+): CapabilitySearchResult["results"] {
+  return matchInputCandidates(inputs, options).map((candidate) => candidate.item);
 }
 
 /** 在本地搜索源与抓取能力目录中检索；结果只含白名单字段。 */

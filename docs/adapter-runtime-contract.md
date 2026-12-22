@@ -25,7 +25,7 @@ def discover(query='', *, tool=None, match='fuzzy', limit=10, repository=False, 
 - 先按原有规则筛选、匹配、排序、去重，再分页；返回 `{page, page_size, total, total_pages, results}` 结果对象（映射），支持 `result["results"]`、下标、`len`、`bool`、切片与 `json.dumps`。空目录第 1 页可读且 `total_pages=1`；越界抛出 `AsgError`（`code=CAPABILITY_PAGE_OUT_OF_RANGE`），消息包含请求页码、总页数与总条数。不新增搜索 ID 或额外快照。
 - 不指定 `page` 时，直接迭代结果对象保留 `query`/`tool`/`match`/`limit`/`repository` 参数按需读取后续页，`break` 立即停止且不预读下一页，也不重查首页；显式 `page` 仅该页。
 - `group_by="adapter"` 仅支持仓库查询（`repository=True` 或仓库名）：按 `(repository, adapterId)` 聚合，先筛选匹配适配器再按适配器分页，`total` 为匹配适配器数；每条记录保留 `repository` / `adapterId` / `displayName` / `description?` / `available` / `version` / `packageSha256` / `verification` / `requires` / `installed` / `loaded`，`capabilities` 含该适配器全部能力（查询仅命中一项时也保留其余能力），跨仓库同名不合并；聚合记录可直接传给 `install(record)`。默认不传时保持按能力返回；本地 discover 与 MCP 不支持。
-- `repository=False`：只查**本地**能力目录，能力记录字段与现有实现**完全一致**（`tool`、`sourceId`、`displayName`、`description?`、`available`、`capability`），不增加仓库字段，不读取仓库。
+- `repository=False`：只查**本地**能力目录，能力记录字段与现有实现**完全一致**（`tool`、`sourceId`、`displayName`、`description?`、`available`、`capability`），不增加仓库字段，不读取仓库。本地 `tool="object"` 仅列当前宿主已加载插件声明的对象类型（不扫描未加载/未启用插件）；`web@` / `file@` 引用不依赖对象目录，可直接用 `fetch` 读取。
 - `repository=True`：查所有已启用仓库索引；`repository="<name>"`：查指定仓库。静态元数据字段（能力字段与 `repository`、`adapterId`、`version`、`packageSha256`、`verification`、`requires`）取自仓库索引（含有效缓存）；本地状态字段（`installed`、`loaded`、`available`）可读取本地安装收据与当前 Node 宿主状态，但不得下载或执行包、不得探测上游、不得调用 `tools/list`。
 - **多仓独立失败**：每个被请求仓库独立处理。读取/刷新失败时若有上一份有效缓存则回退缓存并记录告警；无有效缓存则记录该仓库失败并跳过；其余仓库候选仍返回；仅当所有被请求仓库都失败时抛错（单仓抛自身错误，多仓按稳定顺序取首个失败码）。日志报告仓库名与错误类别，不泄露凭据。
 - 显式指定未配置或已禁用仓库报 `REPOSITORY_NOT_FOUND`；`repositories.yaml` 声明 schema 不支持报 `REPOSITORY_INVALID`。

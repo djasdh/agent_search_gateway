@@ -369,12 +369,13 @@ describe("本地能力发现：原生商业源与共享状态可用性", () => {
         sourceState: state,
       },
     });
-    const rows = (await bridge(
+    const payload = (await bridge(
       "discover",
       { query: "exa", tool: "search", limit: 50 },
       new AbortController().signal,
-    )) as CapabilityRow[];
-    expect(rows).toEqual(toolResult.structuredContent.results);
+    )) as { page: number; page_size: number; total: number; total_pages: number; results: CapabilityRow[] };
+    expect(payload).toEqual(toolResult.structuredContent);
+    const rows = payload.results;
     expect(rows).toHaveLength(3);
     expect(rows.every((row) => row.sourceId === "gateway.search:exa")).toBe(true);
   });

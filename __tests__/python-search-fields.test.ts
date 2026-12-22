@@ -75,7 +75,7 @@ function createBridgeWithSearch(search: SearchServiceCall) {
     ...(params?.version !== undefined ? { version: params.version } : {}),
     text: "",
   }) as FetchResolveOutcome);
-  const discover = vi.fn(async (): Promise<CapabilitySearchResult> => ({ total: 0, results: [] }));
+  const discover = vi.fn(async (): Promise<CapabilitySearchResult> => ({ page: 1, page_size: 10, total: 0, total_pages: 1, results: [] }));
   const publish = vi.fn(async () => ({ ref: "file@test" }));
   const bridge = createPythonBridge({ search, fetch, resolve, discover, publish });
   return { bridge, fetch, resolve, discover, publish };

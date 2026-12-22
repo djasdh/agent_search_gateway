@@ -542,7 +542,7 @@ interface GatewaySearchError {
 `limit` / `hot` / `timeoutMs`；内部字段统一 camelCase，`SourceCapability` 没有 `options` 字段。
 入口既有搜索接口（`id` / `group` / `name` / `runtime.search` / `capabilities` 等）保持不变。
 
-**本地能力目录元数据**：网关 MCP 只读工具 `search_capabilities` 用于本地检索搜索源与抓取能力目录（`query` 可选、所有模式统一最长 256 字符；`match` 可选 `fuzzy` 默认 Fuse.js 多词 AND / `exact` 忽略大小写 NFKC 完整字段 / `regex` `iu` 限时 50ms；`tool` 可选 `search` / `fetch`；`limit` 1–50 默认 10），不访问上游、不执行搜索 runtime、不自动调用上游 MCP `tools/list`，也不承诺语义模型召回。它使用扩展声明的以下公开元数据：
+**本地能力目录元数据**：网关 MCP 只读工具 `search_capabilities` 用于本地检索搜索源与抓取能力目录（`query` 可选、所有模式统一最长 256 字符；`match` 可选 `fuzzy` 默认 Fuse.js 多词 AND / `exact` 忽略大小写 NFKC 完整字段 / `regex` `iu` 限时 50ms；`tool` 可选 `search` / `fetch` / `object`；`limit` 每页 1–50 默认 10，`page` 默认 1），不访问上游、不执行搜索 runtime、不自动调用上游 MCP `tools/list`，也不承诺语义模型召回。本地 `tool=object` 目录仅列当前宿主已加载插件声明的对象类型（不扫描未加载/未启用插件）；`web@` / `file@` 引用可直接用 `fetch` 读取。它使用扩展声明的以下公开元数据：
 
 - `manifest.search_engines[].description`（缺省回退入口 `engine.description` / `manifest.description`）作为源说明；`displayName` 按 2.5 优先级；入口 `aliases` 进入源目录，既用于能力目录检索，也参与显式选源/路由等源标识解析（精确 `sourceId` 优先，按源名 / 源 ID / 别名唯一匹配，歧义或未知拒绝）。
 - `capabilities(ctx)` 返回项的 `category`、`requiresQuery`、`description`、`aliases`、`examples` 作为类别与能力说明/示例/发现别名；能力未提供 `description` 时回退到类别定义说明。`aliases` 仅用于本地能力目录发现，不参与类别路由；公开展示/说明文本每项或单条示例最多 500 字，`examples` 最多保留 10 条。

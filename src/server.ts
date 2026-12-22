@@ -714,7 +714,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
 
 示例：{"query":"图片","tool":"search"}
 
-关键词搜索图片使用 images 类别；使用已有图片查找相似内容或出处时，查询“以图搜图”，使用 search_by_image 类别。`,
+关键词搜索图片使用 images 类别；使用已有图片查找相似内容或出处时，查询“以图搜图”，使用 search_by_image 类别。object 仅列当前宿主已加载插件声明的对象类型（不扫描未加载插件）；web@ / file@ 引用不依赖对象目录，可直接用 fetch 读取。`,
       inputSchema: {
         query: z
           .string()
@@ -737,7 +737,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         tool: z
           .enum(["search", "fetch", "object"])
           .optional()
-          .describe("限定能力目录：search 搜索源，fetch 抓取源与通用抓取能力，object 只列本地已加载的对象类型（仓库发现与安装由 Python 的 discover(repository=True) 和 install(record) 提供）；省略时全部检索"),
+          .describe("限定能力目录：search 搜索源，fetch 抓取源与通用抓取能力，object 只列本地已加载插件声明的对象类型（web@ / file@ 可直接 fetch；仓库发现与安装由 Python 的 discover(repository=True) 和 install(record) 提供）；省略时全部检索"),
         match: z
           .enum(["regex", "exact", "fuzzy"])
           .optional()

@@ -4,7 +4,7 @@ import { CapabilityPageError, type CapabilitySearchResult } from "../src/capabil
 import type { FetchResolveOutcome, FetchService } from "../src/fetch/service.js";
 import { createPythonBridge } from "../src/python/bridge.js";
 import { runPython } from "../src/python/runner.js";
-import type { SearchOutcome, SearchService } from "../src/search/service-types.js";
+import type { SearchOutcome, SearchServiceCall } from "../src/search/service-types.js";
 
 const PYTHON = process.env.PYTHON ?? "python3";
 
@@ -60,7 +60,7 @@ function paged(params: DiscoverParams): CapabilitySearchResult {
 }
 
 function createHarness() {
-  const search = vi.fn<SearchService["search"]>(
+  const search = vi.fn<SearchServiceCall>(
     async (): Promise<SearchOutcome> => ({ ok: true, text: "", results: [] }),
   );
   const fetch = vi.fn<FetchService["fetch"]>(async () => ({ ok: true, text: "" }));
