@@ -163,6 +163,24 @@ describe("FetchStore", () => {
     expect(store.get(id)).toMatchObject({ id, contentType: "image/png", size: bytes.length });
   });
 
+  it("配额清理移除同哈希旧扩展副本时保留仍存活对象的侧车", () => {
+    const { dir, store } = tmpStore({ maxTotalBytes: 30, ttlMs: 604800000 });
+    const bytes = Buffer.from("same-hash-quota-dup");
+    const fresh = store.put(bytes, meta);
+    const id = createHash("sha256").update(bytes).digest("hex");
+    const subdir = join(dir, id.slice(0, 2));
+    const legacy = join(subdir, `${id}.txt`);
+    writeFileSync(legacy, bytes);
+    const old = (Date.now() - 3600_000) / 1000;
+    utimesSync(legacy, old, old);
+
+    const removed = store.gc(Date.now());
+    expect(removed.removed).toBe(1);
+    expect(existsSync(legacy)).toBe(false);
+    expect(existsSync(fresh.path)).toBe(true);
+    expect(store.get(id)).toMatchObject({ id, contentType: "image/png", size: bytes.length });
+  });
+
   it("stats 汇总文件数与字节数", () => {
     const { store } = tmpStore();
     store.put(Buffer.alloc(10), meta);

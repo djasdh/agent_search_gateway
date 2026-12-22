@@ -86,6 +86,12 @@ interface AliveEntry {
   mtimeMs: number;
 }
 
+interface PendingSidecar {
+  id: string;
+  subdir: string;
+  metaPath: string;
+}
+
 interface GcCounters {
   removed: number;
   freedBytes: number;
@@ -601,23 +607,57 @@ export class FetchStore {
     return createReadStream(ref.path);
   }
 
-  private hasOtherDataFile(subdir: string, id: string): boolean {
-    const names = readDirSafe(subdir);
-    if (!names) return false;
-    const prefix = `${id}.`;
-    return names.some((name) => this.dataCandidate(subdir, id, name, prefix) !== undefined);
-  }
-
-  private removeFile(path: string, metaPath: string, subdir: string, id: string): number {
+  private removeDataFile(
+    path: string,
+    pending: PendingSidecar,
+    pendingSidecars: Map<string, PendingSidecar>,
+  ): number {
     const size = statSafe(path)?.size ?? 0;
     removeQuietly(path);
-    // 同哈希可能因多宿主并发写入不同扩展名而留下多个物理文件；只要仍有
-    // 存活数据，就必须保留共享侧车，否则残留数据将无法再按 ref 读取。
-    if (!this.hasOtherDataFile(subdir, id)) removeQuietly(metaPath);
+    if (!pendingSidecars.has(pending.metaPath)) {
+      pendingSidecars.set(pending.metaPath, pending);
+    }
     return size;
   }
 
-  private collectSubdir(subdir: string, now: number, alive: AliveEntry[]): GcCounters {
+  private remainingDataIds(subdir: string): Set<string> | undefined {
+    const names = readDirSafe(subdir);
+    if (!names) return undefined;
+    const ids = new Set<string>();
+    for (const name of names) {
+      if (!isCandidateName(name)) continue;
+      const dot = name.lastIndexOf(".");
+      if (!isDataExt(name.slice(dot))) continue;
+      const stat = statSafe(join(subdir, name));
+      if (stat && !stat.isFile()) continue;
+      ids.add(name.slice(0, dot));
+    }
+    return ids;
+  }
+
+  /** 按目录一次复核待删侧车；目录读取失败时保留全部侧车，等待下次清理。 */
+  private removePendingSidecars(pending: Map<string, PendingSidecar>): void {
+    const byDir = new Map<string, PendingSidecar[]>();
+    for (const item of pending.values()) {
+      const items = byDir.get(item.subdir);
+      if (items) items.push(item);
+      else byDir.set(item.subdir, [item]);
+    }
+    for (const [subdir, items] of byDir) {
+      const remaining = this.remainingDataIds(subdir);
+      if (!remaining) continue;
+      for (const item of items) {
+        if (!remaining.has(item.id)) removeQuietly(item.metaPath);
+      }
+    }
+  }
+
+  private collectSubdir(
+    subdir: string,
+    now: number,
+    alive: AliveEntry[],
+    pending: Map<string, PendingSidecar>,
+  ): GcCounters {
     const files = readDirSafe(subdir);
     if (!files) return { removed: 0, freedBytes: 0 };
     const counters: GcCounters = { removed: 0, freedBytes: 0 };
@@ -627,14 +667,19 @@ export class FetchStore {
       const stat = statSafe(path);
       if (!stat || !stat.isFile()) continue;
       const dot = f.lastIndexOf(".");
-      const metaPath = this.sidecarPath(subdir, f.slice(0, dot));
+      const id = f.slice(0, dot);
+      const metaPath = this.sidecarPath(subdir, id);
       if (now - stat.mtimeMs > this.ttlMs) {
-        counters.freedBytes += this.removeFile(path, metaPath, subdir, f.slice(0, dot));
+        counters.freedBytes += this.removeDataFile(
+          path,
+          { id, subdir, metaPath },
+          pending,
+        );
         counters.removed += 1;
         continue;
       }
       alive.push({
-        id: f.slice(0, dot),
+        id,
         subdir,
         path,
         metaPath,
@@ -645,7 +690,10 @@ export class FetchStore {
     return counters;
   }
 
-  private enforceQuota(alive: AliveEntry[]): GcCounters {
+  private enforceQuota(
+    alive: AliveEntry[],
+    pending: Map<string, PendingSidecar>,
+  ): GcCounters {
     let total = alive.reduce((acc, e) => acc + e.size, 0);
     if (!(total > this.maxTotalBytes)) return { removed: 0, freedBytes: 0 };
     const target = Math.floor(this.maxTotalBytes * GC_KEEP_RATIO);
@@ -653,7 +701,11 @@ export class FetchStore {
     // 最旧的先删（LRU）
     alive.sort((a, b) => a.mtimeMs - b.mtimeMs);
     for (const e of alive) {
-      const freed = this.removeFile(e.path, e.metaPath, e.subdir, e.id);
+      const freed = this.removeDataFile(
+        e.path,
+        { id: e.id, subdir: e.subdir, metaPath: e.metaPath },
+        pending,
+      );
       total -= freed;
       counters.freedBytes += freed;
       counters.removed += 1;
@@ -668,16 +720,18 @@ export class FetchStore {
     if (!subdirs) return { removed: 0, freedBytes: 0 };
 
     const alive: AliveEntry[] = [];
+    const pendingSidecars = new Map<string, PendingSidecar>();
     let removed = 0;
     let freedBytes = 0;
     for (const sub of subdirs) {
-      const counts = this.collectSubdir(join(this.dir, sub), now, alive);
+      const counts = this.collectSubdir(join(this.dir, sub), now, alive, pendingSidecars);
       removed += counts.removed;
       freedBytes += counts.freedBytes;
     }
-    const quota = this.enforceQuota(alive);
+    const quota = this.enforceQuota(alive, pendingSidecars);
     removed += quota.removed;
     freedBytes += quota.freedBytes;
+    this.removePendingSidecars(pendingSidecars);
 
     if (removed > 0) {
       this.logger?.info(
