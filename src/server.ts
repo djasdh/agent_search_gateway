@@ -543,7 +543,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
   server.registerTool(
     "search_capabilities",
     {
-      description: `查询当前可用的搜索来源、抓取来源及对象能力。支持关键词模糊匹配、精确匹配和正则匹配。
+      description: `查询当前本地可用的搜索来源、抓取来源及对象能力。支持关键词模糊匹配、精确匹配和正则匹配。
 
 示例：{"query":"图片","tool":"search"}
 
@@ -564,7 +564,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         tool: z
           .enum(["search", "fetch", "object"])
           .optional()
-          .describe("限定能力目录：search 搜索源，fetch 抓取源与通用抓取能力，object V2 对象声明；省略时全部检索"),
+          .describe("限定能力目录：search 搜索源，fetch 抓取源与通用抓取能力，object 只列本地已加载的对象类型（仓库发现与安装由 Python 的 discover(repository=True) 和 install(record) 提供）；省略时全部检索"),
         match: z
           .enum(["regex", "exact", "fuzzy"])
           .optional()
@@ -634,14 +634,14 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         image_path: z
           .string()
           .optional()
-          .describe("以图搜图：本地图片路径（网关可读），与 query 里的图片 URL / file@ 引用二选一；需配合 search_capabilities（tool=\"search\"）中无需关键词的以图搜图类别；仅 publish 启用且实际选中需要公网图床的源时发布"),
+          .describe("以图搜图：网关可读取的本地图片路径，无需预先调用 publish()，与 query 里的图片 URL / file@ 引用二选一；需配合 search_capabilities（tool=\"search\"）中无需关键词的以图搜图类别；仅 publish 启用且实际选中需要公网图床的源时发布"),
         language: z.string().optional().describe("语言代码，如 en/zh-CN，省略时使用源默认值"),
         safesearch: z.enum(["0", "1", "2"]).optional().describe("安全搜索：0 无/1 中/2 严"),
         categories: z.string().optional().describe("搜索类别，逗号分隔；使用 search_capabilities 返回的 capability.category，或“源标识:类别”限定显式源；扩展注册的类别也可直接使用"),
         engines: z.string().optional().describe("显式源集合，逗号分隔，使用 search_capabilities 返回的 sourceId（支持具名子源）；未知或歧义源在出站前报错，不回退到同名引擎"),
         scope: searchScopeSchema
           .optional()
-          .describe("限定在该对象内搜索；仅对象所属 V2 插件且该对象类型声明 searchable:true 时可用，不支持、版本不符或选源冲突时拒绝且不回退全局搜索"),
+          .describe("限定在该对象内搜索；依赖已加载且该类型声明 searchable:true 的对象插件，不支持、版本不符或选源冲突时拒绝且不回退全局搜索"),
         match: z.enum(["fuzzy"]).optional().describe("可选匹配模式：fuzzy 按能力目录近似匹配 engines/categories 并自动生成安全的查询变体；省略时保持精确"),
         variants: z.array(z.string().refine((v) => v.trim().length > 0, "不能为空")).max(3).optional().describe("可选额外查询变体（最多 3 个非空字符串），与原 query 去重后真实多次检索并统一融合/计费/limit"),
         min_score: z.number().min(0).max(1).optional().describe("最低相关度分数 0-1"),
