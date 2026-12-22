@@ -2,7 +2,7 @@
  * DeepSeek 通用搜索上游客户端。
  *
  * 两种模式：
- * - `raw`：POST /search，官方 rerank_score 只用于源内排序 / min_score；
+ * - `raw`：POST /search，官方 rerank_score 只用于源内排序；
  * - `harness`：模拟 DeepSeek Harness 的 Messages + `deepseek_web_search` 工具，
  *   无原始分，结果按返回顺序交给融合层做名次归一化。
  *
@@ -29,8 +29,6 @@ export interface DeepSeekRawOptions {
   limit: number;
   needContent: boolean;
   localization: string;
-  /** 兼容旧调用；源内不再按 rerank_score 过滤，min_score 统一在聚合后按展示分执行。 */
-  minScore?: number;
   signal?: AbortSignal;
 }
 
@@ -250,7 +248,7 @@ interface MappedRawItem {
   hit: WebHit;
   /**
    * 仅用于该源内部的候选排序；上游未给 rerank_score 时取中性次序分 0.5。
-   * 这不是来源原始分，不写入候选 score；min_score 也不据它过滤缺失分项。
+   * 这不是来源原始分，不写入候选 score。
    */
   sortScore: number;
 }

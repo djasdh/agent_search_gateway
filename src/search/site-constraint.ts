@@ -15,6 +15,7 @@ export interface SiteConstraintFilterResult {
 const SITE_PREFIX = "site:";
 const LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const IPV4_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const BRACKETED_HOST_PATTERN = /^\[[^\]]+\]$/;
 const FORBIDDEN_DOMAIN_CHARS = /[/\\@*?#]/;
 
 function validLabels(host: string): boolean {
@@ -22,8 +23,14 @@ function validLabels(host: string): boolean {
   return host.split(".").every((label) => LABEL_PATTERN.test(label));
 }
 
+function hasPortSyntax(raw: string): boolean {
+  if (!raw.includes(":")) return false;
+  // 只允许方括号 IPv6 自带冒号；裸域名后的 :port / 尾部空端口都不是域名字法。
+  return !BRACKETED_HOST_PATTERN.test(raw);
+}
+
 function allowedDomainChars(raw: string): boolean {
-  if (raw.length === 0) return false;
+  if (raw.length === 0 || hasPortSyntax(raw)) return false;
   return !FORBIDDEN_DOMAIN_CHARS.test(raw) && !raw.includes("://");
 }
 
@@ -87,7 +94,9 @@ function hostMatchesDomain(host: string, domain: string): boolean {
 export function urlMatchesDomain(url: string | undefined, domain: string): boolean {
   if (!url) return false;
   try {
-    return hostMatchesDomain(new URL(url).hostname, domain);
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    return hostMatchesDomain(parsed.hostname, domain);
   } catch {
     return false;
   }

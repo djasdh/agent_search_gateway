@@ -205,7 +205,7 @@ describe("searchDeepSeekRaw", () => {
     expect(failed.billing).toEqual({ usage: [{ unit: "requests", amount: 0 }] });
   });
 
-  it("minScore 不在源内按 rerank_score 过滤，源结果与缺失分原样交给聚合层", async () => {
+  it("raw 源内不做 min_score 过滤，源结果与缺失分原样交给聚合层", async () => {
     stubFetch(() =>
       jsonResponse({
         results: [
@@ -215,7 +215,7 @@ describe("searchDeepSeekRaw", () => {
         ],
       }),
     );
-    const res = await searchDeepSeekRaw("q", rawOptions({ minScore: 0.5 }));
+    const res = await searchDeepSeekRaw("q", rawOptions());
     expect(res.ok).toBe(true);
     if (!res.ok) return;
     expect(res.results.map((r) => r.ref)).toEqual([

@@ -39,7 +39,7 @@ describe("网页源构造与候选清洗", () => {
       { url: "https://low.example/", score: 0.3 },
       { url: "https://high.example/", score: 0.8 },
       { url: "https://other.test" },
-    ], { minScore: 0.5 });
+    ]);
     expect(out.results.map((r) => r.score)).toEqual([0.3, 0.8, undefined]);
     expect(out.results.map((r) => r.origins[0].rank)).toEqual([1, 2, 3]);
   });

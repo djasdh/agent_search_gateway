@@ -3,8 +3,6 @@ import { parseRef } from "../engines/ref.js";
 import { splitCandidate, unitIdentity, type SearchUnit } from "./candidate.js";
 
 export interface CleanOptions {
-  /** 兼容旧调用；清洗阶段不按源内分过滤，min_score 统一在聚合后按最终展示分执行。 */
-  minScore?: number;
   shouldBlock?: (hostname: string) => boolean;
   sourceName?: string;
   /** 仅内置聚合适配器提供真实子引擎，外部展示标签不参与加权。 */

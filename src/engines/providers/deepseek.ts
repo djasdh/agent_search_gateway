@@ -2,7 +2,7 @@
  * DeepSeek 通用上游 provider：仅声明 general 类别能力；
  * 是否与 SearXNG 并发由类别角色策略（routing）决定，而非硬编码。
  *
- * - `raw`：调用 DeepSeek Search API，官方 rerank_score 用于源内排序 / min_score；
+ * - `raw`：调用 DeepSeek Search API，官方 rerank_score 用于源内排序；
  * - `harness`：模拟 DeepSeek Harness 的 Messages + `deepseek_web_search`，无原始分。
  *
  * 运行期 secrets 已解析；CLI 的 available() 可能拿到 `env:NAME` 原文，需再解析一次。

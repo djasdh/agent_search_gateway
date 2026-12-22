@@ -388,7 +388,7 @@ const searchDeepseekHarnessSchema = z
 /**
  * DeepSeek 通用上游（默认关闭）。
  *
- * - raw：调用 Search API，官方分只用于源内排序 / min_score；
+ * - raw：调用 Search API，官方分只用于源内排序；
  * - harness：Messages + `deepseek_web_search`，无原始分。
  */
 const searchDeepseekSchema = z

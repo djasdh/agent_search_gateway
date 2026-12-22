@@ -16,6 +16,7 @@ import {
   type SearchMetrics,
   type SearchOutcome,
 } from "../src/search/service.js";
+import { parseSiteConstraint, urlMatchesDomain } from "../src/search/site-constraint.js";
 import { makeSecrets, makeSettings, searchServiceDeps } from "./helpers/settings.js";
 
 const silentLogger = new Logger("error");
@@ -243,13 +244,42 @@ describe("site: 域名约束（#11）", () => {
       },
     ]);
 
-    for (const query of ["site: foo", "site:*.example.com foo"]) {
+    for (const query of ["site: foo", "site:*.example.com foo", "site:example.com:80 foo", "site:example.com: foo"]) {
       const outcome = await service.search({ query, numResults: 5 });
       expect(outcome.ok, outcome.text).toBe(true);
       expect(urlsOf(outcome)).toEqual(["https://a.example/1", "https://b.example/2"]);
       expect(outcome.text).toContain("无法识别 site:");
       expect(outcome.text).toContain("未执行");
     }
+  });
+
+  it("带端口或尾部空端口的 site: 不会因 URL 规范化被当成裸域名", () => {
+    for (const token of ["site:example.com:80", "site:example.com:", "site:example.com:443"]) {
+      expect(parseSiteConstraint(`${token} query`)).toEqual({
+        domains: [],
+        invalidTokens: [token],
+      });
+    }
+  });
+
+  it("保留合法 IPv6 的 site: 约束", () => {
+    expect(parseSiteConstraint("site:[2001:DB8::1] query")).toEqual({
+      domains: ["[2001:db8::1]"],
+      invalidTokens: [],
+    });
+    expect(parseSiteConstraint("site:[2001:db8::1]:80 query")).toEqual({
+      domains: [],
+      invalidTokens: ["site:[2001:db8::1]:80"],
+    });
+    expect(urlMatchesDomain("http://[2001:db8::1]/a", "[2001:db8::1]")).toBe(true);
+    expect(urlMatchesDomain("https://[2001:db8::2]/a", "[2001:db8::1]")).toBe(false);
+  });
+
+  it("urlMatchesDomain 仅匹配 HTTP(S) URL，排除 ftp 等协议", () => {
+    expect(urlMatchesDomain("ftp://example.com/file", "example.com")).toBe(false);
+    expect(urlMatchesDomain("ftp://docs.example.com/file", "example.com")).toBe(false);
+    expect(urlMatchesDomain("http://example.com/a", "example.com")).toBe(true);
+    expect(urlMatchesDomain("https://docs.example.com/a", "example.com")).toBe(true);
   });
 });
 
