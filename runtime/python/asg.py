@@ -466,13 +466,15 @@ def _fetch_bounded_int(value, label, minimum, maximum):
     return value
 
 
-def fetch(url, *, offset=0, max_chars=None, **kwargs):
-    """按 URL 抓取内容，或按 resolve 语义读取对象引用。
+def fetch(target, *, offset=0, max_chars=None, **kwargs):
+    """按 target 抓取 URL 内容，或按 resolve 语义读取对象引用。
 
     参数:
-        url: 必填非空白字符串。http/https 等带 scheme 的 URL（即使包含 @）走抓取
-            路径；对象引用（如 ns@addr）、含 ref/version 的 Mapping，或传入
-            match/candidates 时走 resolve 语义，参数与返回值同 resolve。
+        target: 必填。普通 http/https 等带 scheme 的 URL 字符串（即使包含 @）走
+            抓取路径；对象引用（如 book@123、ns@addr、web@URL）、含 ref/version
+            的 Mapping（如 search 候选 rows[0]），或传入 match/candidates 时走
+            resolve 语义，参数与返回值同 resolve。可位置传入或写 target=；旧
+            url= 不保留别名。
         source: 可选，仅普通 URL 抓取有效；指定优先抓取源。必须是非空 sourceId
             字符串，或 discover(tool="fetch") 返回的能力记录（只提取 sourceId，
             其他字段忽略）；其他类型记录、安装回执和 None 会被明确拒绝。省略时
@@ -487,7 +489,8 @@ def fetch(url, *, offset=0, max_chars=None, **kwargs):
             完整 search 候选的 version=None 按未提供处理，显式 version=None 仍拒绝。
 
     普通 URL 抓取接受 source、offset、max_chars；对象读取不接受 source，
-    也不接受 offset、max_chars，其他未知关键字参数会被严格拒绝。
+    也不接受 offset、max_chars，其他未知关键字参数会被严格拒绝。内部桥接
+    仍以 url 字段传递普通 URL。
 
     返回:
         dict：URL 抓取返回后端抓取结果对象（含 ok=True 与 text 等字段）；发生
@@ -503,20 +506,26 @@ def fetch(url, *, offset=0, max_chars=None, **kwargs):
         失败时抛出 RuntimeError，带稳定错误码时为 AsgError（可用 .code 读取，例如 FETCH_SOURCE_INVALID）。
 
     示例:
-        first = fetch("https://example.com", max_chars=650)
-        print(first["text"])
-        if first.get("next_offset") is not None:
-            second = fetch("https://example.com", offset=first["next_offset"], max_chars=650)
+        page = fetch("https://example.com", max_chars=650)
+        print(page["text"])
+        if page.get("next_offset") is not None:
+            next_page = fetch("https://example.com", offset=page["next_offset"], max_chars=650)
+
+        book = fetch("book@123")             # 对象引用 / Mapping 均走 resolve
+        same = fetch(target="book@123")
+        hit = fetch(rows[0])
     """
-    if _fetch_uses_resolve(url, kwargs):
+    if "url" in kwargs:
+        raise TypeError("fetch 的公开参数已改为 target，不支持 url 别名")
+    if _fetch_uses_resolve(target, kwargs):
         if "source" in kwargs:
             raise ValueError("fetch 的对象读取不接受 source")
         if offset != 0:
             kwargs["offset"] = offset
         if max_chars is not None:
             kwargs["max_chars"] = max_chars
-        return resolve(url, **kwargs)
-    params = {"url": url, **kwargs}
+        return resolve(target, **kwargs)
+    params = {"url": target, **kwargs}
     if "source" in params:
         params["source"] = _fetch_source(params["source"])
     offset = _fetch_bounded_int(offset, "offset", 0, _FETCH_SAFE_INT_MAX)

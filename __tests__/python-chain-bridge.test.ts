@@ -1,4 +1,6 @@
+import { readFileSync } from "node:fs";
 import { cwd } from "node:process";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import type { CapabilitySearchResult } from "../src/capabilities/catalog.js";
 import type {
@@ -333,6 +335,90 @@ describe("Python 真实桥接：fetch/resolve 对象语义", () => {
       { method: "resolve", params: { ref: "chain@item=2" } },
       { method: "resolve", params: { ref: "chain@item=3" } },
     ]);
+  });
+});
+
+describe("Python 真实桥接：fetch 公开参数 target", () => {
+  it("位置/关键字 target、对象引用、web@ 与候选 Mapping 保持原路由", async () => {
+    const harness = createHarness();
+    const code = [
+      "from asg import fetch",
+      "rows = [{'ref': 'book@789', 'text': '候选', 'version': 'v1'}]",
+      "a = fetch('https://example.com/a')",
+      "b = fetch(target='https://example.com/b')",
+      "c = fetch('book@123')",
+      "d = fetch(target='book@123')",
+      "e = fetch(rows[0])",
+      "f = fetch('web@https://example.org/')",
+      "assert a['ok'] and b['ok'], (a, b)",
+      "assert [c['ref'], d['ref'], e['ref'], f['ref']] == [",
+      "    'book@123', 'book@123', 'book@789', 'web@https://example.org/'",
+      "], (c, d, e, f)",
+      "print('target_routing_ok')",
+    ].join("\n");
+
+    const { result, seen } = await runIn(harness, code);
+
+    expectPyOk(result, "target_routing_ok\n");
+    expect(harness.fetch).toHaveBeenCalledTimes(2);
+    expect(seen).toEqual([
+      { method: "fetch", params: { url: "https://example.com/a" } },
+      { method: "fetch", params: { url: "https://example.com/b" } },
+      { method: "resolve", params: { ref: "book@123" } },
+      { method: "resolve", params: { ref: "book@123" } },
+      { method: "resolve", params: { ref: "book@789", version: "v1" } },
+      { method: "resolve", params: { ref: "web@https://example.org/" } },
+    ]);
+  });
+
+  it("旧 url= 关键字不保留别名且不调用宿主", async () => {
+    const harness = createHarness();
+    const code = [
+      "from asg import fetch",
+      "calls = [",
+      "    lambda: fetch(url='https://example.com/a'),",
+      "    lambda: fetch('https://example.com/a', url='https://example.com/b'),",
+      "    lambda: fetch('book@123', url='book@456'),",
+      "]",
+      "for call in calls:",
+      "    try:",
+      "        call()",
+      "    except TypeError:",
+      "        pass",
+      "    else:",
+      "        raise AssertionError('旧 url 别名未拒绝')",
+      "print('url_alias_rejected')",
+    ].join("\n");
+
+    const { result, seen } = await runIn(harness, code);
+
+    expectPyOk(result, "url_alias_rejected\n");
+    expect(seen).toEqual([]);
+    expect(harness.fetch).not.toHaveBeenCalled();
+    expect(harness.resolve).not.toHaveBeenCalled();
+  });
+
+  it("help(fetch) 与 docs/python.md 展示 target 用法并注明旧 url 无别名", async () => {
+    const harness = createHarness();
+    const { result, seen } = await runIn(harness, [
+      "import contextlib, io",
+      "from asg import fetch",
+      "buf = io.StringIO()",
+      "with contextlib.redirect_stdout(buf):",
+      "    help(fetch)",
+      "text = buf.getvalue()",
+      "for word in ('target', 'book@123', 'web@', 'rows[0]', '不保留别名'):",
+      "    assert word in text, (word, text)",
+      "print('help_target_ok')",
+    ].join("\n"));
+
+    expectPyOk(result, "help_target_ok\n");
+    expect(seen).toEqual([]);
+    const docs = readFileSync(fileURLToPath(new URL("../docs/python.md", import.meta.url)), "utf8");
+    expect(docs).toContain("### `fetch(target, *, offset=0, max_chars=None, **kwargs)`");
+    for (const word of ["`target=`", "旧 `url=` 不保留别名", "fetch(rows[0])", "book@123"]) {
+      expect(docs).toContain(word);
+    }
   });
 });
 

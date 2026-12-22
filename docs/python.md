@@ -287,7 +287,9 @@ for row in search("关键词", limit=5):
 
 只读取指定页而不从头迭代：先保留上一页结果中的 `search_id`，再调用 `search(search_id, page=2)`；此时只返回该页并只迭代该页，并可直接与 `fields` 组合：`search(search_id, page=2, fields=["title", "url"])`。省略 `page` 时始终执行新搜索，即使 `query` 是搜索 ID。没有分页元数据的旧版桥接响应仍保持原候选列表（同样支持 `fields` 本地投影）。
 
-### `fetch(url, *, offset=0, max_chars=None, **kwargs)`
+### `fetch(target, *, offset=0, max_chars=None, **kwargs)`
+
+`fetch` 的公开参数名为 `target`，支持位置参数或 `target=` 关键字；旧 `url=` 不保留别名并会报错。`target` 可以是普通 HTTP(S) URL 字符串、对象引用（如 `book@123` 或 `web@...`）或候选映射（如 `fetch(rows[0])`）；普通 URL 内部仍以 `url` 字段桥接。
 
 直接传入 HTTP(S) URL 时按[抓取选源规则](fetch-plugin-contract.md#普通-url-的选源与回退)分发，路径或查询中的 `@` 不改变分发。已加载的平台插件可以用 MCP、HTTP 接口或本机 CLI 完成抓取；没有平台插件接管时，网关按 `fetch.distribution` 依次尝试启用的原生商业抓取源 `native:tavily` / `native:firecrawl`，最后使用内置 Web 抓取兜底。返回后端 `FetchOutcome`（含 `ok: true` 与 `text`），失败时抛出 `RuntimeError`。
 
@@ -314,7 +316,7 @@ for code, count in result.get("errorCounts", {}).items():
 
 回退成功（含插件回退、原生源回退或 Web 兜底）只在正文外附加 `errorCounts`，正文 `text` 不混入错误信息，不列来源失败详情；全部失败时异常消息按尝试顺序列出各来源的 ID、错误码和原因。所有尝试共用调用方取消与 `fetch.timeout_ms` 整次总期限，原生源自身 `timeout_ms` 默认 5000 ms 且不能延长总期限。
 
-传入 `namespace@address`、候选映射或指定模糊候选时复用 `resolve` 的参数与返回契约，包括版本检查。对象读取失败不回退到 URL 抓取。注意：`fetch("web@https://example.org/")` 和读取含此 `ref` 的搜索候选都走保留的 `web@` 对象路径，直达内置 Web 抓取，跳过 URL 插件与原生商业抓取。
+传入 `namespace@address`（如 `book@123`、`web@https://...`）、候选映射（如 search 返回的 `rows[0]`）或指定模糊候选时复用 `resolve` 的参数与返回契约，包括版本检查；也可写 `fetch(target=...)`。对象读取失败不回退到 URL 抓取。注意：`fetch("web@https://example.org/")` 和读取含此 `ref` 的搜索候选都走保留的 `web@` 对象路径，直达内置 Web 抓取，跳过 URL 插件与原生商业抓取。
 
 ### `resolve(ref, **kwargs)`
 
