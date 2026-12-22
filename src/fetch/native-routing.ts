@@ -28,7 +28,7 @@ export type NativeSelection =
   | { ok: false; stateFault: NativeStateStage };
 
 export type NativeFetchRunResult =
-  | { status: "success"; text: string; truncated?: boolean; attempts: NativeAttemptFailure[] }
+  | { status: "success"; text: string; source: string; truncated?: boolean; attempts: NativeAttemptFailure[] }
   | { status: "failed"; attempts: NativeAttemptFailure[] }
   | { status: "invalid"; reason: NativeSourceInvalidReason }
   | { status: "state_fault"; stage: NativeStateStage }
@@ -137,7 +137,7 @@ export function nativeAttemptBudgetMs(providerTimeoutMs: number, remainingMs: nu
 }
 
 type AttemptOutcome =
-  | { kind: "success"; text: string; truncated?: boolean }
+  | { kind: "success"; text: string; source: string; truncated?: boolean }
   | { kind: "failure"; failure: NativeAttemptFailure }
   | { kind: "invalid" }
   | { kind: "state_fault"; stage: NativeStateStage }
@@ -170,6 +170,7 @@ function resultOutcome(result: NativeFetchResult, ctx: AttemptContext, policy: S
     return {
       kind: "success",
       text: result.text,
+      source: ctx.candidate.provider.id,
       ...truncatedFlag(result.truncated),
     };
   }
@@ -231,6 +232,7 @@ function runResultFor(outcome: Exclude<AttemptOutcome, { kind: "failure" } | { k
     return {
       status: "success",
       text: outcome.text,
+      source: outcome.source,
       ...truncatedFlag(outcome.truncated),
       attempts,
     };

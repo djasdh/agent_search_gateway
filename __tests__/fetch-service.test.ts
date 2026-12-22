@@ -634,7 +634,7 @@ describe("普通 URL 来源选择与插件回退", () => {
     cfg.plugins.registry = createFetchProviderRegistry([first, second]);
     const svc = createFetchService(cfg, silentLogger);
     const r = await svc.fetch({ url: "https://lazy.example/page" });
-    expect(r).toEqual({ ok: true, text: "first-body", offset: 0, next_offset: null, truncated: false });
+    expect(r).toEqual({ ok: true, text: "first-body", source: "first", url: "https://lazy.example/page", offset: 0, next_offset: null, truncated: false });
     expect(laterHooks).toBe(0);
   });
 
@@ -801,7 +801,7 @@ describe("普通 URL 来源选择与插件回退", () => {
       url: "https://prefer-stop.example/page",
       source: "target",
     });
-    expect(r).toEqual({ ok: true, text: "target", offset: 0, next_offset: null, truncated: false });
+    expect(r).toEqual({ ok: true, text: "target", source: "target", url: "https://prefer-stop.example/page", offset: 0, next_offset: null, truncated: false });
     expect(laterHooks).toBe(0);
   });
 
@@ -1257,13 +1257,14 @@ describe("fetch.files_route=false 产物引用", () => {
       );
       const r = await svc.resolve(`web@${targetBase}/binary`);
       expect(r.ok).toBe(true);
-      const data = String(r.data);
-      const id = /sha256：([0-9a-f]{64})/.exec(data)?.[1];
+      expect(r).not.toHaveProperty("data");
+      const text = String(r.text);
+      const id = /sha256：([0-9a-f]{64})/.exec(text)?.[1];
       expect(id).toBeTruthy();
-      expect(data).toContain(`file@${id!}`);
-      expect(data).not.toContain("/files/");
-      expect(data).not.toContain("本地路径");
-      expect(data).not.toContain(dir);
+      expect(text).toContain(`file@${id!}`);
+      expect(text).not.toContain("/files/");
+      expect(text).not.toContain("本地路径");
+      expect(text).not.toContain(dir);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1414,9 +1415,10 @@ describe("对象读取 resolve", () => {
     expect(r.ok).toBe(true);
     expect(r.ref).toBe(ref);
     expect(r.type).toBe("web.page");
-    expect(r.data).toContain("普通页");
+    expect(r).not.toHaveProperty("data");
     expect(r.text).toContain("普通页");
     expect(r.text).not.toContain("URL 插件接管");
+    expect(r).toMatchObject({ source: "builtin:web", offset: 0, next_offset: null, truncated: false });
     expect(providerCalls).toBe(0);
 
     const failed = await svc.resolve(`web@${targetBase}/missing404`);
@@ -1431,11 +1433,12 @@ describe("对象读取 resolve", () => {
       const svc = createFetchService(makeConfig(), silentLogger, undefined, store);
       const r = await svc.resolve(`web@${targetBase}/binary`);
       expect(r.ok).toBe(true);
-      expect(typeof r.data).toBe("string");
-      const data = String(r.data);
-      expect(data).not.toContain(dir);
-      expect(data).not.toContain("本地路径");
-      expect(data).toContain("sha256");
+      expect(r).not.toHaveProperty("data");
+      expect(typeof r.text).toBe("string");
+      const text = String(r.text);
+      expect(text).not.toContain(dir);
+      expect(text).not.toContain("本地路径");
+      expect(text).toContain("sha256");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1669,8 +1672,9 @@ describe("对象读取 resolve", () => {
     const svc = createFetchService(cfg, silentLogger);
     const web = await svc.resolve(`web@${targetBase}/normal`);
     expect(web.ok).toBe(true);
-    expect(web.data).toContain("普通页");
-    expect(web.data).not.toContain("override");
+    expect(web).not.toHaveProperty("data");
+    expect(web.text).toContain("普通页");
+    expect(web.text).not.toContain("override");
 
     const file = await svc.resolve("file@deadbeef");
     expect(file.ok).toBe(false);

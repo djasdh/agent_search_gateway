@@ -98,6 +98,10 @@ export interface FetchOutcome {
   text: string;
   /** 仅回退到后续插件成功后存在：按前面失败的错误码汇总次数。 */
   errorCounts?: Record<string, number>;
+  /** 普通 URL 与 web@ 成功时的实际来源：插件 id、native:<vendor> 或 builtin:web。 */
+  source?: string;
+  /** 成功时可知的 URL（重定向/插件/渲染后的最终 URL，缺省为请求 URL）。 */
+  url?: string;
   /** 可续读文本成功时的起始码点偏移。 */
   offset?: number;
   /** 可续读文本成功时的下一段偏移；没有更多内容时为 null。 */
@@ -122,10 +126,14 @@ export interface FetchService {
 
 export interface FetchResolveParams {
   version?: string;
+  /** 仅 web@：起始 Unicode 码点偏移（默认 0）；其他对象忽略。 */
+  offset?: number;
+  /** 仅 web@：每段最大 Unicode 码点数；其他对象忽略。 */
+  maxChars?: number;
   signal?: AbortSignal;
 }
 
-/** 对象读取结果：成功时含网关补齐的 ref 与插件 data，失败时沿用 FetchOutcome 错误格式。 */
+/** 对象读取结果：成功时含网关补齐的 ref；web@ 仅交付 text 与分页元数据，不再重复 data，失败时沿用 FetchOutcome 错误格式。 */
 export interface FetchResolveOutcome extends FetchOutcome, SafeErrorMetadata {
   ref: string;
   type?: string;
@@ -169,6 +177,16 @@ function errorMessageOf(error: unknown): string {
 
 function withSourceTruncated(outcome: FetchRunOutcome, truncated: boolean): FetchRunOutcome {
   return truncated ? { ...outcome, sourceTruncated: true } : outcome;
+}
+
+/** 成功结果补齐实际来源与可知 URL；已有更精确值（如渲染后最终 URL）时不覆盖。 */
+function withSuccessMeta(outcome: FetchRunOutcome, source: string, url: string): FetchRunOutcome {
+  if (!outcome.ok) return outcome;
+  return {
+    ...outcome,
+    ...(outcome.source === undefined ? { source } : {}),
+    ...(outcome.url === undefined ? { url } : {}),
+  };
 }
 
 /** 先拿到完整文本，再按 offset/maxChars 做唯一一次分页切片；二进制元数据不切片。 */
@@ -314,11 +332,14 @@ function nativeProvidersFor(nativeDeps: FetchServiceDeps["native"]): readonly Na
 
 type NativeNonFailureRunResult = Exclude<NativeFetchRunResult, { status: "failed" | "state_fault" }>;
 
-function nativeNonFailureOutcome(result: NativeNonFailureRunResult, explicitId: string | undefined, timeoutMs: number): FetchRunOutcome {
+function nativeNonFailureOutcome(result: NativeNonFailureRunResult, explicitId: string | undefined, timeoutMs: number, url: string): FetchRunOutcome {
   if (result.status === "invalid") return sourceInvalidOutcome(explicitId ?? "native", result.reason);
   if (result.status === "canceled") return canceledFetchOutcome();
   if (result.status === "timedOut") return timedOutFetchOutcome(timeoutMs);
-  const success = withSourceTruncated({ ok: true, text: result.text }, result.truncated === true);
+  const success = withSourceTruncated(
+    { ok: true, text: result.text, source: result.source, url },
+    result.truncated === true,
+  );
   return fallbackSuccessOutcome(success, result.attempts);
 }
 
@@ -497,12 +518,13 @@ interface BrowserRenderOutcome {
   ok: boolean;
   /** 渲染后的 markdown（不含“浏览器渲染获取”注释，便于比较正文长度）。 */
   text?: string;
+  url?: string;
   mode?: BrowserEngine;
   errors: string[];
 }
 
 type BrowserStep =
-  | { kind: "done"; text: string; mode: BrowserEngine }
+  | { kind: "done"; text: string; url?: string; mode: BrowserEngine }
   | { kind: "retry"; error: string }
   | { kind: "canceled" };
 
@@ -517,6 +539,7 @@ interface HtmlDirectPage {
   analysis: JsShellAnalysis;
   plugin: string | undefined;
   sourceTruncated: boolean;
+  url: string;
 }
 
 interface FetchRunContext {
@@ -540,6 +563,28 @@ function buildRunContext(
     logUrl: safeLogUrl(params.url),
     provider: undefined,
     hideLocalPath,
+  };
+}
+
+
+interface ChosenBrowserContent {
+  text: string;
+  url: string;
+  sourceTruncated: boolean;
+  useRendered: boolean;
+}
+
+function chooseBrowserContent(page: HtmlDirectPage, rendered: BrowserRenderOutcome): ChosenBrowserContent {
+  const renderedText = rendered.text ?? "";
+  const useRendered = countVisibleChars(renderedText) > countVisibleChars(page.full);
+  if (!useRendered) {
+    return { text: page.full, url: page.url, sourceTruncated: page.sourceTruncated, useRendered };
+  }
+  return {
+    text: renderedText + RENDER_NOTE,
+    url: rendered.url ?? page.url,
+    sourceTruncated: false,
+    useRendered,
   };
 }
 
@@ -618,10 +663,9 @@ export function createFetchService(
     ctx: FetchRunContext,
     mode: RenderMode,
     text: string,
-    sourceTruncated = false,
+    meta: { url?: string; sourceTruncated?: boolean } = {},
   ): void {
     checkDeadline(ctx.deadline);
-    const meta = sourceTruncated ? { sourceTruncated: true } : undefined;
     cache.setEntry(mode, ctx.url, text, meta);
   }
 
@@ -635,8 +679,9 @@ export function createFetchService(
   /** 文本类响应：轻转换（JSON/CSV/XML）后直出；全文受 max_bytes 约束，分页由外层统一切片。 */
   function renderText(direct: DirectFetchResult, ctx: FetchRunContext): FetchRunOutcome {
     checkDeadline(ctx.deadline);
+    const url = direct.finalUrl ?? ctx.url;
     const rendered = renderDirectText(direct, fetchSettings.max_bytes, FULL_TEXT_LIMIT);
-    const outcome = withSourceTruncated({ ok: true, text: rendered.text }, rendered.truncated);
+    const outcome = withSourceTruncated({ ok: true, text: rendered.text, url }, rendered.truncated);
     // 204/205 等空响应体：ok=true 但绝不能返回空字符串，否则 agent 会以为没拿到内容。
     if (rendered.empty) {
       logger.debug(`fetch empty body (${rendered.base || "unknown"}): ${ctx.logUrl}`);
@@ -644,7 +689,8 @@ export function createFetchService(
     }
     // 插件结果不进缓存：评论/直链这类产物会随调用变化，缓存会让续传和直链刷新失效。
     const cacheMode = directCacheMode(ctx);
-    if (!direct.plugin && cacheMode) cachedSet(ctx, cacheMode, rendered.text, rendered.truncated);
+    const meta = { url, sourceTruncated: rendered.truncated };
+    if (!direct.plugin && cacheMode) cachedSet(ctx, cacheMode, rendered.text, meta);
     logger.debug(`fetch done (${rendered.base}): ${ctx.logUrl} (${rendered.text.length} chars)`);
     return outcome;
   }
@@ -657,6 +703,7 @@ export function createFetchService(
     // 取件插件产物 = 明确的「取件」语义：不抽正文，直接落盘给链接（D16 / D22）
     if (direct.plugin !== undefined || !hasPdfContentType(direct)) return undefined;
     const { deadline } = ctx;
+    const url = direct.finalUrl ?? ctx.url;
     const pdf = await extractPdfContent(bytes, deadline, FULL_TEXT_LIMIT);
     checkDeadline(deadline);
     if (pdf.status === "failed") {
@@ -668,9 +715,9 @@ export function createFetchService(
       return undefined;
     }
     const cacheMode = directCacheMode(ctx);
-    if (cacheMode) cachedSet(ctx, cacheMode, pdf.text);
+    if (cacheMode) cachedSet(ctx, cacheMode, pdf.text, { url });
     logger.debug(`fetch pdf done: ${ctx.logUrl} (${pdf.pages}p, ${pdf.text.length} chars)`);
-    return { ok: true, text: pdf.text };
+    return { ok: true, text: pdf.text, url };
   }
 
   function unsupportedBinaryOutcome(contentType: string): FetchOutcome {
@@ -758,7 +805,7 @@ export function createFetchService(
     const cached = cache.getEntry(entry.engine, ctx.url);
     if (cached !== undefined) {
       logger.debug(`fetch cache hit (${entry.engine}): ${ctx.logUrl}`);
-      return { kind: "done", text: cached.text, mode: entry.engine };
+      return { kind: "done", text: cached.text, url: cached.url ?? ctx.url, mode: entry.engine };
     }
     return entry.run(ctx);
   }
@@ -768,12 +815,13 @@ export function createFetchService(
     page: { html: string; finalUrl?: string },
     ctx: FetchRunContext,
   ): Promise<BrowserStep> {
-    const md = await renderWithHtml(ctx, page.html, page.finalUrl ?? ctx.url);
+    const url = page.finalUrl ?? ctx.url;
+    const md = await renderWithHtml(ctx, page.html, url);
     if (ctx.deadline.expired()) return { kind: "canceled" };
     const analysis = analyzeJsShell(page.html, md.contentChars);
     if (md.contentChars > 0 && analysis.reason !== "cf") {
-      cachedSet(ctx, engine, md.text);
-      return { kind: "done", text: md.text, mode: engine };
+      cachedSet(ctx, engine, md.text, { url });
+      return { kind: "done", text: md.text, url, mode: engine };
     }
     const reason = analysis.reason === "cf" ? "仍为 Cloudflare 挑战页" : "渲染结果无正文";
     return { kind: "retry", error: `${engine}: ${reason}` };
@@ -828,7 +876,9 @@ export function createFetchService(
     for (const entry of order) {
       const step = await attemptBrowserEngine(entry, ctx);
       if (step.kind === "canceled") return { ok: false, errors: ["浏览器渲染已取消"] };
-      if (step.kind === "done") return { ok: true, text: step.text, mode: step.mode, errors };
+      if (step.kind === "done") {
+        return { ok: true, text: step.text, ...(step.url ? { url: step.url } : {}), mode: step.mode, errors };
+      }
       errors.push(step.error);
     }
     return { ok: false, errors };
@@ -838,15 +888,18 @@ export function createFetchService(
   async function renderBlocked(ctx: FetchRunContext): Promise<FetchRunOutcome> {
     const rendered = await renderViaBrowser(ctx, "flaresolverr");
     if (rendered.ok && rendered.text) {
-      return { ok: true, text: rendered.text + RENDER_NOTE };
+      return { ok: true, text: rendered.text + RENDER_NOTE, url: rendered.url ?? ctx.url };
     }
     return renderFailOutcome(
       `浏览器渲染失败${renderFailureDetail(rendered.errors)}。目标站可能有强反爬或网络异常。`,
     );
   }
 
-  function cachedHitOutcome(hit: FetchCacheHit, text: string): FetchRunOutcome {
-    return withSourceTruncated({ ok: true, text }, hit.sourceTruncated === true);
+  function cachedHitOutcome(ctx: FetchRunContext, hit: FetchCacheHit, text: string): FetchRunOutcome {
+    return withSourceTruncated(
+      { ok: true, text, source: BUILTIN_FETCH_SOURCE_ID, url: hit.url ?? ctx.url },
+      hit.sourceTruncated === true,
+    );
   }
 
   function cachedDirectOutcome(
@@ -856,7 +909,7 @@ export function createFetchService(
     const hit = cache.getEntry(cacheMode, ctx.url);
     if (hit === undefined) return undefined;
     logger.debug(`fetch cache hit (${cacheMode}): ${ctx.logUrl}`);
-    return cachedHitOutcome(hit, hit.text);
+    return cachedHitOutcome(ctx, hit, hit.text);
   }
 
   function cachedAlwaysOutcome(ctx: FetchRunContext): FetchRunOutcome | undefined {
@@ -865,7 +918,7 @@ export function createFetchService(
       cache.getEntry("flaresolverr", ctx.url);
     if (hit === undefined) return undefined;
     logger.debug(`fetch cache hit (always): ${ctx.logUrl}`);
-    return cachedHitOutcome(hit, hit.text + RENDER_NOTE);
+    return cachedHitOutcome(ctx, hit, hit.text + RENDER_NOTE);
   }
 
   function cachedFetchOutcome(ctx: FetchRunContext): FetchRunOutcome | undefined {
@@ -941,8 +994,8 @@ export function createFetchService(
       );
     }
     const text = `${page.full}\n\n> 注：页面疑似依赖 JavaScript，但自动渲染已关闭（flaresolverr.fallback_on_empty=false）。`;
-    cachedSet(ctx, "auto", text, page.sourceTruncated);
-    return withSourceTruncated({ ok: true, text }, page.sourceTruncated);
+    cachedSet(ctx, "auto", text, { url: page.url, sourceTruncated: page.sourceTruncated });
+    return withSourceTruncated({ ok: true, text, url: page.url }, page.sourceTruncated);
   }
 
   function jsNeverOutcome(ctx: FetchRunContext, page: HtmlDirectPage): FetchRunOutcome {
@@ -952,8 +1005,8 @@ export function createFetchService(
       );
     }
     const text = `${page.full}\n\n> 注：页面疑似依赖 JavaScript；如需完整内容请使用 render=auto 或 render=always。`;
-    cachedSet(ctx, "direct", text, page.sourceTruncated);
-    return withSourceTruncated({ ok: true, text }, page.sourceTruncated);
+    cachedSet(ctx, "direct", text, { url: page.url, sourceTruncated: page.sourceTruncated });
+    return withSourceTruncated({ ok: true, text, url: page.url }, page.sourceTruncated);
   }
 
   function jsWarningOutcome(
@@ -970,9 +1023,10 @@ export function createFetchService(
     page: HtmlDirectPage,
     cacheMode: RenderMode | undefined,
   ): FetchRunOutcome {
-    if (cacheMode !== undefined) cachedSet(ctx, cacheMode, page.full, page.sourceTruncated);
+    const meta = { url: page.url, sourceTruncated: page.sourceTruncated };
+    if (cacheMode !== undefined) cachedSet(ctx, cacheMode, page.full, meta);
     logger.debug(`fetch done: ${ctx.logUrl} (${page.md.text.length} chars, render=${ctx.mode})`);
-    return withSourceTruncated({ ok: true, text: page.full }, page.sourceTruncated);
+    return withSourceTruncated({ ok: true, text: page.full, url: page.url }, page.sourceTruncated);
   }
 
   function noBrowserOutcome(ctx: FetchRunContext, page: HtmlDirectPage): FetchRunOutcome {
@@ -988,7 +1042,8 @@ export function createFetchService(
     direct: DirectFetchResult,
   ): Promise<HtmlDirectPage> {
     const html = direct.html ?? "";
-    const md = await renderWithHtml(ctx, html, direct.finalUrl ?? ctx.url);
+    const url = direct.finalUrl ?? ctx.url;
+    const md = await renderWithHtml(ctx, html, url);
     checkDeadline(ctx.deadline);
     const full = appendTruncationNote(md.text, direct.truncated, fetchSettings.max_bytes, "页面");
     return {
@@ -997,6 +1052,7 @@ export function createFetchService(
       analysis: analyzeJsShell(html, md.contentChars),
       plugin: direct.plugin,
       sourceTruncated: direct.truncated === true,
+      url,
     };
   }
 
@@ -1011,19 +1067,20 @@ export function createFetchService(
   function browserSuccessOutcome(
     ctx: FetchRunContext,
     page: HtmlDirectPage,
-    renderedText: string,
-    mode: BrowserEngine | undefined,
+    rendered: BrowserRenderOutcome,
   ): FetchRunOutcome {
-    const renderedFull = renderedText + RENDER_NOTE;
-    const useRendered = countVisibleChars(renderedText) > countVisibleChars(page.full);
-    const chosen = useRendered ? renderedFull : page.full;
-    const sourceTruncated = !useRendered && page.sourceTruncated;
+    const chosen = chooseBrowserContent(page, rendered);
     // auto 缓存最终结果；always 且 direct 更完整时也写 auto，避免下次重复渲染。
-    if (ctx.mode === "auto" || !useRendered) cachedSet(ctx, "auto", chosen, sourceTruncated);
+    if (ctx.mode === "auto" || !chosen.useRendered) {
+      cachedSet(ctx, "auto", chosen.text, {
+        url: chosen.url,
+        sourceTruncated: chosen.sourceTruncated,
+      });
+    }
     logger.debug(
-      `fetch done: ${ctx.logUrl} (render=${ctx.mode}, used=${useRendered ? mode : "direct"})`,
+      `fetch done: ${ctx.logUrl} (render=${ctx.mode}, used=${chosen.useRendered ? rendered.mode : "direct"})`,
     );
-    return withSourceTruncated({ ok: true, text: chosen }, sourceTruncated);
+    return withSourceTruncated({ ok: true, text: chosen.text, url: chosen.url }, chosen.sourceTruncated);
   }
 
   function browserFailureOutcome(
@@ -1036,8 +1093,8 @@ export function createFetchService(
     if (page.md.markdown.trim().length > 0) {
       const text = `${page.full}\n\n> 注：浏览器渲染失败${detail}，已返回直连内容。`;
       const cacheMode = ctx.mode === "auto" ? "auto" : "direct";
-      cachedSet(ctx, cacheMode, text, page.sourceTruncated);
-      return withSourceTruncated({ ok: true, text }, page.sourceTruncated);
+      cachedSet(ctx, cacheMode, text, { url: page.url, sourceTruncated: page.sourceTruncated });
+      return withSourceTruncated({ ok: true, text, url: page.url }, page.sourceTruncated);
     }
     return renderFailOutcome(
       `页面疑似依赖 JavaScript 或需要登录，浏览器渲染后仍无正文${detail}。`,
@@ -1053,9 +1110,8 @@ export function createFetchService(
     const prefer = page.analysis.reason === "cf" ? "flaresolverr" : "playwright";
     const rendered = await renderViaBrowser(ctx, prefer);
     checkDeadline(ctx.deadline);
-    const renderedText = rendered.text;
-    if (rendered.ok && renderedText) {
-      return browserSuccessOutcome(ctx, page, renderedText, rendered.mode);
+    if (rendered.ok && rendered.text) {
+      return browserSuccessOutcome(ctx, page, rendered);
     }
     return browserFailureOutcome(ctx, page, rendered);
   }
@@ -1102,7 +1158,9 @@ export function createFetchService(
     if (cached) return cached;
     const direct = await requestDirect(ctx);
     checkDeadline(ctx.deadline);
-    return handleDirectResult(ctx, direct);
+    const outcome = await handleDirectResult(ctx, direct);
+    const source = ctx.provider?.id ?? BUILTIN_FETCH_SOURCE_ID;
+    return withSuccessMeta(outcome, source, direct.finalUrl ?? ctx.url);
   }
 
   /**
@@ -1171,7 +1229,7 @@ export function createFetchService(
     });
     if (result.status === "state_fault") return nativeStateFallback(result.stage, ctx);
     if (result.status === "failed") return finishNativeFailure(result.attempts, ctx);
-    return nativeNonFailureOutcome(result, explicitId, fetchSettings.timeout_ms);
+    return nativeNonFailureOutcome(result, explicitId, fetchSettings.timeout_ms, ctx.url);
   }
 
   async function missingNativeOutcome(explicitId: string | undefined, ctx: FetchRunContext): Promise<FetchRunOutcome> {
@@ -1296,14 +1354,9 @@ export function createFetchService(
         text: outcome.text,
       };
     }
-    const text = capOutput(outcome.text, fetchSettings.max_output_chars);
-    return {
-      ok: true,
-      ref,
-      type: WEB_OBJECT_TYPE,
-      data: text,
-      text,
-    };
+    const page = sliceRunOutcome(outcome, params.offset, pageLimit(params.maxChars));
+    // web.page 的 data 与 text 恒相同：只保留 text 与来源/分页元数据，避免重复正文。
+    return { ...page, ok: true, ref, type: WEB_OBJECT_TYPE };
   }
 
   /** 保留 file@：仅允许 FetchStore 的持久文件，返回脱敏元数据（绝不暴露本地路径）。 */
