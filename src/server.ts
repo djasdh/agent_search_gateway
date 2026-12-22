@@ -505,7 +505,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "health",
     {
       description:
-        "检查网关与已配置后端的连通状态（FlareSolverr、embedding 与显式配置的 SearXNG 实例）。返回 JSON，包含每个后端的 up/down、延迟和错误信息；未配置的搜索源不会被探测。",
+        "检查网关和已配置后端的连通性，返回包含状态、延迟和错误信息的 JSON。无参数。",
     },
     async () => {
       const report = await getHealth(
@@ -528,28 +528,29 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "search_capabilities",
     {
       description:
-        "只读查询本地搜索、抓取与对象能力目录（不访问上游、不执行搜索或抓取、不预检）。query 可选且最多 256 字符；match 支持 fuzzy 模糊（默认，多关键词需全部命中）、exact 精确与 regex 正则；省略或空白时按 limit 列出能力。tool 可选 search、fetch 或 object 限定目录，省略时同时检索搜索、抓取与对象能力。limit 为 1-50 的整数，默认 10。返回结构化结果与精简文本；search 结果的 sourceId 用于 search 的 engines、capability.category 用于 categories；fetch 结果展示已注册扩展与通用抓取能力；object 结果展示 V2 对象类型、searchable 与引用元数据。",
+        `查询本地搜索源、抓取能力和对象类型，不访问上游。返回匹配总数 total 和记录列表 results，含 sourceId、available 和 capability。
+参数示例（? 表示可选）：{ query?: "图片", tool?: "search", match?: "fuzzy", limit?: 10 }`,
       inputSchema: {
         query: z
           .string()
           .max(256)
           .optional()
-          .describe("可选查询，最多 256 字符；省略或空白时按 limit 列出能力"),
+          .describe("查询词，留空时列出目录中的能力"),
         limit: z
           .number()
           .int()
           .min(1)
           .max(50)
           .default(10)
-          .describe("最多返回条数，1-50，默认 10"),
+          .describe("最多返回条数，默认 10"),
         tool: z
           .enum(["search", "fetch", "object"])
           .optional()
-          .describe("限定能力目录：search 搜索源，fetch 抓取源与通用抓取能力，object V2 对象声明；省略时全部检索"),
+          .describe("限定目录：search 搜索源、fetch 抓取能力、object 对象类型；默认全部"),
         match: z
           .enum(["regex", "exact", "fuzzy"])
           .optional()
-          .describe("匹配方式：fuzzy 模糊（默认）、exact 精确、regex 正则"),
+          .describe("fuzzy 模糊匹配（默认，所有关键词均须命中）、exact 精确匹配、regex 正则匹配"),
       },
       outputSchema: capabilityOutputSchema,
       annotations: {
@@ -591,41 +592,48 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "search",
     {
       description:
-        "搜索网页，返回 markdown 文本结果。先调用 search_capabilities 并指定 tool=\"search\" 查看可用源与类别，再把结果的 sourceId 填入 engines、capability.category 填入 categories（多个用逗号分隔）；扩展注册的源与类别同样生效。支持以图搜图、自动过滤广告/垃圾域名，并置顶直接回答/建议等元数据。参数细节见各字段说明。",
+        `搜索网页、图片或指定对象，返回 Markdown。search_capabilities 中的 sourceId 对应 engines，capability.category 对应 categories。
+参数示例（? 表示可选，按场景选填）：{
+  query?: "Python 教程", image_path?: "/data/photo.jpg",
+  language?: "zh-CN", safesearch?: "1", categories?: "general", engines?: "<sourceId>",
+  scope?: { ref: "book@123", version?: "v2" }, match?: "fuzzy", variants?: ["Python 入门"],
+  min_score?: 0.5, num_results?: 10, recall_limit?: 30, fanout?: 2
+}
+以图搜图时 categories 为 search_by_image，query（图片 URL 或 file@ 引用）与 image_path 二选一。`,
       inputSchema: {
         query: z
           .string()
           .optional()
-          .describe("搜索关键词；以图搜图时可直接给图片 URL（http/https）或 file@ 引用，与 image_path 二选一"),
+          .describe("搜索词；是否必填取决于类别的 requiresQuery"),
         image_path: z
           .string()
           .optional()
-          .describe("以图搜图：本地图片路径（网关可读），与 query 里的图片 URL / file@ 引用二选一；需配合 search_capabilities（tool=\"search\"）中无需关键词的以图搜图类别；仅 publish 启用且实际选中需要公网图床的源时发布"),
+          .describe("网关可读的图片路径；仅在启用 publish 且选中的源需要公网图片时上传"),
         language: z.string().optional().describe("语言代码，如 en/zh-CN，省略时使用源默认值"),
         safesearch: z.enum(["0", "1", "2"]).optional().describe("安全搜索：0 无/1 中/2 严"),
-        categories: z.string().optional().describe("搜索类别，逗号分隔；使用 search_capabilities 返回的 capability.category，或“源标识:类别”限定显式源；扩展注册的类别也可直接使用"),
-        engines: z.string().optional().describe("显式源集合，逗号分隔，使用 search_capabilities 返回的 sourceId（支持具名子源）；未知或歧义源在出站前报错，不回退到同名引擎"),
+        categories: z.string().optional().describe("类别或“源标识:类别”，多个用逗号分隔"),
+        engines: z.string().optional().describe("搜索源标识，多个用逗号分隔；未知或有歧义时报错"),
         scope: searchScopeSchema
           .optional()
-          .describe("限定在该对象内搜索；仅对象所属 V2 插件且该对象类型声明 searchable:true 时可用，不支持、版本不符或选源冲突时拒绝且不回退全局搜索"),
-        match: z.enum(["fuzzy"]).optional().describe("可选匹配模式：fuzzy 按能力目录近似匹配 engines/categories 并自动生成安全的查询变体；省略时保持精确"),
-        variants: z.array(z.string().refine((v) => v.trim().length > 0, "不能为空")).max(3).optional().describe("可选额外查询变体（最多 3 个非空字符串），与原 query 去重后真实多次检索并统一融合/计费/limit"),
-        min_score: z.number().min(0).max(1).optional().describe("最低相关度分数 0-1"),
+          .describe("仅搜索指定对象（searchable: true）；版本或来源冲突时报错，不回退到全局搜索"),
+        match: z.enum(["fuzzy"]).optional().describe("fuzzy 近似匹配源和类别，并自动生成查询变体；默认精确匹配"),
+        variants: z.array(z.string().refine((v) => v.trim().length > 0, "不能为空")).max(3).optional().describe("非空的补充搜索词，与原词去重后分别检索，合并结果并计费"),
+        min_score: z.number().min(0).max(1).optional().describe("最低相关度分数"),
         num_results: z
           .number()
           .int()
           .min(1)
           .optional()
-          .describe("最终返回条数上限，超过 search.max_results_cap 时截断；不影响各源召回数量"),
+          .describe("合并后最多返回的条数，受网关上限约束"),
         recall_limit: z.number().int().min(1).max(1000).optional()
-          .describe("单个搜索源的召回目标，省略时使用源默认行为；是否可调及实际数量取决于源能力"),
+          .describe("每个源请求的结果数，仅对支持调整数量的源生效"),
         fanout: z
           .number()
           .int()
           .min(1)
           .max(4)
           .optional()
-          .describe("轮换批次宽度：每批同时查询的 rotating 源数量（默认 1；无结果/不可用时自动静默降级换下一批，不影响常驻/兜底）"),
+          .describe("每批并行查询的轮换源数量，默认 1；无结果时尝试下一批"),
       },
     },
     async (args, { signal }) => {
@@ -656,17 +664,18 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "fetch",
     {
       description:
-        "抓取一个 URL。网页（HTML）转 markdown；纯文本/JSON/CSV/XML 直接返回；PDF 抽取正文；图片等二进制文件落盘并返回本地路径与 /files/<id> 下载链接（正文不注入上下文）。网页正文为空或疑似 JS 渲染时会自动升级浏览器渲染（render=auto，默认）；render=always 强制走浏览器，render=never 关闭。\n\n" +
-        "默认按 URL 自动匹配插件，可用 search_capabilities(tool=\"fetch\") 查询 sourceId。插件执行失败只尝试其他匹配插件，成功仅汇总此前错误码和次数，全部失败才逐项报告。没有插件匹配时使用内置抓取。",
+        `读取 URL。HTML 转 Markdown，PDF 提取正文，纯文本、JSON、CSV、XML 原样返回，二进制文件返回本地路径和下载链接。
+参数示例（? 表示可选）：{ url: "https://example.com", max_chars?: 5000, render?: "auto", source?: "builtin:web" }
+默认按 URL 匹配插件，仅在没有匹配插件时使用内置抓取。`,
       inputSchema: z.strictObject({
-        url: z.string().url().describe("要抓取的网页 URL；扩展可能支持额外的 URL 参数（见扩展文档）"),
+        url: z.string().url().describe("资源 URL"),
         max_chars: z
           .number()
           .int()
           .positive()
           .max(200000)
           .optional()
-          .describe("输出 markdown 最大字符数（上限 200000）"),
+          .describe("返回文本的最大字符数"),
         render: z
           .enum(["auto", "always", "never"])
           .optional()
@@ -719,7 +728,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     server.registerTool(
       "browser_navigate",
       {
-        description: "在浏览器中打开一个 URL，返回页面无障碍树快照（结构化内容，省 token）。用于操作复杂 JS 页面。",
+        description: '打开网页，返回页面无障碍树快照。\n参数示例：{ url: "https://example.com" }',
         inputSchema: { url: z.string().url().describe("要打开的 URL") },
       },
       async (args) => browserResultContent(await browserTools.navigate(args.url)),
@@ -728,7 +737,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     server.registerTool(
       "browser_snapshot",
       {
-        description: "获取当前页面的无障碍树快照。可选 target 选择器限定范围。",
+        description: '返回当前页面或指定区域的无障碍树快照。\n参数示例（? 表示可选）：{ target?: "main" }',
         inputSchema: { target: z.string().optional().describe("CSS 选择器，限定快照范围") },
       },
       async (args) => browserResultContent(await browserTools.snapshot(args.target)),
@@ -737,7 +746,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     server.registerTool(
       "browser_take_screenshot",
       {
-        description: "对当前页面截图，返回 base64 图片。",
+        description: "截取当前页面，返回 Base64 编码的图片。无参数。",
         inputSchema: {},
       },
       async () => browserResultContent(await browserTools.takeScreenshot()),
@@ -746,7 +755,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     server.registerTool(
       "browser_click",
       {
-        description: "点击页面元素（CSS 选择器），返回点击后的无障碍树快照。",
+        description: '点击页面元素，返回点击后的无障碍树快照。\n参数示例：{ target: "button[type=submit]" }',
         inputSchema: { target: z.string().describe("要点击的元素 CSS 选择器") },
       },
       async (args) => browserResultContent(await browserTools.click(args.target)),
@@ -755,7 +764,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     server.registerTool(
       "browser_type",
       {
-        description: "在输入框（CSS 选择器）中输入文本，返回输入后的无障碍树快照。",
+        description: '填写输入框，返回输入后的无障碍树快照。\n参数示例：{ target: "input[name=q]", text: "Python" }',
         inputSchema: {
           target: z.string().describe("输入框 CSS 选择器"),
           text: z.string().describe("要输入的文本"),
@@ -767,7 +776,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     server.registerTool(
       "browser_scroll",
       {
-        description: "滚动页面（up/down/top/bottom），返回滚动后的无障碍树快照。",
+        description: '滚动页面，返回滚动后的无障碍树快照。\n参数示例：{ direction: "down" }',
         inputSchema: { direction: z.enum(["up", "down", "top", "bottom"]).describe("滚动方向") },
       },
       async (args) => browserResultContent(await browserTools.scroll(args.direction)),
@@ -776,7 +785,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     server.registerTool(
       "browser_find",
       {
-        description: "在当前页面的无障碍树中搜索文本，返回匹配片段。",
+        description: '在当前页面的无障碍树中查找文本，返回匹配片段。\n参数示例：{ text: "安装说明" }',
         inputSchema: { text: z.string().describe("要搜索的文本") },
       },
       async (args) => browserResultContent(await browserTools.find(args.text)),
@@ -785,7 +794,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     server.registerTool(
       "browser_close",
       {
-        description: "关闭当前浏览器会话页面。",
+        description: "关闭当前浏览器会话页面。无参数。",
         inputSchema: {},
       },
       async () => browserResultContent(await browserTools.close()),

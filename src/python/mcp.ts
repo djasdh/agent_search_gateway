@@ -7,27 +7,24 @@ import { GATEWAY_VERSION } from "../version.js";
 import type { PythonRunResult } from "./runner.js";
 import { createPythonSession, REQUIREMENT_PATTERN, TIMEOUT_MS, type PythonSession } from "./session.js";
 
-const PYTHON_DESCRIPTION =
-  "直接运行 Python，用 print 返回结果，如 print(search('量子计算'))。" +
-  "可直接用 search、fetch、resolve、publish、discover、install、fuzzy_search、fuzzy_match、parse_text。" +
-  "按需用 discover 查本地来源或仓库能力（repository=True/<name>），用 install(target) 安装仓库适配器，help(search)/help(fetch)/help(discover)/help(install) 查参数。" +
-  "fetch 可用 source 指定优先抓取源（sourceId 或 discover(tool='fetch') 记录），省略时按 URL 自动选择。" +
-  "install 返回的 available 是 full/partial/none 字符串，须显式比较；discover 每项的 available 是布尔值。" +
-  "每次使用新解释器，以运行网关或 CLI 的用户权限运行，非沙箱，仅限可信客户端。";
+const PYTHON_DESCRIPTION = `在新解释器中执行 Python，print 写入 stdout，返回 stdout、stderr 和 exitCode。以网关或 CLI 用户权限运行，非沙箱。
+参数示例（? 表示可选）：{ code: "import numpy as np\\nprint(np.mean([1, 2, 3]))", packages?: ["numpy"], timeout_ms?: 30000 }
+内置函数无需导入：search、fetch、resolve、publish、discover、install、fuzzy_search、fuzzy_match、parse_text。help(函数名) 显示用法。
+discover 查询本地来源或仓库，记录的 available 为布尔值；install 安装适配器，返回的 available 为 full、partial 或 none。`;
 
 const pythonInputSchema = z.strictObject({
-  code: z.string().describe("要执行的 Python 源码；每次调用启动新的解释器"),
+  code: z.string().describe("Python 源码"),
   packages: z
     .array(z.string().regex(REQUIREMENT_PATTERN, "包声明仅接受 name 或 name==version"))
     .optional()
-    .describe("可选依赖声明列表，每项为 name 或 name==version；省略时不安装依赖"),
+    .describe("需安装的依赖，每项为 name 或 name==version"),
   timeout_ms: z
     .number()
     .int()
     .min(1)
     .max(TIMEOUT_MS)
     .optional()
-    .describe(`执行超时毫秒数（1-${TIMEOUT_MS}，默认 ${TIMEOUT_MS}）`),
+    .describe(`执行超时时间（毫秒），默认 ${TIMEOUT_MS}`),
 });
 const pythonOutputSchema = z.strictObject({
   stdout: z.string(),
