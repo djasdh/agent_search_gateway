@@ -1,7 +1,6 @@
 import type { SearchDisplay } from "../engines/provider.js";
 import { ErrorCodes, withCode } from "../utils/errors.js";
-import type { SearchUnit } from "./candidate.js";
-import { publicCandidate, type CleanedResult } from "./clean.js";
+import { publicCandidate, type CleanedResult, type PublicSearchCandidate } from "./clean.js";
 import type { SearchPageStore } from "./page-store.js";
 import type { SearchFailure, SearchOutcome, SearchParams } from "./service-types.js";
 
@@ -20,7 +19,7 @@ interface StoredPage {
   total_pages: number;
   text: string;
   /** 只保存公开候选字段，避免把出处/展示等内部对象持久化。 */
-  results: SearchUnit[];
+  results: PublicSearchCandidate[];
   /** 保存时结果是否部分完成；旧快照缺省按完整处理。 */
   partial?: boolean;
   /** 仅第一页保存已校验的响应级展示元数据；其它页不重复写入。 */
@@ -91,19 +90,19 @@ export function projectPageExtras(display: unknown): SearchPageExtras {
   };
 }
 
-function failure(code: NonNullable<SearchOutcome["code"]>, message: string): SearchFailure {
+function failure(code: NonNullable<SearchOutcome["code"]>, message: string): SearchFailure<PublicSearchCandidate> {
   return { ok: false, code, text: withCode(code, message) };
 }
 
-function present(search_id: string, stored: StoredPage): SearchOutcome {
+function present(search_id: string, stored: StoredPage): SearchOutcome<PublicSearchCandidate> {
   const { text, results, page, total_pages, page_size, total } = stored;
   const partial = stored.partial === true;
   const footer = `搜索 ID：\`${search_id}\` · 第 ${page}/${total_pages} 页 · 共 ${total} 条 · 每页 ${page_size} 条 · 有效期 7 天`;
   const extras = page === 1 ? projectPageExtras(stored) : emptyPageExtras();
   return {
     ok: true,
-    // 分页读取只暴露公开候选；MCP 只交付 text，Python 桥接也只投影公开字段。
-    results: results as CleanedResult[],
+    // 分页读取只暴露公开候选；MCP 只交付 text，Python 桥接收取同一投影。
+    results,
     text: `${text}\n\n${footer}`,
     partial,
     pagination: { search_id, page, page_size, total, total_pages, partial, ...extras },
@@ -118,7 +117,7 @@ export function saveSearchPages(
   render: (results: CleanedResult[], offset: number) => string,
   partial?: boolean,
   display?: SearchDisplay,
-): SearchOutcome {
+): SearchOutcome<PublicSearchCandidate> {
   if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
     return failure(ErrorCodes.SEARCH_INVALID, "每页条数必须是正整数。");
   }
@@ -187,7 +186,7 @@ function isStoredPage(value: unknown): value is StoredPage {
 }
 
 /** 只有显式 page 进入此路径；任何读取失败都不能回退到一次新的付费查询。 */
-export function readSearchPage(store: SearchPageStore | undefined, params: SearchParams): SearchOutcome {
+export function readSearchPage(store: SearchPageStore | undefined, params: SearchParams): SearchOutcome<PublicSearchCandidate> {
   if (!isPageRequest(params)) {
     return failure(ErrorCodes.SEARCH_INVALID, "翻页只接受 query（搜索 ID）和 page（从 1 开始的整数）。");
   }

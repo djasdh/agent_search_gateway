@@ -137,6 +137,42 @@ def _search_list(values, label, get):
 
 _URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
+_SEARCH_FIELDS = (
+    "ref",
+    "title",
+    "url",
+    "text",
+    "sources",
+    "engines",
+    "score",
+    "published_at",
+    "range",
+    "version",
+    "key",
+    "image_url",
+    "thumbnail_url",
+    "resolution",
+    "image_format",
+    "image_source",
+)
+_SEARCH_CANDIDATE_KEYS = frozenset((
+    "ref",
+    "title",
+    "url",
+    "text",
+    "sources",
+    "engines",
+    "score",
+    "published_at",
+    "version",
+    "key",
+))
+
+
+def _is_complete_candidate(value):
+    """判断 Mapping 是否为完整 search 候选（固定公开字段齐全，允许可选 range/图片字段）。"""
+    return isinstance(value, Mapping) and all(key in value for key in _SEARCH_CANDIDATE_KEYS)
+
 
 def _validated_version(value, label):
     """校验对象版本为非空白字符串。"""
@@ -147,8 +183,34 @@ def _validated_version(value, label):
     return value
 
 
+def _validated_fields(value):
+    """校验 search 的 fields 为非空且仅含允许字段的字符串列表，保留请求顺序去重。"""
+    if not isinstance(value, list):
+        raise TypeError("search 的 fields 必须是非空字符串列表")
+    if not value:
+        raise ValueError("search 的 fields 不能为空")
+    fields = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise TypeError("search 的 fields 字段名必须是字符串")
+        if not item.strip():
+            raise ValueError("search 的 fields 字段名不能为空")
+        if item not in _SEARCH_FIELDS:
+            allowed = ", ".join(_SEARCH_FIELDS)
+            raise ValueError(f"search 的 fields 包含未知字段：{item}；允许字段：{allowed}")
+        if item not in seen:
+            seen.add(item)
+            fields.append(item)
+    return tuple(fields)
+
+
 def _project_reference(value, label):
-    """从引用字符串或含 ref/version 的 Mapping 校验并投影 ref 与可选 version。"""
+    """从引用字符串或含 ref/version 的 Mapping 校验并投影 ref 与可选 version。
+
+    完整 search 返回候选的 version=None 表示无版本，按未提供处理；显式输入的
+    version=None 仍按原规则拒绝。
+    """
     if isinstance(value, str):
         if not value.strip():
             raise ValueError(f"{label} 的引用不能为空")
@@ -162,7 +224,8 @@ def _project_reference(value, label):
         raise ValueError(f"{label} 的 ref 不能为空")
     projected = {"ref": ref}
     if "version" in value:
-        projected["version"] = _validated_version(value["version"], label)
+        if not (value["version"] is None and _is_complete_candidate(value)):
+            projected["version"] = _validated_version(value["version"], label)
     return projected
 
 
@@ -188,15 +251,32 @@ def _is_page_int(value, minimum=1):
     return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
 
 
+def _project_row(row, fields):
+    """按 fields 顺序从完整候选投影字段；缺失或未输出的字段得到 None。"""
+    if fields is None or not isinstance(row, Mapping):
+        return row
+    return {field: row.get(field) for field in fields}
+
+
+def _project_rows(rows, fields):
+    """投影候选列表；fields 为 None 时保持桥接默认公开候选不变。"""
+    if fields is None or not isinstance(rows, list):
+        return rows
+    return [_project_row(row, fields) for row in rows]
+
+
 class _SearchResult(dict):
     """search 结果对象：映射保留分页元数据，列表操作针对当前页，迭代可按需跨页。"""
 
-    __slots__ = ("_explicit_page",)
+    __slots__ = ("_explicit_page", "_fields")
     __asg_search_result__ = True
 
-    def __init__(self, payload, *, explicit_page=False):
+    def __init__(self, payload, *, explicit_page=False, fields=None):
+        if fields is not None and isinstance(payload.get("results"), list):
+            payload = {**payload, "results": _project_rows(payload["results"], fields)}
         super().__init__(payload)
         self._explicit_page = bool(explicit_page)
+        self._fields = fields
 
     def _rows(self):
         rows = dict.get(self, "results")
@@ -237,20 +317,22 @@ class _SearchResult(dict):
                 if _is_page_int(next_total, 0):
                     total_pages = next_total
                 page = next_page
-                for row in rows:
+                for row in _project_rows(rows, self._fields):
                     yield row
             elif isinstance(payload, list):
                 page = next_page
-                for row in payload:
+                for row in _project_rows(payload, self._fields):
                     yield row
             else:
                 return
 
 
-def _wrap_search_result(payload, explicit_page=False):
-    """将带 results 的分页响应包装为可迭代结果；旧版列表与其它返回值原样保留。"""
+def _wrap_search_result(payload, explicit_page=False, fields=None):
+    """将带 results 的分页响应包装为可迭代结果；旧版列表按同一 fields 投影。"""
     if isinstance(payload, Mapping) and isinstance(payload.get("results"), list):
-        return _SearchResult(payload, explicit_page=explicit_page)
+        return _SearchResult(payload, explicit_page=explicit_page, fields=fields)
+    if isinstance(payload, list) and fields is not None:
+        return _project_rows(payload, fields)
     return payload
 
 
@@ -271,10 +353,18 @@ def search(query, **kwargs):
             自动规范化变体，可能产生额外上游费用。
         scope: 可选，对象引用字符串或含 ref 与可选 version 的 Mapping（如 resolve
             返回的对象）；仅提取 ref/version 并作为页内检索作用域转发，额外字段留在
-            本地。ref 须为非空白字符串；version 若提供须为非空白字符串。
-        page: 可选正整数（>=1）；显式翻页时只接受 query=search_id 与 page，不能
-            同时传入 engines/categories/limit/match/variants/scope/timeout_ms。返回该指定页，
-            且默认只迭代该指定页，不自动续读其它页。
+            本地。ref 须为非空白字符串；完整 search 候选的 version=None 按未提供
+            处理，显式 version 若提供须为非空白字符串。
+        page: 可选正整数（>=1）；显式翻页时只接受 query=search_id 与 page（可另带
+            本地展示参数 fields），不能同时传入 engines/categories/limit/match/
+            variants/scope/timeout_ms。返回该指定页，且默认只迭代该指定页，不自动
+            续读其它页。
+        fields: 可选本地展示字段投影，必须是非空字符串列表，不在桥接层发送，可与
+            显式 page 组合。允许字段及顺序：ref、title、url、text、sources、engines、
+            score、published_at、range、version、key、image_url、thumbnail_url、
+            resolution、image_format、image_source。按请求顺序返回每行仅含所选字段；
+            缺失字段（含被省略的 0–0 range 与图像专属字段）为 None。跨页按需迭代与
+            显式 page 都保持同一投影；分页元数据完整保留。
         timeout_ms: 可选正整数（1-2147483647）。本次搜索的总时间预算（毫秒），默认使用网关配置。超时后返回已完成的结果。显式 page 时不能传入。
 
     其他关键字参数会被严格拒绝。
@@ -290,8 +380,17 @@ def search(query, **kwargs):
         rows[0]、len(rows)、bool(rows)、切片与 json.dumps(result)（序列化当前页及
         分页元数据）。直接 for row in search(...) 按需逐页迭代全部结果，每页数量由
         limit 控制；break 会立即停止且不预读下一页。翻页只按 search_id 继续读取已
-        召回结果，不写入新查询；原始空结果、末页与过期异常不会静默重查。每项候选含
-        必填 "ref"、"text"，以及可选 "key"、"version"、"score" 与二元 "range"。
+        召回结果，不写入新查询；原始空结果、末页与过期异常不会静默重查。
+
+        每项候选为扁平固定键的 dict：ref、title、url、text、sources、engines、score、
+        published_at、version、key 始终存在；无值时为 None（sources/engines 始终是
+        字符串数组，单来源也是数组，无 source_id）。sources 为真实网关来源 ID 稳定
+        去重，engines 为底层引擎标签数组。网页 title/摘要从展示信息提取，不把标题拼入
+        text；对象候选保留原 text。score 与展示的 fusionScore ?? score 一致；
+        published_at 为展示日期或 None。range 仅在有效非零范围时保留，0–0 默认完全
+        省略；图像专属字段 image_url、thumbnail_url、resolution、image_format、
+        image_source 仅在存在时输出，普通网页可省略。显式 fields 选中缺失字段时为
+        None。完整返回候选的 version 可为 None，可直接传给 fetch/resolve/scope。
         旧版无分页元数据的响应仍返回原列表。整次搜索失败时抛出 RuntimeError，
         带稳定错误码时为 AsgError（可用 .code 读取）。
 
@@ -301,13 +400,21 @@ def search(query, **kwargs):
         # limit 是每页数量；直接迭代按需获取所有页，break 会停止且不预读。
         # 翻页使用 search_id（7 天内有效）；显式 page=2 只读取并迭代该页。
 
+        for row in search("Python", fields=["title", "url"]):
+            print(row["title"], row["url"])
+        rows = search("Python", fields=["title", "url"])
+        print(search(rows["search_id"], page=2, fields=["title", "url"]))
+
         rows = search("Python asyncio", limit=3)
         if rows:
             print(fetch(rows[0])["text"][:500])
     """
+    fields_provided = "fields" in kwargs
+    fields_value = kwargs.pop("fields", None)
+    fields = _validated_fields(fields_value) if fields_provided else None
     params = _search_params(query, kwargs)
     explicit_page = "page" in params
-    return _wrap_search_result(_call("search", params), explicit_page)
+    return _wrap_search_result(_call("search", params), explicit_page=explicit_page, fields=fields)
 
 
 def _is_object_ref(ref):
@@ -357,7 +464,8 @@ def fetch(url, **kwargs):
             字符串，或 discover(tool="fetch") 返回的能力记录（只提取 sourceId，
             其他字段忽略）；其他类型记录、安装回执和 None 会被明确拒绝。省略时
             按 URL 自动选择；builtin:web 可显式指定。对象读取不接受 source。
-        version、match、candidates: 仅在对象读取路径有效，规则同 resolve。
+        version、match、candidates: 仅在对象读取路径有效，规则同 resolve；
+            完整 search 候选的 version=None 按未提供处理，显式 version=None 仍拒绝。
 
     普通 URL 抓取不接受其他关键字参数。
 
@@ -469,7 +577,9 @@ def resolve(ref, **kwargs):
     参数:
         ref: 必填；非空白引用字符串，或含 ref 与可选 version 的 Mapping。
             可直接传入 search 候选、resolve 结果或 publish 返回值；从 Mapping
-            只读取 ref 与 version，其余字段不发送给网关。
+            只读取 ref 与 version，其余字段不发送给网关。完整 search 候选的
+            version=None 表示无版本并按未提供处理；其他 Mapping 的 version=None
+            仍按非法输入拒绝。
         version: 可选非空字符串；指定后必须与对象版本精确匹配。Mapping 中的
             version 会被沿用，若同时传入不同的显式 version 则抛出 ValueError。
         match: 可选，"exact"（默认规则）或 "fuzzy"；仅 "fuzzy" 启用候选匹配。

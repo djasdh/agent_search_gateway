@@ -16,7 +16,7 @@ import type { InstallTarget } from "../extensions/adapter-install.js";
 import { discoverRepository } from "../extensions/repository/discovery.js";
 import type { AdapterInstallAck, AdapterRuntime } from "../extensions/runtime.js";
 import { publicCandidate } from "../search/clean.js";
-import type { SearchService } from "../search/service-types.js";
+import type { SearchService, SearchServiceCall } from "../search/service-types.js";
 import type { Secrets, Settings } from "../settings/index.js";
 import type { SourceState } from "../sources/state.js";
 import { ErrorCodes } from "../utils/errors.js";
@@ -307,7 +307,7 @@ export function createReadOnlyRepositoryBridge(
 
 /** 创建固定方法表的桥接函数；任意其它方法名在触碰后端前拒绝。 */
 export function createPythonBridge(deps: {
-  search: SearchService["search"];
+  search: SearchServiceCall;
   fetch: FetchService["fetch"];
   resolve: FetchService["resolve"];
   discover(

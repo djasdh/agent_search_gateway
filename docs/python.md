@@ -218,9 +218,10 @@ if any(item["available"] and item["capability"]["category"] == "videos"
 | `variants` | `list[str]` | 否 | 最多三个非空查询，例如 `search('pyhton', variants=['python'])`；拼写纠错或同义词可由调用方提供 |
 | `limit` | `int` | 否 | 大于等于 1；每页交付数量，直接迭代时按该数量逐页获取 |
 | `timeout_ms` | `int` | 否 | 正整数，上限 2147483647（Node.js 定时器上限）；本次搜索的总时间预算（毫秒），默认使用网关配置。超时后返回已完成的结果。显式 `page` 时不能传入 |
-| `page` | `int` | 否 | 大于等于 1；显式翻页时只接受 `query=search_id` 与 `page`，不能同时传入 `timeout_ms` 等其它搜索参数；只读取并迭代该指定页 |
+| `page` | `int` | 否 | 大于等于 1；显式翻页时只接受 `query=search_id` 与 `page`（可另带本地 `fields`），不能同时传入 `timeout_ms` 等其它搜索参数；只读取并迭代该指定页 |
+| `fields` | `list[str]` | 否 | 本地展示投影，非空字符串列表，按请求顺序只返回指定字段；不传给桥接，可与显式 `page` 组合，跨页按需迭代保持同一投影。允许字段：`ref`、`title`、`url`、`text`、`sources`、`engines`、`score`、`published_at`、`range`、`version`、`key`、`image_url`、`thumbnail_url`、`resolution`、`image_format`、`image_source`；空列表、未知字段或非法类型在本机拒绝。缺失字段（含被省略的 0–0 `range` 与图像专属字段）为 `None` |
 
-`engines`、`categories` 若提供则必须非空，可混用字符串和 `discover(tool="search")` 返回的记录（包括仓库发现记录）。只传 `engines` 不会推断 `categories`。元素提取后必须是非空白且不含逗号的字符串。模糊选源有歧义时调用失败。原查询先执行，显式变体优先于自动变体（全半角规范化、空白合并、连字符或下划线分词），去重后最多追加三个查询，可能产生额外上游费用。`limit` 限制每页交付数量；显式 `page` 时不能再带 `limit`、`engines`、`categories`、`match`、`variants`、`scope` 或 `timeout_ms`。不要把 `install` 的返回字典传给 `search`。
+`engines`、`categories` 若提供则必须非空，可混用字符串和 `discover(tool="search")` 返回的记录（包括仓库发现记录）。只传 `engines` 不会推断 `categories`。元素提取后必须是非空白且不含逗号的字符串。模糊选源有歧义时调用失败。原查询先执行，显式变体优先于自动变体（全半角规范化、空白合并、连字符或下划线分词），去重后最多追加三个查询，可能产生额外上游费用。`limit` 限制每页交付数量；显式 `page` 时不能再带 `limit`、`engines`、`categories`、`match`、`variants`、`scope` 或 `timeout_ms`（`fields` 是本地展示参数，可以同时提供）。不要把 `install` 的返回字典传给 `search`。
 
 `timeout_ms` 不改变 Python 脚本自身的执行期限；未传入时沿用网关 `search.request_timeout_ms`。预算到期会返回已完成来源的结果，并在结果对象标记 `"partial": true`；完整结果与正常空命中为 `"partial": false`。没有可用结果且预算耗尽时抛出 `SEARCH_TIMEOUT`，各源在预算内正常返回空结果仍是正常空命中。按 `search_id` 读取后续页沿用首次搜索保存的快照与 `partial` 标记。
 
@@ -244,29 +245,47 @@ if any(item["available"] and item["capability"]["category"] == "videos"
 
 `answers`、`corrections`、`suggestions`、`infoboxes` 是第一页顶层的已校验展示元数据数组，未提供时为空数组；第一页快照跨重启保留这些字段。后续页不重复附加内容，四项均为空数组；逐条展示对齐（`display.items`）、内部调度与诊断字段不会暴露。
 
-当前页候选只投影公开字段：
+每页候选使用同一份扁平公开投影；分页快照在写入前即完成该投影，跨页、重启及显式 `page` 读取都保留相同字段：
 
 ```python
 {
-    "ref": "...",          # 必填，供 resolve 使用的对象引用
-    "text": "...",         # 必填
-    "key": "...",          # 可选
-    "version": "...",      # 可选
-    "score": 0.0,          # 可选
-    "range": [0, 0],       # 二元行范围
+    "ref": "...",              # 必填，供 resolve 使用的对象引用
+    "title": "...",            # 网页为展示标题，无值为 None
+    "url": "...",              # 网页地址，对象等无值为 None
+    "text": "...",             # 网页摘要取自展示信息（不把标题再拼入）；对象保留原 text；无值为 None
+    "sources": ["source-id"],  # 始终为字符串数组，单来源也是数组；真实网关来源 ID 稳定去重，缺失为 []
+    "engines": ["engine"],     # 始终为字符串数组；底层引擎标签稳定去重，缺失为 []
+    "score": 0.0,              # 与展示的 fusionScore ?? score 一致，无值为 None
+    "published_at": "...",     # 展示发布时间字符串，无值为 None
+    "version": "...",          # 无值为 None
+    "key": "...",              # 无值为 None
+    # 可选字段：
+    "range": [1, 3],           # 仅有效非零二元行范围；0–0 默认完全省略
+    "image_url": "...",        # 以下图像专属字段仅在存在时输出，普通网页可省略
+    "thumbnail_url": "...",
+    "resolution": "800x600",
+    "image_format": "png",
+    "image_source": "bing",
 }
 ```
 
-候选中的内部字段（如来源追踪或重排细节）不会暴露给 Python。结果对象支持按当前页操作：`result["results"]` 取当前页候选，`len(rows)`、`bool(rows)`、`rows[0]` 与 `rows[1:3]` 切片都针对当前页；`json.dumps(result)` 可正确序列化当前页与分页元数据。结果对象也可以直接传给 `fuzzy_search`、`fuzzy_match` 与 `resolve(..., candidates=rows)`，按当前页候选处理，不会把元数据误当成关系映射。
+候选中的内部字段（如来源追踪、展示对象或重排细节）不会暴露给 Python。`sources` 始终来自真实网关来源 ID，不使用 `source_id` 或 `engines` 代替。`range` 的 0–0 仅是内部默认值，默认输出中不出现该键；显式 `fields=["range"]` 选中缺失范围时返回 `None`。完整返回候选的 `version` 可为 `None`，可直接传给 `fetch`、`resolve` 或 `search(..., scope=...)`；显式传入 `version=None` 的普通映射仍按原规则拒绝。`fields` 投影只包含指定键，缺失字段为 `None`，例如：
 
-直接迭代结果对象会按需逐页读取全部命中：`limit` 是每页数量；`break` 会立即停止且不预读下一页；后续页只按原 `search_id` 读取已保存的分页快照（保留 7 天、跨重启），不重新执行搜索。原始空结果、末页和过期异常都不会静默重查。显式 `page` 的结果默认只迭代该指定页。
+```python
+for row in search("Python", fields=["title", "url"]):
+    print(row["title"], row["url"])
+```
+
+结果对象支持按当前页操作：`result["results"]` 取当前页候选，`len(rows)`、`bool(rows)`、`rows[0]` 与 `rows[1:3]` 切片都针对当前页；`json.dumps(result)` 可正确序列化当前页与分页元数据。结果对象也可以直接传给 `fuzzy_search`、`fuzzy_match` 与 `resolve(..., candidates=rows)`，按当前页候选处理，不会把元数据误当成关系映射。
+
+直接迭代结果对象会按需逐页读取全部命中：`limit` 是每页数量；`break` 会立即停止且不预读下一页；后续页只按原 `search_id` 读取已保存的分页快照（保留 7 天、跨重启），不重新执行搜索。原始空结果、末页和过期异常都不会静默重查。显式 `page` 的结果默认只迭代该指定页。分页快照保存的是公开候选投影，所以后续页和重启后仍保留标题、摘要、来源、URL、时间、评分、`engines` 与图像字段；`fields` 投影在每次读取本地应用，跨页保持相同字段集合与顺序。
 
 ```python
 for row in search("关键词", limit=5):
     print(row["ref"])
 ```
 
-只读取指定页而不从头迭代：先保留上一页结果中的 `search_id`，再调用 `search(search_id, page=2)`；此时只返回该页并只迭代该页。省略 `page` 时始终执行新搜索，即使 `query` 是搜索 ID。没有分页元数据的旧版桥接响应仍保持原候选列表。
+只读取指定页而不从头迭代：先保留上一页结果中的 `search_id`，再调用 `search(search_id, page=2)`；此时只返回该页并只迭代该页，并可直接与 `fields` 组合：`search(search_id, page=2, fields=["title", "url"])`。省略 `page` 时始终执行新搜索，即使 `query` 是搜索 ID。没有分页元数据的旧版桥接响应仍保持原候选列表（同样支持 `fields` 本地投影）。
 
 ### `fetch(url, **kwargs)`
 
@@ -290,7 +309,7 @@ for code, count in result.get("errorCounts", {}).items():
 
 ### `resolve(ref, **kwargs)`
 
-可直接传入 `search` 的单个命中、`resolve` 已读取的对象、`publish` 的返回值或 `xxx@xxx` 字符串。传入映射时只读取 `ref` 和可选的 `version`，额外字段留在 Python 进程内；显式指定不同版本会报错。返回的是重新读取的对象，`file@` 返回元数据而非文件字节。
+可直接传入 `search` 的单个命中、`resolve` 已读取的对象、`publish` 的返回值或 `xxx@xxx` 字符串。传入映射时只读取 `ref` 和可选的 `version`，额外字段留在 Python 进程内；完整 search 候选的 `version=None` 表示无版本并按未提供处理，显式指定不同版本会报错。返回的是重新读取的对象，`file@` 返回元数据而非文件字节。
 
 | 参数 | 类型 | 必填 | 约束 |
 | --- | --- | --- | --- |

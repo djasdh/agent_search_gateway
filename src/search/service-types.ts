@@ -7,13 +7,15 @@ import { ErrorCodes } from "../utils/errors.js";
 import type { Semaphore } from "../utils/semaphore.js";
 import type { BillingSummary } from "./billing.js";
 import type { RequestBudget } from "./budget.js";
-import type { CleanedResult } from "./clean.js";
+import type { CleanedResult, PublicSearchCandidate } from "./clean.js";
 import type { SearchPageStore } from "./page-store.js";
 import type { EmbeddingProvider } from "./embedding/provider.js";
 import type { SemanticTimings } from "./embedding/semantic.js";
 import type { CriticalPathMetric, RoutePlanMetric, SourceExecutionMetric } from "./metrics.js";
 
 export type { SearchScope } from "../engines/provider.js";
+
+export type SearchResultCandidate = CleanedResult | PublicSearchCandidate;
 
 export interface SearchParams {
   query: string;
@@ -56,19 +58,19 @@ export interface SearchPagination {
   infoboxes?: NonNullable<SearchDisplay["infoboxes"]>;
 }
 
-export interface SearchOutcome {
+export interface SearchOutcome<Result = CleanedResult> {
   ok: boolean;
   pagination?: SearchPagination;
   code?: (typeof ErrorCodes)[keyof typeof ErrorCodes];
   text: string;
   /** 与 metrics.incomplete 同口径：本次结果不完整；成功结果始终给出布尔值。 */
   partial?: boolean;
-  /** 内部命中保留原文与出处；MCP/CLI 仍只交付本次渲染的文本。 */
-  results?: CleanedResult[];
+  /** 普通搜索保留内部命中；显式 page 读取持久化公开候选。 */
+  results?: Result[];
 }
 
 /** 内部阶段失败结果：ok=false 的 SearchOutcome，可直接作为对外结果返回。 */
-export type SearchFailure = SearchOutcome & { ok: false };
+export type SearchFailure<Result = CleanedResult> = SearchOutcome<Result> & { ok: false };
 
 export interface SingleSourceRequest extends Omit<SearchParams, "engines" | "fanout" | "imagePath"> {
   sourceId: string;
@@ -86,7 +88,13 @@ export interface SingleSourceResult {
   degraded?: boolean;
 }
 
+export type SearchServiceCall = (
+  params: SearchParams,
+) => Promise<SearchOutcome<SearchResultCandidate>>;
+
 export interface SearchService {
+  /** 显式 page 读取持久化公开候选。 */
+  search(params: SearchParams & { page: number }): Promise<SearchOutcome<PublicSearchCandidate>>;
   search(params: SearchParams): Promise<SearchOutcome>;
   single(request: SingleSourceRequest): Promise<SingleSourceResult>;
 }

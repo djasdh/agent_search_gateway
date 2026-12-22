@@ -46,7 +46,7 @@ describe("python bridge", () => {
       range: [0, 0],
       origins: [{ sourceId: "local_sx", rank: 1, ref: "web@https://example.com/article", engines: ["local_sx"] }],
       url: "https://example.com/article",
-      display: { title: "标题" },
+      display: { title: "标题", content: "摘要", publishedDate: "2024-01-02" },
       fusionScore: 0.8,
       rerankScore: 0.7,
       internalOnly: "不得透传",
@@ -78,11 +78,15 @@ describe("python bridge", () => {
     expect(result).toEqual([
       {
         ref: "web@https://example.com/article",
-        text: "数据库事务正文",
-        key: "article:1",
+        title: "标题",
+        url: "https://example.com/article",
+        text: "摘要",
+        sources: ["local_sx"],
+        engines: ["local_sx"],
+        score: 0.8,
+        published_at: "2024-01-02",
         version: "v1",
-        score: 0.9,
-        range: [0, 0],
+        key: "article:1",
       },
     ]);
   });
@@ -136,11 +140,16 @@ describe("python bridge", () => {
       results: [
         {
           ref: "web@https://example.com/2",
+          title: null,
+          url: null,
           text: "第二页",
-          key: "article:2",
-          version: "v2",
+          sources: ["local_sx"],
+          engines: ["local_sx"],
           score: 0.8,
+          published_at: null,
           range: [1, 2],
+          version: "v2",
+          key: "article:2",
         },
       ],
     });

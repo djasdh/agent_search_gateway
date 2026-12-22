@@ -7,7 +7,7 @@ import type { FetchResolveOutcome, FetchService } from "../src/fetch/service.js"
 import { createPythonBridge } from "../src/python/bridge.js";
 import { runPython } from "../src/python/runner.js";
 import type { CleanedResult } from "../src/search/clean.js";
-import type { SearchOutcome, SearchService } from "../src/search/service-types.js";
+import type { SearchOutcome, SearchParams, SearchServiceCall } from "../src/search/service-types.js";
 
 const PYTHON = process.env.PYTHON ?? "python3";
 
@@ -23,6 +23,8 @@ function candidate(page: number, index: number, text: string, version?: string):
     ...(version !== undefined ? { version } : {}),
     score: 0.9,
     range: [0, 0],
+    url: `https://example.com/${page}-${index}`,
+    display: { title: `标题${text}`, content: text, publishedDate: "2024-01-02" },
     origins: [{ sourceId: "local_sx", rank: index, ref, engines: ["local_sx"] }],
     internalOnly: "不得透传",
   };
@@ -69,7 +71,7 @@ const SEARCH_OUTCOMES: Record<string, SearchOutcome> = {
   "旧查询": { ok: true, text: "", results: OLD_RESULTS },
 };
 
-function mockSearchOutcome(params: Parameters<SearchService["search"]>[0]): SearchOutcome {
+function mockSearchOutcome(params: SearchParams): SearchOutcome {
   const key = params.page === undefined ? params.query : `${params.query}:${params.page}`;
   return SEARCH_OUTCOMES[key] ?? {
     ok: false,
@@ -79,7 +81,7 @@ function mockSearchOutcome(params: Parameters<SearchService["search"]>[0]): Sear
 }
 
 function createHarness() {
-  const search = vi.fn<SearchService["search"]>(async (params): Promise<SearchOutcome> =>
+  const search = vi.fn<SearchServiceCall>(async (params): Promise<SearchOutcome> =>
     mockSearchOutcome(params),
   );
   const fetch = vi.fn<FetchService["fetch"]>(async () => ({ ok: true, text: "" }));
@@ -353,6 +355,71 @@ describe("Python 真实桥接：search 分页结果与懒加载", () => {
     // fuzzy_search/fuzzy_match 只看当前页，不触发后续页读取。
     expect(harness.search).toHaveBeenCalledTimes(2);
     expect(harness.resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it("fields 按请求顺序投影且不传桥接，按需翻页与显式 page 保持同一投影", async () => {
+    const harness = createHarness();
+    const { result, seen } = await runScript(
+      harness,
+      [
+        "from asg import search",
+        "rows = search('关键词', limit=5, fields=['url', 'title'])",
+        "assert list(rows[0]) == ['url', 'title'], rows[0]",
+        "assert rows[0] == {'url': 'https://example.com/1-0', 'title': '标题第一页一'}, rows[0]",
+        "assert rows['search_id'] == 'srch_main' and rows['page'] == 1 and rows['total'] == 7",
+        "all_rows = list(search('关键词', limit=5, fields=['title', 'url']))",
+        "assert len(all_rows) == 7, all_rows",
+        "assert all(list(row) == ['title', 'url'] for row in all_rows), all_rows",
+        "assert all_rows[5] == {",
+        "    'title': '标题第二页一',",
+        "    'url': 'https://example.com/2-0',",
+        "}, all_rows[5]",
+        "explicit = search('srch_main', page=2, fields=['published_at', 'url', 'title'])",
+        "assert explicit['page'] == 2 and explicit['total_pages'] == 2, explicit",
+        "assert [list(row) for row in explicit] == [['published_at', 'url', 'title']] * 2, explicit",
+        "assert explicit[0]['published_at'] == '2024-01-02', explicit[0]",
+        "print('fields_ok')",
+      ].join("\n"),
+    );
+
+    expectStdout(result, "fields_ok\n");
+    expect(seen.every((call) => !("fields" in call.params))).toBe(true);
+    expect(seen.map((call) => call.params)).toEqual([
+      { query: "关键词", limit: 5 },
+      { query: "关键词", limit: 5 },
+      { query: "srch_main", page: 2 },
+      { query: "srch_main", page: 2 },
+    ]);
+  });
+
+  it("fields 为非空字符串列表：空、未知、非法值本地报错且不调用宿主", async () => {
+    const harness = createHarness();
+    const { result, seen } = await runScript(
+      harness,
+      [
+        "from asg import search",
+        "bad = [",
+        "    lambda: search('关键词', fields=[]),",
+        "    lambda: search('关键词', fields=None),",
+        "    lambda: search('关键词', fields='title'),",
+        "    lambda: search('关键词', fields=['title', 'unknown']),",
+        "    lambda: search('关键词', fields=['']),",
+        "    lambda: search('关键词', fields=['title', 1]),",
+        "]",
+        "for call in bad:",
+        "    try:",
+        "        call()",
+        "    except (TypeError, ValueError) as exc:",
+        "        assert 'fields' in str(exc), str(exc)",
+        "    else:",
+        "        raise AssertionError('非法 fields 未拒绝')",
+        "print('fields_invalid_ok')",
+      ].join("\n"),
+    );
+
+    expectStdout(result, "fields_invalid_ok\n");
+    expect(seen).toEqual([]);
+    expect(harness.search).not.toHaveBeenCalled();
   });
 
   it("help(search) 展示可运行懒加载示例且 docs 保留同一示例", async () => {
