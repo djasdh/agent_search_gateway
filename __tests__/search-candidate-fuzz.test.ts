@@ -35,7 +35,8 @@ function rangeLabel([start, end]: LineRange): string {
   return first === last ? `第 ${first} 行` : `第 ${first}–${last} 行`;
 }
 function assertRenderedHit(markdown: string, hit: { ref: string; version: string; range: LineRange; text: string }) {
-  expect(markdown).toContain(`\`${hit.ref}\` · ${rangeLabel(hit.range)} · ${hit.version}`);
+  const range = hit.range[0] === 0 && hit.range[1] === 0 ? "" : ` · ${rangeLabel(hit.range)}`;
+  expect(markdown).toContain(`\`${hit.ref}\`${range} · ${hit.version}`);
   expect(markdown).toContain(hit.text);
 }
 function okPrefix(id: string, count: number) {
@@ -225,7 +226,8 @@ function checkIdentity(input: CaseOf<"identity">): void {
     [1, 1], [3 / 4, 3 / 4], [1 / 2, 1 / 2], [1 / 4, 1 / 4],
   ]);
   const markdown = renderResults(merged, 10_000);
-  expect(markdown).toContain(`\`${m.refA}\` · 第 1 行 · ${m.v0}`);
+  expect(markdown).toContain(`\`${m.refA}\` · ${m.v0}`);
+  expect(markdown).not.toContain(`\`${m.refA}\` · 第 1 行 · ${m.v0}`);
   expect(markdown).toContain(m.sharedText);
 }
 function checkGallery(input: CaseOf<"gallery">): void {

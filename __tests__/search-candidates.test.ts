@@ -777,9 +777,10 @@ describe("V2 插件对象发现、读取与搜索引用贯通", () => {
     const locator = "`video-example@video.comment.s0b9=123?page=1@q`";
     expect(outcome.text).toContain(locator);
     expect(outcome.text.split(locator)).toHaveLength(4);
-    expect(outcome.text).toContain(`${locator} · 第 1 行 · v7`);
+    expect(outcome.text).toContain(`${locator} · v7`);
     expect(outcome.text).toContain(`${locator} · 第 2–3 行 · v7`);
     expect(outcome.text).toContain(`${locator} · 第 4 行 · v7`);
+    expect(outcome.text).not.toContain(`${locator} · 第 1 行`);
     expect(outcome.text).not.toContain("0–0");
     expect(outcome.text).toContain("第一条");
     expect(outcome.text).toContain("第二条上半段\r\n第二条下半段");

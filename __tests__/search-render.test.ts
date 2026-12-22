@@ -118,7 +118,7 @@ describe("精简 Markdown 回归", () => {
     expect(text.length).toBeLessThan(legacy.length);
   });
 
-  it("对象结果保留与 URL 无关的对象引用、版本、来源与显式有效首行", () => {
+  it("对象结果保留与 URL 无关的对象引用、版本、来源，且零范围不显示", () => {
     const text = renderResults([{
       ref: "example@item=42",
       text: "对象正文",
@@ -127,12 +127,13 @@ describe("精简 Markdown 回归", () => {
       origins: [],
       display: { title: "对象标题", content: "对象正文", engines: ["video"] },
     }]);
-    expect(text).toContain("`example@item=42`");
-    expect(text).toContain("第 1 行");
+    expect(text).toContain("`example@item=42` · v7");
     expect(text).toContain("v7");
     expect(text).toContain("video");
     expect(text).toContain("对象正文");
+    expect(text).not.toContain("第 1 行");
     expect(text).not.toContain("0–0");
+    expect(text).not.toMatch(/·\s*·/);
   });
 
   it("不同于链接 URL 的引用仍保留，仅省略与 URL 完全相同的 web@ 引用", () => {
@@ -179,7 +180,7 @@ describe("精简 Markdown 回归", () => {
     expect(text).not.toContain("0–0");
   });
 
-  it("非网页图片保留对象引用、版本与首行范围，图片直链保持可打开", () => {
+  it("非网页图片保留对象引用、版本与图片直链，零范围不显示", () => {
     const text = renderResults([{
       ref: "example@image=123",
       text: "图片描述",
@@ -189,10 +190,11 @@ describe("精简 Markdown 回归", () => {
       display: { title: "日落", content: "图片描述", engines: ["reverse"], imgSrc: "https://img.example/sun.jpg" },
     }]);
     expect(text).toContain("1. ![日落](https://img.example/sun.jpg)");
-    expect(text).toContain("`example@image=123`");
-    expect(text).toContain("第 1 行");
+    expect(text).toContain("`example@image=123` · snap-1");
     expect(text).toContain("snap-1");
+    expect(text).not.toContain("第 1 行");
     expect(text).not.toContain("0–0");
+    expect(text).not.toMatch(/·\s*·/);
   });
 });
 
@@ -239,10 +241,11 @@ describe("带图片分段与截断展示", () => {
       { ...base, text: "描述第一行", range: [0, 0] },
       { ...base, text: "描述第二行", range: [1, 1] },
     ]);
-    expect(text).toContain("`example@image=123` · 第 1 行 · snap-1");
+    expect(text).toContain("`example@image=123` · snap-1");
     expect(text).toContain("`example@image=123` · 第 2 行 · snap-1");
     expect(text).toContain("描述第一行");
     expect(text).toContain("描述第二行");
+    expect(text).not.toContain("第 1 行");
     expect(text).not.toContain("0–0");
     expect(text).not.toContain("1–1");
     expect(text).not.toContain("共用展示");

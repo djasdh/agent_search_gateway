@@ -115,10 +115,10 @@ function isDuplicateWebRef(r: CleanedResult): boolean {
   return Boolean(r.url) && r.ref === `web@${r.url}`;
 }
 
-/** 普通网页单行的默认 0–0 无信息量；对象结果的显式行范围（含第 1 行）需保留并转一基。 */
+/** 0–0 仅为内部默认范围，对所有候选都不展示；其余有效范围转一基并标注行号。 */
 function lineRangeLabel(r: CleanedResult): string {
   const [start, end] = r.range;
-  if (r.url && start === 0 && end === 0) return "";
+  if (start === 0 && end === 0) return "";
   const first = start + 1;
   const last = end + 1;
   return first === last ? `第 ${first} 行` : `第 ${first}–${last} 行`;
