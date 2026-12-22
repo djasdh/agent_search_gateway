@@ -214,23 +214,41 @@ export function isSearchSourceAvailable(source: SourceDescriptor): boolean {
 
 const CONFIGURED_NAMED_ROUTE_DESCRIPTION = "配置路由类别（未验证上游引擎支持）";
 
+function configuredRequiresQuery(
+  internal: ResolvedSourceCapability | undefined,
+  definition: CategoryInfo | undefined,
+): boolean {
+  if (internal !== undefined && internal.requiresQuery !== undefined) {
+    return internal.requiresQuery;
+  }
+  if (definition !== undefined) return definition.requiresQuery;
+  return true;
+}
+
+function configuredCatalogCapability(
+  source: SourceDescriptor,
+  catalog: SourceCatalog,
+  category: string,
+): ResolvedSourceCapability {
+  const internal = source.capabilities.find((cap) => cap.category === category);
+  const definition = catalog.categoryByName.get(category);
+  return {
+    category,
+    own: internal !== undefined && internal.own,
+    requiresQuery: configuredRequiresQuery(internal, definition),
+    multiCategory: internal !== undefined && internal.multiCategory,
+    description: CONFIGURED_NAMED_ROUTE_DESCRIPTION,
+  };
+}
+
 /** 具名 SearXNG 子源在公开目录只展示路由配置显式列出的类别；内部调度与召回保留全量能力。 */
 function catalogCapabilities(
   source: SourceDescriptor,
   catalog: SourceCatalog,
 ): readonly ResolvedSourceCapability[] {
   if (source.kind !== "searxng" || !source.parentId) return source.capabilities;
-  return (source.configuredRoutingCategories ?? []).map((category) => {
-    const internal = source.capabilities.find((cap) => cap.category === category);
-    const definition = catalog.categoryByName.get(category);
-    return {
-      category,
-      own: internal?.own ?? false,
-      requiresQuery: internal?.requiresQuery ?? definition?.requiresQuery ?? true,
-      multiCategory: internal?.multiCategory ?? false,
-      description: CONFIGURED_NAMED_ROUTE_DESCRIPTION,
-    };
-  });
+  const categories = source.configuredRoutingCategories ?? [];
+  return categories.map((category) => configuredCatalogCapability(source, catalog, category));
 }
 
 function addSearchSource(source: SourceDescriptor, catalog: SourceCatalog, seen: Map<string, Candidate>): void {
