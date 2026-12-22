@@ -27,7 +27,7 @@ function createBridge() {
   }));
   const fetch = vi.fn<FetchService["fetch"]>(async () => ({ ok: true, text: "" }));
   const resolve = vi.fn<FetchService["resolve"]>(async (ref) => ({ ok: true, ref, text: "" }));
-  const discover = vi.fn<DiscoverFn>(async () => ({ total: 0, results: [] }));
+  const discover = vi.fn<DiscoverFn>(async () => ({ page: 1, page_size: 10, total: 0, total_pages: 1, results: [] }));
   const publish = vi.fn<PublishFn>(async () => ({ ok: true }));
   const bridge = createPythonBridge({ search, fetch, resolve, discover, publish });
   return { bridge, search, fetch, resolve, discover, publish };
@@ -396,7 +396,7 @@ describe("python bridge", () => {
     ).rejects.toMatchObject({ code: "OBJECT_NOT_FOUND" });
   });
 
-  it("discover 转发允许的参数并只返回 results 列表", async () => {
+  it("discover 转发允许的参数并返回分页结果对象", async () => {
     const { bridge, discover } = createBridge();
     const signal = new AbortController().signal;
     const results: CapabilitySearchResult["results"] = [
@@ -408,7 +408,7 @@ describe("python bridge", () => {
         capability: { category: "general", requiresQuery: true },
       },
     ];
-    discover.mockResolvedValue({ total: 3, results });
+    discover.mockResolvedValue({ page: 1, page_size: 5, total: 3, total_pages: 1, results });
 
     const result = await bridge(
       "discover",
@@ -422,7 +422,7 @@ describe("python bridge", () => {
       match: "exact",
       limit: 5,
     });
-    expect(result).toEqual(results);
+    expect(result).toEqual({ page: 1, page_size: 5, total: 3, total_pages: 1, results });
   });
 
   it("publish 转发路径与取消信号并返回结果", async () => {

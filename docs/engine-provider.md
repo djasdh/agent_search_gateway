@@ -439,7 +439,7 @@ search:
 
 ### 6.5 本地能力目录与 `search_capabilities`
 
-网关 MCP 暴露只读工具 `search_capabilities`（参数、返回结构和匹配规则的完整契约见 [网关协议](gateway-protocol.md) 6.3）。它按当前设置与已加载 provider / 扩展重建只读搜索源与抓取能力目录，不修改目录、不调用 `runtime.search` 或源预检；`query` 可选（省略/空白时列出全部，所有模式统一最长 256 字符），`match` 可选 `fuzzy`（默认，Fuse.js 多词 AND）/ `exact`（忽略大小写 NFKC 完整字段）/ `regex`（`iu`，限时 50ms），`tool` 可选 `search` / `fetch`（省略时两类都返回），`limit` 为 1–50 的整数默认 10。返回 `structuredContent: { total, results }` 与单个精简 `text` 内容块（不回显 `query` 原文；超出文本预算时省略其余条目并提示查看 `structuredContent`）。每个结果项为 `{ tool, sourceId, displayName, description?, available, capability }`：`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`，`sourceId` 可直接填入 `search` 的 `engines` 数组、`capability.category` 可直接填入 `categories` 数组；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`。空白查询与所有匹配均按稳定顺序输出；`total` 是 `limit` 截断前的匹配总数。
+网关 MCP 暴露只读工具 `search_capabilities`（参数、返回结构和匹配规则的完整契约见 [网关协议](gateway-protocol.md) 6.3）。它按当前设置与已加载 provider / 扩展重建只读搜索源与抓取能力目录，不修改目录、不调用 `runtime.search` 或源预检；`query` 可选（省略/空白时列出全部，所有模式统一最长 256 字符），`match` 可选 `fuzzy`（默认，Fuse.js 多词 AND）/ `exact`（忽略大小写 NFKC 完整字段）/ `regex`（`iu`，限时 50ms），`tool` 可选 `search` / `fetch` / `object`（省略时全部返回），`limit` 为每页 1–50 的整数默认 10，`page` 为从 1 开始的页码默认 1。先按原规则筛选匹配排序去重再分页，返回 `structuredContent: { page, page_size, total, total_pages, results }` 与单个精简 `text` 内容块（列出页信息，不回显 `query` 原文；超出文本预算时省略其余条目并提示查看 `structuredContent`）；空目录第 1 页可读，越界时返回 `isError: true` 与包含 `CAPABILITY_PAGE_OUT_OF_RANGE` 的明确文本。每个结果项为 `{ tool, sourceId, displayName, description?, available, capability }`：`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`，`sourceId` 可直接填入 `search` 的 `engines` 数组、`capability.category` 可直接填入 `categories` 数组；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`；`object` 的 `capability` 为 `{ type, searchable, description?, refSyntax?, examples? }`，目录只列当前宿主已加载插件声明的对象类型（不扫描未加载/未启用插件），`web@` / `file@` 引用不依赖对象目录、可直接用 `fetch` 读取。空白查询与所有匹配均按稳定顺序输出；`total` 是分页前的匹配总数。
 
 **元数据来源（均为本地声明，不向上游发现）：**
 
@@ -457,7 +457,10 @@ search:
 
 ```json
 {
+  "page": 1,
+  "page_size": 10,
   "total": 1,
+  "total_pages": 1,
   "results": [
     {
       "tool": "search",

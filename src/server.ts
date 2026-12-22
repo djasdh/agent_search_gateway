@@ -281,7 +281,10 @@ const capabilityResultSchema = z.union([
 
 const capabilityOutputSchema = z
   .object({
+    page: z.number().int().min(1),
+    page_size: z.number().int().min(1).max(50),
     total: z.number().int().nonnegative(),
+    total_pages: z.number().int().min(1),
     results: z.array(capabilityResultSchema),
   })
   .strict();
@@ -724,7 +727,13 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           .min(1)
           .max(50)
           .default(10)
-          .describe("最多返回条数，1-50，默认 10"),
+          .describe("每页条数，1-50，默认 10；先按原规则筛选匹配排序去重再分页"),
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .default(1)
+          .describe("从 1 开始的页码；省略为第 1 页，先筛选匹配排序去重后分页，空目录第 1 页可读，越界报错"),
         tool: z
           .enum(["search", "fetch", "object"])
           .optional()
@@ -754,6 +763,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           sourceState,
           query: args.query,
           limit: args.limit,
+          page: args.page,
           tool: args.tool,
           match: args.match,
         });
@@ -761,9 +771,9 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           content: [{ type: "text" as const, text }],
           structuredContent: { ...structuredContent },
         };
-      } catch {
+      } catch (error) {
         return {
-          content: [{ type: "text" as const, text: capabilityErrorMessage() }],
+          content: [{ type: "text" as const, text: capabilityErrorMessage(error) }],
           isError: true,
         };
       }

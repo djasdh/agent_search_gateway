@@ -534,7 +534,10 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 | `query` | string | 否 | 可选过滤关键词，所有匹配模式下统一最多 256 字符；省略或空白时列出当前全部能力条目（受 `limit` 限制） |
 | `match` | string | 否 | 匹配模式：`fuzzy`（默认）、`exact` 或 `regex` |
 | `tool` | string | 否 | 能力类型过滤：`search`、`fetch` 或 `object` |
-| `limit` | integer | 否 | 返回条数上限，1–50，省略默认 10；只截断 `results`，不改变 `total` |
+| `limit` | integer | 否 | 每页条数，1–50，省略默认 10；先筛选匹配排序去重再分页，只截断当前页 `results`，不改变 `total` |
+| `page` | integer | 否 | 从 1 开始的页码，省略默认 1；空目录第 1 页可读，越界报错 |
+
+**分页与顺序：** 先按 `query`/`tool`/`match` 筛选、匹配、排序、去重，再按 `limit`/`page` 分页；返回 `structuredContent: { page, page_size, total, total_pages, results }`，空目录第 1 页返回空 `results` 且 `total_pages: 1`。页码越界时工具返回 `isError: true`，文本包含 `[CAPABILITY_PAGE_OUT_OF_RANGE]` 及请求页码、总页数、总条数，不返回 `structuredContent`。该工具仅查询本地目录，不支持仓库发现或聚合视图。
 
 **匹配模式：**
 
@@ -547,8 +550,8 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 
 - `search`：搜索源名、源 ID、源别名、类别及类别别名、类别说明、源说明、能力说明、能力别名与示例。
 - `fetch`：抓取 provider 的 ID、展示名、别名、说明，以及其能力对象的 `name` / `description` / `aliases` / `examples`。
-- `object`：按插件和所声明的对象类型发现可读对象。`searchable` 表示插件声明该类型可作为搜索范围，不保证任意引用均存在。
-- 结果按能力项去重（`search` 按 `(sourceId, category)`，`fetch` 按 `(sourceId, capability.name)`）；`total` 为匹配总数（`limit` 截断前），`results` 为截断后的条目。可用（`available`）项与精确命中优先，其后按匹配分及稳定的 `sourceId` / 类别或能力名排序，不依赖注册顺序。
+- `object`：按插件和所声明的对象类型发现可读对象，仅列当前宿主**已加载**插件声明的类型（不扫描未加载/未启用插件）；`searchable` 表示插件声明该类型可作为搜索范围，不保证任意引用均存在。`web@` / `file@` 由内置能力直接读取，不依赖对象目录，可直接用 `fetch` 读取。
+- 结果按能力项去重（`search` 按 `(sourceId, category)`，`fetch` 按 `(sourceId, capability.name)`）；`total` 为匹配总数（分页前），`results` 为当前页条目。可用（`available`）项与精确命中优先，其后按匹配分及稳定的 `sourceId` / 类别或能力名排序，不依赖注册顺序。
 
 **本地元数据来源：**
 
@@ -559,7 +562,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 
 **返回：**
 
-结果同时提供 `structuredContent`（`outputSchema` 为 `{ total, results }`）和 `content` 中单个 `text` 块（面向 Agent 的精简文本摘要；列出总数与当前显示条数、各命中项的工具/源/类别或能力/用途/可用性，以及 `search` 与 `fetch` 的选源提示，**不回显 `query` 原文**；超出文本预算时省略其余条目并提示查看 `structuredContent`）。每个结果项为：
+结果同时提供 `structuredContent`（`outputSchema` 为 `{ page, page_size, total, total_pages, results }`）和 `content` 中单个 `text` 块（面向 Agent 的精简文本摘要；列出总数、页码/总页数、每页条数与当前显示条数、各命中项的工具/源/类别或能力/用途/可用性，以及 `search` 与 `fetch` 的选源提示，**不回显 `query` 原文**；超出文本预算时省略其余条目并提示查看 `structuredContent`）。每个结果项为：
 
 | 字段 | 类型 | 必填 | 含义 |
 | --- | --- | --- | --- |
@@ -578,18 +581,21 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 | `search` | `{ category, requiresQuery, description?, aliases?, examples? }` |
 | `fetch` | `{ name, description?, aliases?, examples? }` |
 
-- `search` 的 `capability.category` 可直接填入 `search` 的 `categories` 数组（如 `["general"]`），或按现有规则配合 `sourceId` 限定；`capability.description` 为该能力声明的说明（能力未提供说明时可回退到类别定义说明）。
+- `search` 的 `capability.category` 可直接填入 `search` 的 `categories` 数组（如 `["general"]`），或按现有规则配合 `sourceId` 限定；`capability.description` 为该能力声明的说明（能力未提供说明时可回退到类别定义说明）。分页时使用 `page` 继续读取后续页；超过 50 项时需按页枚举，没有搜索 ID 或额外快照。
 - `fetch` 的 `capability.name` 仅用于发现。普通 URL 优先匹配平台插件，显式插件来源沿用旧规则；插件未接管时依次尝试启用的原生商业抓取源（`native:tavily` / `native:firecrawl`），最后内置 Web 兜底；显式 `native:` 来源优先，显式 `source: "builtin:web"`、`web@` 与 `ctx.fetch.page` 直达内置 Web。回退成功只附 `errorCounts`，全部失败才逐项报告；所有尝试共用取消与 `fetch.timeout_ms` 总预算。详见[使用指南](usage.md)与[普通 URL 的选源与回退](fetch-plugin-contract.md#普通-url-的选源与回退)。
 - `search` 的 `capability.aliases` 仅用于本地能力目录发现，不参与类别路由；`fetch` 的 `aliases` 同属能力元数据。
 
-只输出上述白名单字段。公开展示/说明文本及 fetch 能力名（`displayName`、`description`、`capability.name`、`capability.description`、`capability.aliases`、`capability.examples`）会清洗敏感信息并受长度/条数限制（单字段或单条示例最多 500 字，`examples` 最多 10 条）；但 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖，确保结果可直接传回 `search`。`query` 原文不回显在文本或结构化结果中；不返回 `provider` / `account` / `authHint` / `requires` / `skipReason` / `recall` 或密钥配置。查询失败时返回 `isError: true` 和固定提示 `能力目录查询失败，请检查配置或稍后重试。` 文本，不返回 `structuredContent`。
+只输出上述白名单字段。公开展示/说明文本及 fetch 能力名（`displayName`、`description`、`capability.name`、`capability.description`、`capability.aliases`、`capability.examples`）会清洗敏感信息并受长度/条数限制（单字段或单条示例最多 500 字，`examples` 最多 10 条）；但 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖，确保结果可直接传回 `search`。`query` 原文不回显在文本或结构化结果中；不返回 `provider` / `account` / `authHint` / `requires` / `skipReason` / `recall` 或密钥配置。查询失败时返回 `isError: true` 和固定提示 `能力目录查询失败，请检查配置或稍后重试。` 文本，不返回 `structuredContent`；页码越界时文本明确提示 `[CAPABILITY_PAGE_OUT_OF_RANGE]` 与页码范围。
 
 示例（`arguments: { "query": "热榜", "limit": 5 }`）：
 
 ```json
 {
   "structuredContent": {
+    "page": 1,
+    "page_size": 10,
     "total": 1,
+    "total_pages": 1,
     "results": [
       {
         "tool": "search",
@@ -610,7 +616,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
   "content": [
     {
       "type": "text",
-      "text": "共 1 条能力，显示 1 条；search：sourceId→engines、capability.category→categories；fetch 按 URL 自动分发，可用 sourceId→source 指定优先来源。\n- [搜索] gateway.search:example（示例搜索）｜类别 example_hot｜需关键词 否｜可用 是｜用途：示例源本地说明；获取当前热榜"
+      "text": "共 1 条能力，第 1/1 页，每页 10 条，本页显示 1 条；search：sourceId→engines、capability.category→categories；fetch 按 URL 自动分发，可用 sourceId→source 指定优先来源。\n- [搜索] gateway.search:example（示例搜索）｜类别 example_hot｜需关键词 否｜可用 是｜用途：示例源本地说明；获取当前热榜"
     }
   ]
 }

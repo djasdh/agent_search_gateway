@@ -23,7 +23,7 @@ __all__ = [
 ]
 
 
-def _discover_params(query, tool, match, limit, repository, extra):
+def _discover_params(query, tool, match, limit, repository, page, extra):
     """按显式关键字构造 discover 参数；缺省值不转发，tool=None 明确省略。"""
     params = {"query": query, **extra}
     if tool is not None:
@@ -34,41 +34,64 @@ def _discover_params(query, tool, match, limit, repository, extra):
         params["limit"] = limit
     if repository is not False:
         params["repository"] = repository
+    if page is not None:
+        params["page"] = page
     return params
 
 
-def discover(query="", *, tool=None, match="fuzzy", limit=10, repository=False, **kwargs):
+def discover(
+    query="", *, tool=None, match="fuzzy", limit=10, repository=False, page=None, **kwargs
+):
     """发现本地或适配器仓库中的搜索、抓取与对象能力，不调用上游或执行包代码。
 
     参数:
         query: 可选字符串，最多 256 字符；省略或空字符串用于枚举。
         tool: 可选，"search"、"fetch"、"object" 或 None（不按工具过滤）。
         match: "fuzzy"（默认，模糊匹配）、"exact" 或 "regex"。
-        limit: 整数范围 1-50，默认 10。
+        limit: 每页条数，整数范围 1-50，默认 10；省略 page 自动迭代时按该页宽
+            逐页获取。
         repository: False（默认）只查本地能力目录；True 查所有已启用仓库；
             字符串查询指定名称的仓库。仓库记录额外含 repository、adapterId、
             version、packageSha256、verification、requires、installed、loaded。
             静态字段来自仓库索引，本地字段来自收据与宿主状态。
+        page: 可选整数，从 1 开始的页码。省略时先返回第 1 页，直接迭代结果会
+            保留查询、工具、匹配、页宽与仓库参数按需跨页遍历全部记录，break
+            立即停止且不预读下一页；显式 page 只读取并只迭代该指定页。先在
+            筛选匹配排序去重后分页；空目录第 1 页返回空列表，越界时抛出
+            AsgError（code 为 CAPABILITY_PAGE_OUT_OF_RANGE）。不创建搜索 ID
+            或额外快照，每页重新读取当前目录/仓库索引。
 
     其他关键字参数会被严格拒绝。
 
     返回:
-        list[dict]：能力结果列表，每项含 tool、sourceId、displayName、available、
-        capability 及可选 description。available 是该项能力是否可用的布尔值。
-        tool="search" 时 capability 含 category、
-        requiresQuery；tool="fetch" 时 capability 含 name；tool="object" 时
-        capability 含 type、searchable 及可选 description、refSyntax、examples。
-        仓库发现失败时抛出 RuntimeError，带稳定错误码时为 AsgError（可用
-        .code 读取，例如 REPOSITORY_NOT_FOUND、REPOSITORY_UNAVAILABLE、
-        REPOSITORY_INVALID）。
+        dict：当前页结果对象，形如
+        {"page", "page_size", "total", "total_pages", "results"}。
+        支持 result["results"] 取当前页记录、result[0]、len(result)、bool(result)、
+        切片与 json.dumps(result)；每条记录含 tool、sourceId、displayName、
+        available、capability 及可选 description（仓库记录另含上述仓库/本地
+        状态字段）。记录可继续传给 search(engines=...)/(categories=...) 与
+        install(record)；把整个分页结果传给 search 时只使用当前页记录，不会
+        自动跨页扩大来源。available 是该项能力是否可用的布尔值。
+        tool="search" 时 capability 含 category、requiresQuery；tool="fetch" 时
+        capability 含 name；tool="object" 时 capability 含 type、searchable 及
+        可选 description、refSyntax、examples。仓库发现失败时抛出 RuntimeError，
+        带稳定错误码时为 AsgError（可用 .code 读取，例如 REPOSITORY_NOT_FOUND、
+        REPOSITORY_UNAVAILABLE、REPOSITORY_INVALID）。
 
     示例:
-        sources = discover("exa", tool="search", match="exact")
-        print(sources)
+        rows = discover("exa", tool="search", match="exact")
+        print(rows["page"], rows["total"], rows["results"])
+        for item in discover(repository=True, limit=50):
+            print(item["adapterId"])
+        page_two = discover(tool="search", limit=50, page=2)
     """
-    return _call(
-        "discover",
-        _discover_params(query, tool, match, limit, repository, kwargs),
+    params = _discover_params(query, tool, match, limit, repository, page, kwargs)
+    explicit_page = "page" in params
+    base_params = {key: value for key, value in params.items() if key != "page"}
+    return _wrap_discover_result(
+        _call("discover", params),
+        explicit_page=explicit_page,
+        params=base_params,
     )
 
 
@@ -76,6 +99,8 @@ def _install_target(target):
     """只接受精确字符串或映射；映射仅投影 repository/adapterId/packageSha256。"""
     if isinstance(target, str):
         return target
+    if isinstance(target, _DiscoverResult):
+        raise TypeError("install 的 target 必须是单个发现记录，不能传 discover 分页结果对象")
     if isinstance(target, Mapping):
         keys = ("repository", "adapterId", "packageSha256")
         return {key: target[key] for key in keys if key in target}
@@ -130,6 +155,8 @@ def _search_item(item, label, get):
 
 def _search_list(values, label, get):
     """转换 search 的列表参数：不修改原列表，非列表原样交给桥接校验。"""
+    if isinstance(values, _DiscoverResult):
+        values = values._rows()
     if not isinstance(values, list):
         return values
     return [_search_item(item, label, get) for item in values]
@@ -336,6 +363,75 @@ def _wrap_search_result(payload, explicit_page=False, fields=None):
     return payload
 
 
+class _DiscoverResult(dict):
+    """discover 结果对象：映射保留分页元数据，列表操作针对当前页，迭代可按需跨页。"""
+
+    __slots__ = ("_explicit_page", "_params")
+    __asg_discover_result__ = True
+
+    def __init__(self, payload, *, explicit_page=False, params=None):
+        super().__init__(payload)
+        self._explicit_page = bool(explicit_page)
+        self._params = dict(params) if isinstance(params, Mapping) else {}
+
+    def _rows(self):
+        rows = dict.get(self, "results")
+        return rows if isinstance(rows, list) else []
+
+    def __getitem__(self, key):
+        if isinstance(key, (int, slice)):
+            return self._rows()[key]
+        return dict.__getitem__(self, key)
+
+    def __len__(self):
+        return len(self._rows())
+
+    def __bool__(self):
+        return bool(self._rows())
+
+    def __iter__(self):
+        return self._iter_pages()
+
+    def _next_payload(self, page):
+        params = dict(self._params)
+        params["page"] = page
+        return _call("discover", params)
+
+    def _iter_pages(self):
+        for row in self._rows():
+            yield row
+        if self._explicit_page:
+            return
+        page = dict.get(self, "page")
+        total_pages = dict.get(self, "total_pages")
+        if not self._params or not _is_page_int(page) or not _is_page_int(total_pages, 0):
+            return
+        while page < total_pages:
+            next_page = page + 1
+            payload = self._next_payload(next_page)
+            if isinstance(payload, Mapping) and isinstance(payload.get("results"), list):
+                rows = payload["results"]
+                next_total = payload.get("total_pages")
+                if _is_page_int(next_total, 0):
+                    total_pages = next_total
+                page = next_page
+                for row in rows:
+                    yield row
+            elif isinstance(payload, list):
+                page = next_page
+                for row in payload:
+                    yield row
+            else:
+                return
+
+
+def _wrap_discover_result(payload, explicit_page=False, params=None):
+    """将带 results 的分页响应包装为可迭代结果；旧版列表与其它返回值原样保留。"""
+    if isinstance(payload, Mapping) and isinstance(payload.get("results"), list):
+        return _DiscoverResult(payload, explicit_page=explicit_page, params=params)
+    return payload
+
+
 def search(query, **kwargs):
     """执行一次搜索，返回可读取当前页并可按需跨页迭代的结果对象。
 
@@ -455,6 +551,8 @@ def _fetch_source(value):
         if not value.strip():
             raise ValueError("fetch 的 source 不能为空")
         return value
+    if isinstance(value, _DiscoverResult):
+        raise TypeError("fetch 的 source 必须是 sourceId 字符串或单个抓取发现记录")
     if not isinstance(value, Mapping):
         raise TypeError("fetch 的 source 必须是字符串或 collections.abc.Mapping")
     if value.get("tool") != "fetch":

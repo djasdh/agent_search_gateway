@@ -517,7 +517,7 @@ describe("搜索入口 variants 与 match=fuzzy 自动查询变体", () => {
       },
       fetch: async () => ({ ok: true, text: "" }),
       resolve: async (ref) => ({ ok: true, ref, text: "" }),
-      discover: async () => ({ total: 0, results: [] }),
+      discover: async () => ({ page: 1, page_size: 10, total: 0, total_pages: 1, results: [] }),
       publish: async () => ({}),
     });
     const signal = new AbortController().signal;

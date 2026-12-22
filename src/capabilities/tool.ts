@@ -30,6 +30,7 @@ import { sourcePolicy } from "../sources/policy.js";
 import { isNativeCommercialSearch, sourceStatusAvailable } from "../sources/runtime.js";
 import { createSourceState, type SourceState } from "../sources/state.js";
 import {
+  CapabilityPageError,
   discoverCapabilities,
   includesTool,
   type CapabilitySearchResult,
@@ -346,14 +347,20 @@ function selectTextLines(results: readonly CapabilityResultItem[], headerChars: 
 }
 
 /** 渲染精简安全文本：只展示工具、源 ID、能力/类别、可用性与用途。 */
+function finiteCount(value: unknown, fallback: number, minimum = 0): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(minimum, Math.trunc(value))
+    : fallback;
+}
+
 function renderCapabilityText(payload: CapabilitySearchResult): string {
   const results = payload.results;
-  const total =
-    typeof payload.total === "number" && Number.isFinite(payload.total)
-      ? Math.max(0, Math.trunc(payload.total))
-      : results.length;
+  const total = finiteCount(payload.total, results.length);
+  const page = finiteCount(payload.page, 1, 1);
+  const totalPages = finiteCount(payload.total_pages, 1, 1);
+  const pageSize = finiteCount(payload.page_size, results.length, 1);
   const header =
-    `共 ${total} 条能力，显示 ${results.length} 条；` +
+    `共 ${total} 条能力，第 ${page}/${totalPages} 页，每页 ${pageSize} 条，本页显示 ${results.length} 条；` +
     "search：sourceId→engines、capability.category→categories；fetch 按 URL 自动分发，可用 sourceId→source 指定优先来源。";
   if (results.length === 0) return `${header}\n未找到匹配的能力。`;
   const lines = selectTextLines(results, header.length);
@@ -473,6 +480,9 @@ export async function searchCapabilityCatalog(
   }
 }
 
-export function capabilityErrorMessage(): string {
+export function capabilityErrorMessage(error?: unknown): string {
+  if (error instanceof CapabilityPageError) {
+    return `[${error.code}] ${error.message}`;
+  }
   return "能力目录查询失败，请检查配置或稍后重试。";
 }

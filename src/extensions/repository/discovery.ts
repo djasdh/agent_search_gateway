@@ -27,6 +27,7 @@ export interface RepositoryDiscoverParams {
   query?: string;
   tool?: "search" | "fetch" | "object";
   limit?: number;
+  page?: number;
   match?: "fuzzy" | "exact" | "regex";
 }
 

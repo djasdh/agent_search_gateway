@@ -617,7 +617,7 @@ describe("discoverCapabilities 能力发现契约", () => {
       { search: searchCatalog, fetch: fetchProviders },
       { query: "海底火山养蜂指南" },
     );
-    expect(none).toEqual({ total: 0, results: [] });
+    expect(none).toEqual({ page: 1, page_size: 10, total: 0, total_pages: 1, results: [] });
 
     const smokeOptions: Array<{
       query?: string;
@@ -670,7 +670,7 @@ describe("discoverCapabilities 能力发现契约", () => {
       { search: catalog },
       { query: `安全边界 ${"不存在词 ".repeat(2000)}` },
     );
-    expect(huge).toEqual({ total: 0, results: [] });
+    expect(huge).toEqual({ page: 1, page_size: 10, total: 0, total_pages: 1, results: [] });
   });
 
   it("空白查询枚举全部能力，total 与 limit 契约稳定，空目录返回空结果", async () => {
@@ -710,10 +710,13 @@ describe("discoverCapabilities 能力发现契约", () => {
     expect(wide.results).toHaveLength(13);
 
     const empty = await discoverCapabilities({ search: buildCatalog({ sources: [] }) }, {});
-    expect(empty).toEqual({ total: 0, results: [] });
-    expect(await discoverCapabilities({}, {})).toEqual({ total: 0, results: [] });
+    expect(empty).toEqual({ page: 1, page_size: 10, total: 0, total_pages: 1, results: [] });
+    expect(await discoverCapabilities({}, {})).toEqual({ page: 1, page_size: 10, total: 0, total_pages: 1, results: [] });
     expect(await discoverCapabilities({ fetch: [] }, { query: "任何" })).toEqual({
+      page: 1,
+      page_size: 10,
       total: 0,
+      total_pages: 1,
       results: [],
     });
   });

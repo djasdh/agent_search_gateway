@@ -17,12 +17,14 @@
 ### 2.1 `discover`
 
 ```python
-def discover(query='', *, tool=None, match='fuzzy', limit=10, repository=False): ...
+def discover(query='', *, tool=None, match='fuzzy', limit=10, repository=False, page=None): ...
 ```
 
-- `query` 最长 256 字符；`tool` 为 `"search"`、`"fetch"`、`"object"` 或 `None`；`match` 为 `"fuzzy"`/`"exact"`/`"regex"`，默认 `"fuzzy"`；`limit` 范围 1–50，默认 10；限制与匹配规则沿用现有能力目录与桥接层严格白名单。
+- `query` 最长 256 字符；`tool` 为 `"search"`、`"fetch"`、`"object"` 或 `None`；`match` 为 `"fuzzy"`/`"exact"`/`"regex"`，默认 `"fuzzy"`；`limit` 为每页条数 1–50，默认 10；`page` 为从 1 开始的正整数，省略时默认第 1 页并允许按需跨页迭代，显式指定时只读取并迭代该页；限制与匹配规则沿用现有能力目录与桥接层严格白名单。
 - `tool=None` 表示不按工具过滤：Python 层向桥接转发时省略该键，不能传 `null`；桥接严格白名单会拒绝 `tool: null` 为 `PYTHON_BRIDGE_INVALID_PARAMS`。
-- `repository=False`：只查**本地**能力目录，返回字段与现有实现**完全一致**（`tool`、`sourceId`、`displayName`、`description?`、`available`、`capability`），不增加任何新字段，不读取仓库。
+- 先按原有规则筛选、匹配、排序、去重，再分页；返回 `{page, page_size, total, total_pages, results}` 结果对象（映射），支持 `result["results"]`、下标、`len`、`bool`、切片与 `json.dumps`。空目录第 1 页可读且 `total_pages=1`；越界抛出 `AsgError`（`code=CAPABILITY_PAGE_OUT_OF_RANGE`），消息包含请求页码、总页数与总条数。不新增搜索 ID 或额外快照。
+- 不指定 `page` 时，直接迭代结果对象保留 `query`/`tool`/`match`/`limit`/`repository` 参数按需读取后续页，`break` 立即停止且不预读下一页，也不重查首页；显式 `page` 仅该页。
+- `repository=False`：只查**本地**能力目录，能力记录字段与现有实现**完全一致**（`tool`、`sourceId`、`displayName`、`description?`、`available`、`capability`），不增加仓库字段，不读取仓库。
 - `repository=True`：查所有已启用仓库索引；`repository="<name>"`：查指定仓库。静态元数据字段（能力字段与 `repository`、`adapterId`、`version`、`packageSha256`、`verification`、`requires`）取自仓库索引（含有效缓存）；本地状态字段（`installed`、`loaded`、`available`）可读取本地安装收据与当前 Node 宿主状态，但不得下载或执行包、不得探测上游、不得调用 `tools/list`。
 - **多仓独立失败**：每个被请求仓库独立处理。读取/刷新失败时若有上一份有效缓存则回退缓存并记录告警；无有效缓存则记录该仓库失败并跳过；其余仓库候选仍返回；仅当所有被请求仓库都失败时抛错（单仓抛自身错误，多仓按稳定顺序取首个失败码）。日志报告仓库名与错误类别，不泄露凭据。
 - 显式指定未配置或已禁用仓库报 `REPOSITORY_NOT_FOUND`；`repositories.yaml` 声明 schema 不支持报 `REPOSITORY_INVALID`。
@@ -82,8 +84,8 @@ install(target)
 
 #### 接口与错误访问
 
-- `src/python/bridge.ts` 注册 `search`、`fetch`、`resolve`、`discover`、`publish` 与 `install`；`install` 只接受 `target`，`discover` 透传新增的 `repository` 参数，其余五个方法既有参数与返回投影保持兼容（`discover(repository=False)` 返回字段与原本地发现一致）。
-- `runtime/python/asg.py` 在 `search` 中把 `engines` / `categories` 的发现记录分别投影为 `sourceId` / `capability.category` 并传给桥接；仓库发现记录沿用同一形状。`search` 的 `engines`/`categories` 必须传**发现记录**（来自 `discover(tool="search")`）或字符串；`install` 返回值不含 `tool`/`sourceId`/`capability`，**绝不能传给 `search`**。
+- `src/python/bridge.ts` 注册 `search`、`fetch`、`resolve`、`discover`、`publish` 与 `install`；`install` 只接受 `target`，`discover` 透传 `repository`、`page` 与严格白名单参数并返回分页结果对象，其余方法既有参数与返回投影保持兼容。
+- `runtime/python/asg.py` 在 `search` 中把 `engines` / `categories` 的发现记录分别投影为 `sourceId` / `capability.category` 并传给桥接；仓库发现记录沿用同一形状。`discover` 分页结果当前页可直接传给 `search` 的 `engines`/`categories`（只投影当前页记录，不跨页扩大来源），单条发现记录也可直接传给 `install(record)`；`search` 的 `engines`/`categories` 必须传**发现记录**（来自 `discover(tool="search")`）或字符串；`install` 返回值不含 `tool`/`sourceId`/`capability`，**绝不能传给 `search`**。
 - 普通 URL 的 `source` 接受抓取来源 ID（含 `native:tavily` / `native:firecrawl`、`builtin:web`）或 `discover(tool="fetch")` 记录，只投影 `sourceId`。平台插件接管后执行失败只向其他匹配插件回退；未匹配普通 URL 由网关依次尝试启用的原生商业抓取源并最终以内置 Web 兜底；显式 native 优先（未知/禁用/不可用返回 `FETCH_SOURCE_INVALID` 且不回退），显式 `builtin:web` / `web@` 直达内置 Web。回退成功附 `errorCounts`，全部失败才详细列出各尝试项；所有尝试共用取消与 `fetch.timeout_ms` 总期限（不因回退重置）。对象读取不接受 `source`。配置、配额/分发与状态持久化见[使用指南](usage.md)，选源细节详见[抓取插件契约](fetch-plugin-contract.md#普通-url-的选源与回退)。
 - `AsgError` 在 Python 引导模块中定义，`asg.__all__` 不包含它，脚本全局**不一定**存在。捕获用 `except RuntimeError as exc` 读取 `getattr(exc, "code", None)`，或显式 `from asg import AsgError`。
 

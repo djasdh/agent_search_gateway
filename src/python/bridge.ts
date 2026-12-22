@@ -96,6 +96,7 @@ const discoverSchema = z.strictObject({
   tool: z.enum(["search", "fetch", "object"]).optional(),
   match: z.enum(["regex", "exact", "fuzzy"]).optional(),
   limit: positiveInt.max(50, "不能超过 50").optional(),
+  page: positiveInt.optional(),
   repository: z.union([z.boolean(), nonBlank]).optional(),
 });
 const installRecordSchema = z.object({
@@ -345,14 +346,13 @@ export function createReadOnlyRepositoryBridge(
   const handlers = new Map<string, Handler>([
     ["discover", async (raw, signal) => {
       const { repository, local } = repositoryDiscoverInput(raw);
-      const result = await discoverRepository(
+      return await discoverRepository(
         root,
         { repository, ...local },
         undefined,
         signal,
         warn,
       );
-      return result.results;
     }],
   ]);
   return createBridgeExecutor(handlers);
@@ -405,10 +405,9 @@ export function createPythonBridge(deps: {
     ["discover", async (raw, signal) => {
       const input = parseParams(discoverSchema, raw);
       const repository = input.repository;
-      const result = repository === undefined || repository === false
+      return repository === undefined || repository === false
         ? await deps.discover(input)
         : await deps.discover(input, signal);
-      return result.results;
     }],
     ["install", async (raw, signal) => {
       const { target } = parseParams(installSchema, raw);

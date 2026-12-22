@@ -39,12 +39,31 @@ type ObjectCapabilityResult = {
 };
 
 export interface CapabilitySearchResult {
+  page: number;
+  page_size: number;
   total: number;
+  total_pages: number;
   results: Array<
     | (BaseItem & { tool: "search"; capability: SearchCapabilityResult })
     | (BaseItem & { tool: "fetch"; capability: FetchCapabilityResult })
     | (BaseItem & { tool: "object"; capability: ObjectCapabilityResult })
   >;
+}
+
+/** 能力目录显式页码超出范围：消息只含页码与总数，不暴露目录内容或私有配置。 */
+export class CapabilityPageError extends Error {
+  readonly code = "CAPABILITY_PAGE_OUT_OF_RANGE";
+  readonly page: number;
+  readonly totalPages: number;
+  readonly total: number;
+
+  constructor(page: number, totalPages: number, total: number) {
+    super(`页码 ${page} 超出能力目录范围：共 ${totalPages} 页（${total} 条能力）。`);
+    this.name = "CapabilityPageError";
+    this.page = page;
+    this.totalPages = totalPages;
+    this.total = total;
+  }
 }
 
 type ResultItem = CapabilitySearchResult["results"][number];
@@ -85,11 +104,13 @@ export interface CapabilityMatchCandidate {
 export interface CapabilityMatchOptions {
   query?: string;
   limit?: number;
+  page?: number;
   tool?: CapabilityTool;
   match?: "regex" | "exact" | "fuzzy";
 }
 
 const DEFAULT_LIMIT = 10, MAX_LIMIT = 50, MAX_FIELD_CHARS = 2048, MAX_OUTPUT_TEXT_CHARS = 500;
+const DEFAULT_PAGE = 1;
 const MAX_OUTPUT_ITEMS = 10, MAX_REGEX_CHARS = 256, REGEX_TIMEOUT_MS = 50;
 const BUILTIN_FETCH_DISPLAY_NAME = "通用网页抓取";
 const REGEX_SCRIPT = `
@@ -101,6 +122,13 @@ function normalizeText(value: string): string { return value.normalize("NFKC").t
 function normalizeLimit(limit: number | undefined): number {
   if (typeof limit !== "number" || !Number.isFinite(limit)) return DEFAULT_LIMIT;
   return Math.min(MAX_LIMIT, Math.max(1, Math.trunc(limit)));
+}
+function normalizePage(page: number | undefined): number {
+  if (page === undefined) return DEFAULT_PAGE;
+  if (!Number.isSafeInteger(page) || page < DEFAULT_PAGE) {
+    throw new RangeError("page 必须为从 1 开始的正整数。");
+  }
+  return page;
 }
 function clipText(value: string): string {
   return value.length <= MAX_OUTPUT_TEXT_CHARS ? value : `${value.slice(0, MAX_OUTPUT_TEXT_CHARS - 1)}…`;
@@ -523,9 +551,18 @@ function finalizeCandidates(
   const query = typeof options.query === "string" ? options.query.trim() : "";
   const matched = query ? applyMatch(candidates, query, options.match ?? "fuzzy") : candidates;
   matched.sort(compareCandidates);
+  const pageSize = normalizeLimit(options.limit);
+  const page = normalizePage(options.page);
+  const total = matched.length;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  if (page > totalPages) throw new CapabilityPageError(page, totalPages, total);
+  const offset = (page - 1) * pageSize;
   return {
-    total: matched.length,
-    results: matched.slice(0, normalizeLimit(options.limit)).map((candidate) => candidate.item),
+    page,
+    page_size: pageSize,
+    total,
+    total_pages: totalPages,
+    results: matched.slice(offset, offset + pageSize).map((candidate) => candidate.item),
   };
 }
 

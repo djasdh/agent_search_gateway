@@ -40,7 +40,7 @@ describe("Python AsgError 安全诊断透传", () => {
     const resolve = vi.fn<FetchService["resolve"]>(async () => outcome);
     const search = vi.fn<SearchService["search"]>(async () => ({ ok: true, text: "", results: [] }));
     const fetch = vi.fn<FetchService["fetch"]>(async () => ({ ok: true, text: "" }));
-    const discover = vi.fn(async (): Promise<CapabilitySearchResult> => ({ total: 0, results: [] }));
+    const discover = vi.fn(async (): Promise<CapabilitySearchResult> => ({ page: 1, page_size: 10, total: 0, total_pages: 1, results: [] }));
     const publish = vi.fn(async () => ({ ok: true }));
     const bridge = createPythonBridge({ search, fetch, resolve, discover, publish });
     const cwd = makeCwd();
@@ -90,7 +90,7 @@ describe("Python AsgError 安全诊断透传", () => {
     } as unknown as FetchResolveOutcome));
     const search = vi.fn<SearchService["search"]>(async () => ({ ok: true, text: "", results: [] }));
     const fetch = vi.fn<FetchService["fetch"]>(async () => ({ ok: true, text: "" }));
-    const discover = vi.fn(async (): Promise<CapabilitySearchResult> => ({ total: 0, results: [] }));
+    const discover = vi.fn(async (): Promise<CapabilitySearchResult> => ({ page: 1, page_size: 10, total: 0, total_pages: 1, results: [] }));
     const publish = vi.fn(async () => ({ ok: true }));
     const bridge = createPythonBridge({ search, fetch, resolve, discover, publish });
     const cwd = makeCwd();

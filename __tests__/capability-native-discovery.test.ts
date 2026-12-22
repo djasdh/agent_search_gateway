@@ -249,11 +249,14 @@ describe("本地能力发现：原生商业源与共享状态可用性", () => {
         sourceState: state,
       },
     });
-    const rows = (await bridge(
+    const payload = (await bridge(
       "discover",
       { tool: "fetch", limit: 50 },
       new AbortController().signal,
-    )) as CapabilityRow[];
+    )) as { page: number; page_size: number; total: number; total_pages: number; results: CapabilityRow[] };
+    expect(payload).toMatchObject({ page: 1, page_size: 50, total_pages: 1 });
+    expect(payload.total).toBe(payload.results.length);
+    const rows = payload.results;
     const tavily = rows.find((row) => row.sourceId === "native:tavily");
     expect(tavily).toMatchObject({ tool: "fetch", available: false });
     expect(tavily?.capability.description).toContain("普通网页正文");

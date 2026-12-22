@@ -1,4 +1,4 @@
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -423,5 +423,106 @@ describe("Adapter V1 离线端到端 HTTP MCP", () => {
     } finally {
       await host.close();
     }
+  });
+});
+
+describe("Adapter V1 仓库分页端到端", () => {
+  it("真实 CLI discover 分页可无遗漏无重复枚举 54 项多能力仓库记录并明确末页/越界", { timeout: 120_000 }, async () => {
+    const ws = addWorkspace(await createAdapterE2eWorkspace());
+    const indexPath = join(ws.repoDir, "catalog", "index.json");
+    const existing = JSON.parse(readFileSync(indexPath, "utf8")) as Array<Record<string, unknown>>;
+    const bulk = Array.from({ length: 18 }, (_, index) => {
+      const suffix = String(index + 1).padStart(2, "0");
+      const adapterId = `bulk-e2e-${suffix}`;
+      return {
+        adapterId,
+        platforms: ["e2e"],
+        domain: "bulk",
+        objects: [`bulk_note_${suffix}`],
+        status: "passed",
+        version: "1.0.0",
+        name: `Bulk E2E Adapter ${suffix}`,
+        description: `bulk-e2e 仓库分页 ${suffix}`,
+        aliases: ["bulk-e2e-shared"],
+        gatewayMin: "0.6.2",
+        packageSha256: `${suffix}${"c".repeat(62)}`,
+        requires: { commands: [], credentials: [] },
+        capabilities: [
+          {
+            tool: "search",
+            sourceId: `gateway.search:bulk_e2e_${suffix}`,
+            capability: {
+              category: `bulk_cat_${suffix}`,
+              requiresQuery: true,
+              description: `bulk-e2e 搜索 ${suffix}`,
+              aliases: ["bulk-e2e-shared"],
+              examples: [`bulk-e2e 示例 ${suffix}`],
+            },
+          },
+          {
+            tool: "fetch",
+            sourceId: adapterId,
+            capability: {
+              name: `bulk_page_${suffix}`,
+              description: `bulk-e2e 抓取 ${suffix}`,
+            },
+          },
+          {
+            tool: "object",
+            sourceId: adapterId,
+            capability: {
+              type: `bulk_note_${suffix}`,
+              searchable: true,
+              description: `bulk-e2e 对象 ${suffix}`,
+            },
+          },
+        ],
+      };
+    });
+    writeFileSync(indexPath, JSON.stringify([...existing, ...bulk]), "utf8");
+
+    const result = await runCliPython(
+      ws.root,
+      ws.work,
+      [
+        "import json",
+        "from asg import discover",
+        "rows = discover(repository='local', limit=50)",
+        "assert rows['page'] == 1 and rows['page_size'] == 50, rows",
+        "assert rows['total'] == 58 and rows['total_pages'] == 2, rows",
+        "assert len(rows) == 50 and rows[0] == rows['results'][0], rows",
+        "items = list(discover(repository='local', limit=50))",
+        "def key(r):",
+        "    c = r['capability']",
+        "    cap = c.get('category', c.get('name', c.get('type')))",
+        "    return (r['repository'], r['adapterId'], r['tool'], r['sourceId'], cap)",
+        "keys = {key(r) for r in items}",
+        "assert len(items) == 58 and len(keys) == 58, (len(items), len(keys))",
+        "bulk_items = [r for r in items if r['adapterId'].startswith('bulk-e2e-')]",
+        "by_adapter = {}",
+        "for r in bulk_items:",
+        "    by_adapter.setdefault(r['adapterId'], set()).add(r['tool'])",
+        "assert len(by_adapter) == 18 and all(v == {'search', 'fetch', 'object'} for v in by_adapter.values())",
+        "filtered = discover('bulk-e2e-07', repository='local', match='exact', limit=50)",
+        "assert filtered['total'] == 3 and len(filtered) == 3, filtered",
+        "p1 = discover('bulk-e2e-07', repository='local', match='exact', limit=2, page=1)",
+        "p2 = discover('bulk-e2e-07', repository='local', match='exact', limit=2, page=2)",
+        "assert len(p1) == 2 and len(p2) == 1, (p1, p2)",
+        "last = list(discover(repository='local', limit=50, page=2))",
+        "assert len(last) == 8, len(last)",
+        "try:",
+        "    discover(repository='local', limit=50, page=3)",
+        "except RuntimeError as exc:",
+        "    assert exc.code == 'CAPABILITY_PAGE_OUT_OF_RANGE', getattr(exc, 'code', None)",
+        "    assert '页码 3 超出' in str(exc), str(exc)",
+        "else:",
+        "    raise AssertionError('越界未报错')",
+        "print(json.dumps({'stage': 'bulk-pages', 'total': len(items)}))",
+      ].join("\n"),
+    );
+    expectSuccess(result);
+    expect(parseJsonLines(result.stdout)[0]).toEqual({ stage: "bulk-pages", total: 58 });
+    expect(ws.upstream.alpha.calls).toHaveLength(0);
+    expect(ws.upstream.beta.calls).toHaveLength(0);
   });
 });

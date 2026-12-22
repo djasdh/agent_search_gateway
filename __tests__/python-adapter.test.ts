@@ -36,7 +36,7 @@ function createBridge() {
     { ok: true, ref, text: "" }
   ));
   const discover = vi.fn(async (_params: unknown, _signal?: AbortSignal): Promise<CapabilitySearchResult> => (
-    { total: 0, results: [] }
+    { page: 1, page_size: 10, total: 0, total_pages: 1, results: [] }
   ));
   const install = vi.fn(async (_target: unknown, _signal: AbortSignal) => (
     { id: "demo", repository: "official", version: "1.0.0", packageSha256: "a".repeat(64), installed: true, loaded: true, availability: "partial", changed: true } as const
@@ -115,7 +115,7 @@ describe("Python discover/install 参数契约", () => {
 });
 
 describe("Python 桥接 discover/install", () => {
-  it("仓库 discover 转发 repository 与取消信号并返回 results", async () => {
+  it("仓库 discover 转发 repository 与取消信号并返回分页结果对象", async () => {
     const { bridge, discover } = createBridge();
     const signal = new AbortController().signal;
     const results: CapabilitySearchResult["results"] = [
@@ -135,7 +135,7 @@ describe("Python 桥接 discover/install", () => {
         loaded: false,
       },
     ];
-    discover.mockResolvedValue({ total: 1, results });
+    discover.mockResolvedValue({ page: 1, page_size: 10, total: 1, total_pages: 1, results });
 
     const output = await bridge(
       "discover",
@@ -147,7 +147,7 @@ describe("Python 桥接 discover/install", () => {
       { query: "演示", tool: "search", repository: "official" },
       signal,
     );
-    expect(output).toEqual(results);
+    expect(output).toEqual({ page: 1, page_size: 10, total: 1, total_pages: 1, results });
   });
 
   it("install 转发字符串、投影记录、透传错误码与取消", async () => {

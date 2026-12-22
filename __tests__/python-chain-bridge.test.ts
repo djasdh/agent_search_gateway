@@ -40,7 +40,10 @@ function createHarness() {
     text: "",
   }));
   const discover = vi.fn(async () => ({
+    page: 1,
+    page_size: 10,
     total: 0,
+    total_pages: 1,
     results: [] as CapabilitySearchResult["results"],
   }));
   const publish = vi.fn(async () => ({ ref: "file@test" }));

@@ -12,7 +12,7 @@
 
 `search` 默认按网关配置选源。若上下文已有来源 ID，直接传给 `engines`；已有对象引用，直接传给 `resolve`。仅在需要找新能力时使用 `discover()`，不要求每次调用先发现。每次执行都是新进程：跨调用可复用上下文里的 ID、引用和版本，同一次执行内可直接传原对象。逐源配额、轮换游标、明确耗尽/限流等待与原生商业抓取由网关自动管理（默认持久化于 `<root>/data/source-state.sqlite`，可切换宿主内存）；Agent 不需要配置这些能力，也没有新增参数，详见[使用指南](usage.md)。
 
-从静态适配器仓库发现和安装也使用同一组函数：`discover(repository=...)` 查询已启用的仓库，`install(target)` 安装并立即在当前宿主加载。Python 只扩展这两个入口，不提供平台专用函数；搜索、抓取和对象读取等业务由脚本（agent）按需组合。仓库配置位于独立的 `<root>/repositories.yaml`，详见[适配器仓库协议](adapter-repository-contract.md)与[适配器运行时契约](adapter-runtime-contract.md)。
+从静态适配器仓库发现和安装也使用同一组函数：`discover(repository=...)` 查询已启用的仓库（按 `page`/`limit` 分页，省略 `page` 时可懒迭代全部页），`install(target)` 安装并立即在当前宿主加载。Python 只扩展这两个入口，不提供平台专用函数；搜索、抓取和对象读取等业务由脚本（agent）按需组合。仓库配置位于独立的 `<root>/repositories.yaml`，详见[适配器仓库协议](adapter-repository-contract.md)与[适配器运行时契约](adapter-runtime-contract.md)。
 
 CLI 和 MCP 的脚本入口都会把 `asg.__all__` 中的函数以及 `AsgError` 异常类型放进脚本全局作用域。`help(search)` 可按需查看参数和返回值。自己导入的模块仍使用正常的 Python 导入方式，例如 `from asg import search, AsgError`。
 
@@ -147,7 +147,7 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 
 每个函数同步执行一次主机调用；参数按 JSON 序列化后交给宿主的固定白名单桥接层。除下表和各自小节列出的字段外，**其他关键字参数会被严格校验拒绝**，不会透传给后端。返回值转换为 Python 原生 JSON 类型（`dict` / `list` / `str` / `bool` / `int` / `float` / `None`）；主机拒绝或调用失败时抛出 `RuntimeError`，带稳定错误码时抛出其子类 `AsgError`，可直接读取 `exc.code`（例如 `PYTHON_BRIDGE_INVALID_PARAMS`），仅捕获 `RuntimeError` 仍兼容。
 
-### `discover(query="", *, tool=None, match="fuzzy", limit=10, repository=False)`
+### `discover(query="", *, tool=None, match="fuzzy", limit=10, repository=False, page=None)`
 
 发现搜索、抓取和对象能力。`repository=False`（默认）只读本地能力目录，不调用上游、不读取仓库；`repository=True` 查询所有已启用仓库，`repository="<name>"` 查询指定仓库，只读取仓库索引/有效缓存与本地收据、宿主状态，不下载或执行包代码、不探测上游。
 
@@ -156,16 +156,43 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 | `query` | `str` | 否 | 最长 256 字符；省略或空字符串可用于枚举 |
 | `tool` | `str` | 否 | `"search"`、`"fetch"` 或 `"object"`；`None` 表示不过滤（桥接转发时省略，不传 `null`）。对象行的 `capability.type` 是对象类型，`searchable` 表示是否声明范围搜索 |
 | `match` | `str` | 否 | `"regex"`、`"exact"` 或 `"fuzzy"`（默认） |
-| `limit` | `int` | 否 | 1–50，默认 10 |
+| `limit` | `int` | 否 | 每页条数 1–50，默认 10；自动迭代时按该页宽逐页读取 |
 | `repository` | `bool` 或 `str` | 否 | `False` 只查本地；`True` 查所有已启用仓库；非空字符串为仓库名 |
+| `page` | `int` | 否 | 从 1 开始的正整数；省略时返回第 1 页并允许按需跨页迭代；显式指定时只读取并只迭代该页 |
 
-返回能力结果列表。本地结果每项包含 `tool`、`sourceId`、`displayName`、`available`、`capability`，以及可选的 `description`：
+先按原规则筛选、匹配、排序和去重，再做分页。返回当前页结果对象（`dict` 形状），不再是裸列表：
+
+```python
+{
+    "page": 1,
+    "page_size": 10,      # 每页条数，等于生效的 limit
+    "total": 54,          # 筛选匹配去重后的总数
+    "total_pages": 6,     # 总页数；空目录第 1 页也可读且 total_pages 为 1
+    "results": [...],     # 当前页能力记录列表
+}
+```
+
+结果对象像 `search` 的结果一样支持当前页操作：`result["results"]`、`result[0]`、`len(result)`、`bool(result)`、切片与 `json.dumps(result)` 均针对当前页；每项能力记录字段保持不变，包含 `tool`、`sourceId`、`displayName`、`available`、`capability`，以及可选的 `description`：
 
 - `tool == "search"` 时，`capability` 包含 `category`、`requiresQuery`，可选 `description`、`aliases`、`examples`。
 - `tool == "fetch"` 时，`capability` 包含 `name`，可选 `description`、`aliases`、`examples`。
 - `tool == "object"` 时，`sourceId` 是对象命名空间，不是搜索引擎 ID。使用 `scope` 传入实际对象引用，而非发现记录。
 
+不指定 `page` 时，直接迭代结果对象会保留 `query`、`tool`、`match`、`limit` 与 `repository` 参数按需逐页读取后续页；`break` 会立即停止且不预读下一页，也不会重新请求第 1 页。显式 `page` 的结果只返回该页且只迭代该页，不再请求后续页。不创建搜索 ID 或额外快照；每页重新读取当前目录或仓库有效缓存并应用同一筛选/排序/去重规则。空目录第 1 页返回空列表；页码越界抛出 `AsgError`，`code` 为 `CAPABILITY_PAGE_OUT_OF_RANGE`，消息明确给出请求页码、总页数与总条数。
+
+发现记录仍可直接传给 `search(engines=...)/(categories=...)` 和 `install(record)`。把整个分页结果对象传给 `search` 的 `engines`/`categories` 时只使用当前页记录，不会自动跨页扩大来源；不要把整个结果对象传给 `install` 或 `fetch(source=...)`（会以 `TypeError` 拒绝）。
+
 `repository=True` 或字符串时，每条结果在能力字段之外还包含 `repository`（仓库名）、`adapterId`、`version`、`packageSha256`、`verification`（仓库业务实测状态 `passed`/`partial`/`failed`/`untested`）、`requires`、`installed`、`loaded`、`available`。静态字段取自仓库索引，`installed` / `loaded` / `available` 取自本地收据与当前宿主状态；多仓结果按仓库与能力去重。未配置或禁用仓库报 `REPOSITORY_NOT_FOUND`，`repositories.yaml` 声明非法报 `REPOSITORY_INVALID`；每个仓库独立读取，单仓失败时回退有效缓存并记录日志，全部失败才抛错，部分失败仍返回其他仓库候选。
+
+```python
+# 自动按 limit=50 逐页遍历全部记录（break 不预读下一页）
+for record in discover(repository=True, limit=50):
+    print(record["repository"], record["adapterId"], record["sourceId"])
+
+# 显式读取第 2 页，只迭代该页
+page = discover("shared", tool="search", limit=20, page=2)
+print(page["page"], page["total_pages"], len(page), page["results"])
+```
 
 ### `install(target)`
 
@@ -373,12 +400,14 @@ if 'next' in page.get('links', {}):
 
 ```sh
 ASG_PYTHON=python3 asg --root /path/to/configured-root python - <<'PY'
-for item in discover("PDF", tool="fetch", match="exact", limit=10):
+rows = discover("PDF", tool="fetch", match="exact", limit=10)
+print(rows["page"], rows["page_size"], rows["total"], rows["total_pages"], len(rows))
+for item in rows:
     print(item["sourceId"], item["displayName"], item["available"])
 PY
 ```
 
-结果应包含 `builtin:web`（启用原生商业抓取时也会包含对应 `native:*` 源，禁用原生源不会出现）。抓取记录可传给 `fetch` 的 `source`；只有 `tool="search"` 的来源 ID 可用于 `search` 的 `engines` 参数。
+结果应包含 `builtin:web`（启用原生商业抓取时也会包含对应 `native:*` 源，禁用原生源不会出现）。抓取记录可传给 `fetch` 的 `source`；只有 `tool="search"` 的来源 ID 可用于 `search` 的 `engines` 参数。`discover` 结果对象可读取 `results`/下标/`len`/`bool`/切片并序列化为 JSON；需要超过 50 条时直接迭代或显式传入 `page`。
 
 ## 示例：search → 按版本 resolve → 写 CSV → publish（仅标准库）
 
