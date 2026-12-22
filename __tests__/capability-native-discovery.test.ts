@@ -262,4 +262,117 @@ describe("本地能力发现：原生商业源与共享状态可用性", () => {
     });
     expect(rows.some((row) => row.sourceId === "builtin:web")).toBe(true);
   });
+
+  it("默认 fuzzy 精确命中 exa 与 searxng 的 ID、名称或别名时只返回对应来源，共享别名返回全部精确来源", async () => {
+    const settings = defaultSettings();
+    const secrets = defaultSecrets();
+    settings.search.exa.enabled = true;
+    secrets.search.exa.api_key = "exa-secret";
+    settings.search.sources = {
+      searx: {
+        type: "searxng",
+        url: "http://searxng.invalid",
+        timeout_ms: 1000,
+        display_name: "SearXNG 聚合",
+        description: "包含 exa 字样的公开说明，避免模糊匹配串源",
+        aliases: ["searx_alias", "多源共享别名"],
+      },
+      mirror: {
+        type: "searxng",
+        url: "http://mirror.invalid",
+        timeout_ms: 1000,
+        display_name: "镜像搜索",
+        aliases: ["多源共享别名"],
+      },
+    };
+    const state = newState();
+    const options = {
+      settings,
+      secrets,
+      logger,
+      sourceState: state,
+      tool: "search" as const,
+      limit: 50,
+    };
+    const [byName, byId, byAlias, searxById, searxByAlias, shared] = await Promise.all([
+      searchCapabilityCatalog({ ...options, query: "exa" }),
+      searchCapabilityCatalog({ ...options, query: "gateway.search:exa" }),
+      searchCapabilityCatalog({ ...options, query: "exaapi" }),
+      searchCapabilityCatalog({ ...options, query: "searx" }),
+      searchCapabilityCatalog({ ...options, query: "searx_alias" }),
+      searchCapabilityCatalog({ ...options, query: "多源共享别名" }),
+    ]);
+    for (const result of [byName, byId, byAlias]) {
+      const rows = result.structuredContent.results as CapabilityRow[];
+      expect(rows).toHaveLength(3);
+      expect(rows.every((row) => row.sourceId === "gateway.search:exa")).toBe(true);
+      expect(new Set(rows.map((row) => row.capability.category))).toEqual(
+        new Set(["general", "news", "finance"]),
+      );
+    }
+    for (const result of [searxById, searxByAlias]) {
+      const rows = result.structuredContent.results as CapabilityRow[];
+      expect(rows.length).toBeGreaterThan(1);
+      expect(rows.every((row) => row.sourceId === "searx")).toBe(true);
+      expect(new Set(rows.map((row) => row.capability.category)).size).toBeGreaterThan(1);
+    }
+    const sharedRows = shared.structuredContent.results as CapabilityRow[];
+    expect(new Set(sharedRows.map((row) => row.sourceId))).toEqual(
+      new Set(["searx", "mirror"]),
+    );
+    expect(sharedRows.some((row) => row.sourceId === "gateway.search:exa")).toBe(false);
+  });
+
+  it("Python 本地 discover 与 MCP search_capabilities 共用来源精确优先的模糊规则", async () => {
+    const settings = defaultSettings();
+    const secrets = defaultSecrets();
+    settings.search.exa.enabled = true;
+    secrets.search.exa.api_key = "exa-secret";
+    settings.search.sources = {
+      searx: {
+        type: "searxng",
+        url: "http://searxng.invalid",
+        timeout_ms: 1000,
+        description: "包含 exa 字样的公开说明",
+      },
+    };
+    const state = newState();
+    const toolResult = await searchCapabilityCatalog({
+      settings,
+      secrets,
+      logger,
+      sourceState: state,
+      query: "exa",
+      tool: "search",
+      limit: 50,
+    });
+    const bridge = createGatewayPythonBridge({
+      settings,
+      secrets,
+      logger,
+      cwd: process.cwd(),
+      services: {
+        searchService: { search: async () => ({ ok: false, text: "" }) },
+        fetchService: {
+          fetch: async () => ({ ok: false, text: "" }),
+          resolve: async () => ({ ok: false, text: "", ref: "" }),
+        },
+        fetchStore: {} as never,
+        extensions: {
+          registry: { list: () => [] },
+          objects: new Map(),
+          adapters: {} as never,
+        },
+        sourceState: state,
+      },
+    });
+    const rows = (await bridge(
+      "discover",
+      { query: "exa", tool: "search", limit: 50 },
+      new AbortController().signal,
+    )) as CapabilityRow[];
+    expect(rows).toEqual(toolResult.structuredContent.results);
+    expect(rows).toHaveLength(3);
+    expect(rows.every((row) => row.sourceId === "gateway.search:exa")).toBe(true);
+  });
 });

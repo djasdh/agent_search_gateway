@@ -795,13 +795,19 @@ export type SourceLookupResult =
   | { ok: true; source: SourceDescriptor }
   | { ok: false; reason: "unknown" | "ambiguous"; matches: string[] };
 
+/** 来源正式标识字段：ID、正式名称与正式别名；显式选源与本地能力发现共用。 */
+export function sourceIdentityFields(
+  source: Pick<SourceDescriptor, "id" | "name" | "aliases">,
+): string[] {
+  return [source.id, source.name, ...source.aliases];
+}
+
 function findSourceMatches(catalog: SourceCatalog, lower: string): SourceDescriptor[] {
   const matches = new Map<string, SourceDescriptor>();
   for (const source of catalog.sources) {
-    const matchedByName =
-      source.name.toLowerCase() === lower || source.id.toLowerCase() === lower;
-    const matchedByAlias = source.aliases.some((alias) => alias.toLowerCase() === lower);
-    if (!matchedByName && !matchedByAlias) continue;
+    const matched = sourceIdentityFields(source)
+      .some((value) => value.toLowerCase() === lower);
+    if (!matched) continue;
     if (!matches.has(source.id)) matches.set(source.id, source);
   }
   return [...matches.values()];

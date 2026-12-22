@@ -2,11 +2,12 @@
 
 import { runInNewContext } from "node:vm";
 import Fuse from "fuse.js";
-import type {
-  CategoryDefinitionEntry,
-  ResolvedSourceCapability,
-  SourceCatalog,
-  SourceDescriptor,
+import {
+  sourceIdentityFields,
+  type CategoryDefinitionEntry,
+  type ResolvedSourceCapability,
+  type SourceCatalog,
+  type SourceDescriptor,
 } from "../engines/source-catalog.js";
 import { BUILTIN_FETCH_SOURCE_ID } from "../fetch/capabilities.js";
 import type { FetchCapability, FetchProvider } from "../fetch/plugins/types.js";
@@ -69,8 +70,8 @@ interface DiscoverInput {
 }
 interface Candidate {
   item: ResultItem; capKey: string; normalizedSourceId: string; normalizedCombinedId: string;
-  fields: string[]; normalizedFields: string[]; exactId: boolean; score: number;
-  tieBreak?: readonly string[];
+  fields: string[]; normalizedFields: string[]; sourceIdentities: string[];
+  exactId: boolean; score: number; tieBreak?: readonly string[];
 }
 
 export interface CapabilityMatchCandidate {
@@ -184,10 +185,16 @@ function searchFields(source: SourceDescriptor, capability: ResolvedSourceCapabi
   addListFields(fields, capability.examples);
   return fields;
 }
+function normalizeSourceIdentities(values: readonly string[]): string[] {
+  const keys = values.map(normalizeText).filter((value) => value.length > 0);
+  return [...new Set(keys)];
+}
+
 function makeCandidate(
   item: ResultItem,
   capKey: string,
   fields: string[],
+  sourceIdentities: readonly string[] = [],
   tieBreak?: readonly string[],
 ): Candidate {
   const combinedId = `${item.sourceId}:${capKey}`;
@@ -198,6 +205,7 @@ function makeCandidate(
     normalizedCombinedId: normalizeText(combinedId),
     fields: allFields,
     normalizedFields: allFields.map(normalizeText),
+    sourceIdentities: normalizeSourceIdentities(sourceIdentities),
     exactId: false,
     score: 0,
     ...(tieBreak !== undefined ? { tieBreak } : {}),
@@ -263,7 +271,10 @@ function addSearchSource(source: SourceDescriptor, catalog: SourceCatalog, seen:
       ...optionalField("description", description), available,
       capability: searchCapabilityResult(capability, definition, pluginDescription),
     } as ResultItem;
-    addCandidate(seen, makeCandidate(item, capability.category, searchFields(source, capability, definition)));
+    addCandidate(seen, makeCandidate(
+      item, capability.category, searchFields(source, capability, definition),
+      sourceIdentityFields(source),
+    ));
   }
 }
 function checkHook(hook: FetchProvider["enabled"], provider: FetchProvider): boolean {
@@ -278,7 +289,7 @@ function checkHook(hook: FetchProvider["enabled"], provider: FetchProvider): boo
 function addFetchCapabilities(
   sourceId: string, displayName: string, description: string | undefined,
   available: boolean, sourceFields: unknown[], capabilities: readonly FetchCapability[],
-  seen: Map<string, Candidate>,
+  sourceIdentities: readonly string[], seen: Map<string, Candidate>,
 ): void {
   for (const capability of capabilities ?? []) {
     const item = {
@@ -292,7 +303,7 @@ function addFetchCapabilities(
     addField(fields, capability.description);
     addListFields(fields, capability.aliases);
     addListFields(fields, capability.examples);
-    addCandidate(seen, makeCandidate(item, capability.name, fields));
+    addCandidate(seen, makeCandidate(item, capability.name, fields, sourceIdentities));
   }
 }
 
@@ -302,20 +313,22 @@ export function isFetchProviderAvailable(provider: FetchProvider): boolean {
   return enabled && available;
 }
 function addFetchProvider(provider: FetchProvider, seen: Map<string, Candidate>): void {
+  const aliases = provider.aliases ?? [];
   addFetchCapabilities(
     provider.id, clipText(provider.displayName || provider.id), boundedText(provider.description),
     isFetchProviderAvailable(provider),
-    [provider.id, provider.displayName, provider.description, ...(provider.aliases ?? [])],
-    provider.capabilities ?? [], seen,
+    [provider.id, provider.displayName, provider.description, ...aliases],
+    provider.capabilities ?? [], [provider.id, provider.displayName, ...aliases], seen,
   );
 }
 
 function addNativeFetchSource(source: NativeFetchCapabilitySource, seen: Map<string, Candidate>): void {
+  const aliases = source.aliases ?? [];
   addFetchCapabilities(
     source.id, clipText(source.displayName || source.id), boundedText(source.description),
     source.available === true,
-    [source.id, source.displayName, source.description, ...(source.aliases ?? [])],
-    source.capabilities ?? [], seen,
+    [source.id, source.displayName, source.description, ...aliases],
+    source.capabilities ?? [], [source.id, source.displayName, ...aliases], seen,
   );
 }
 
@@ -324,7 +337,8 @@ function addFetchSources(input: DiscoverInput, seen: Map<string, Candidate>): vo
   for (const source of input.nativeFetch ?? []) addNativeFetchSource(source, seen);
   addFetchCapabilities(
     BUILTIN_FETCH_SOURCE_ID, BUILTIN_FETCH_DISPLAY_NAME, undefined, true,
-    [BUILTIN_FETCH_SOURCE_ID, BUILTIN_FETCH_DISPLAY_NAME], input.builtinFetch ?? [], seen,
+    [BUILTIN_FETCH_SOURCE_ID, BUILTIN_FETCH_DISPLAY_NAME], input.builtinFetch ?? [],
+    [BUILTIN_FETCH_SOURCE_ID, BUILTIN_FETCH_DISPLAY_NAME], seen,
   );
 }
 
@@ -364,7 +378,10 @@ function addObjectPlugin(plugin: ObjectPlugin, seen: Map<string, Candidate>): vo
       ...optionalField("description", description), available: plugin.available !== false,
       capability: objectCapabilityResult(definition),
     };
-    addCandidate(seen, makeCandidate(item, type, objectFields(plugin, definition)));
+    addCandidate(seen, makeCandidate(
+      item, type, objectFields(plugin, definition),
+      [plugin.pluginId, plugin.displayName ?? ""],
+    ));
   }
 }
 
@@ -395,9 +412,20 @@ function qualifiedCandidates(candidates: Candidate[], normalizedQuery: string): 
   });
 }
 
+function matchSourceIdentity(candidates: Candidate[], normalizedQuery: string): Candidate[] {
+  return candidates.filter((candidate) => {
+    if (!candidate.sourceIdentities.includes(normalizedQuery)) return false;
+    candidate.exactId = true;
+    candidate.score = 0;
+    return true;
+  });
+}
+
 function matchFuzzy(candidates: Candidate[], normalizedQuery: string): Candidate[] {
   const qualified = qualifiedCandidates(candidates, normalizedQuery);
   if (qualified.length > 0) return qualified;
+  const sourceMatches = matchSourceIdentity(candidates, normalizedQuery);
+  if (sourceMatches.length > 0) return sourceMatches;
   if (candidates.length === 0) return [];
   const terms = normalizedQuery.split(/\s+/u).filter((term) => term.length > 0);
   const docs = candidates.map((candidate) => ({ candidate, fields: candidate.normalizedFields }));
@@ -485,7 +513,7 @@ function addMatchCandidate(
   if (!includesTool(tool, input.item.tool)) return;
   const key = input.dedupeKey ?? `${input.item.tool}\u0000${input.item.sourceId}\u0000${input.capKey}`;
   if (seen.has(key)) return;
-  seen.set(key, makeCandidate(input.item, input.capKey, input.fields, input.tieBreak));
+  seen.set(key, makeCandidate(input.item, input.capKey, input.fields, [], input.tieBreak));
 }
 
 function finalizeCandidates(

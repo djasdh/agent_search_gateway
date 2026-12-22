@@ -13,6 +13,7 @@ interface CapabilitySpec {
   category: string;
   requiresQuery?: boolean;
   description?: string;
+  aliases?: readonly string[];
   examples?: readonly string[];
   own?: boolean;
   multiCategory?: boolean;
@@ -69,17 +70,23 @@ function parseId(id: string): { group: string; name: string } {
   return { group: id.slice(0, separator), name: id.slice(separator + 1) };
 }
 
+function optionalCapabilityFields(spec: CapabilitySpec): Partial<ResolvedSourceCapability> {
+  return {
+    ...(spec.description !== undefined ? { description: spec.description } : {}),
+    ...(spec.aliases !== undefined ? { aliases: [...spec.aliases] } : {}),
+    ...(spec.examples !== undefined ? { examples: [...spec.examples] } : {}),
+    ...(spec.recall !== undefined ? { recall: spec.recall } : {}),
+  };
+}
+
 function capabilityOf(spec: CapabilitySpec): ResolvedSourceCapability {
-  const capability: ResolvedSourceCapability = {
+  return {
     category: spec.category,
     requiresQuery: spec.requiresQuery ?? true,
     own: spec.own ?? false,
     multiCategory: spec.multiCategory ?? false,
+    ...optionalCapabilityFields(spec),
   };
-  if (spec.description !== undefined) capability.description = spec.description;
-  if (spec.examples !== undefined) capability.examples = [...spec.examples];
-  if (spec.recall !== undefined) capability.recall = spec.recall;
-  return capability;
 }
 
 type SourceIdentity = Pick<
@@ -346,7 +353,7 @@ describe("discoverCapabilities 能力发现契约", () => {
     });
   });
 
-  it("精确标识优先，sourceId:category 限定到指定源与类别", async () => {
+  it("精确标识优先，sourceId:category 限定到指定源与类别，精确源标识不扩展近似源", async () => {
     const exactId = "gateway.search:polaris";
     const mirrorId = "gateway.search:polaris_mirror";
     const sources: SourceSpec[] = [
@@ -371,11 +378,9 @@ describe("discoverCapabilities 能力发现契约", () => {
         { search: buildCatalog({ sources: ordered }) },
         { query: exactId },
       );
-      expect(response.results.slice(0, 2).map((item) => item.sourceId)).toEqual([
-        exactId,
-        exactId,
-      ]);
-      expect(response.results.some((item) => item.sourceId === mirrorId)).toBe(true);
+      expect(response.total).toBe(2);
+      expect(response.results.map((item) => item.sourceId)).toEqual([exactId, exactId]);
+      expect(response.results.some((item) => item.sourceId === mirrorId)).toBe(false);
     }
     const scoped = await discoverCapabilities(
       { search: buildCatalog({ sources }) },
@@ -738,12 +743,11 @@ describe("discoverCapabilities 能力发现契约", () => {
       { search: catalog },
       { query: "alpha", limit: 50 },
     );
-    expect(response.total).toBe(3);
+    expect(response.total).toBe(2);
     expect(labelsOf(response.results).sort()).toEqual(
       [
         "search|gateway.search:alpha|general",
         "search|gateway.search:alpha|news",
-        "search|gateway.search:beta|general",
       ].sort(),
     );
 
@@ -1004,5 +1008,230 @@ describe("discoverCapabilities 能力发现契约", () => {
       await discoverCapabilities({ search: catalog, fetch: [fetchProvider] }, options);
     }
     expect(calls).toEqual({ match: 0, fetch: 0 });
+  });
+});
+
+describe("默认 fuzzy 精确命中来源标识优先（#31）", () => {
+  it("命中来源 ID、正式名称或正式别名时只返回该来源的全部类别，不把能力别名或说明当来源名", async () => {
+    const catalog = buildCatalog({
+      categories: [
+        { name: "general", description: "通用检索" },
+        { name: "news", description: "新闻检索", aliases: ["headline"] },
+      ],
+      sources: [
+        {
+          id: "gateway.search:alpha",
+          name: "alpha",
+          displayName: "Alpha 展示",
+          aliases: ["alpha_alias", "共用别名"],
+          capabilities: [
+            { category: "general", description: "alpha 通用" },
+            { category: "news", description: "alpha 新闻" },
+          ],
+        },
+        {
+          id: "gateway.search:beta",
+          name: "beta",
+          displayName: "Beta 展示",
+          description: "说明里出现 alpha 以及能力别名",
+          aliases: ["beta_alias"],
+          capabilities: [
+            {
+              category: "general",
+              description: "alpha",
+              aliases: ["alpha_alias", "共用别名"],
+            },
+          ],
+        },
+        {
+          id: "gateway.search:gamma",
+          name: "gamma",
+          displayName: "Gamma 展示",
+          capabilities: [{ category: "general", description: "无关来源" }],
+        },
+      ],
+    });
+    const labels = [
+      "search|gateway.search:alpha|general",
+      "search|gateway.search:alpha|news",
+    ];
+    for (const query of [
+      "gateway.search:alpha",
+      "alpha",
+      "ALPHA",
+      "ａｌｐｈａ",
+      "alpha_alias",
+      "共用别名",
+    ]) {
+      const response = await discoverCapabilities(
+        { search: catalog },
+        { query, limit: 50 },
+      );
+      expect({ query, total: response.total, labels: labelsOf(response.results).sort() }).toEqual({
+        query,
+        total: 2,
+        labels: [...labels].sort(),
+      });
+    }
+
+    const exact = await discoverCapabilities(
+      { search: catalog },
+      { query: "alpha_alias", match: "exact", limit: 50 },
+    );
+    expect(labelsOf(exact.results).sort()).toEqual(
+      [...labels, "search|gateway.search:beta|general"].sort(),
+    );
+    const regex = await discoverCapabilities(
+      { search: catalog },
+      { query: "alpha_alias|gamma", match: "regex", limit: 50 },
+    );
+    expect(labelsOf(regex.results).sort()).toEqual(
+      [...labels, "search|gateway.search:beta|general", "search|gateway.search:gamma|general"].sort(),
+    );
+  });
+
+  it("多个来源共享正式别名时返回全部精确来源，不自动选一个", async () => {
+    const catalog = buildCatalog({
+      sources: [
+        {
+          id: "gateway.search:one",
+          name: "one",
+          aliases: ["shared_alias"],
+          capabilities: [
+            { category: "general", description: "one general" },
+            { category: "news", description: "one news" },
+          ],
+        },
+        {
+          id: "gateway.search:two",
+          name: "two",
+          aliases: ["shared_alias"],
+          capabilities: [{ category: "general", description: "two general" }],
+        },
+        {
+          id: "gateway.search:three",
+          name: "three",
+          capabilities: [
+            { category: "general", description: "shared_alias 仅出现在说明里" },
+          ],
+        },
+      ],
+    });
+    const response = await discoverCapabilities(
+      { search: catalog },
+      { query: "shared_alias", limit: 50 },
+    );
+    expect(response.total).toBe(3);
+    expect(labelsOf(response.results).sort()).toEqual(
+      [
+        "search|gateway.search:one|general",
+        "search|gateway.search:one|news",
+        "search|gateway.search:two|general",
+      ].sort(),
+    );
+  });
+
+  it("工具过滤只匹配所选工具内的来源标识，工具与来源精确范围互不串源", async () => {
+    const searchCatalog = buildCatalog({
+      sources: [
+        {
+          id: "gateway.search:shared",
+          name: "shared",
+          aliases: ["shared_tool_alias"],
+          capabilities: [{ category: "general", description: "search capability" }],
+        },
+        {
+          id: "gateway.search:other",
+          name: "other",
+          description: "shared_tool_alias 仅出现在说明里",
+          capabilities: [{ category: "general", description: "other capability" }],
+        },
+      ],
+    });
+    const fetchProvider = fetchProviderOf({
+      id: "fetch:shared",
+      displayName: "共享抓取",
+      aliases: ["shared_tool_alias"],
+      capabilities: [{ name: "page" }, { name: "pdf" }],
+    });
+    const input = { search: searchCatalog, fetch: [fetchProvider] };
+    const searchOnly = await discoverCapabilities(input, {
+      query: "shared_tool_alias",
+      tool: "search",
+      limit: 50,
+    });
+    expect(labelsOf(searchOnly.results)).toEqual([
+      "search|gateway.search:shared|general",
+    ]);
+    const fetchOnly = await discoverCapabilities(input, {
+      query: "shared_tool_alias",
+      tool: "fetch",
+      limit: 50,
+    });
+    expect(labelsOf(fetchOnly.results).sort()).toEqual([
+      "fetch|fetch:shared|page",
+      "fetch|fetch:shared|pdf",
+    ]);
+    const all = await discoverCapabilities(input, {
+      query: "shared_tool_alias",
+      limit: 50,
+    });
+    expect(labelsOf(all.results).sort()).toEqual(
+      [
+        "search|gateway.search:shared|general",
+        "fetch|fetch:shared|page",
+        "fetch|fetch:shared|pdf",
+      ].sort(),
+    );
+  });
+
+  it("无精确来源命中时仍支持拼写近似、描述与类别别名模糊检索", async () => {
+    const catalog = buildCatalog({
+      categories: [
+        { name: "general", description: "通用检索" },
+        { name: "news", description: "新闻检索", aliases: ["headline_alias"] },
+      ],
+      sources: [
+        {
+          id: "gateway.search:alpha",
+          name: "alpha",
+          displayName: "Alpha",
+          description: "海洋观测与潮汐预报",
+          capabilities: [
+            { category: "general", description: "支持沿海灾害预警" },
+            { category: "news", description: "深度调查报道" },
+          ],
+        },
+        {
+          id: "gateway.search:ocean",
+          name: "ocean",
+          aliases: ["海象"],
+          description: "渔业与航运",
+          capabilities: [{ category: "general", description: "航运信息" }],
+        },
+      ],
+    });
+    const typo = await discoverCapabilities(
+      { search: catalog },
+      { query: "alpah", limit: 50 },
+    );
+    expect(labelsOf(typo.results)).toContain("search|gateway.search:alpha|general");
+    const byDescription = await discoverCapabilities(
+      { search: catalog },
+      { query: "潮汐预报", limit: 50 },
+    );
+    expect(labelsOf(byDescription.results)).toEqual(
+      expect.arrayContaining([
+        "search|gateway.search:alpha|general",
+        "search|gateway.search:alpha|news",
+      ]),
+    );
+    const byCategoryAlias = await discoverCapabilities(
+      { search: catalog },
+      { query: "headline_alias", limit: 50 },
+    );
+    expect(labelsOf(byCategoryAlias.results)).toContain(
+      "search|gateway.search:alpha|news",
+    );
   });
 });
