@@ -5,6 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { TIMEOUT_MS } from "../src/python/session.js";
 import { closeGatewayRuntime, createServer, startHttpServer } from "../src/server.js";
 import type { Settings } from "../src/settings/index.js";
 import { createSilentLogger } from "./helpers/logger.js";
@@ -87,6 +88,18 @@ describe("HTTP /mcp python 工具", () => {
     const code = "ids = [item['sourceId'] for item in discover(tool='search', limit=50)]\n" +
       "assert 'http_host_probe' in ids, ids\nprint('discover-host-ok')";
     expectDone(await callPython(client, code), "discover-host-ok\n");
+  });
+
+  it("timeout_ms 支持超过默认 300000，并校验正整数与 Node 定时器溢出边界", { timeout: 20_000 }, async () => {
+    expect(TIMEOUT_MS).toBe(300_000);
+    expectDone(await callPython(client, "print('默认预算可用')"), "默认预算可用\n");
+    expectDone(await callPython(client, "print('过了默认值')", 300_001), "过了默认值\n");
+    expectDone(await callPython(client, "print('上限内')", 2_147_483_647), "上限内\n");
+    for (const timeoutMs of [2_147_483_648, 0, -1, 1.5]) {
+      const rejected = await callPython(client, "print('不应执行')", timeoutMs);
+      expect(rejected.isError, rejected.text).toBe(true);
+      expect(rejected.stdout).toBe("");
+    }
   });
 
   it("脚本异常与超时后同一会话仍可恢复执行", { timeout: 20_000 }, async () => {

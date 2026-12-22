@@ -5,6 +5,8 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+/** Node.js setTimeout 支持的最大延迟（2^31-1 毫秒）；超过会溢出为 1ms。 */
+export const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_CONTROL_BYTES = 1024 * 1024;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_ERROR_CHARS = 8_000;
@@ -87,7 +89,9 @@ function bootstrapPath(): string {
 
 function timeoutOf(timeoutMs: number | undefined): number {
   const value = timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  if (!Number.isFinite(value) || value < 0) throw new Error("timeoutMs 必须是非负有限数");
+  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_TIMEOUT_MS) {
+    throw new Error(`timeoutMs 必须是 0-${MAX_TIMEOUT_MS} 的整数`);
+  }
   return value;
 }
 

@@ -4,7 +4,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { GATEWAY_VERSION } from "../version.js";
-import type { PythonRunResult } from "./runner.js";
+import { MAX_TIMEOUT_MS, type PythonRunResult } from "./runner.js";
 import { createPythonSession, REQUIREMENT_PATTERN, TIMEOUT_MS, type PythonSession } from "./session.js";
 
 const PYTHON_DESCRIPTION =
@@ -25,9 +25,9 @@ const pythonInputSchema = z.strictObject({
     .number()
     .int()
     .min(1)
-    .max(TIMEOUT_MS)
+    .max(MAX_TIMEOUT_MS)
     .optional()
-    .describe(`执行超时毫秒数（1-${TIMEOUT_MS}，默认 ${TIMEOUT_MS}）`),
+    .describe(`执行超时时间（毫秒），默认 ${TIMEOUT_MS}，可按需调整。`),
 });
 const pythonOutputSchema = z.strictObject({
   stdout: z.string(),

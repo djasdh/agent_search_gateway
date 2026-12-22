@@ -93,7 +93,12 @@ describe("asg python --mcp", () => {
     expect(schema.required).toContain("code");
     expect(props.code).toMatchObject({ type: "string" });
     expect(props.packages).toMatchObject({ type: "array", items: { type: "string" } });
-    expect(props.timeout_ms).toMatchObject({ type: "integer", minimum: 1, maximum: 300000 });
+    expect(props.timeout_ms).toMatchObject({
+      type: "integer",
+      minimum: 1,
+      maximum: 2_147_483_647,
+      description: "执行超时时间（毫秒），默认 300000，可按需调整。",
+    });
   });
 
   it("直接注入函数，help(search) 可用且覆盖名字不影响下一次调用", { timeout: TIMEOUT }, async () => {

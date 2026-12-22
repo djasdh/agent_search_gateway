@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { runPython } from "../src/python/runner.js";
+import { MAX_TIMEOUT_MS, runPython } from "../src/python/runner.js";
 
 const PYTHON = process.env.PYTHON ?? "python3";
 const dirs: string[] = [];
@@ -288,5 +288,17 @@ describe("runPython 真实 Python 子进程约定", () => {
     const pending = run(cwd, "import time\ntime.sleep(5)", unusedCall, { timeoutMs: 200 });
     await expect(pending).rejects.toThrow();
     expect(Date.now() - startedAt).toBeLessThan(1500);
+  });
+
+  it("timeoutMs 接受 Node 定时器上限并拒绝溢出或非整数", { timeout: 3000 }, async () => {
+    const cwd = makeCwd();
+    const atLimit = await run(cwd, "print('limit-ok')", unusedCall, { timeoutMs: MAX_TIMEOUT_MS });
+    expect(atLimit).toEqual({ exitCode: 0, stdout: "limit-ok\n", stderr: "" });
+    await expect(
+      run(cwd, "print('overflow')", unusedCall, { timeoutMs: MAX_TIMEOUT_MS + 1 }),
+    ).rejects.toThrow("2147483647");
+    await expect(
+      run(cwd, "print('fraction')", unusedCall, { timeoutMs: 1.5 }),
+    ).rejects.toThrow(/整数/);
   });
 });
