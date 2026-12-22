@@ -21,6 +21,10 @@ import type { SearchService } from "../search/service-types.js";
 import type { Secrets, Settings } from "../settings/index.js";
 import type { SourceState } from "../sources/state.js";
 import { ErrorCodes } from "../utils/errors.js";
+import {
+  extractSafeErrorMetadata,
+  type SafeErrorMetadata,
+} from "../utils/error-diagnostics.js";
 import { collectSecretStrings, redactString } from "../utils/redact.js";
 import { raceWithAbort } from "../utils/timeout.js";
 import { publishFile } from "./publish.js";
@@ -32,12 +36,32 @@ export const PythonBridgeErrorCodes = {
 } as const;
 
 export class PythonBridgeError extends Error {
+  readonly code: string;
+  readonly category?: SafeErrorMetadata["category"];
+  readonly status?: number;
+  readonly retryable?: boolean;
+  readonly retryAfterMs?: number;
+  readonly upstreamCode?: string;
+  readonly networkStage?: string;
+  readonly stage?: string;
+  readonly file?: string;
+  readonly repository?: string;
+  readonly adapterId?: string;
+  readonly completedFiles?: number;
+  readonly totalFiles?: number;
+  readonly timeoutMs?: number;
+  readonly elapsedMs?: number;
+  readonly attempts?: number;
+
   constructor(
-    readonly code: string,
+    code: string,
     message: string,
+    metadata: SafeErrorMetadata = {},
   ) {
     super(message);
     this.name = "PythonBridgeError";
+    this.code = code;
+    Object.assign(this, metadata);
   }
 }
 
@@ -97,7 +121,11 @@ function checkOutcome<T extends { ok: boolean; code?: string; text: string }>(
   fallback: string,
 ): T {
   if (outcome.ok) return outcome;
-  throw new PythonBridgeError(outcome.code ?? fallback, outcome.text);
+  throw new PythonBridgeError(
+    outcome.code ?? fallback,
+    outcome.text,
+    extractSafeErrorMetadata(outcome),
+  );
 }
 
 /** 组装正式 search 参数：严格 schema 已白名单，仅将 limit 映射为 numResults。 */

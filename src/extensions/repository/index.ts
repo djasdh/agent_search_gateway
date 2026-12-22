@@ -1,6 +1,7 @@
 /** 静态适配器仓库消费入口：配置、校验、缓存、快照与按文件名精确读取。 */
 
 export { AdapterError } from "./errors.js";
+export type { AdapterErrorOptions } from "./errors.js";
 export type {
   CatalogCapability,
   CatalogEntry,

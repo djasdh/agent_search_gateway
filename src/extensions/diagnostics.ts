@@ -19,6 +19,11 @@ const ERROR_TEXT_FIELDS = [
   "errorCode",
   "status",
   "stack",
+  "networkStage",
+  "stage",
+  "file",
+  "repository",
+  "adapterId",
 ] as const;
 const SEARCH_FAILURE_FIELDS = ["message", "upstreamCode"] as const;
 const FETCH_FAILURE_FIELDS = ["errorMessage", "errorCode", "finalUrl"] as const;

@@ -31,6 +31,7 @@ interface McpServiceErrorOptions {
   retryable?: boolean;
   retryAfterMs?: number;
   upstreamCode?: string;
+  networkStage?: string;
 }
 
 /** 内部 MCP 服务稳定错误：保留可选分类事实，消息不携带上游原文或凭据。 */
@@ -41,6 +42,7 @@ export class McpServiceError extends Error {
   readonly retryable?: boolean;
   readonly retryAfterMs?: number;
   readonly upstreamCode?: string;
+  readonly networkStage?: string;
 
   constructor(code: string, message: string, options: McpServiceErrorOptions = {}) {
     super(message);
@@ -51,6 +53,7 @@ export class McpServiceError extends Error {
     this.retryable = options.retryable;
     this.retryAfterMs = options.retryAfterMs;
     this.upstreamCode = options.upstreamCode;
+    this.networkStage = options.networkStage;
   }
 }
 
@@ -67,21 +70,40 @@ function abortedError(): McpServiceError {
 }
 
 function timeoutError(timeoutMs: number): McpServiceError {
-  return new McpServiceError("MCP_TIMEOUT", `MCP 调用超时（>${timeoutMs}ms）`, {
+  return new McpServiceError("MCP_TIMEOUT", `MCP 调用超时（>${timeoutMs}ms）；可重试`, {
     name: "TimeoutError",
+    category: "timeout",
+    retryable: true,
   });
+}
+
+function retrySuffix(classification: McpErrorClassification): string {
+  const parts: string[] = [];
+  if (classification.networkStage !== undefined) {
+    parts.push(`阶段：${classification.networkStage}`);
+  }
+  if (classification.retryable === true) {
+    parts.push("可重试");
+  } else if (classification.retryable === false) {
+    parts.push("不可重试");
+  }
+  if (classification.retryAfterMs !== undefined) {
+    parts.push(`建议等待 ${classification.retryAfterMs} 毫秒后重试`);
+  }
+  return parts.length > 0 ? `；${parts.join("；")}` : "";
 }
 
 function upstreamError(classification: McpErrorClassification): McpServiceError {
   return new McpServiceError(
     "MCP_UPSTREAM",
-    `MCP 上游调用失败（${classification.category}）`,
+    `MCP 上游调用失败（${classification.category}）${retrySuffix(classification)}`,
     {
       category: classification.category,
       status: classification.status,
       retryable: classification.retryable,
       retryAfterMs: classification.retryAfterMs,
       upstreamCode: classification.upstreamCode,
+      networkStage: classification.networkStage,
     },
   );
 }
