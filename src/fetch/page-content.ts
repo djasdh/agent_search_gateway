@@ -129,6 +129,8 @@ export interface DirectTextContent {
   base: string;
   text: string;
   empty: boolean;
+  /** 上游响应体超 max_bytes，或表格转换按行/列上限截断（不可续读）。 */
+  truncated: boolean;
 }
 
 /** 文本类响应：轻转换后直出；空响应给出非空提示，截断提示由调用方统一受输出上限约束。 */
@@ -141,10 +143,15 @@ export function renderDirectText(
   const rendered = renderTextBody(base, direct.text ?? "", limit);
   if (rendered.text.trim() === "") {
     const detail = direct.status !== undefined ? `；HTTP ${direct.status}` : "";
-    return { base, text: `（响应体为空${detail}）`, empty: true };
+    return { base, text: `（响应体为空${detail}）`, empty: true, truncated: false };
   }
   const text = appendTruncationNote(rendered.text, direct.truncated, maxBytes, "响应体");
-  return { base, text, empty: false };
+  return {
+    base,
+    text,
+    empty: false,
+    truncated: rendered.truncated || direct.truncated === true,
+  };
 }
 
 export interface HtmlContentResult {

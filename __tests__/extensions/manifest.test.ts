@@ -204,10 +204,50 @@ describe("插件 manifest 的 fetch_channels 与 search_engines", () => {
   });
 });
 
+describe("插件 manifest 的 search_engines discovery", () => {
+  it("接受可选 discovery 的 description 与 aliases 并原样保留", () => {
+    const engines = [
+      {
+        id: "gateway.search:demo",
+        discovery: { description: "单类别能力说明", aliases: ["演示", "demo"] },
+      },
+      { id: "gateway.search:other" },
+    ];
+    const parsed = parseManifest(manifest({ provides: ["search"], search_engines: engines }));
+    expect(parsed.search_engines).toEqual(engines);
+  });
+
+  it("拒绝非法 discovery 结构与空白字段", () => {
+    const cases: Array<[string, unknown]> = [
+      ["非对象", "x"],
+      ["null", null],
+      ["数组", []],
+      ["空描述", { description: "   " }],
+      ["非字符串描述", { description: 1 }],
+      ["非数组别名", { aliases: "演示" }],
+      ["别名含空白", { aliases: ["演示", " "] }],
+      ["别名含非字符串", { aliases: ["演示", 2] }],
+    ];
+    for (const [label, discovery] of cases) {
+      expect(
+        () =>
+          parseManifest(
+            manifest({
+              provides: ["search"],
+              search_engines: [{ id: "gateway.search:demo", discovery }],
+            }),
+          ),
+        label,
+      ).toThrow(/search_engines\.0\.discovery/);
+    }
+  });
+});
+
 describe("插件 manifest 的 objects", () => {
   const object = {
     type: "video.comment",
     description: "视频评论集合",
+    aliases: ["评论区", "video replies"],
     ref_syntax: "demo@video.comment={video_id}",
     examples: ["demo@video.comment=12345"],
     schema: {
@@ -232,7 +272,14 @@ describe("插件 manifest 的 objects", () => {
     expect(parseManifest(manifest())).not.toHaveProperty("objects");
   });
 
-  it("description / ref_syntax / examples 可选，schema 必填且必须为对象", () => {
+  it("拒绝非数组、非字符串或空白的对象别名", () => {
+    for (const aliases of ["评论区", null, ["评论区", 42], ["  "]]) {
+      expect(() => parseManifest(manifest({ objects: [{ ...object, aliases }] })))
+        .toThrow(/objects\.0\.aliases/);
+    }
+  });
+
+  it("description / aliases / ref_syntax / examples 可选，schema 必填且必须为对象", () => {
     const minimal = { type: "note", schema: { type: "object" } };
     expect(parseManifest(manifest({ objects: [minimal] })).objects).toEqual([minimal]);
     for (const schema of [undefined, null, [], "object"]) {

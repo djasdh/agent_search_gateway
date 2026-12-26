@@ -29,6 +29,7 @@
 | `<root>/gateway.yaml` | 网关配置；`extensions.<id>.config` 由 CLI 或 setup 配置 API 写入，`extensions.<id>.storage_account`、`extensions.<id>.bindings.<source>.transport` 与顶层 `plugin_cache` / `plugin_index` 由宿主显式配置 | 仅 config API |
 | `<root>/secrets.yaml` | 密钥；由 `asg extensions secret` 写入 | setup 无写接口 |
 | `<root>/data/source-state.sqlite` | 源配额/轮换/临时等待状态库；`source_state.persistent: true`（默认）时按需创建，`false` 使用宿主内存 | 仅网关 |
+| `<root>/data/search-results.sqlite` | 搜索分页快照，按搜索 ID 和页码读取，保留 7 天 | 仅网关 |
 | `<root>/data/plugin-cache.sqlite` | 插件缓存库；仅声明 `cache` 且实际使用 `ctx.cache` 时按需创建 | 仅通过 `ctx.cache` |
 | `<root>/data/plugin-index.sqlite` | 插件向量索引库；仅声明 `index` 且实际调用 `ctx.index` 时按需创建 | 仅通过 `ctx.index` |
 
@@ -114,8 +115,9 @@ platform 从 `fetch_channels[].id` 前缀派生。
 | --- | --- | --- |
 | `type` | 是 | 对象类型；非空且同一插件内唯一 |
 | `schema` | 是 | 对象数据 schema（JSON 对象）；只作声明元数据，不走 `config_schema` 校验；`schema.type` 为 `"array"`（或数组且包含 `"array"`）时必须声明 `schema.items` |
-| `description` | 否 | 人类可读摘要 |
-| `ref_syntax` | 否 | 引用写法说明 |
+| `description` | 否 | 说明对象用途、引用参数的含义及获取方式 |
+| `aliases` | 否 | 对象业务别名，字符串数组，元素不能全为空白；仅用于发现该对象 |
+| `ref_syntax` | 否 | 引用模板；在能力目录中对应 `refSyntax` |
 | `examples` | 否 | 引用示例，字符串数组 |
 
 ```json
@@ -123,8 +125,9 @@ platform 从 `fetch_channels[].id` 前缀派生。
   "objects": [
     {
       "type": "example.item",
-      "description": "示例业务对象",
-      "ref_syntax": "example-plugin@item=123",
+      "description": "读取商品详情。id 是商品编号，取自商品搜索结果 ref 中 item= 后的值。",
+      "aliases": ["商品详情", "产品信息"],
+      "ref_syntax": "example-plugin@item={id}",
       "examples": ["example-plugin@item=123"],
       "schema": {
         "type": "object",
@@ -236,7 +239,7 @@ manifest 可选 `services` 的完整清单见 [V2 契约](extension-v2-contract.
 - 仅 `runtime.search`、`fetch.fetch` 与对象 `resolve` 的实际调用注入服务；`capabilities` / `enabled` / `available` / `timeoutMs`、`match`、`setup` 不注入任何服务（也不注入 `signal`）。未声明或可用性不满足时对应字段缺省，其它服务、搜索、抓取与对象仍可正常使用。
 - 各服务句柄仅当次调用有效，不得跨调用保存；持久缓存、向量索引与文件授权/元数据共用 `manifest.id + 账户` 作用域（宿主别名 `extensions.<manifest id>.storage_account` 的规则见契约 3.6）。在 `cache.remember` 的共享 loader 内，各服务默认跟随共享任务生命周期；普通调用受请求生命周期与关闭约束，详见契约 3.8 末节。
 - `ctx.files` 私有读写仅限自身插件 + 账户作用域；`fetch.files_route` 开启时返回的 `url` 是公开 `/files/<sha256>` 链接（不按插件/账户鉴权，持有 URL 即可访问，关闭时没有 `url`）。
-- API、索引命中字段（可直接作候选，按需将 `similarity` 显式转 `score`）、超时/取消、HTTP 安全限制与文件授权等完整规则只以 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8 为准；插件须显式调用，未用不建库，网关不自动缓存/回放搜索或自动写索引。
+- API、索引命中字段（可直接作候选，按需将 `similarity` 显式转 `score`）、超时/取消、HTTP 安全限制与文件授权等完整规则只以 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8 为准；插件须显式调用，未用不建库，网关分页不依赖插件缓存或索引。
 
 ## 4. 插件私有配置（`config_schema`）
 
@@ -722,7 +725,7 @@ repositories:
 
 仓库根须按协议提供 `repository.json`、`catalog/index.json` 与 `adapters/<adapterId>/`。每个包都要提供 `adapter.json`、`asg-extension.json` 和单文件 `index.mjs`。仅当 manifest 的 `services` 含 `mcp` 时，还要提供私有 `gateway.yaml` 并在 `adapter.json.files` 列出其摘要。可选的 `README.md`、`verification.json`、`generation.json` 不进入安装目录。
 
-**同一能力可以有不同实现。** 例如下面三种插件都通过 `provides: ["fetch"]` 声明抓取能力，在 `index.mjs` 导出带 `match` 和 `fetch` 的 `fetch` 对象。调用者统一使用 `fetch(url)`，由[抓取插件匹配规则](fetch-plugin-contract.md#provider-契约)选出实现。
+**同一能力可以有不同实现。** 例如下面三种插件都通过 `provides: ["fetch"]` 声明抓取能力，在 `index.mjs` 导出带 `match` 和 `fetch` 的 `fetch` 对象。调用者统一使用 `fetch(target)`，由[抓取插件匹配规则](fetch-plugin-contract.md#provider-契约)选出实现。
 
 | 插件如何抓取 | manifest 的 `services` | 实现与依赖 |
 | --- | --- | --- |
@@ -752,13 +755,13 @@ asg --root /path/to/asg-root extensions install local:open-meteo-cmer81
 
 ```python
 ack = install("local:open-meteo-cmer81")
-print(ack["id"], ack["version"], ack["changed"], ack["available"])
-if ack["available"] == "full":
+print(ack["id"], ack["version"], ack["changed"], ack["availability"])
+if ack["availability"] == "full":
     place = fetch("open-meteo-cmer81@geocoding=Berlin")
     print(resolve(place["links"]["forecast"])["data"]["daily"])
 ```
 
-Python `install` 的 `available` 为 `"full"`（全部可用）、`"partial"`（部分可用）或 `"none"`（均不可用）。安装后用 `discover` 查看各项能力的布尔值。`asg extensions install` 只持久化，不装配运行时，JSON 中为 `loaded: false`、`available: "none"`。Python `install` 成功返回即对当前脚本与同一 Node 宿主的后续脚本可见；`install` 返回值不能传给 `search`。完整 Python 说明见 [Python MCP 与脚本](python.md)。
+Python `install` 的 `availability` 为 `"full"`（全部可用）、`"partial"`（部分可用）或 `"none"`（均不可用）。安装后用 `discover` 查看各项能力的布尔值。`asg extensions install` 只持久化，不装配运行时，JSON 中为 `loaded: false`、`availability: "none"`。Python `install` 成功返回即对当前脚本与同一 Node 宿主的后续脚本可见；`install` 返回值不能传给 `search`。完整 Python 说明见 [Python MCP 与脚本](python.md)。
 
 ### 6.2 私有 `gateway.yaml` 与用户绑定
 

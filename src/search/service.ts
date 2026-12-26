@@ -2,14 +2,17 @@ import type { Logger } from "../logger.js";
 import { createSourceState } from "../sources/state.js";
 import { Semaphore } from "../utils/semaphore.js";
 import { runSearchRequest, runSingleSourceRequest } from "./search-runner.js";
+import { readSearchPage } from "./pagination.js";
 import type {
   DomainFilterSource,
   SearchDeps,
+  SearchOutcome,
   SearchParams,
   SearchRuntime,
   SearchService,
   SearchSettingsDeps,
 } from "./service-types.js";
+import type { PublicSearchCandidate } from "./clean.js";
 
 export type {
   DomainFilterSource,
@@ -35,8 +38,8 @@ export function createSearchService(
   logger: Logger,
   searchDeps: SearchDeps = {},
 ): SearchService {
-  const { search, rerank } = deps;
-  const sem = new Semaphore(search.max_concurrent);
+  const { search: searchSettings, rerank } = deps;
+  const sem = new Semaphore(searchSettings.max_concurrent);
   const resolveDomainFilter = typeof domainFilter === "function" ? domainFilter : () => domainFilter;
   const sourceState = searchDeps.sourceState ?? createSourceState();
   const runtime: SearchRuntime = {
@@ -60,8 +63,14 @@ export function createSearchService(
     metricsSink: searchDeps.metricsSink,
     sourceState,
   };
+  function search(params: SearchParams & { page: number }): Promise<SearchOutcome<PublicSearchCandidate>>;
+  function search(params: SearchParams): Promise<SearchOutcome>;
+  async function search(params: SearchParams): Promise<SearchOutcome | SearchOutcome<PublicSearchCandidate>> {
+    if (params.page === undefined) return runSearchRequest(runtime, params);
+    return readSearchPage(searchDeps.pageStore, params);
+  }
   return {
-    search: (params: SearchParams) => runSearchRequest(runtime, params),
+    search,
     single: (request) => runSingleSourceRequest(runtime, request),
   };
 }

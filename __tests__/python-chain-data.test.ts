@@ -192,5 +192,170 @@ describe("Python 真实进程：fuzzy_search/fuzzy_match 映射与多语", () =>
 
     expectDataOk(await runData(code), "records_ok\n");
   });
+
+  it("长摘要中的完整标题在默认阈值下仍命中，无关候选不误命中", async () => {
+    const title = "AbortSignal: timeout() static method";
+    const code = [
+      "from asg import fuzzy_match, fuzzy_search",
+      `title = ${pyJson(title)}`,
+      "for n in (0, 5, 50, 500):",
+      "    text = title + ' - Web APIs | MDN ' + 'more text ' * n",
+      "    items = [{'ref': 'web@https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/timeout_static', 'text': text}]",
+      "    assert fuzzy_search(title, items) == items, (n, fuzzy_search(title, items))",
+      "    assert fuzzy_search(title, items, key='text') == items, n",
+      "    assert fuzzy_match(title, items) is items[0], n",
+      "unrelated = [{'ref': 'web@https://example.test/cooking', 'text': 'Completely unrelated result about cooking recipes'}]",
+      "assert fuzzy_search(title, unrelated) == [], fuzzy_search(title, unrelated)",
+      "assert fuzzy_match(title, unrelated) is None",
+      "print('long_title_ok')",
+    ].join("\n");
+
+    expectDataOk(await runData(code), "long_title_ok\n");
+  });
+
+  it("规范化完全相等优先于包含子串，同等完整匹配仍按约定抛歧义", async () => {
+    const code = [
+      "from asg import fuzzy_match, fuzzy_search",
+      "assert fuzzy_match('exa', ['exa', 'example']) == 'exa'",
+      "assert fuzzy_match('exa', ['example', 'exa']) == 'exa'",
+      "assert fuzzy_match('ＥＸＡ', ['example', 'exa']) == 'exa'",
+      "hits = fuzzy_search('exa', ['example', 'exa', 'example2'], limit=2)",
+      "assert hits == ['exa', 'example'], hits",
+      "for items in (['exa', 'exa'], ['example', 'example2']):",
+      "    try:",
+      "        fuzzy_match('exa', items)",
+      "    except ValueError:",
+      "        pass",
+      "    else:",
+      "        raise AssertionError(('同等完整匹配未抛歧义', items))",
+      "print('exact_priority_ok')",
+    ].join("\n");
+
+    expectDataOk(await runData(code), "exact_priority_ok\n");
+  });
+
+  it("#52 默认匹配 title，支持仅 title/仅 text 并忽略缺失或 null 字段", async () => {
+    const records = [
+      {
+        id: 1,
+        ref: "web@https://example.test/x",
+        text: "完全无关的正文",
+        title: "AbortSignal timeout",
+      },
+      { id: 2, title: "Only Title" },
+      { id: 3, text: "Only Text" },
+      { id: 4, ref: "x@only-ref" },
+      { id: 5, title: "Nulls Ignored", text: null, ref: null },
+      { id: 6, title: null, text: "Valid Text", ref: null },
+      { id: 7, title: 123, text: "Numeric Title", ref: null },
+    ];
+    const code = [
+      "import json",
+      "from asg import fuzzy_match, fuzzy_search",
+      `records = json.loads(${pyJson(records)})`,
+      "issue = fuzzy_search('AbortSignal timeout', records, threshold=100)",
+      "assert issue == [records[0]] and issue[0] is records[0], issue",
+      "assert fuzzy_match('AbortSignal timeout', records, threshold=100) is records[0]",
+      "assert fuzzy_search('Only Title', records, threshold=100) == [records[1]]",
+      "assert fuzzy_search('Only Text', records, threshold=100) == [records[2]]",
+      "assert fuzzy_search('x@only-ref', records, threshold=100) == [records[3]]",
+      "assert fuzzy_match('Only Title', records, threshold=100) is records[1]",
+      "assert fuzzy_match('Only Text', records, threshold=100) is records[2]",
+      "assert fuzzy_match('x@only-ref', records, threshold=100) is records[3]",
+      "assert fuzzy_match('Nulls Ignored', records, threshold=100) is records[4]",
+      "assert fuzzy_match('Valid Text', records, threshold=100) is records[5]",
+      "assert fuzzy_match('Numeric Title', records, threshold=100) is records[6]",
+      "try:",
+      "    fuzzy_search('x', [{'title': None, 'text': None, 'ref': None}])",
+      "except TypeError as exc:",
+      "    message = str(exc)",
+      "    assert all(word in message for word in ('title', 'text', 'ref')), message",
+      "else:",
+      "    raise AssertionError('无非字符串默认字段未报错')",
+      "print('title_fields_ok')",
+    ].join("\n");
+
+    expectDataOk(await runData(code), "title_fields_ok\n");
+  });
+
+  it("显式 key='title'/'text' 仅匹配指定字段并保留其它 key 与外层关系名", async () => {
+    const rows = [
+      { id: 1, title: "alpha", text: "beta", ref: "gamma", custom: "target" },
+      { id: 2, title: "beta", text: "alpha", ref: "alpha", custom: "alpha" },
+    ];
+    const links = {
+      following: { title: "Next Page", text: "下一页", ref: "chain@page=2" },
+    };
+    const code = [
+      "import json",
+      "from asg import fuzzy_match, fuzzy_search",
+      `rows = json.loads(${pyJson(rows)})`,
+      `links = json.loads(${pyJson(links)})`,
+      "assert fuzzy_search('alpha', rows, threshold=100) == rows",
+      "assert fuzzy_search('alpha', rows, key='title', threshold=100) == [rows[0]]",
+      "assert fuzzy_search('alpha', rows, key='text', threshold=100) == [rows[1]]",
+      "assert fuzzy_search('alpha', rows, key='ref', threshold=100) == [rows[1]]",
+      "assert fuzzy_search('alpha', rows, key='custom', threshold=100) == [rows[1]]",
+      "assert fuzzy_match('target', rows, key=lambda item: item['custom'], threshold=100) is rows[0]",
+      "assert fuzzy_search('following', links, threshold=100) == [links['following']]",
+      "assert fuzzy_search('Next Page', links, threshold=100) == [links['following']]",
+      "assert fuzzy_search('下一页', links, threshold=100) == [links['following']]",
+      "assert fuzzy_search('chain@page=2', links, threshold=100) == [links['following']]",
+      "assert fuzzy_match('Next Page', links, key='title', threshold=100) is links['following']",
+      "assert fuzzy_search('following', links, key='title', threshold=100) == []",
+      "assert fuzzy_search('下一页', links, key='title', threshold=100) == []",
+      "print('explicit_key_ok')",
+    ].join("\n");
+
+    expectDataOk(await runData(code), "explicit_key_ok\n");
+  });
+
+  it("title 默认字段保持精确优先、包含得分与高阈值过滤", async () => {
+    const rows = [
+      { id: 1, title: "example" },
+      { id: 2, title: "exa" },
+      { id: 3, title: "unrelated" },
+    ];
+    const code = [
+      "import json",
+      "from asg import fuzzy_match, fuzzy_search",
+      `rows = json.loads(${pyJson(rows)})`,
+      "assert fuzzy_match('exa', rows) is rows[1]",
+      "assert fuzzy_match('exa', rows, threshold=100) is rows[1]",
+      "assert fuzzy_search('exa', rows, threshold=100) == [rows[1]]",
+      "ordered = fuzzy_search('exa', rows, threshold=70)",
+      "assert ordered == [rows[1], rows[0]], ordered",
+      "assert fuzzy_match('exa', [rows[0]], threshold=90) is rows[0]",
+      "assert fuzzy_match('exa', [rows[0]], threshold=91) is None",
+      "assert fuzzy_search('exa', [rows[0], rows[2]], threshold=90) == [rows[0]]",
+      "print('threshold_priority_ok')",
+    ].join("\n");
+
+    expectDataOk(await runData(code), "threshold_priority_ok\n");
+  });
+
+  it("fuzzy help 说明默认 title/text/ref 字段并各含可运行 key 示例", async () => {
+    const searchExample = "print(fuzzy_search('keyboard', [{'title': 'Keyboard'}], key='title'))";
+    const matchExample = "print(fuzzy_match('keyboard', [{'title': 'Keyboard'}], key='title'))";
+    const code = [
+      "import contextlib, io",
+      "from asg import fuzzy_match, fuzzy_search",
+      "out = io.StringIO()",
+      "with contextlib.redirect_stdout(out):",
+      "    help(fuzzy_search)",
+      "search_help = out.getvalue()",
+      "out = io.StringIO()",
+      "with contextlib.redirect_stdout(out):",
+      "    help(fuzzy_match)",
+      "match_help = out.getvalue()",
+      "for text in (search_help, match_help):",
+      "    assert all(word in text for word in ('title', 'text', 'ref')), text",
+      `assert ${JSON.stringify(searchExample)} in search_help, search_help`,
+      `assert ${JSON.stringify(matchExample)} in match_help, match_help`,
+      "print('help_fields_ok')",
+    ].join("\n");
+
+    expectDataOk(await runData(code), "help_fields_ok\n");
+  });
 });
 

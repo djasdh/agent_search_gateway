@@ -29,8 +29,8 @@ describe("新调度器与类别 CLI 黑盒", () => {
   it("真实 MCP 请求按类别策略直连插件，且不探测 SearXNG", async () => {
     const res = await mcpCall(env.baseUrl, "search", {
       query: "blackbox scheduled",
-      categories: "bbdemo",
-      num_results: 3,
+      categories: ["bbdemo"],
+      limit: 3,
     });
     expect(res.status).toBe(200);
     expect(res.isError).toBe(false);

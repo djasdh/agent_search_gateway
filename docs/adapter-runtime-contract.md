@@ -12,17 +12,20 @@
 
 ## 2. Python 接口
 
-脚本全局函数仍由 `asg.__all__` 注入。V1 扩展 `discover(repository=...)` 并新增 `install(target)`；普通 URL 抓取可以用 `fetch(url, source=...)` 指定优先实现（含插件、`native:tavily` / `native:firecrawl` 与 `builtin:web`）。逐源配额、分发与源状态由网关自动管理，不新增 Agent 函数或参数（见[使用指南](usage.md)）。Agent 组合 `discover`、`install`、`search`、`fetch`、`resolve` 与 `publish` 完成业务，网关不提供平台或站点专用函数。
+脚本全局函数仍由 `asg.__all__` 注入。V1 扩展 `discover(repository=...)` 并新增 `install(target)`；普通 URL 抓取可以用 `fetch(target, source=...)` 指定优先实现（含插件、`native:tavily` / `native:firecrawl` 与 `builtin:web`）。逐源配额、分发与源状态由网关自动管理，不新增 Agent 函数或参数（见[使用指南](usage.md)）。Agent 组合 `discover`、`install`、`search`、`fetch`、`resolve` 与 `publish` 完成业务，网关不提供平台或站点专用函数。
 
 ### 2.1 `discover`
 
 ```python
-def discover(query='', *, tool=None, match='fuzzy', limit=10, repository=False): ...
+def discover(query='', *, tool=None, match='fuzzy', limit=10, repository=False, page=None, group_by=None): ...
 ```
 
-- `query` 最长 256 字符；`tool` 为 `"search"`、`"fetch"`、`"object"` 或 `None`；`match` 为 `"fuzzy"`/`"exact"`/`"regex"`，默认 `"fuzzy"`；`limit` 范围 1–50，默认 10；限制与匹配规则沿用现有能力目录与桥接层严格白名单。
+- `query` 最长 256 字符；`tool` 为 `"search"`、`"fetch"`、`"object"` 或 `None`；`match` 为 `"fuzzy"`/`"exact"`/`"regex"`，默认 `"fuzzy"`；`limit` 为每页条数 1–50，默认 10；`page` 为从 1 开始的正整数，省略时默认第 1 页并允许按需跨页迭代，显式指定时只读取并迭代该页；限制与匹配规则沿用现有能力目录与桥接层严格白名单。
 - `tool=None` 表示不按工具过滤：Python 层向桥接转发时省略该键，不能传 `null`；桥接严格白名单会拒绝 `tool: null` 为 `PYTHON_BRIDGE_INVALID_PARAMS`。
-- `repository=False`：只查**本地**能力目录，返回字段与现有实现**完全一致**（`tool`、`sourceId`、`displayName`、`description?`、`available`、`capability`），不增加任何新字段，不读取仓库。
+- 先按原有规则筛选、匹配、排序、去重，再分页；返回 `{page, page_size, total, total_pages, results}` 结果对象（映射），支持 `result["results"]`、下标、`len`、`bool`、切片与 `json.dumps`。空目录第 1 页可读且 `total_pages=1`；越界抛出 `AsgError`（`code=CAPABILITY_PAGE_OUT_OF_RANGE`），消息包含请求页码、总页数与总条数。不新增搜索 ID 或额外快照。
+- 不指定 `page` 时，直接迭代结果对象保留 `query`/`tool`/`match`/`limit`/`repository` 参数按需读取后续页，`break` 立即停止且不预读下一页，也不重查首页；显式 `page` 仅该页。
+- `group_by="adapter"` 仅支持仓库查询（`repository=True` 或仓库名）：按 `(repository, adapterId)` 聚合，先筛选匹配适配器再按适配器分页，`total` 为匹配适配器数；每条记录保留 `repository` / `adapterId` / `displayName` / `description?` / `available` / `version` / `packageSha256` / `verification` / `requires` / `installed` / `loaded`，`capabilities` 含该适配器全部能力（查询仅命中一项时也保留其余能力），跨仓库同名不合并；聚合记录可直接传给 `install(record)`。默认不传时保持按能力返回；本地 discover 与 MCP 不支持。
+- `repository=False`：只查**本地**能力目录，能力记录字段与现有实现**完全一致**（`tool`、`sourceId`、`displayName`、`description?`、`available`、`capability`），不增加仓库字段，不读取仓库。本地 `tool="object"` 仅列当前宿主已加载插件声明的对象类型（不扫描未加载/未启用插件）；`web@` / `file@` 引用不依赖对象目录，可直接用 `fetch` 读取。
 - `repository=True`：查所有已启用仓库索引；`repository="<name>"`：查指定仓库。静态元数据字段（能力字段与 `repository`、`adapterId`、`version`、`packageSha256`、`verification`、`requires`）取自仓库索引（含有效缓存）；本地状态字段（`installed`、`loaded`、`available`）可读取本地安装收据与当前 Node 宿主状态，但不得下载或执行包、不得探测上游、不得调用 `tools/list`。
 - **多仓独立失败**：每个被请求仓库独立处理。读取/刷新失败时若有上一份有效缓存则回退缓存并记录告警；无有效缓存则记录该仓库失败并跳过；其余仓库候选仍返回；仅当所有被请求仓库都失败时抛错（单仓抛自身错误，多仓按稳定顺序取首个失败码）。日志报告仓库名与错误类别，不泄露凭据。
 - 显式指定未配置或已禁用仓库报 `REPOSITORY_NOT_FOUND`；`repositories.yaml` 声明 schema 不支持报 `REPOSITORY_INVALID`。
@@ -45,6 +48,7 @@ def discover(query='', *, tool=None, match='fuzzy', limit=10, repository=False):
 
 - 索引条目按 `capabilities` 展开为多条结果：`tool`、`sourceId`、`capability` 取自能力记录；`displayName` 使用索引 `name`；`capabilityKey` 是从 `capability` 现有字段（`search.category`、`fetch.name`、`object.type`）导出的**内部去重键，不是返回字段**。索引能力非空，`search` 的 `sourceId`/`category` 来自正式能力目录，`object.sourceId` 等于 `adapterId`。
 - 多仓按 `(repository, adapterId, tool, sourceId, capabilityKey)` 去重；匹配与排序复用现有本地目录规则，并覆盖 `adapterId`、`name`、`description`、`aliases` 与能力字段。
+- 对象业务别名 `capability.aliases` 仅用于发现对应对象。安装前从仓库索引检索，安装并加载后从本地 manifest 的 `objects[].aliases` 检索。可将命中的仓库记录传给 `install`；别名字符串不能代替 `adapterId` 或对象引用。旧包可省略此字段。
 
 ### 2.2 `install`
 
@@ -76,14 +80,14 @@ install(target)
 | `packageSha256` | string | 磁盘实际包摘要 |
 | `installed` | bool | 磁盘安装成立（成功返回为 `true`） |
 | `loaded` | bool | 当前 Node 宿主已加载（成功返回为 `true`） |
-| `available` | string | 包级运行时状态：`full` 全部能力可用，`partial` 仅部分能力可用，`none` 没有可用能力。与仓库业务验收 `verification` 相互独立。 |
+| `availability` | string | 包级运行时状态：`full` 全部能力可用，`partial` 仅部分能力可用，`none` 没有可用能力。与仓库业务验收 `verification` 相互独立。 |
 | `changed` | bool | 本次是否首次写入磁盘安装；复用为 `false`，并发同包仅一个为 `true` |
 | `missing?` | object | 有缺失条件时报告 `{"commands": string[], "credentials": string[], "configuration": string[]}`，三个数组可分别为空。提供方也可能因自身状态不可用。 |
 
 #### 接口与错误访问
 
-- `src/python/bridge.ts` 注册 `search`、`fetch`、`resolve`、`discover`、`publish` 与 `install`；`install` 只接受 `target`，`discover` 透传新增的 `repository` 参数，其余五个方法既有参数与返回投影保持兼容（`discover(repository=False)` 返回字段与原本地发现一致）。
-- `runtime/python/asg.py` 在 `search` 中把 `engines` / `categories` 的发现记录分别投影为 `sourceId` / `capability.category` 并传给桥接；仓库发现记录沿用同一形状。`search` 的 `engines`/`categories` 必须传**发现记录**（来自 `discover(tool="search")`）或字符串；`install` 返回值不含 `tool`/`sourceId`/`capability`，**绝不能传给 `search`**。
+- `src/python/bridge.ts` 注册 `search`、`fetch`、`resolve`、`discover`、`publish` 与 `install`；`install` 只接受 `target`，`discover` 透传 `repository`、`page` 与严格白名单参数并返回分页结果对象，其余方法既有参数与返回投影保持兼容。
+- `runtime/python/asg.py` 在 `search` 中把 `engines` / `categories` 的发现记录分别投影为 `sourceId` / `capability.category` 并传给桥接；仓库发现记录沿用同一形状。`discover` 分页结果当前页可直接传给 `search` 的 `engines`/`categories`（只投影当前页记录，不跨页扩大来源），单条发现记录也可直接传给 `install(record)`；`search` 的 `engines`/`categories` 必须传**发现记录**（来自 `discover(tool="search")`）或字符串；`install` 返回值不含 `tool`/`sourceId`/`capability`，**绝不能传给 `search`**。
 - 普通 URL 的 `source` 接受抓取来源 ID（含 `native:tavily` / `native:firecrawl`、`builtin:web`）或 `discover(tool="fetch")` 记录，只投影 `sourceId`。平台插件接管后执行失败只向其他匹配插件回退；未匹配普通 URL 由网关依次尝试启用的原生商业抓取源并最终以内置 Web 兜底；显式 native 优先（未知/禁用/不可用返回 `FETCH_SOURCE_INVALID` 且不回退），显式 `builtin:web` / `web@` 直达内置 Web。回退成功附 `errorCounts`，全部失败才详细列出各尝试项；所有尝试共用取消与 `fetch.timeout_ms` 总期限（不因回退重置）。对象读取不接受 `source`。配置、配额/分发与状态持久化见[使用指南](usage.md)，选源细节详见[抓取插件契约](fetch-plugin-contract.md#普通-url-的选源与回退)。
 - `AsgError` 在 Python 引导模块中定义，`asg.__all__` 不包含它，脚本全局**不一定**存在。捕获用 `except RuntimeError as exc` 读取 `getattr(exc, "code", None)`，或显式 `from asg import AsgError`。
 
@@ -94,8 +98,8 @@ install(target)
 ```sh
 asg --root "$HOME/.local/share/asg" python -c '
 ack = install("official:open-meteo-cmer81")
-print(ack["id"], ack["version"], ack["changed"], ack["available"])
-if ack["available"] == "full":
+print(ack["id"], ack["version"], ack["changed"], ack["availability"])
+if ack["availability"] == "full":
     place = fetch("open-meteo-cmer81@geocoding=Berlin")
     print(resolve(place["links"]["forecast"])["data"]["daily"])
 '
@@ -165,7 +169,7 @@ data/extensions/<adapterId>/
 
 ### 3.3 `EnsureLoaded`
 
-- 插件的 `provides` / `objects` 决定注册哪些能力；`services` 只声明实现所需的宿主服务。比如声明 `provides: ["fetch"]` 的插件可通过 `ctx.http.request`、`ctx.mcp.call` 或本机 CLI 实现同一个 [FetchProvider 接口](fetch-plugin-contract.md)。Python 调用普通 `fetch(url)` 时平台插件仍按既有 URL 匹配规则优先分发，安装不改变已注册插件的优先顺序；未匹配时由网关走原生商业抓取与内置 Web 兜底链。
+- 插件的 `provides` / `objects` 决定注册哪些能力；`services` 只声明实现所需的宿主服务。比如声明 `provides: ["fetch"]` 的插件可通过 `ctx.http.request`、`ctx.mcp.call` 或本机 CLI 实现同一个 [FetchProvider 接口](fetch-plugin-contract.md)。Python 调用普通 `fetch(target)` 时平台插件仍按既有 URL 匹配规则优先分发，安装不改变已注册插件的优先顺序；未匹配时由网关走原生商业抓取与内置 Web 兜底链。
 - 按 `adapterId` 缓存已加载结果；同一包并发加载合并为一次（single-flight），失败不留半注册状态。显式再次 `install` 会用当前提供方的元数据刷新可用性，不重新导入模块。仓库发现读取最近一次加载或安装时的能力状态，本地发现按当前提供方状态判断。
 - 加载前校验磁盘包与收据/版本，动态导入入口并校验 V2 导出。**注册前统一冲突检查**：适配器 ID、对象命名空间（禁止 `web`/`file`）、搜索源 ID、抓取 provider ID 等不得与已加载扩展或内建命名空间冲突，冲突报 `ADAPTER_CONFLICT`。私有来源键只在包内检查重复与引用合法性，**不参与跨包冲突**。
 - 检查通过后一次性提交注册表/对象表/来源表，**无部分状态**；已有网关入口闭包/对象分发/来源解析动态读取共享注册表，提交后立即可见新增对象命名空间与能力。
@@ -248,7 +252,7 @@ extensions:
 | 编号 | 验收内容 |
 | --- | --- |
 | C01 | 仓库发现：`repository=False` 返回字段与本地发现完全一致；`True/<name>` 返回扩展字段；支持 `query/tool/match/limit`；多仓按 `(repository, adapterId, tool, sourceId, capabilityKey)` 去重（`capabilityKey` 为内部键、非返回字段）；每仓独立失败、有效缓存回退、部分失败仍返回其他候选并记录日志、全部失败抛错；禁用/未配置仓库抛 `REPOSITORY_NOT_FOUND`，声明 schema 非法抛 `REPOSITORY_INVALID`；索引能力非空、search sourceId/category 来自正式能力目录、object sourceId=adapterId；静态字段读索引（含有效缓存），本地状态读收据/宿主状态，不执行包、不探测上游。 |
-| C02 | 精确安装：`install("[repo:]adapterId")` 默认 `official`，拒绝模糊/别名/搜索源 ID；`install(record)` 只取 `repository`/`adapterId`/`packageSha256` 并按配置索引重解析；返回值含 `id/repository/version/packageSha256/installed/loaded/available/changed` 与可选 `missing` 对象 `{commands,credentials,configuration}`。 |
+| C02 | 精确安装：`install("[repo:]adapterId")` 默认 `official`，拒绝模糊/别名/搜索源 ID；`install(record)` 只取 `repository`/`adapterId`/`packageSha256` 并按配置索引重解析；返回值含 `id/repository/version/packageSha256/installed/loaded/availability/changed` 与可选 `missing` 对象 `{commands,credentials,configuration}`。 |
 | C03 | 幂等与冲突：先查现有有效安装，字符串命中同源安装可离线复用且不下载、`changed=False`、不隐式升级；不按 ID 盲复用；同别名指向不同 origin、跨来源或不同包冲突；当前宿主已加载另一版本时不得返回成功；记录仅绑定 `packageSha256`，摘要不符 `ADAPTER_SNAPSHOT_CHANGED`；无关仓库提交变化/失败不影响复用。 |
 | C04 | 即时使用：安装 ACK 后同脚本立即 `discover`/`search`/`fetch`/`resolve` 新能力，同一 HTTP/stdio 宿主的后续脚本亦可见；同脚本可安装多个；`search` 的 `engines`/`categories` 使用 `discover(tool="search")` 记录并同时传入，或使用字符串，绝不传 `install` 返回值。 |
 | C05 | 进程区分：Node 宿主持有加载状态；HTTP/stdio 多脚本共享宿主，Python 子进程每次新建；另一 Node 宿主进程 B 已加载版本不受进程 A 更新/卸载影响，新 Node 宿主进程 C 使用磁盘最新事实；CLI 新命令新宿主；无全局 IPC/快照/generation；业务调用不扫描目录。 |
@@ -256,7 +260,7 @@ extensions:
 | C07 | 无同步成本：`search`/`fetch`/`resolve`/`publish` 不读仓库、不扫描安装目录、不重建注册表、不获取提交锁；`discover` 不执行包代码。 |
 | C08 | 失败完整性：`packageSha256`/`files` 摘要、缺/多文件、路径/符号链接、manifest/entry 身份失败报 `ADAPTER_INTEGRITY_FAILED`；包不兼容报 `ADAPTER_INCOMPATIBLE`；配置/绑定非法报 `ADAPTER_CONFIG_INVALID`；失败保留旧有效安装与仓库缓存；入口/包结构失败生产端不发布。 |
 | C09 | 非 MCP 包不声明、不安装私有 `gateway.yaml`；`services` 含 `mcp` 时必须提供非空私有配置，仅允许 `search.sources` 与 `extensions.<id>.mcp_sources`，来源 `type: mcp`、`adapter_only: true`；来源键只做包内冲突检查、跨包同名隔离；用户 `bindings.<source>.transport` 完整替换传输、不改主配置与包文件，未知来源/字段报错。 |
-| C10 | 按需加载：`EnsureLoaded` 按需/同包合并加载；注册前统一冲突检查（不把私有来源当跨包冲突）、提交无部分状态；已有闭包立即可见新增对象命名空间；注册失败保留磁盘安装且注册表不变；包级 `available` 为 `full` / `partial` / `none`，逐能力 `discover` 返回对应布尔值；缺少命令/凭据/配置时 `missing` 为三数组对象，不自动安装外部条件。 |
+| C10 | 按需加载：`EnsureLoaded` 按需/同包合并加载；注册前统一冲突检查（不把私有来源当跨包冲突）、提交无部分状态；已有闭包立即可见新增对象命名空间；注册失败保留磁盘安装且注册表不变；包级 `availability` 为 `full` / `partial` / `none`，逐能力 `discover` 返回对应布尔值；缺少命令/凭据/配置时 `missing` 为三数组对象，不自动安装外部条件。 |
 | C11 | 错误与取消：错误码符合第 4 节（禁用仓库 `REPOSITORY_NOT_FOUND`、仓库 schema `REPOSITORY_INVALID`、包不兼容 `ADAPTER_INCOMPATIBLE` 等）；通过 `AsgError.code` 或捕获 `RuntimeError` 获取；取消沿用现有取消错误且不改写成 `ADAPTER_*`；失败/取消后磁盘与内存状态符合契约。 |
 | C12 | 旧版兼容：无 `.installation.json` 的旧 V2 与旧 GitHub Release 安装继续发现、加载并使用主配置 `gateway.yaml`（含 `extensions.<id>.config`/`routing`/`storage_account`/`mcp_sources`、`search.sources`）及 `secrets.yaml` `extensions.<id>.<name>`；V1 不静默覆盖旧目录；纯配置来源与既有函数参数返回不变。 |
 | C13 | 三入口一致：CLI、HTTP MCP、stdio 的 `discover`/`install` 字段、错误码、严格参数校验与宿主/脚本关系符合第 5 节；桥接新增 `install` 并透传 `repository`，`engines`/`categories` 均正确投影并传递，拒绝将 `install` 返回值传入 `search` 的误用。 |

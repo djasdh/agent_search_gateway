@@ -37,7 +37,7 @@ records = discover(tool="fetch", repository="local", limit=50)
 by_id = {r["adapterId"]: r for r in records}
 for adapter_id in (HTTP_ID, CLI_ID, MCP_ID):
     ack = install(by_id[adapter_id])
-    assert ack["id"] == adapter_id and ack["available"] == "full", ack
+    assert ack["id"] == adapter_id and ack["availability"] == "full" and "available" not in ack, ack
 
 def text_of(result):
     assert result.get("ok") is True, result

@@ -57,7 +57,7 @@ search:
     #     billing: billing
     #   timeout_ms: 15000
   max_results: 10
-  # num_results 的单一上限：agent 请求超过即按此截断（不报错），并在结果末尾附加说明。
+  # limit 的单一上限：agent 请求超过即按此截断（不报错），并在结果末尾附加说明。
   max_results_cap: 50
   recall_limit: 10        # 计数型源未声明默认值时的召回量，与最终返回条数独立
   max_result_chars: 500
@@ -314,6 +314,7 @@ browser:
     image_type: jpeg
 
 embedding:                 # 文本向量来源（外部服务），独立于 searxng
+  discovery: false         # 显式启用后，能力模糊检索复用此服务嵌入问句和能力说明；依赖 enabled
   enabled: false           # 关闭时按本次候选的非向量排序返回
   provider: openai         # openai（POST {base_url}/embeddings）| ollama（POST {base_url}/api/embed）
   base_url: http://127.0.0.1:11434/v1

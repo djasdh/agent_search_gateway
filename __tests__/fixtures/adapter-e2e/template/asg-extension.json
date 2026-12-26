@@ -17,7 +17,8 @@
   "objects": [
     {
       "type": "__OBJECT_TYPE__",
-      "description": "离线验收笔记对象",
+      "description": "离线验收笔记对象；id 是搜索结果引用中 note= 后的笔记编号。",
+      "aliases": ["__PREFIX__手记"],
       "ref_syntax": "__ADAPTER_ID__@note={id}",
       "examples": ["__ADAPTER_ID__@note=__PREFIX__-1"],
       "searchable": true,

@@ -199,16 +199,16 @@ describe("搜索入口 match=fuzzy 能力目录近似匹配", () => {
 
     const exactDefault = await callGatewaySearch(gateway.client, {
       query: "fuzzy source",
-      engines: "local_serax",
-      categories: "general",
+      engines: ["local_serax"],
+      categories: ["general"],
     });
     invalidSearchText(exactDefault);
     expect(totalFixtureCalls(fixtures)).toBe(0);
 
     const fuzzy = await callGatewaySearch(gateway.client, {
       query: "fuzzy source",
-      engines: "local_serax",
-      categories: "general",
+      engines: ["local_serax"],
+      categories: ["general"],
       match: "fuzzy",
     });
     expect(fuzzy.isError, fuzzy.text).toBe(false);
@@ -238,7 +238,7 @@ describe("搜索入口 match=fuzzy 能力目录近似匹配", () => {
 
     const fuzzyCategory = await callGatewaySearch(gateway.client, {
       query: "periodic category",
-      categories: "periodic_newz",
+      categories: ["periodic_newz"],
       match: "fuzzy",
     });
     expect(fuzzyCategory.isError, fuzzyCategory.text).toBe(false);
@@ -249,7 +249,7 @@ describe("搜索入口 match=fuzzy 能力目录近似匹配", () => {
     clearFixtures(fixtures);
     const ambiguousCategory = await callGatewaySearch(gateway.client, {
       query: "ambiguous category",
-      categories: "analytics_new",
+      categories: ["analytics_new"],
       match: "fuzzy",
     });
     invalidSearchText(ambiguousCategory);
@@ -258,7 +258,7 @@ describe("搜索入口 match=fuzzy 能力目录近似匹配", () => {
 
     const exactCategory = await callGatewaySearch(gateway.client, {
       query: "exact category",
-      categories: "analytics_news",
+      categories: ["analytics_news"],
       match: "fuzzy",
     });
     expect(exactCategory.isError, exactCategory.text).toBe(false);
@@ -269,7 +269,7 @@ describe("搜索入口 match=fuzzy 能力目录近似匹配", () => {
     clearFixtures(fixtures);
     const noCategory = await callGatewaySearch(gateway.client, {
       query: "missing category",
-      categories: "zz_unmatched_category",
+      categories: ["zz_unmatched_category"],
       match: "fuzzy",
     });
     invalidSearchText(noCategory);
@@ -277,8 +277,8 @@ describe("搜索入口 match=fuzzy 能力目录近似匹配", () => {
 
     const noEngine = await callGatewaySearch(gateway.client, {
       query: "missing engine",
-      engines: "zz_unmatched_source",
-      categories: "general",
+      engines: ["zz_unmatched_source"],
+      categories: ["general"],
       match: "fuzzy",
     });
     invalidSearchText(noEngine);
@@ -305,15 +305,15 @@ describe("搜索入口 match=fuzzy 能力目录近似匹配", () => {
 
     const byDescription = await callGatewaySearch(gateway.client, {
       query: "description keyword",
-      engines: "abyssal_coral",
-      categories: "general",
+      engines: ["abyssal_coral"],
+      categories: ["general"],
       match: "fuzzy",
     });
     invalidSearchText(byDescription);
     expect(totalFixtureCalls(fixtures)).toBe(0);
   });
 
-  it("match=fuzzy 的 engines 为空白时不扩大默认源", async () => {
+  it("match=fuzzy 的 engines 空白、空数组、逗号与字符串在参数校验阶段拒绝", async () => {
     const { gateway, fixtures } = await bootVendorGateway([
       {
         id: "local_searx",
@@ -329,14 +329,15 @@ describe("搜索入口 match=fuzzy 能力目录近似匹配", () => {
       },
     ]);
 
-    for (const engines of ["   ", " , "]) {
-      const reply = await callGatewaySearch(gateway.client, {
+    for (const engines of [["   "], [], ["local_serax,atlas_notes"], "local_serax"] as unknown[]) {
+      const text = await rejectedSearchText(gateway, {
         query: "blank engines",
         engines,
-        categories: "general",
+        categories: ["general"],
         match: "fuzzy",
       });
-      invalidSearchText(reply);
+      expect(text).toContain("Input validation error");
+      expect(text).toContain("engines");
       expect(totalFixtureCalls(fixtures)).toBe(0);
     }
   });
@@ -349,8 +350,8 @@ describe("搜索入口 match=fuzzy 能力目录近似匹配", () => {
 
     const ambiguous = await callGatewaySearch(gateway.client, {
       query: "ambiguous engine",
-      engines: "search_alpa",
-      categories: "general",
+      engines: ["search_alpa"],
+      categories: ["general"],
       match: "fuzzy",
     });
     invalidSearchText(ambiguous);
@@ -359,8 +360,8 @@ describe("搜索入口 match=fuzzy 能力目录近似匹配", () => {
 
     const exact = await callGatewaySearch(gateway.client, {
       query: "exact engine",
-      engines: "search_alpha",
-      categories: "general",
+      engines: ["search_alpha"],
+      categories: ["general"],
       match: "fuzzy",
     });
     expect(exact.isError, exact.text).toBe(false);
@@ -371,7 +372,7 @@ describe("搜索入口 match=fuzzy 能力目录近似匹配", () => {
 });
 
 describe("搜索入口 variants 与 match=fuzzy 自动查询变体", () => {
-  it("variants 与原 query 去重后真实多次上游检索，融合去重并统一应用 num_results", async () => {
+  it("variants 与原 query 去重后真实多次上游检索，融合去重并统一应用 limit", async () => {
     const { gateway, searx } = await bootSearxngGateway({
       alpha: ["a", "shared"],
       beta: ["shared", "b"],
@@ -381,9 +382,9 @@ describe("搜索入口 variants 与 match=fuzzy 自动查询变体", () => {
     const combined = await callGatewaySearch(gateway.client, {
       query: "alpha",
       variants: ["beta", "alpha", "gamma"],
-      categories: "general",
-      engines: "web",
-      num_results: 10,
+      categories: ["general"],
+      engines: ["web"],
+      limit: 10,
     });
     expect(combined.isError, combined.text).toBe(false);
     const queries = searx.searchRequests.map((request) => request.query);
@@ -401,9 +402,9 @@ describe("搜索入口 variants 与 match=fuzzy 自动查询变体", () => {
     const limited = await callGatewaySearch(gateway.client, {
       query: "alpha",
       variants: ["beta", "alpha", "gamma"],
-      categories: "general",
-      engines: "web",
-      num_results: 2,
+      categories: ["general"],
+      engines: ["web"],
+      limit: 2,
     });
     expect(limited.isError, limited.text).toBe(false);
     const limitedQueries = searx.searchRequests.map((request) => request.query);
@@ -422,9 +423,9 @@ describe("搜索入口 variants 与 match=fuzzy 自动查询变体", () => {
     const reply = await callGatewaySearch(gateway.client, {
       query: "alpha",
       variants: ["beta", "gamma"],
-      categories: "general",
-      engines: "web",
-      num_results: 10,
+      categories: ["general"],
+      engines: ["web"],
+      limit: 10,
     });
     expect(reply.isError, reply.text).toBe(false);
     const queries = searx.searchRequests.map((request) => request.query);
@@ -450,8 +451,8 @@ describe("搜索入口 variants 与 match=fuzzy 自动查询变体", () => {
       const text = await rejectedSearchText(gateway, {
         query: "alpha",
         variants,
-        categories: "general",
-        engines: "web",
+        categories: ["general"],
+        engines: ["web"],
       });
       expect(text.length).toBeGreaterThan(0);
       expect(searx.searchRequests).toHaveLength(0);
@@ -466,8 +467,8 @@ describe("搜索入口 variants 与 match=fuzzy 自动查询变体", () => {
 
     const exact = await callGatewaySearch(gateway.client, {
       query: "ＡＢＣ",
-      categories: "general",
-      engines: "web",
+      categories: ["general"],
+      engines: ["web"],
     });
     expect(exact.isError, exact.text).toBe(false);
     expect(searx.searchRequests.map((request) => request.query)).toEqual(["ＡＢＣ"]);
@@ -476,8 +477,8 @@ describe("搜索入口 variants 与 match=fuzzy 自动查询变体", () => {
     searx.clear();
     const fuzzy = await callGatewaySearch(gateway.client, {
       query: "ＡＢＣ",
-      categories: "general",
-      engines: "web",
+      categories: ["general"],
+      engines: ["web"],
       match: "fuzzy",
     });
     expect(fuzzy.isError, fuzzy.text).toBe(false);
@@ -496,8 +497,8 @@ describe("搜索入口 variants 与 match=fuzzy 自动查询变体", () => {
     });
     const reply = await callGatewaySearch(gateway.client, {
       query: "example@item=one-two",
-      categories: "general",
-      engines: "web",
+      categories: ["general"],
+      engines: ["web"],
       match: "fuzzy",
     });
     expect(reply.isError, reply.text).toBe(false);
@@ -516,7 +517,7 @@ describe("搜索入口 variants 与 match=fuzzy 自动查询变体", () => {
       },
       fetch: async () => ({ ok: true, text: "" }),
       resolve: async (ref) => ({ ok: true, ref, text: "" }),
-      discover: async () => ({ total: 0, results: [] }),
+      discover: async () => ({ page: 1, page_size: 10, total: 0, total_pages: 1, results: [] }),
       publish: async () => ({}),
     });
     const signal = new AbortController().signal;

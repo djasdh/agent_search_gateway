@@ -26,7 +26,8 @@ import { AdapterError } from "./repository/index.js";
 export type { AdapterState } from "./loader.js";
 
 export type AdapterInstallAck = Pick<AdapterReceipt, "id" | "repository" | "version" | "packageSha256"> &
-  Pick<AdapterState, "available" | "missing"> & {
+  Pick<AdapterState, "missing"> & {
+    availability: AdapterState["available"];
     installed: true;
     loaded: true;
     changed: boolean;
@@ -83,7 +84,7 @@ function ackDictionary(state: AdapterState, changed: boolean): AdapterInstallAck
     packageSha256: receipt.packageSha256,
     installed: true,
     loaded: true,
-    available,
+    availability: available,
     changed,
     ...(missing && { missing: structuredClone(missing) }),
   };

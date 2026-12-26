@@ -184,11 +184,21 @@ interface ExtensionSearchEngine extends Described {
 
   /** 展示名；入口 displayName 优先，缺省回退 manifest.name。 */
   name?: string;
+
+  /** 可选；仅供单类别搜索能力的展示/发现补充，不参与选源与路由。 */
+  discovery?: {
+    /** 单类别搜索能力的发现说明；覆盖该能力原 description。 */
+    description?: string;
+    /** 单类别搜索能力的发现别名；只进入 capability.aliases，不进入源路由别名。 */
+    aliases?: string[];
+  };
 }
 ```
 
 - `description` 来自共享 `Described`（可选字符串），用于本地能力目录工具 `search_capabilities` 的检索与展示；它不声明运行期类别或能力（以入口 `capabilities(ctx)` 为准）。
 - `displayName` 解析优先级：入口 `engine.displayName` → `search_engines[].name` → `manifest.name`；`description` 解析优先级：`manifest.search_engines[].description` → 入口 `engine.description` → `manifest.description`。
+- `discovery` 可选，只作用于单类别搜索能力的展示/发现：仅当入口 `capabilities(ctx)` 返回的全部能力经规范化后属于同一类别时，loader 用 `discovery.description` / `discovery.aliases` 覆盖该能力对应的 `description` / `aliases`；未提供的字段保持原值。多类别（或含无效类别项）时忽略 `discovery`，不覆盖各类别的独立说明与别名。
+- `discovery` 不改变 `category` / `requiresQuery` / `own` / `multiCategory` / `examples` / `recall`，不进入 `engine.aliases` 或源目录的 `aliases`，因此不参与选源、显式 `engines` 解析或类别路由；其说明与别名按能力公开元数据脱敏。
 - 这些字段只作本地元数据：加载与查询不访问上游，不自动调用上游 MCP `tools/list`，也不替代 `capabilities(ctx)` 的能力声明。详见 [网关协议](gateway-protocol.md) 6.3。
 
 ### 2.6 业务对象（objects）
@@ -197,6 +207,9 @@ interface ExtensionSearchEngine extends Described {
 interface ExtensionObjectDefinition extends Described {
   /** 对象类型；必填，非空且同一插件内唯一。 */
   type: string;
+
+  /** 对象业务别名；仅用于发现。 */
+  aliases?: string[];
 
   /** 引用写法说明；可选。 */
   ref_syntax?: string;
@@ -215,7 +228,8 @@ interface ExtensionObjectDefinition extends Described {
 - `objects` 可省略或为空；声明非空时，`id` 不能是网关保留的 `web` / `file`。
 - `type` 必填且插件内唯一；`schema` 必填且必须是对象。
 - `schema.type` 为 `"array"`，或 `schema.type` 是包含 `"array"` 的数组时，必须声明 `schema.items`。
-- `description` / `ref_syntax` / `examples` 可选；`examples` 必须是字符串数组。
+- `aliases` 可选，元素必须是非空白字符串。别名只参与该对象的本地与仓库发现，不替代 `type`、引用地址或安装 ID，也不改变 `searchable`。
+- `description` / `ref_syntax` / `examples` 可选。用 `description` 说明引用参数的含义及获取方式，`ref_syntax` 给出模板，`examples` 给出完整引用字符串数组。
 - `schema` 仅保留作为对象发现元数据：网关不按它校验私有配置或 `resolve` 返回的 `data`，也不把它当 `config_schema` 解析。当前声明保存在 loader / 运行时 `ObjectPlugin.objects` 中，尚未进入 CLI/Catalog 展示面。
 - 对象按 `<manifest.id>@<address>` 寻址，由入口可选导出的 `resolve` 读取（见 3.4）。
 
@@ -228,6 +242,7 @@ interface ExtensionObjectDefinition extends Described {
 - `objects` 可省略；非空时 `id` 不能为 `web` / `file`，`objects[].type` 非空且插件内唯一。
 - `objects[].schema` 必填对象；`schema.type` 为 `"array"` 或包含 `"array"` 时必须声明 `schema.items`；`examples` 必须是字符串数组。
 - `objects[].schema` 不做 `config_schema` 深度校验，也不会在运行时按它校验 `data`。
+- `search_engines[].discovery` 可省略；声明时必须是对象，`description` 如提供必须为非空白字符串，`aliases` 如提供必须是非空白字符串组成的数组；非法类型直接拒绝（未知字段仍按本节末规则忽略）。
 - `services` 可省略或为 `[]`；元素只能是上面的 `ExtensionService`，重复元素与未知服务名直接拒绝。`provides` 语义不变，`services` 不代表搜索/抓取/对象能力，也不改变安装或 `setup`。
 - `config_schema` 按配置 schema 子集校验。
 
@@ -241,6 +256,7 @@ interface ExtensionObjectDefinition extends Described {
 - 一个 backend 可以不被任何 channel 引用。
 - channel alias 不能映射到不同 channel。
 - `search_engines` 可省略；声明时用于本地展示与能力目录元数据（展示名与 `description`），`id` 必须为 `gateway.search:*` 或 `gateway.reverse_image:*`；运行时仍以入口 `engine` 为准。
+- `search_engines[].discovery` 仅用于单类别搜索能力的展示/发现，不改变选源、类别路由或各类别的独立语义；多类别时忽略。
 - search engine id 在同一扩展内唯一。
 - `backends` 非空时 entry 应导出 `setup`；该导出由 CLI 的 setup 阶段执行并检查（`--no-setup` 可跳过执行），manifest 解析与运行时加载不检查。
 
@@ -278,14 +294,19 @@ interface ExtensionObjectDefinition extends Described {
     {
       "id": "gateway.search:example",
       "name": "Example Search",
-      "description": "示例搜索源"
+      "description": "示例搜索源",
+      "discovery": {
+        "description": "示例搜索源的单类别能力说明",
+        "aliases": ["示例搜索", "Example"]
+      }
     }
   ],
   "objects": [
     {
       "type": "example.item",
-      "description": "示例业务对象",
-      "ref_syntax": "example-plugin@item=123",
+      "description": "读取商品详情。id 是商品编号，取自商品搜索结果 ref 中 item= 后的值。",
+      "aliases": ["商品详情", "产品信息"],
+      "ref_syntax": "example-plugin@item={id}",
       "examples": ["example-plugin@item=123"],
       "schema": {
         "type": "object",
@@ -542,15 +563,16 @@ interface GatewaySearchError {
 `limit` / `hot` / `timeoutMs`；内部字段统一 camelCase，`SourceCapability` 没有 `options` 字段。
 入口既有搜索接口（`id` / `group` / `name` / `runtime.search` / `capabilities` 等）保持不变。
 
-**本地能力目录元数据**：网关 MCP 只读工具 `search_capabilities` 用于本地检索搜索源与抓取能力目录（`query` 可选、所有模式统一最长 256 字符；`match` 可选 `fuzzy` 默认 Fuse.js 多词 AND / `exact` 忽略大小写 NFKC 完整字段 / `regex` `iu` 限时 50ms；`tool` 可选 `search` / `fetch`；`limit` 1–50 默认 10），不访问上游、不执行搜索 runtime、不自动调用上游 MCP `tools/list`，也不承诺语义模型召回。它使用扩展声明的以下公开元数据：
+**本地能力目录元数据**：网关 MCP 只读工具 `search_capabilities` 检索本地搜索源、抓取与对象能力目录（`query` 可选，最长 256 字符；`match` 可选 `fuzzy` 默认混合检索 / `exact` 忽略大小写 NFKC 完整字段 / `regex` `iu` 限时 50ms；`tool` 可选 `search` / `fetch` / `object`；`limit` 每页 1–50 默认 10，`page` 默认 1），不执行插件搜索、抓取或对象读取，也不自动调用上游 MCP `tools/list`。本地 `tool=object` 目录仅列当前宿主已加载插件声明的对象类型；`web@` / `file@` 引用可直接用 `fetch` 读取。它使用扩展声明的以下公开元数据：
 
-- `manifest.search_engines[].description`（缺省回退入口 `engine.description` / `manifest.description`）作为源说明；`displayName` 按 2.5 优先级；入口 `aliases` 进入源目录，既用于能力目录检索，也参与显式选源/路由等源标识解析（精确 `sourceId` 优先，按源名 / 源 ID / 别名唯一匹配，歧义或未知拒绝）。
+- `manifest.objects[]` 对应 `object` 能力，`sourceId` 是 `manifest.id`，`capability` 为 `{ type, searchable, description?, aliases?, refSyntax?, examples? }`。`refSyntax` 来自 `ref_syntax`；对象别名与说明、引用模板、示例在本地检索前清洗。
+- `manifest.search_engines[].description`（缺省回退入口 `engine.description` / `manifest.description`）作为源说明；`displayName` 按 2.5 优先级；入口 `aliases` 进入源目录，既用于能力目录检索，也参与显式选源/路由等源标识解析（精确 `sourceId` 优先，按源名 / 源 ID / 别名唯一匹配，歧义或未知拒绝）。`manifest.search_engines[].discovery` 只在该搜索源为单类别时覆盖该能力的 `description` / `aliases`，不进入源目录说明或源路由 `aliases`；多类别时忽略，不覆盖各类别独立元数据。
 - `capabilities(ctx)` 返回项的 `category`、`requiresQuery`、`description`、`aliases`、`examples` 作为类别与能力说明/示例/发现别名；能力未提供 `description` 时回退到类别定义说明。`aliases` 仅用于本地能力目录发现，不参与类别路由；公开展示/说明文本每项或单条示例最多 500 字，`examples` 最多保留 10 条。
 - fetch provider 入口可声明 `description`、`aliases` 与可选的 `capabilities: { name, description?, aliases?, examples? }[]`（`capabilities` 可省略，省略时为 `[]`；`description`、`aliases`、`examples` 均可选；`description` 缺省回退 `manifest.description`）。loader 校验并拒绝旧的非空字符串数组；内部 `FetchChannel.capabilities` 仍为字符串数组。本地通用抓取 `sourceId` 为 `builtin:web`，提供 `html` / `text` / `pdf` / `binary` 能力（见 `src/fetch/capabilities.ts`）；已启用的原生商业抓取源以 `native:tavily` / `native:firecrawl` 出现在抓取目录（禁用原生源隐藏，缺凭据或配额耗尽/冷却时 `available: false`）。普通 URL 优先平台插件匹配，未匹配时依次尝试原生商业抓取源并由内置 Web 兜底；显式 native 优先，显式 `builtin:web` / `web@` 直达内置 Web。详见[使用指南](usage.md)。
 - 输出项为 `{ tool, sourceId, displayName, description?, available, capability }`：`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`，结果中的 `sourceId` 可直接用于 `search` 的 `engines`、`capability.category` 可直接用于 `categories`；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`。loader 会在加载时与查询输出前对公开说明/示例/展示文本、能力 `aliases` 及 fetch `capability.name` 脱敏，但 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖；未提供说明或示例时对应字段省略；`query` 原文不回显在文本或结构化结果中。
-- MCP 标准 `tools/list` 是客户端发现网关自身工具定义的协议方法，`search_capabilities` 是通过 `tools/call` 调用的网关工具，只返回搜索源/类别与抓取能力目录；两者不是同一层概念。完整参数、匹配和输出契约见 [网关协议](gateway-protocol.md) 6.3。
+- MCP 标准 `tools/list` 是客户端发现网关自身工具定义的协议方法，`search_capabilities` 是通过 `tools/call` 调用的网关工具，返回搜索源/类别、抓取与对象能力目录。完整参数、匹配和输出契约见 [网关协议](gateway-protocol.md) 6.3。
 
-**执行与源状态**：一次搜索的候选、融合和当次用量观测只来自本次请求、显式配置、能力、外部输入与本次执行条件，核心不保存历史搜索结果供后续请求复用。源级配额用量、轮换游标以及明确耗尽/限流等待由网关 `SourceState` 按逐源配额和官方默认策略管理，默认持久化于 `<root>/data/source-state.sqlite`（跨进程事务），`source_state.persistent: false` 时使用宿主内存；插件本身不读取或修改该状态，由网关按策略调度或临时跳过。配置、默认值与分发见[使用指南](usage.md)。插件可显式使用隔离的 `ctx.cache` / 文件 / `ctx.index`。
+**执行与源状态**：新搜索的候选、融合和当次用量观测只来自本次请求、显式配置、能力、外部输入与本次执行条件。网关在 `<root>/data/search-results.sqlite` 保存 7 天分页快照；显式传 `page` 且 `query` 为搜索 ID 时读取，不再次调用插件；不传 `page` 仍执行新搜索。源级配额用量、轮换游标以及明确耗尽/限流等待由网关 `SourceState` 按逐源配额和官方默认策略管理，默认持久化于 `<root>/data/source-state.sqlite`（跨进程事务），`source_state.persistent: false` 时使用宿主内存；插件本身不读取或修改该状态，由网关按策略调度或临时跳过。配置、默认值与分发见[使用指南](usage.md)。插件可显式使用隔离的 `ctx.cache` / 文件 / `ctx.index`。
 
 **可选 `billing`**：成功与失败结果都可带 `billing`；源可不报告，缺失不等于零，显式零保留。`upstreamCalls` 为非负整数；`usage[]` 的 `unit` 非空、`amount` 有限且非负；`cost` 的 `currency` 非空、`amount` 有限且非负、`estimated` 必填布尔。非法字段/项由网关丢弃并记录诊断，不丢弃合法候选；旧字段（`calls` / `billedCalls` / `estimatedCostUsd` / `billingKnown` 等）不解释为已知用量。汇总只按相同单位、相同币种与相同实报/估算口径进行，部分已知时标明覆盖范围；当次观测汇总不跨请求累计，源配额用量另由网关按显式策略记录（见 [网关协议](gateway-protocol.md) 6.1）。
 
@@ -632,6 +654,7 @@ type ObjectResolveFunction = (
 - entry 导出 `channels` 时，id 集合应与 manifest `fetch_channels` 一致（规范约束；当前 loader 不读取或校验 entry 的 `channels`）。
 - entry 不导出 `channels` 时，manifest 仅作目录元数据。
 - `manifest.search_engines` 可选，用于本地展示与能力目录元数据：按 `id` 匹配入口 `engine` 补展示名与 `description`（缺省回退入口/扩展说明）；运行时仍以入口导出的 `engine` 为准，不因此访问上游或调用 `tools/list`。
+- `manifest.search_engines[].discovery` 可选，仅补充单类别能力的展示/发现：仅当该源全部能力归属同一规范化类别时覆盖该能力的 `description` / `aliases`；多类别或非法能力项时原样忽略，不覆盖各类别独立语义，也不改变 `engine.aliases`、选源与类别路由。
 - 入口 `engine` 必填 `id` / `group` / `name` / `runtime.search` / `capabilities`，`id` 必须为 `${group}:${name}`。
 - 扩展根目录 `data/extensions` 不存在按无扩展正常处理；宿主加载器整体异常使首次 MCP 会话初始化失败（HTTP 500，可重试）与 CLI engines/categories 明确失败；单个坏包只记录该插件加载错误并隔离，不影响其它插件。
 - `FetchProvider` 的 provider 身份统一为 `id`（等于 `manifest.id`）；`FetchCapability.name` 仍为必填能力名。
@@ -732,7 +755,7 @@ interface PluginCache {
 - `CacheError`：参数非法、序列化/存储失败、循环等待、脱离所属请求上下文的句柄操作、运行期关闭后的缓存操作（含旧句柄与新绑定）。
 - `loader` 抛出的异常按原异常传播，不包装为缓存错误。
 
-**边界**：网关不自动缓存/回放搜索结果、不自动写向量索引，MCP 对外契约不变；缓存内容与失效时机由插件自行决定。
+**边界**：插件缓存内容与失效时机由插件自行决定。网关的分页快照独立存储，不自动写入插件缓存或向量索引。
 
 ### 3.7 向量索引（`ctx.index`）
 
@@ -755,7 +778,7 @@ interface IndexHit {
 }
 ```
 
-- **存储**：`data/plugin-index.sqlite`，按 3.6 作用域隔离、跨会话/重启持久，仅显式调用时按需打开。向量按内容指纹去重，命名空间隔离 provider/模型/端点/维度/前缀/截断上限/分段规则版本；模型或配置变化时，旧分段仅在下一次显式 `search` 用已存正文重建，不在启动或后台重建。网关不自动写搜索结果或召回历史语料，MCP 不变。
+- **存储**：`data/plugin-index.sqlite`，按 3.6 作用域隔离、跨会话/重启持久，仅显式调用时按需打开。向量按内容指纹去重，命名空间隔离 provider/模型/端点/维度/前缀/截断上限/分段规则版本；模型或配置变化时，旧分段仅在下一次显式 `search` 用已存正文重建，不在启动或后台重建。插件索引不自动写入搜索结果或召回历史语料，MCP 不变。
 - **`put(candidate)`**：沿用 `SearchCandidate` 校验与引用规则，入库字符串必须为良构 Unicode 且不含 NUL。以 `key ?? ref` 为身份，整体替换该身份的全部分段与 `ref/key/version` 元数据。向量生成后事务提交，成功即可检索；失败或取消不改变已提交数据，迟到的旧提交不能覆盖更新或恢复已删除的内容。同作用域同内容分段复用向量。
 - **分段与空分段**：无 `range` / `ranges` 时按 `\n` 逐行切分（跳过空行与纯空白行，原始 0 基闭区间，保留段内 CRLF）；`range` 将 `text` 原样作单段并采用给定原始范围（不重切片）；`ranges` 按原始行范围切片并跳过空白段。没有任何非空白分段（空 `text`、全空白、`ranges: []` 或切片全空白）时 `put` 仍成功，把该身份整体替换为空（清空旧正文与向量、不调用 embedding），之后查不到该身份。
 - **`search(query, limit)`**：`query` 去除首尾空白后非空、不含 NUL 且为良构 Unicode；`limit` 须为 1–1000 的整数，否则抛 `IndexError`。返回最多 `limit` 条按相似度排序的 `IndexHit`：保留 `ref`、可选 `key`/`version`、分段 `text`、原始 `range` 与余弦 `similarity`，不含 `score`/指纹。命中可直接作为 `SearchCandidate` 返回（宿主按候选结构校验会剥掉额外的 `similarity` 字段，来源分缺省）；需保留来源语义分时显式解构 `similarity` 并设 `score: similarity`。显式 `search` 先按需重建当前命名空间缺失的向量，再生成查询向量并检索。
@@ -1161,6 +1184,7 @@ data/
 │   └── tmp/
 ├── repository-cache/          # 静态适配器仓库索引缓存
 ├── source-state.sqlite        # 源配额/轮换/临时等待状态库；source_state.persistent=true（默认）时按需创建
+├── search-results.sqlite      # 搜索分页快照；按搜索 ID 与页码读取，保留 7 天
 ├── plugin-cache.sqlite        # 插件缓存库；仅声明 cache 且实际使用 ctx.cache 时按需创建
 └── plugin-index.sqlite        # 插件向量索引库；仅声明 index 且实际调用 ctx.index 时按需创建
 ```

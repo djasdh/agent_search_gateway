@@ -44,10 +44,17 @@ def test_fuzzy_search_default_mapping_fields():
     text_item = {"id": 1, "text": "Apple"}
     ref_item = {"id": 2, "ref": "banana"}
     both_item = {"id": 3, "text": "cherry", "ref": "date"}
+    title_item = {"id": 4, "title": "Keyboard"}
+    null_item = {"id": 5, "title": None, "text": "Mouse", "ref": None}
     assert fuzzy_search("apple", [text_item], threshold=100) == [text_item]
     assert fuzzy_search("apple", [text_item], threshold=100)[0] is text_item
     assert fuzzy_search("banana", [ref_item], threshold=100)[0] is ref_item
     assert fuzzy_search("cherry", [both_item], threshold=100)[0] is both_item
+    assert fuzzy_search("keyboard", [title_item], threshold=100)[0] is title_item
+    assert fuzzy_search("mouse", [null_item], threshold=100)[0] is null_item
+    links = {"following": {"title": "Next Page", "text": "下一页", "ref": "chain@page=2"}}
+    assert fuzzy_search("following", links, threshold=100)[0] is links["following"]
+    assert fuzzy_search("Next Page", links, threshold=100)[0] is links["following"]
 
 
 def test_fuzzy_search_key_field_and_callable():
@@ -59,6 +66,17 @@ def test_fuzzy_search_key_field_and_callable():
     by_field = fuzzy_search("apple", rows, key="name", threshold=80)
     assert [row["id"] for row in by_field] == [2, 3]
     assert by_field[0] is rows[1] and by_field[1] is rows[2]
+
+    split = [
+        {"id": 1, "title": "alpha", "text": "beta", "ref": "gamma"},
+        {"id": 2, "title": "beta", "text": "alpha", "ref": "alpha"},
+    ]
+    assert [row["id"] for row in fuzzy_search("alpha", split, key="title", threshold=100)] == [1]
+    assert [row["id"] for row in fuzzy_search("alpha", split, key="text", threshold=100)] == [2]
+    assert fuzzy_search("alpha", split, key="ref", threshold=100)[0] is split[1]
+    links = {"following": {"title": "Next Page", "text": "下一页", "ref": "chain@page=2"}}
+    assert fuzzy_search("following", links, key="title", threshold=100) == []
+    assert fuzzy_match("Next Page", links, key="title", threshold=100) is links["following"]
 
     records = [
         SimpleNamespace(label="banana"),
@@ -329,7 +347,7 @@ def test_parse_table_inline_and_boundaries():
     )
     rows = parse_text(text, "table")
     assert rows == [
-        {"名称": "苹果", "数量": "3", "备注": "红色"},
+        {"名称": "苹果", "数量": "3", "备注": "[红色](https://example.test/red)"},
         {"名称": "香蕉", "数量": "5", "备注": ""},
         {"名称": "空", "数量": "0", "备注": "x | y"},
     ], rows
@@ -345,6 +363,32 @@ def test_parse_table_inline_and_boundaries():
     ]
     for bad in bad_tables:
         _expect_raises(ValueError, parse_text, bad, "table")
+
+
+def test_parse_table_links_preserve_targets():
+    text = (
+        "| 案例 | 内容 |\n"
+        "| --- | --- |\n"
+        "| 同锚文本 A | [官网](https://example.com/a) |\n"
+        "| 同锚文本 B | [官网](https://example.com/b) |\n"
+        "| 多链接混合 | 前 [甲](https://a.test/x) 中 [乙](https://b.test/y) 后 |\n"
+        "| 嵌套强调 | [**粗体** 与 *斜体*](https://example.test/em) |\n"
+        "| 普通文本 | 纯文本保持原样 |\n"
+        "| 转义竖线 | x \\| y |\n"
+        "| 目标括号 | [括号](https://example.test/a_(b)) |\n"
+        '| 可选标题 | [标题](https://example.test/t "示例 \\"标题\\"") |\n'
+    )
+    rows = parse_text(text, "table")
+    assert rows == [
+        {"案例": "同锚文本 A", "内容": "[官网](https://example.com/a)"},
+        {"案例": "同锚文本 B", "内容": "[官网](https://example.com/b)"},
+        {"案例": "多链接混合", "内容": "前 [甲](https://a.test/x) 中 [乙](https://b.test/y) 后"},
+        {"案例": "嵌套强调", "内容": "[粗体 与 斜体](https://example.test/em)"},
+        {"案例": "普通文本", "内容": "纯文本保持原样"},
+        {"案例": "转义竖线", "内容": "x | y"},
+        {"案例": "目标括号", "内容": "[括号](<https://example.test/a_(b)>)"},
+        {"案例": "可选标题", "内容": '[标题](https://example.test/t "示例 \\"标题\\"")'},
+    ], rows
 
 
 def test_parse_text_invalid_kind():
@@ -468,6 +512,7 @@ TESTS = (
     ("parse_text 重复表头拒绝", test_parse_table_duplicate_headers_raise),
     ("parse_text 无效表格", test_parse_table_invalid_raises),
     ("parse_text 表格内联与列数边界", test_parse_table_inline_and_boundaries),
+    ("parse_text 表格链接保留锚文本与目标", test_parse_table_links_preserve_targets),
     ("parse_text 无效 kind", test_parse_text_invalid_kind),
     ("Polars 真实分组", test_polars_group_by),
     ("RapidFuzz 真实后端", test_rapidfuzz_backend),

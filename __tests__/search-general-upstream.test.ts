@@ -327,14 +327,13 @@ describe("searxng + DeepSeek 通用上游融合", () => {
       "web@https://dup.example/page",
     ]));
     expect(results[0]!.origins).toHaveLength(2);
-    // 仅 1 条 Markdown 标题链接与 1 条 locator，不再按 URL 出现次数计数。
+    // 标题链接已含同一 URL，不再重复输出 web@ 引用、0–0 或额外 locator 行。
     const lines = r.text.split(/\r?\n/);
     const titleLines = lines.filter((line) => /^\d+\. \[Dup Searxng\]\(https:\/\/dup\.example\/page/.test(line));
-    const locatorLines = lines.filter((line) =>
-      line.includes("`web@https://dup.example/page?utm_source=searxng` · 0–0"),
-    );
     expect(titleLines).toHaveLength(1);
-    expect(locatorLines).toHaveLength(1);
+    expect(r.text.match(/https:\/\/dup\.example\/page/g)).toHaveLength(1);
+    expect(r.text).not.toContain("web@");
+    expect(r.text).not.toContain("0–0");
     // engines 并集（searxng 的 mock + deepseek）。
     const dupLine = titleLines[0]!;
     expect(dupLine.includes("mock/deepseek") || dupLine.includes("deepseek/mock")).toBe(true);
@@ -369,7 +368,7 @@ describe("searxng + DeepSeek 通用上游融合", () => {
     expect(r.text.indexOf("Harness Top")).toBeLessThan(r.text.indexOf("Searxng Second"));
   });
 
-  it("min_score：raw 在源内过滤、searxng 正常过滤、harness 不过滤", async () => {
+  it("min_score 按聚合后的展示融合分过滤（含阈值边界），缺失分不伪造", async () => {
     mock.searxngResults = [
       searchResult("https://searxng.example/keep", "Searxng Kept", { score: 0.9 }),
       searchResult("https://searxng.example/drop", "Searxng Dropped", { score: 0.3 }),
@@ -380,14 +379,25 @@ describe("searxng + DeepSeek 通用上游融合", () => {
     ];
 
     const rawService = createSearchService(makeDeps(), domainFilter, silentLogger);
-    const rawOutcome = await rawService.search({ query: "min score raw", minScore: 0.5 });
-    expect(rawOutcome.ok).toBe(true);
-    expect(rawOutcome.text).toContain("Searxng Kept");
-    expect(rawOutcome.text).not.toContain("Searxng Dropped");
-    expect(rawOutcome.text).toContain("Raw Kept");
-    expect(rawOutcome.text).not.toContain("Raw Dropped");
+    // 多源各 2 条：展示融合分为 1.00, 1.00, 0.50, 0.50；min_score=0.5 含边界全部保留。
+    const boundary = await rawService.search({ query: "min score raw", minScore: 0.5 });
+    expect(boundary.ok).toBe(true);
+    expect(boundary.text).toContain("Searxng Kept");
+    expect(boundary.text).toContain("Searxng Dropped");
+    expect(boundary.text).toContain("Raw Kept");
+    expect(boundary.text).toContain("Raw Dropped");
+    expect(lineWith(boundary.text, "Searxng Dropped")).toContain("score 0.50");
+    expect(lineWith(boundary.text, "Raw Dropped")).toContain("score 0.50");
 
-    // harness 无原始分：不参与 min_score 过滤
+    const aboveService = createSearchService(makeDeps(), domainFilter, silentLogger);
+    const above = await aboveService.search({ query: "min score raw", minScore: 0.51 });
+    expect(above.ok).toBe(true);
+    expect(above.text).toContain("Searxng Kept");
+    expect(above.text).toContain("Raw Kept");
+    expect(above.text).not.toContain("Searxng Dropped");
+    expect(above.text).not.toContain("Raw Dropped");
+
+    // harness 无原始分：多源展示为名次融合分 1.00，不伪造原始分也不误杀。
     resetMock();
     mock.searxngResults = [searchResult("https://searxng.example/keep", "Searxng Kept", { score: 0.9 })];
     mock.harnessContent = [harnessBlock([harnessResult("https://harness.example/low", "Harness Unscored")])];
@@ -399,6 +409,7 @@ describe("searxng + DeepSeek 通用上游融合", () => {
     const harnessOutcome = await harnessService.search({ query: "min score harness", minScore: 0.5 });
     expect(harnessOutcome.ok).toBe(true);
     expect(harnessOutcome.text).toContain("Harness Unscored");
+    expect(lineWith(harnessOutcome.text, "Harness Unscored")).toContain("score 1.00");
   });
 
   it.each([
@@ -531,7 +542,7 @@ describe("DeepSeek 通用上游参与条件", () => {
     expect(mock.harnessRequests).toBe(0);
   });
 
-  it("启用但不可用的 DeepSeek 只在参与当前类别计划时给出跳过提示", async () => {
+  it("启用但缺凭据的 DeepSeek 默认跳过，不写入普通结果提示", async () => {
     vi.stubEnv("DEEPSEEK_API_KEY", "");
     try {
       const deps = makeDeps({}, makeSecrets());
@@ -540,7 +551,8 @@ describe("DeepSeek 通用上游参与条件", () => {
 
       const general = await svc.search({ query: "general unavailable upstream" });
       expect(general.ok).toBe(true);
-      expect(general.text).toContain("DeepSeek 上游已启用但不可用");
+      expect(general.text).not.toContain("DeepSeek 上游已启用但不可用");
+      expect(general.text).not.toContain("本次结果不完整");
 
       resetMock();
       mock.searxngResults = [searchResult("https://searxng.example/image", "Searxng Image", { score: 0.9 })];

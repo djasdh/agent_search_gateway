@@ -388,7 +388,7 @@ const searchDeepseekHarnessSchema = z
 /**
  * DeepSeek 通用上游（默认关闭）。
  *
- * - raw：调用 Search API，官方分只用于源内排序 / min_score；
+ * - raw：调用 Search API，官方分只用于源内排序；
  * - harness：Messages + `deepseek_web_search`，无原始分。
  */
 const searchDeepseekSchema = z
@@ -437,7 +437,7 @@ const searchZhihuSchema = z
 export const searchSchema = z
   .object({
     max_results: z.number().int().positive().max(50).default(10),
-    // num_results 的单一上限：agent 请求超过即按此截断（不报错），末尾附加说明
+    // limit 的单一上限：agent 请求超过即按此截断（不报错），末尾附加说明
     max_results_cap: z.number().int().positive().max(1000).default(50),
     // 仅供未声明默认数量的计数型源使用，独立于最终输出上限。
     recall_limit: z.number().int().positive().max(1000).default(10),
@@ -579,6 +579,7 @@ export const browserSchema = z
 export const embeddingSchema = z
   .object({
     enabled: z.boolean().default(false),
+    discovery: z.boolean().optional(),
     provider: z.enum(["openai", "ollama"]).default("openai"),
     base_url: z.string().default("http://127.0.0.1:11434/v1"),
     model: z.string().default(""),

@@ -8,6 +8,8 @@ import { AdapterError, type CatalogEntry } from "../src/extensions/repository/in
 import { discoverRepository } from "../src/extensions/repository/discovery.js";
 import type { AdapterState } from "../src/extensions/runtime.js";
 import { createPythonHost } from "../src/python/host.js";
+import { runPython } from "../src/python/runner.js";
+import type { EmbeddingProvider } from "../src/search/embedding/provider.js";
 
 const SHA = "a".repeat(64);
 const roots: string[] = [];
@@ -46,6 +48,7 @@ function notesEntry(overrides: Partial<CatalogEntry> = {}): CatalogEntry {
           type: "note",
           searchable: false,
           description: "一条笔记",
+          aliases: ["\u001b[32m手札\u001b[0m", "Memo\tEntry"],
           refSyntax: "example-notes@note=<id>",
           examples: ["example-notes@note=42"],
         },
@@ -57,7 +60,7 @@ function notesEntry(overrides: Partial<CatalogEntry> = {}): CatalogEntry {
           category: "general",
           requiresQuery: true,
           description: "笔记搜索",
-          aliases: ["notes"],
+          aliases: ["notes", "搜笔记"],
           examples: ["周报"],
         },
       },
@@ -74,6 +77,68 @@ function notesEntry(overrides: Partial<CatalogEntry> = {}): CatalogEntry {
     ],
     ...overrides,
   };
+}
+
+function bulkEntry(index: number): CatalogEntry {
+  const suffix = String(index + 1).padStart(2, "0");
+  const adapterId = `bulk-adapter-${suffix}`;
+  const capabilities: CatalogEntry["capabilities"] = [
+    {
+      tool: "search",
+      sourceId: `gateway.search:bulk_e2e_${suffix}`,
+      capability: {
+        category: `general_${suffix}`,
+        requiresQuery: true,
+        description: `shared-repo 搜索能力 ${suffix}`,
+        aliases: ["shared-repo"],
+        examples: [`shared-repo ${suffix}`],
+      },
+    },
+    {
+      tool: "fetch",
+      sourceId: adapterId,
+      capability: {
+        name: `page_${suffix}`,
+        description: `shared-repo 抓取能力 ${suffix}`,
+      },
+    },
+    {
+      tool: "object",
+      sourceId: adapterId,
+      capability: {
+        type: `note_${suffix}`,
+        searchable: true,
+        description: `shared-repo 对象能力 ${suffix}`,
+        refSyntax: `${adapterId}@item=<id>`,
+        examples: [`${adapterId}@item=1`],
+      },
+    },
+  ];
+  return notesEntry({
+    adapterId,
+    platforms: ["bulk"],
+    domain: "bulk-repo",
+    name: `批量适配器 ${suffix}`,
+    description: `shared-repo 适配器 ${suffix}`,
+    aliases: ["shared-repo", `bulk_alias_${suffix}`],
+    objects: [`note_${suffix}`],
+    packageSha256: `${String(index + 1).padStart(2, "0")}${"a".repeat(62)}`,
+    capabilities,
+  });
+}
+
+function bulkEntries(): CatalogEntry[] {
+  return Array.from({ length: 18 }, (_, index) => bulkEntry(index));
+}
+
+function repositoryKeyOf(item: Awaited<ReturnType<typeof discoverRepository>>["results"][number]): string {
+  const capability = item.capability;
+  const key = "category" in capability
+    ? capability.category
+    : "name" in capability
+      ? capability.name
+      : capability.type;
+  return `${item.repository}|${item.adapterId}|${item.tool}|${item.sourceId}|${key}`;
 }
 
 function writeLocalRepository(dir: string, entries: CatalogEntry[]): void {
@@ -231,6 +296,48 @@ describe("discoverRepository", () => {
     const all = await discoverRepository(root, { repository: "team" });
     expect(all.total).toBe(3);
     expect(all.results.every((item) => item.available === false)).toBe(true);
+  });
+
+  it("按清洗后的业务别名只命中对应对象或搜索能力", async () => {
+    const root = makeRoot();
+    writeValidTeam(root);
+    const object = await discoverRepository(root, { repository: "team", query: "memo entry", match: "exact" });
+    expect(object.total).toBe(1);
+    expect(object.results[0]).toMatchObject({
+      tool: "object",
+      capability: { type: "note", searchable: false, aliases: ["手札", "Memo Entry"] },
+    });
+    const search = await discoverRepository(root, { repository: "team", query: "搜笔记", match: "exact" });
+    expect(search.total).toBe(1);
+    expect(search.results[0]).toMatchObject({
+      tool: "search",
+      capability: { category: "general", aliases: ["notes", "搜笔记"] },
+    });
+  });
+
+  it("仓库发现复用词法与语义检索，向量输入限于过滤后的公开检索元数据", async () => {
+    const root = makeRoot();
+    writeValidTeam(root);
+    const lexical = await discoverRepository(root, { repository: "team", query: "周报笔记" });
+    expect(lexical.results.map((row) => row.tool)).toEqual(["search"]);
+    const params = { repository: "team", tool: "object", query: "往事回忆" } as const;
+    expect((await discoverRepository(root, params)).total).toBe(0);
+    const documents: string[] = [];
+    const provider: EmbeddingProvider = {
+      name: "fixture", model: "fixture", dim: vi.fn(), probe: vi.fn(),
+      async embed(texts, kind) {
+        if (kind === "passage") documents.push(...texts);
+        return { ok: true, vectors: texts.map(() => new Float32Array([1, 0])), dim: 2 };
+      },
+    };
+    const result = await discoverRepository(root, params, undefined, undefined, undefined, provider);
+    expect(result.results).toMatchObject([{ tool: "object", repository: "team", available: false }]);
+    const grouped = await discoverRepository(root, { ...params, group_by: "adapter" }, undefined, undefined, undefined, provider);
+    expect(grouped.results).toHaveLength(1);
+    expect(grouped.results[0].capabilities).toHaveLength(3);
+    expect(documents).toHaveLength(1);
+    expect(documents[0]).toContain("一条笔记");
+    expect(documents[0]).not.toMatch(/NOTES_API_KEY|npx|周报|抓取笔记页面/);
   });
 
   it("多仓独立失败时告警并返回其余候选，全部失败才抛首个错误码", async () => {
@@ -432,8 +539,8 @@ describe("discoverRepository", () => {
         { repository: true, query: "example-notes", match: "exact", tool: "search" },
         new AbortController().signal,
       );
-      expect(Array.isArray(records)).toBe(true);
-      expect(records).toHaveLength(1);
+      expect(records).toMatchObject({ page: 1, total: 1, total_pages: 1 });
+      expect((records as { results: unknown[] }).results).toHaveLength(1);
       const warning = chunks.join("");
       expect(warning).toContain("broken");
       expect(warning).toContain("REPOSITORY_INVALID");
@@ -526,8 +633,8 @@ describe("discoverRepository", () => {
         { repository: "team", query: "example-notes", match: "exact", tool: "search" },
         signal,
       );
-      expect(Array.isArray(records)).toBe(true);
-      expect(records).toHaveLength(1);
+      expect(records).toMatchObject({ page: 1, total: 1, total_pages: 1 });
+      expect((records as { results: unknown[] }).results).toHaveLength(1);
       expect(existsSync(marker)).toBe(false);
 
       await expect(
@@ -542,7 +649,214 @@ describe("discoverRepository", () => {
         { repository: "team", query: "example-notes", match: "exact", tool: "search" },
         signal,
       );
-      expect(reused).toHaveLength(1);
+      expect(reused).toMatchObject({ page: 1, total: 1, total_pages: 1 });
+      expect((reused as { results: unknown[] }).results).toHaveLength(1);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("固定 54 项多能力仓库分页无遗漏无重复，支持筛选、空目录与越界提示", async () => {
+    const root = makeRoot();
+    const team = join(root, "team");
+    writeLocalRepository(team, bulkEntries());
+    writeLocalRepository(join(root, "empty"), []);
+    writeConfig(root, [
+      { name: "team", enabled: true },
+      { name: "empty", enabled: true },
+    ]);
+
+    const first = await discoverRepository(root, { repository: "team", limit: 50 });
+    expect(first).toMatchObject({ page: 1, page_size: 50, total: 54, total_pages: 2 });
+    expect(first.results).toHaveLength(50);
+    const second = await discoverRepository(root, { repository: "team", limit: 50, page: 2 });
+    expect(second).toMatchObject({ page: 2, page_size: 50, total: 54, total_pages: 2 });
+    expect(second.results).toHaveLength(4);
+    const all = [...first.results, ...second.results];
+    expect(all).toHaveLength(54);
+    expect(new Set(all.map(repositoryKeyOf)).size).toBe(54);
+
+    const searchRows = (await discoverRepository(root, {
+      repository: "team",
+      tool: "search",
+      limit: 10,
+    })).results;
+    expect(searchRows).toHaveLength(10);
+    const searchAll = [];
+    for (let page = 1; page <= 2; page += 1) {
+      const chunk = await discoverRepository(root, {
+        repository: "team",
+        tool: "search",
+        limit: 10,
+        page,
+      });
+      expect(chunk).toMatchObject({ page, total: 18, total_pages: 2 });
+      searchAll.push(...chunk.results);
+    }
+    expect(searchAll).toHaveLength(18);
+    expect(new Set(searchAll.map(repositoryKeyOf)).size).toBe(18);
+
+    const matched = await discoverRepository(root, {
+      repository: "team",
+      query: "bulk-adapter-07",
+      match: "exact",
+      limit: 50,
+    });
+    expect(matched).toMatchObject({ total: 3, total_pages: 1 });
+    expect(matched.results.every((item) => item.adapterId === "bulk-adapter-07")).toBe(true);
+    const filteredFirst = await discoverRepository(root, {
+      repository: "team",
+      query: "bulk-adapter-07",
+      match: "exact",
+      limit: 2,
+    });
+    const filteredSecond = await discoverRepository(root, {
+      repository: "team",
+      query: "bulk-adapter-07",
+      match: "exact",
+      limit: 2,
+      page: 2,
+    });
+    expect([...filteredFirst.results, ...filteredSecond.results]).toEqual(matched.results);
+
+    const empty = await discoverRepository(root, { repository: "empty" });
+    expect(empty).toEqual({
+      page: 1,
+      page_size: 10,
+      total: 0,
+      total_pages: 1,
+      results: [],
+    });
+    await expect(
+      discoverRepository(root, { repository: "empty", page: 2 }),
+    ).rejects.toMatchObject({
+      name: "CapabilityPageError",
+      code: "CAPABILITY_PAGE_OUT_OF_RANGE",
+      page: 2,
+      totalPages: 1,
+      total: 0,
+    });
+    await expect(
+      discoverRepository(root, { repository: "team", limit: 10, page: 7 }),
+    ).rejects.toThrow(/页码 7 超出.*6 页.*54 条/);
+  });
+
+  it("Python 冷启动仓库 discover 自动跨页不重查首页、break 不预读且保留过滤参数", async () => {
+    const root = makeRoot();
+    writeLocalRepository(join(root, "team"), bulkEntries());
+    writeConfig(root, [{ name: "team", enabled: true }]);
+    // 冷启动只读仓库发现不应读取 gateway.yaml；若误装配宿主会在此配置解析失败。
+    writeFileSync(join(root, "gateway.yaml"), "gateway: [broken\n", "utf8");
+    const seen: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const host = createPythonHost({ root, cwd: root });
+    const call = async (method: string, params: Record<string, unknown>, signal: AbortSignal) => {
+      seen.push({ method, params });
+      return host.call(method, params, signal);
+    };
+    const run = (code: string) => runPython({
+      executable: process.env.PYTHON ?? "python3",
+      cwd: root,
+      code,
+      timeoutMs: 10_000,
+      call,
+    });
+    try {
+      seen.length = 0;
+      const auto = await run([
+        "import json",
+        "from asg import discover",
+        "rows = discover(repository='team', limit=50)",
+        "assert rows['page'] == 1 and rows['page_size'] == 50, rows",
+        "assert rows['total'] == 54 and rows['total_pages'] == 2, rows",
+        "assert len(rows) == 50 and bool(rows) is True, rows",
+        "assert rows[0] == rows['results'][0] and rows[1:3] == rows['results'][1:3], rows",
+        "encoded = json.loads(json.dumps(rows))",
+        "assert encoded['total'] == 54 and len(encoded['results']) == 50, encoded",
+        "items = [row for row in rows]",
+        "keys = {(row['repository'], row['adapterId'], row['tool'], row['sourceId'],",
+        "         row['capability'].get('category', row['capability'].get('name', row['capability'].get('type')))) for row in items}",
+        "assert len(items) == 54 and len(keys) == 54, (len(items), len(keys))",
+        "print('auto-ok')",
+      ].join("\n"));
+      expect(auto).toEqual({ exitCode: 0, stdout: "auto-ok\n", stderr: "" });
+      expect(seen).toEqual([
+        { method: "discover", params: { query: "", limit: 50, repository: "team" } },
+        { method: "discover", params: { query: "", limit: 50, repository: "team", page: 2 } },
+      ]);
+
+      seen.length = 0;
+      const lazy = await run([
+        "from asg import discover",
+        "first = next(iter(discover(repository='team', limit=50)))",
+        "assert first['adapterId'] == 'bulk-adapter-01', first",
+        "explicit = list(discover(repository='team', limit=50, page=2))",
+        "assert len(explicit) == 4, len(explicit)",
+        "print('lazy-ok')",
+      ].join("\n"));
+      expect(lazy).toEqual({ exitCode: 0, stdout: "lazy-ok\n", stderr: "" });
+      expect(seen).toEqual([
+        { method: "discover", params: { query: "", limit: 50, repository: "team" } },
+        { method: "discover", params: { query: "", limit: 50, repository: "team", page: 2 } },
+      ]);
+
+      seen.length = 0;
+      const filtered = await run([
+        "from asg import discover",
+        "items = list(discover('shared-repo', tool='search', match='regex', repository='team', limit=9))",
+        "keys = {(row['repository'], row['adapterId'], row['tool'], row['sourceId'], row['capability']['category']) for row in items}",
+        "assert len(items) == 18 and len(keys) == 18, len(items)",
+        "print('filtered-ok')",
+      ].join("\n"));
+      expect(filtered).toEqual({ exitCode: 0, stdout: "filtered-ok\n", stderr: "" });
+      expect(seen).toEqual([
+        {
+          method: "discover",
+          params: {
+            query: "shared-repo",
+            tool: "search",
+            match: "regex",
+            limit: 9,
+            repository: "team",
+          },
+        },
+        {
+          method: "discover",
+          params: {
+            query: "shared-repo",
+            tool: "search",
+            match: "regex",
+            limit: 9,
+            repository: "team",
+            page: 2,
+          },
+        },
+      ]);
+
+      seen.length = 0;
+      const errors = await run([
+        "from asg import discover",
+        "try:",
+        "    discover(repository='team', limit=10, page=7)",
+        "except RuntimeError as exc:",
+        "    assert exc.code == 'CAPABILITY_PAGE_OUT_OF_RANGE', getattr(exc, 'code', None)",
+        "    assert '页码 7 超出' in str(exc), str(exc)",
+        "else:",
+        "    raise AssertionError('越界页未报错')",
+        "try:",
+        "    discover(repository='team', limit=51)",
+        "except RuntimeError as exc:",
+        "    assert exc.code == 'PYTHON_BRIDGE_INVALID_PARAMS', getattr(exc, 'code', None)",
+        "else:",
+        "    raise AssertionError('非法 limit 未拒绝')",
+        "try:",
+        "    discover(repository='team', page=0)",
+        "except RuntimeError as exc:",
+        "    assert exc.code == 'PYTHON_BRIDGE_INVALID_PARAMS', getattr(exc, 'code', None)",
+        "else:",
+        "    raise AssertionError('非法 page 未拒绝')",
+        "print('errors-ok')",
+      ].join("\n"));
+      expect(errors).toEqual({ exitCode: 0, stdout: "errors-ok\n", stderr: "" });
     } finally {
       await host.close();
     }

@@ -205,7 +205,7 @@ describe("searchDeepSeekRaw", () => {
     expect(failed.billing).toEqual({ usage: [{ unit: "requests", amount: 0 }] });
   });
 
-  it("minScore 按 rerank_score/3 在源内过滤", async () => {
+  it("raw 源内不做 min_score 过滤，源结果与缺失分原样交给聚合层", async () => {
     stubFetch(() =>
       jsonResponse({
         results: [
@@ -215,14 +215,16 @@ describe("searchDeepSeekRaw", () => {
         ],
       }),
     );
-    const res = await searchDeepSeekRaw("q", rawOptions({ minScore: 0.5 }));
+    const res = await searchDeepSeekRaw("q", rawOptions());
     expect(res.ok).toBe(true);
     if (!res.ok) return;
     expect(res.results.map((r) => r.ref)).toEqual([
       "web@https://keep.example/a",
       "web@https://unscored.example/c",
+      "web@https://drop.example/b",
     ]);
     expect(res.results[1]?.score).toBeUndefined();
+    expect(res.results[2]?.score).toBeCloseTo(0.2);
   });
 
   it("query 按码点截断到 128 字符", async () => {

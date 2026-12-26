@@ -34,10 +34,14 @@ describe("网页源构造与候选清洗", () => {
     expect(out.results[0].display?.content).toBe("a & b <script>x</script>");
   });
 
-  it("最低分过滤不把缺分当成零，过滤项也不占用去重键", () => {
-    const out = web([{ score: 0.3 }, { score: 0.8 }, { url: "https://other.test" }], { minScore: 0.5 });
-    expect(out.results.map((r) => r.score)).toEqual([0.8, undefined]);
-    expect(out.results[0].origins[0].rank).toBe(2);
+  it("清洗阶段不按源内分过滤，缺分保持原样且不伪造", () => {
+    const out = web([
+      { url: "https://low.example/", score: 0.3 },
+      { url: "https://high.example/", score: 0.8 },
+      { url: "https://other.test" },
+    ]);
+    expect(out.results.map((r) => r.score)).toEqual([0.3, 0.8, undefined]);
+    expect(out.results.map((r) => r.origins[0].rank)).toEqual([1, 2, 3]);
   });
 
   it("不过早切片，单引擎与图片信息按原始下标配对", () => {

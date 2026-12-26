@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * 安装后真实 E2E：稳定入口 python --mcp，临时 V2 夹具，discover/模糊 search/resolve/fetch/publish。
- * 覆盖对象 links/分页 data.items、scope 搜索与越界拒绝、Python fetch 候选/引用，并保持原搜索与文件交付验证。
+ * 覆盖 search 分页结构（search_id/results/分页与展示元数据）、discover 目录分页元数据、
+ * 对象 links/分页 data.items、scope 搜索与越界拒绝、Python fetch 候选/引用，并保持原搜索与文件交付验证。
  * 同时验证随包解释器无需 packages 即可导入 Polars、RapidFuzz、XlsxWriter，并交付 CSV 与分组 XLSX。
  */
 import assert from "node:assert/strict";
@@ -282,24 +283,55 @@ function pythonCode(root, work, pythonVersion) {
     "conn.close()",
     "assert pathlib.Path.cwd().resolve() == WORK_DIR, pathlib.Path.cwd().resolve()",
     "",
-    `direct_hits = search('42', engines=[${JSON.stringify(FIXTURE_SOURCE_ID)}])`,
-    "assert isinstance(direct_hits, list) and len(direct_hits) == 1, direct_hits",
-    `assert direct_hits[0]['ref'] == ${JSON.stringify(FIXTURE_REF)}, direct_hits`,
+    "def search_page(result, label, total=None):",
+    "    assert isinstance(result, dict), (label, type(result), result)",
+    "    assert isinstance(result.get('search_id'), str) and result['search_id'], (label, result)",
+    "    assert result.get('page') == 1, (label, result)",
+    "    assert isinstance(result.get('page_size'), int) and result['page_size'] > 0, (label, result)",
+    "    assert isinstance(result.get('total'), int) and result['total'] >= 0, (label, result)",
+    "    assert isinstance(result.get('total_pages'), int) and result['total_pages'] >= 1, (label, result)",
+    "    expected_pages = max(1, (result['total'] + result['page_size'] - 1) // result['page_size'])",
+    "    assert result['total_pages'] == expected_pages, (label, result)",
+    "    assert isinstance(result.get('results'), list), (label, result)",
+    "    assert len(result['results']) <= result['page_size'], (label, result)",
+    "    assert isinstance(result.get('partial'), bool), (label, result)",
+    "    for key in ('answers', 'corrections', 'suggestions', 'infoboxes'):",
+    "        assert isinstance(result.get(key), list), (label, key, result)",
+    "    if total is not None:",
+    "        assert result['total'] == total, (label, result)",
+    "    return result",
     "",
-    `found = discover('Python 验收源', tool='search', match='exact')`,
-    `objects = discover('e2efixture.item', tool='object', match='exact')`,
-    `assert any(x['sourceId'] == '${FIXTURE_ID}' and x['capability']['searchable'] for x in objects), objects`,
-    `matched = [item for item in found if item.get('sourceId') == ${JSON.stringify(FIXTURE_SOURCE_ID)}]`,
-    "assert isinstance(found, list) and matched, found",
-    `fetch_found = discover(${JSON.stringify(FIXTURE_ID)}, tool='fetch', match='exact')`,
-    `assert any(item.get('sourceId') == ${JSON.stringify(FIXTURE_ID)} for item in fetch_found), fetch_found`,
+    "def catalog_page(result, label):",
+    "    assert isinstance(result, dict), (label, type(result), result)",
+    "    assert result.get('page') == 1, (label, result)",
+    "    assert isinstance(result.get('page_size'), int) and result['page_size'] >= 1, (label, result)",
+    "    assert isinstance(result.get('total'), int) and result['total'] >= 1, (label, result)",
+    "    assert isinstance(result.get('total_pages'), int) and result['total_pages'] >= 1, (label, result)",
+    "    expected_pages = max(1, (result['total'] + result['page_size'] - 1) // result['page_size'])",
+    "    assert result['total_pages'] == expected_pages, (label, result)",
+    "    assert isinstance(result.get('results'), list), (label, result)",
+    "    assert len(result['results']) <= result['page_size'], (label, result)",
+    "    assert result['total'] >= len(result['results']), (label, result)",
+    "    return result",
     "",
-    `exact_hits = search('CSV 验收', engines=matched, categories=[matched[0]])`,
-    "assert isinstance(exact_hits, list) and len(exact_hits) == 1, exact_hits",
-    `assert [item['ref'] for item in exact_hits] == [${JSON.stringify(FIXTURE_REF)}], exact_hits`,
+    `direct_hits = search_page(search('42', engines=[${JSON.stringify(FIXTURE_SOURCE_ID)}]), 'direct', total=1)`,
+    "assert len(direct_hits['results']) == 1, direct_hits",
+    `assert direct_hits['results'][0]['ref'] == ${JSON.stringify(FIXTURE_REF)}, direct_hits`,
     "",
-    `hits = search('CSV 验收', engines=[${JSON.stringify(APPROXIMATE_SOURCE)}], match='fuzzy', variants=['变体'])`,
-    "assert isinstance(hits, list) and hits, hits",
+    `found = catalog_page(discover('Python 验收源', tool='search', match='exact'), 'found')`,
+    `objects = catalog_page(discover('e2efixture.item', tool='object', match='exact'), 'objects')`,
+    `assert any(x['sourceId'] == '${FIXTURE_ID}' and x['capability']['searchable'] for x in objects['results']), objects`,
+    `matched = [item for item in found['results'] if item.get('sourceId') == ${JSON.stringify(FIXTURE_SOURCE_ID)}]`,
+    "assert matched, found",
+    `fetch_found = catalog_page(discover(${JSON.stringify(FIXTURE_ID)}, tool='fetch', match='exact'), 'fetch_found')`,
+    `assert any(item.get('sourceId') == ${JSON.stringify(FIXTURE_ID)} for item in fetch_found['results']), fetch_found`,
+    "",
+    `exact_hits = search_page(search('CSV 验收', engines=matched, categories=[matched[0]]), 'exact', total=1)`,
+    "assert len(exact_hits['results']) == 1, exact_hits",
+    `assert [item['ref'] for item in exact_hits['results']] == [${JSON.stringify(FIXTURE_REF)}], exact_hits`,
+    "",
+    `hits = search_page(search('CSV 验收', engines=[${JSON.stringify(APPROXIMATE_SOURCE)}], match='fuzzy', variants=['变体']), 'fuzzy')`,
+    "assert hits['results'], hits",
     "refs = [item['ref'] for item in hits]",
     `assert set(refs) == {${JSON.stringify(FIXTURE_REF)}, ${JSON.stringify(VARIANT_REF)}, ${JSON.stringify(EXTRA_REF)}}, refs`,
     `hit = next(item for item in hits if item['ref'] == ${JSON.stringify(FIXTURE_REF)})`,
@@ -334,9 +366,9 @@ function pythonCode(root, work, pythonVersion) {
     "assert getattr(version_error, 'code', None) == 'OBJECT_VERSION_MISMATCH', version_error",
     "reject('resolve 映射版本冲突', lambda: resolve({**hit, 'version': 'v1'}, version='v2'), ValueError)",
     "",
-    `scoped_hits = search('CSV 验收', scope=obj)`,
-    "assert isinstance(scoped_hits, list) and len(scoped_hits) == 1, scoped_hits",
-    "scoped_hit = scoped_hits[0]",
+    `scoped_hits = search_page(search('CSV 验收', scope=obj), 'scoped', total=1)`,
+    "assert len(scoped_hits['results']) == 1, scoped_hits",
+    "scoped_hit = scoped_hits['results'][0]",
     `assert scoped_hit['ref'] == ${JSON.stringify(FIXTURE_REF)}, scoped_hit`,
     `assert 'fixture-scope:CSV 验收:default-label:${FIXTURE_REF}:v1' in scoped_hit['text'], scoped_hit`,
     "",
@@ -496,7 +528,7 @@ async function callPython(root, work, code) {
     assert.ok(!result.isError, `Python 调用失败：${resultText(result)}`);
     const sc = result.structuredContent;
     assert.ok(sc, "缺少 structuredContent");
-    assert.equal(sc.exitCode, 0, `退出码非 0：${sc.stderr}`);
+    assert.equal(sc.exit_code, 0, `退出码非 0：${sc.stderr}`);
     return JSON.parse(sc.stdout.trim());
   } finally {
     await client.close();
@@ -516,7 +548,13 @@ async function checkHttpPython(url, token) {
     for (const name of ["python", "search", "fetch"]) assert.ok(names.includes(name), `HTTP 缺少 ${name}`);
     const code = [
       "import polars, pathlib",
-      `hit = search('42', engines=['${FIXTURE_SOURCE_ID}'])[0]`,
+      `search_result = search('42', engines=['${FIXTURE_SOURCE_ID}'])`,
+      "assert isinstance(search_result, dict), type(search_result)",
+      "assert isinstance(search_result.get('search_id'), str) and search_result['search_id'], search_result",
+      "assert search_result.get('page') == 1 and search_result.get('total') == 1, search_result",
+      "assert search_result.get('total_pages') == 1 and isinstance(search_result.get('page_size'), int), search_result",
+      "assert isinstance(search_result.get('results'), list) and len(search_result['results']) == 1, search_result",
+      "hit = search_result['results'][0]",
       "pathlib.Path('hit.txt').write_text(fetch(hit)['ref'], encoding='utf-8')",
       "print(resolve(publish('hit.txt'))['ref'])",
     ].join("\n");

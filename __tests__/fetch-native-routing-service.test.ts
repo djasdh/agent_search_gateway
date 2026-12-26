@@ -151,8 +151,8 @@ describe("FetchService 商业源真实路由", () => {
     const { svc } = setup({ providers: [provider] });
     const first = await svc.fetch({ url: `${base}/web-ok` });
     const second = await svc.fetch({ url: `${base}/web-ok` });
-    expect(first).toEqual({ ok: true, text: "商业正文 1" });
-    expect(second).toEqual({ ok: true, text: "商业正文 2" });
+    expect(first).toEqual({ ok: true, text: "商业正文 1", source: "native:tavily", url: `${base}/web-ok`, offset: 0, next_offset: null, truncated: false });
+    expect(second).toEqual({ ok: true, text: "商业正文 2", source: "native:tavily", url: `${base}/web-ok`, offset: 0, next_offset: null, truncated: false });
     expect(calls).toBe(2);
     expect(webCalls).toBe(0);
   });
@@ -172,9 +172,9 @@ describe("FetchService 商业源真实路由", () => {
     const { svc } = setup({ providers, plugins: [first, second] });
 
     const auto = await svc.fetch({ url: `${base}/web-ok` });
-    expect(auto).toEqual({ ok: true, text: "插件二正文", errorCounts: { P1: 1 } });
+    expect(auto).toEqual({ ok: true, text: "插件二正文", errorCounts: { P1: 1 }, source: "second", url: `${base}/web-ok`, offset: 0, next_offset: null, truncated: false });
     const explicit = await svc.fetch({ url: `${base}/web-ok`, source: "second" });
-    expect(explicit).toEqual({ ok: true, text: "插件二正文" });
+    expect(explicit).toEqual({ ok: true, text: "插件二正文", source: "second", url: `${base}/web-ok`, offset: 0, next_offset: null, truncated: false });
     expect(nativeFetch).not.toHaveBeenCalled();
     expect(webCalls).toBe(0);
 
@@ -232,6 +232,11 @@ describe("FetchService 商业源真实路由", () => {
       ok: true,
       text: "Tavily 正文",
       errorCounts: { F_DENIED: 1 },
+      source: "native:tavily",
+      url: `${base}/web-ok`,
+      offset: 0,
+      next_offset: null,
+      truncated: false,
     });
     expect(order).toEqual(["native:firecrawl", "native:tavily"]);
     expect(webCalls).toBe(0);
@@ -449,10 +454,11 @@ describe("FetchService 商业源真实路由", () => {
     const defaulted = await svc.fetch({ url: `${base}/web-ok` });
     expect(defaulted.ok).toBe(true);
     expect(defaulted.text.length).toBeLessThanOrEqual(30);
-    expect(defaulted.text).toContain("截断");
+    expect(defaulted).toMatchObject({ offset: 0, next_offset: 30, truncated: true });
     const explicit = await svc.fetch({ url: `${base}/web-ok`, maxChars: 12 });
     expect(explicit.ok).toBe(true);
     expect(explicit.text.length).toBeLessThanOrEqual(12);
+    expect(explicit).toMatchObject({ offset: 0, next_offset: 12, truncated: true });
     expect(webCalls).toBe(0);
   });
 

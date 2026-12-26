@@ -333,7 +333,7 @@ describe("runNativeFetchAttempts 路由、记账与回退顺序", () => {
         timeoutMs: 1000,
         url: new URL("https://example.test/page"),
       });
-      expect(result).toEqual({ status: "success", text: "标准纯正文", attempts: [] });
+      expect(result).toEqual({ status: "success", text: "标准纯正文", source: "native:tavily", attempts: [] });
       const policy = sourcePolicy(settings, secrets, "fetch", "native:tavily");
       expect(state.status(policy).used).toBeCloseTo(0.4, 9);
     } finally {
@@ -378,6 +378,7 @@ describe("runNativeFetchAttempts 路由、记账与回退顺序", () => {
       expect(result).toEqual({
         status: "success",
         text: "Firecrawl 正文",
+        source: "native:firecrawl",
         attempts: [
           {
             id: "native:tavily",
@@ -571,6 +572,7 @@ describe("runNativeFetchAttempts 路由、记账与回退顺序", () => {
       expect(result).toEqual({
         status: "success",
         text: "第二源成功",
+        source: "native:firecrawl",
         attempts: [
           {
             id: "native:tavily",
@@ -669,6 +671,7 @@ describe("runNativeFetchAttempts 路由、记账与回退顺序", () => {
       expect(result).toEqual({
         status: "success",
         text: "Firecrawl 正文",
+        source: "native:firecrawl",
         attempts: [{ id: "native:tavily", code: "E_FIRST", reason: "第一源失败" }],
       });
       expect(warn).toHaveBeenCalledTimes(1);
@@ -792,6 +795,7 @@ describe("商业源超时与预算", () => {
       expect(result).toEqual({
         status: "success",
         text: "后续源成功",
+        source: "native:firecrawl",
         attempts: [
           {
             id: "native:tavily",

@@ -29,7 +29,7 @@
   },
   "mcp.general": {
     "isError": false,
-    "text": "# Search: baseline general\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [Baseline General Hit: baseline general](https://searx.example/baseline%20general) · mock · score 0.90\n   `web@https://searx.example/baseline%20general` · 0–0\n   searx category=general engines= q=baseline general",
+    "text": "# Search: baseline general\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [Baseline General Hit: baseline general](https://searx.example/baseline%20general) · mock · searxng · score 0.90\n   searx category=general engines= q=baseline general\n\n搜索 ID：`<SEARCH_ID>` · 第 1/1 页 · 共 1 条 · 每页 3 条 · 有效期 7 天",
     "searxng": [
       {
         "method": "GET",
@@ -44,15 +44,15 @@
     ]
   },
   "mcp.plugin.category": {
-    "text": "# Search: baseline plugin\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [cfg 结果](https://bbdemo.example/search) · bbdemo · score 0.88\n   `web@https://bbdemo.example/search` · 0–0\n   query=baseline plugin hot=false limit=4 prefix=cfg secret=present",
+    "text": "# Search: baseline plugin\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [cfg 结果](https://bbdemo.example/search) · bbdemo · gateway.search:bbdemo · score 0.88\n   query=baseline plugin hot=false limit=4 prefix=cfg secret=present\n\n搜索 ID：`<SEARCH_ID>` · 第 1/1 页 · 共 1 条 · 每页 4 条 · 有效期 7 天",
     "searxngDelta": 0
   },
   "mcp.plugin.hot": {
-    "text": "# Search: BB Demo Search热搜\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [cfg 热榜](https://bbdemo.example/hot) · bbdemo · score 0.88\n   `web@https://bbdemo.example/hot` · 0–0\n   query= hot=true limit=5 prefix=cfg secret=present",
+    "text": "# Search: BB Demo Search热搜\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [cfg 热榜](https://bbdemo.example/hot) · bbdemo · gateway.search:bbdemo · score 0.88\n   query= hot=true limit=5 prefix=cfg secret=present\n\n搜索 ID：`<SEARCH_ID>` · 第 1/1 页 · 共 1 条 · 每页 5 条 · 有效期 7 天",
     "searxngDelta": 0
   },
   "mcp.unknown.category": {
-    "text": "# Search: baseline mystery\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [Baseline General Hit: baseline mystery](https://searx.example/baseline%20mystery) · mock · score 0.90\n   `web@https://searx.example/baseline%20mystery` · 0–0\n   searx category=mystery engines= q=baseline mystery\n\n> 注：类别 mystery 未被 searxng 声明，已按普通搜索处理；若为扩展类别，请先安装对应扩展。",
+    "text": "# Search: baseline mystery\n*1 个结果 · <MS>*\n\n## 结果\n\n1. [Baseline General Hit: baseline mystery](https://searx.example/baseline%20mystery) · mock · searxng · score 0.90\n   searx category=mystery engines= q=baseline mystery\n\n> 注：类别 mystery 未被 searxng 声明，已按普通搜索处理；若为扩展类别，请先安装对应扩展。\n\n搜索 ID：`<SEARCH_ID>` · 第 1/1 页 · 共 1 条 · 每页 5 条 · 有效期 7 天",
     "searxng": [
       {
         "method": "GET",

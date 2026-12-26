@@ -14,7 +14,15 @@ import { createFlareSolverrClient, type FlareSolverrClient } from "./fetch/flare
 import { createFetchProviderRegistry } from "./fetch/plugins/index.js";
 import type { FetchProviderRegistry } from "./fetch/plugins/registry.js";
 import { createFetchService } from "./fetch/service.js";
+import type {
+  FetchOutcome,
+  FetchParams,
+  FetchResolveOutcome,
+  FetchResolveParams,
+} from "./fetch/service.js";
 import type { FetchStore, StoredFileRef } from "./fetch/store.js";
+import { classifyFetchTarget, formatFetchObjectText } from "./fetch/target.js";
+import { parseRef } from "./engines/ref.js";
 import { ExtensionLoader, type LoadedExtensions } from "./extensions/loader.js";
 import type { ObjectPlugin } from "./extensions/objects.js";
 import { createAdapterRuntime, type AdapterRuntime } from "./extensions/runtime.js";
@@ -39,11 +47,18 @@ import { createGatewayPythonBridge } from "./python/bridge.js";
 import { registerPythonTool } from "./python/mcp.js";
 import { createPythonSession } from "./python/session.js";
 import { createRuntimeSearchService } from "./search/runtime-service.js";
+import { publicCandidate } from "./search/clean.js";
+import { createSearchPageStore, type SearchPageStore } from "./search/page-store.js";
+import { paginationFooter } from "./search/pagination.js";
+import { renderSelectedResults } from "./search/render.js";
+import type { SearchOutcome, SearchResultCandidate } from "./search/service-types.js";
 import { closeSharedSourceState, sharedSourceState } from "./sources/runtime.js";
 import { searchScopeSchema } from "./search/object-scope.js";
 import type { EmbeddingProvider } from "./search/embedding/provider.js";
+import { ErrorCodes, withCode } from "./utils/errors.js";
 import { collectSecretStrings, redactString } from "./utils/redact.js";
 import { mcpSessionContext } from "./utils/session-context.js";
+import { MAX_TIMER_DELAY_MS } from "./utils/timeout.js";
 import { GATEWAY_VERSION } from "./version.js";
 
 export { GATEWAY_VERSION };
@@ -64,6 +79,122 @@ function toolSignal(protocolSignal: AbortSignal): AbortSignal {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+const SEARCH_RESULT_FIELDS = [
+  "ref",
+  "title",
+  "url",
+  "text",
+  "sources",
+  "engines",
+  "score",
+  "published_at",
+  "range",
+  "version",
+  "key",
+  "image_url",
+  "thumbnail_url",
+  "resolution",
+  "image_format",
+  "image_source",
+] as const;
+
+const SEARCH_LIST_EXAMPLES = { engines: "exa", categories: "general" } as const;
+
+function searchListSchema(label: "engines" | "categories") {
+  const item = z
+    .string(`${label} 的每一项必须是字符串`)
+    .refine((value) => value.trim().length > 0, `${label} 的每一项不能为空`)
+    .refine((value) => !value.includes(","), `${label} 的每一项不能包含逗号`);
+  return z
+    .array(item, `${label} 必须是字符串数组，例如 ["${SEARCH_LIST_EXAMPLES[label]}"]`)
+    .min(1, `${label} 至少包含一项`);
+}
+
+function searchInputError(issue: { code: string; keys?: readonly string[] }): string | undefined {
+  if (issue.code !== "unrecognized_keys" || !issue.keys?.includes("num_results")) {
+    return undefined;
+  }
+  return 'num_results 已更名为 limit，请改用 {"limit": 5}';
+}
+
+const searchInputSchema = z.strictObject(
+  {
+    query: z
+      .string()
+      .optional()
+      .describe("搜索关键词；翻页时填搜索 ID。以图搜图时可直接给图片 URL（http/https）或 file@ 引用，与 image_path 二选一"),
+    page: z.number().int().positive().optional()
+      .describe("从 1 开始的页码。翻页只传 query（搜索 ID）和 page（可另传 fields），沿用首次搜索的每页条数，不重新请求来源。"),
+    timeout_ms: z
+      .number()
+      .int()
+      .positive()
+      .max(MAX_TIMER_DELAY_MS)
+      .optional()
+      .describe("本次搜索的总时间预算（毫秒），默认使用网关配置。超时后返回已完成的结果。"),
+    image_path: z
+      .string()
+      .optional()
+      .describe("以图搜图：网关可读取的本地图片路径，无需预先调用 publish()，与 query 里的图片 URL / file@ 引用二选一；需配合 search_capabilities（tool=\"search\"）中无需关键词的以图搜图类别；仅 publish 启用且实际选中需要公网图床的源时发布"),
+    language: z.string().optional().describe("语言代码，如 en/zh-CN，省略时使用源默认值"),
+    safesearch: z.enum(["0", "1", "2"]).optional().describe("安全搜索：0 无/1 中/2 严"),
+    categories: searchListSchema("categories")
+      .optional()
+      .describe("搜索类别数组，使用 search_capabilities 返回的 capability.category 或“源标识:类别”"),
+    engines: searchListSchema("engines")
+      .optional()
+      .describe("显式源标识数组，使用 search_capabilities 返回的 sourceId（支持具名子源）"),
+    scope: searchScopeSchema
+      .optional()
+      .describe("限定在该对象内搜索；依赖已加载且该类型声明 searchable:true 的对象插件，不支持、版本不符或选源冲突时拒绝且不回退全局搜索"),
+    match: z.enum(["fuzzy"]).optional().describe("可选匹配模式：fuzzy 按能力目录近似匹配 engines/categories 并自动生成安全的查询变体；省略时保持精确"),
+    variants: z.array(z.string().refine((v) => v.trim().length > 0, "不能为空")).max(3).optional().describe("可选额外查询变体（最多 3 个非空字符串），与原 query 去重后真实多次检索并统一融合/计费/limit"),
+    min_score: z.number().min(0).max(1).optional().describe("最低相关度分数 0-1"),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .optional()
+      .describe("每页条数，超过 search.max_results_cap 时截断；翻页沿用首次页宽"),
+    recall_limit: z.number().int().min(1).max(1000).optional()
+      .describe("单个搜索源的召回目标，省略时使用源默认行为；是否可调及实际数量取决于源能力"),
+    fanout: z
+      .number()
+      .int()
+      .min(1)
+      .max(4)
+      .optional()
+      .describe("轮换批次宽度：每批同时查询的 rotating 源数量（默认 1；无结果/不可用时自动静默降级换下一批，不影响常驻/兜底）"),
+    fields: z
+      .array(z.enum(SEARCH_RESULT_FIELDS))
+      .min(1)
+      .optional()
+      .describe(
+        "可选非空字段列表，仅用于最终展示，不发送给来源/上游，不影响排序、去重与分页快照；未传时保持默认 Markdown。可选字段：" +
+        SEARCH_RESULT_FIELDS.join(","),
+      ),
+  },
+  { error: searchInputError },
+);
+
+/** 按字段展示成功页：只用公开投影行渲染，附加分页页尾与结构化警告。 */
+function selectedFieldsText<Result extends SearchResultCandidate>(
+  result: SearchOutcome<Result>,
+  fields: readonly string[],
+): string {
+  const { pagination } = result;
+  const offset = pagination ? (pagination.page - 1) * pagination.page_size : 0;
+  const rows = (result.results ?? []).map((row) => ({ ...publicCandidate(row) }));
+  const selected = [...new Set(fields)];
+  const sections: string[] = [];
+  const body = renderSelectedResults(rows, selected, offset);
+  if (body) sections.push(body);
+  const warnings = result.warnings ?? [];
+  if (warnings.length > 0) sections.push(warnings.map((note) => `> ${note}`).join("\n>\n"));
+  if (pagination) sections.push(paginationFooter(pagination));
+  return sections.join("\n\n");
 }
 
 /** 日志脱敏：擦除密钥值、常见凭据形态与本地绝对路径前缀。 */
@@ -115,6 +246,7 @@ const objectCapabilitySchema = z
   .object({
     type: z.string(),
     searchable: z.boolean(),
+    aliases: z.array(z.string()).optional(),
     description: z.string().optional(),
     refSyntax: z.string().optional(),
     examples: z.array(z.string()).optional(),
@@ -156,7 +288,10 @@ const capabilityResultSchema = z.union([
 
 const capabilityOutputSchema = z
   .object({
+    page: z.number().int().min(1),
+    page_size: z.number().int().min(1).max(50),
     total: z.number().int().nonnegative(),
+    total_pages: z.number().int().min(1),
     results: z.array(capabilityResultSchema),
   })
   .strict();
@@ -360,6 +495,17 @@ function closeSharedFetchStore(): void {
   runtime?.close();
 }
 
+const pageStores = new Map<string, SearchPageStore>();
+
+function sharedPageStore(root: string): SearchPageStore {
+  let store = pageStores.get(root);
+  if (!store) {
+    store = createSearchPageStore(root);
+    pageStores.set(root, store);
+  }
+  return store;
+}
+
 export async function closeGatewayRuntime(): Promise<void> {
   if (stopAdListScheduler) {
     stopAdListScheduler();
@@ -368,6 +514,8 @@ export async function closeGatewayRuntime(): Promise<void> {
   adListInit = null;
   sharedDomainFilter = null;
   closeSharedSourceState();
+  for (const store of pageStores.values()) store.close();
+  pageStores.clear();
   closeExtensionsRuntime();
   sharedSemantic = null;
   closeSharedFetchStore();
@@ -450,6 +598,7 @@ export async function createGatewayServices(
   // searchService / fetchService 仍按会话持有；
   // 但广告过滤器通过进程级 getter 现取，fetch 共享进程级 FlareSolverr 闸门。
   const searchOptions = {
+    pageStore: sharedPageStore(process.cwd()),
     domainFilter: () => getDomainFilter(settings.ad_filter, logger),
     embeddingProvider: semantic.provider,
     objectPlugins: extensions.objects,
@@ -473,6 +622,111 @@ export async function createGatewayServices(
     flareSolverr,
   );
   return { semantic, browserPool, fetchStore, extensions, searchService, fetchService, sourceState };
+}
+
+/** 仅 MCP 文本在还有下一段/实际来源时附元信息；正文本身保持纯切片。 */
+export function fetchContinuationText(result: {
+  ok: boolean;
+  text: string;
+  source?: string;
+  next_offset?: number | null;
+  truncated?: boolean;
+}): string {
+  if (!result.ok) return result.text;
+  const notes: string[] = [];
+  if (typeof result.source === "string" && result.source.length > 0) {
+    notes.push(`来源：${result.source}`);
+  }
+  if (typeof result.next_offset === "number") {
+    notes.push(`…（内容已截断，下一段 offset=${result.next_offset}）`);
+  }
+  return notes.length === 0 ? result.text : `${result.text}\n\n${notes.join("\n\n")}`;
+}
+
+const OBJECT_FETCH_PARAMS = ["offset", "max_chars", "render", "source"] as const;
+
+type FetchFailureResult = {
+  content: Array<{ type: "text"; text: string }>;
+  isError: boolean;
+};
+
+function fetchFailureResult(code: string, message: string): FetchFailureResult {
+  return { content: [{ type: "text" as const, text: withCode(code, message) }], isError: true };
+}
+
+function invalidFetchTargetMessage(
+  failure: Extract<ReturnType<typeof classifyFetchTarget>, { ok: false }>,
+): string {
+  if (failure.reason === "empty") return "target 不能为空：需要 http/https URL 或对象引用";
+  if (failure.reason === "unsupported-protocol") {
+    return `仅支持 http/https URL 或对象引用（不支持协议：${failure.protocol ?? "未知"}）`;
+  }
+  return "target 不是合法 http/https URL 或对象引用";
+}
+
+function objectParamConflictMessage(
+  target: string,
+  args: Partial<Record<(typeof OBJECT_FETCH_PARAMS)[number], unknown>>,
+): string | undefined {
+  const names = OBJECT_FETCH_PARAMS.filter((name) => args[name] !== undefined);
+  if (names.length === 0) return undefined;
+  const parsed = parseRef(target);
+  if (!parsed) return undefined;
+  if (parsed.pluginId === "web") {
+    const blocked = names.filter((name) => name === "source" || name === "render");
+    if (blocked.length === 0) return undefined;
+    return `对象引用只支持读取，不接受 URL 抓取参数：${blocked.join("、")}；web@ 始终使用内置 Web 抓取，不能指定 source/render`;
+  }
+  return `对象引用只支持读取，不接受 URL 抓取参数：${names.join("、")}`;
+}
+
+function formatResolvedFetchText(outcome: FetchResolveOutcome): string {
+  const body = outcome.ok ? formatFetchObjectText(outcome) : outcome.text;
+  return fetchContinuationText({ ...outcome, text: body });
+}
+
+function resolveFetchParams(
+  target: string,
+  args: { offset?: number; max_chars?: number },
+  signal: AbortSignal,
+): FetchResolveParams {
+  if (parseRef(target)?.pluginId !== "web") return { signal };
+  const params: FetchResolveParams = { signal };
+  if (args.offset !== undefined) params.offset = args.offset;
+  if (args.max_chars !== undefined) params.maxChars = args.max_chars;
+  return params;
+}
+
+function urlFetchParams(
+  target: string,
+  args: {
+    offset?: number;
+    max_chars?: number;
+    render?: "auto" | "always" | "never";
+    source?: string;
+  },
+  signal: AbortSignal,
+): FetchParams {
+  const params: FetchParams = {
+    signal,
+    url: target,
+    maxChars: args.max_chars,
+    render: args.render,
+    source: args.source,
+  };
+  if (args.offset !== undefined) params.offset = args.offset;
+  return params;
+}
+
+function fetchResultContent(result: FetchOutcome): FetchFailureResult {
+  const content: Array<{ type: "text"; text: string }> = [
+    { type: "text", text: fetchContinuationText(result) },
+  ];
+  if (result.errorCounts) {
+    const summary = Object.entries(result.errorCounts).map(([code, count]) => `${code} × ${count}`);
+    content.push({ type: "text", text: `抓取回退成功：${summary.join("、")}` });
+  }
+  return { content, isError: !result.ok };
 }
 
 export async function createServer(settings: Settings, secrets: Secrets, logger: Logger): Promise<McpServer> {
@@ -527,9 +781,11 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
   server.registerTool(
     "search_capabilities",
     {
-      description:
-        `查询本地搜索源、抓取能力和对象类型，不访问上游。返回匹配总数 total 和记录列表 results，含 sourceId、available 和 capability。
-参数示例（? 表示可选）：{ query?: "图片", tool?: "search", match?: "fuzzy", limit?: 10 }`,
+      description: `查询本地搜索源、抓取能力和对象类型，支持模糊、精确和正则匹配。返回匹配总数 total 和当前页 results，每条含 sourceId、available 和 capability。
+
+示例：{"query":"图片","tool":"search"}
+
+关键词搜索图片使用 images 类别；使用已有图片查找相似内容或出处时，查询“以图搜图”，使用 search_by_image 类别。object 仅列当前宿主已加载插件声明的对象类型（不扫描未加载插件）；web@ / file@ 引用不依赖对象目录，可直接用 fetch 读取。`,
       inputSchema: {
         query: z
           .string()
@@ -542,15 +798,21 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           .min(1)
           .max(50)
           .default(10)
-          .describe("最多返回条数，默认 10"),
+          .describe("每页条数，1-50，默认 10"),
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .default(1)
+          .describe("从 1 开始的页码；省略为第 1 页，先筛选匹配排序去重后分页，空目录第 1 页可读，越界报错"),
         tool: z
           .enum(["search", "fetch", "object"])
           .optional()
-          .describe("限定目录：search 搜索源、fetch 抓取能力、object 对象类型；默认全部"),
+          .describe("限定能力目录：search 搜索源，fetch 抓取源与通用抓取能力，object 只列本地已加载插件声明的对象类型（web@ / file@ 可直接 fetch；仓库发现与安装由 Python 的 discover(repository=True) 和 install(record) 提供）；省略时全部检索"),
         match: z
           .enum(["regex", "exact", "fuzzy"])
           .optional()
-          .describe("fuzzy 模糊匹配（默认，所有关键词均须命中）、exact 精确匹配、regex 正则匹配"),
+          .describe("匹配方式：fuzzy 模糊（默认，可用业务别名和自然语言，支持可选向量服务）、exact 精确、regex 正则"),
       },
       outputSchema: capabilityOutputSchema,
       annotations: {
@@ -558,12 +820,14 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         readOnlyHint: true,
         destructiveHint: false,
         idempotentHint: true,
-        openWorldHint: false,
+        openWorldHint: !!settings.embedding.discovery && !!semantic.provider,
       },
     },
-    async (args) => {
+    async (args, { signal }) => {
       try {
         const { structuredContent, text } = await searchCapabilityCatalog({
+          embeddingProvider: settings.embedding.discovery ? semantic.provider : null,
+          signal: toolSignal(signal),
           settings,
           secrets,
           logger,
@@ -572,6 +836,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           sourceState,
           query: args.query,
           limit: args.limit,
+          page: args.page,
           tool: args.tool,
           match: args.match,
         });
@@ -579,9 +844,9 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
           content: [{ type: "text" as const, text }],
           structuredContent: { ...structuredContent },
         };
-      } catch {
+      } catch (error) {
         return {
-          content: [{ type: "text" as const, text: capabilityErrorMessage() }],
+          content: [{ type: "text" as const, text: capabilityErrorMessage(error) }],
           isError: true,
         };
       }
@@ -592,69 +857,41 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "search",
     {
       description:
-        `搜索网页、图片或指定对象，返回 Markdown。search_capabilities 中的 sourceId 对应 engines，capability.category 对应 categories。
-参数示例（? 表示可选，按场景选填）：{
-  query?: "Python 教程", image_path?: "/data/photo.jpg",
-  language?: "zh-CN", safesearch?: "1", categories?: "general", engines?: "<sourceId>",
-  scope?: { ref: "book@123", version?: "v2" }, match?: "fuzzy", variants?: ["Python 入门"],
-  min_score?: 0.5, num_results?: 10, recall_limit?: 30, fanout?: 2
-}
-以图搜图时 categories 为 search_by_image，query（图片 URL 或 file@ 引用）与 image_path 二选一。`,
-      inputSchema: {
-        query: z
-          .string()
-          .optional()
-          .describe("搜索词；是否必填取决于类别的 requiresQuery"),
-        image_path: z
-          .string()
-          .optional()
-          .describe("网关可读的图片路径；仅在启用 publish 且选中的源需要公网图片时上传"),
-        language: z.string().optional().describe("语言代码，如 en/zh-CN，省略时使用源默认值"),
-        safesearch: z.enum(["0", "1", "2"]).optional().describe("安全搜索：0 无/1 中/2 严"),
-        categories: z.string().optional().describe("类别或“源标识:类别”，多个用逗号分隔"),
-        engines: z.string().optional().describe("搜索源标识，多个用逗号分隔；未知或有歧义时报错"),
-        scope: searchScopeSchema
-          .optional()
-          .describe("仅搜索指定对象（searchable: true）；版本或来源冲突时报错，不回退到全局搜索"),
-        match: z.enum(["fuzzy"]).optional().describe("fuzzy 近似匹配源和类别，并自动生成查询变体；默认精确匹配"),
-        variants: z.array(z.string().refine((v) => v.trim().length > 0, "不能为空")).max(3).optional().describe("非空的补充搜索词，与原词去重后分别检索，合并结果并计费"),
-        min_score: z.number().min(0).max(1).optional().describe("最低相关度分数"),
-        num_results: z
-          .number()
-          .int()
-          .min(1)
-          .optional()
-          .describe("合并后最多返回的条数，受网关上限约束"),
-        recall_limit: z.number().int().min(1).max(1000).optional()
-          .describe("每个源请求的结果数，仅对支持调整数量的源生效"),
-        fanout: z
-          .number()
-          .int()
-          .min(1)
-          .max(4)
-          .optional()
-          .describe("每批并行查询的轮换源数量，默认 1；无结果时尝试下一批"),
-      },
+        `搜索网页及其他资源。普通搜索直接传 query，网关自动选择搜索来源。
+
+示例：{"query":"Python 教程"}
+
+翻页：将返回的搜索 ID 填入 query，例如 {"query":"上次返回的搜索 ID","page":2}。结果保留 7 天，不传 page 始终执行新搜索。
+
+按需字段展示：传 fields（非空数组，可选项见参数说明），例如 {"query":"Python 教程","fields":["ref","title","url"]}；仅影响最终展示，可与 page 组合，不传时保持默认 Markdown。
+
+需要指定来源或类别时，先查 search_capabilities，将 sourceId 填入 engines 数组、capability.category 填入 categories 数组。`,
+      inputSchema: searchInputSchema,
     },
     async (args, { signal }) => {
       const result = await searchService.search({
         signal: toolSignal(signal),
         query: args.query ?? "",
+        page: args.page,
+        ...(args.timeout_ms !== undefined ? { timeoutMs: args.timeout_ms } : {}),
         imagePath: args.image_path,
         language: args.language,
         safeSearch: args.safesearch,
-        categories: args.categories,
-        engines: args.engines,
+        categories: args.categories?.join(","),
+        engines: args.engines?.join(","),
         scope: args.scope,
         match: args.match,
         variants: args.variants,
         fanout: args.fanout,
         minScore: args.min_score,
-        numResults: args.num_results,
+        numResults: args.limit,
         recallLimit: args.recall_limit,
       });
+      const text = result.ok && args.fields
+        ? selectedFieldsText(result, args.fields)
+        : result.text;
       return {
-        content: [{ type: "text" as const, text: result.text }],
+        content: [{ type: "text" as const, text }],
         isError: !result.ok,
       };
     },
@@ -664,47 +901,76 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
     "fetch",
     {
       description:
-        `读取 URL。HTML 转 Markdown，PDF 提取正文，纯文本、JSON、CSV、XML 原样返回，二进制文件返回本地路径和下载链接。
-参数示例（? 表示可选）：{ url: "https://example.com", max_chars?: 5000, render?: "auto", source?: "builtin:web" }
-默认按 URL 匹配插件，仅在没有匹配插件时使用内置抓取。`,
+        "读取网页正文、接口数据或文件。默认自动匹配抓取来源，必要时自动渲染 JavaScript 页面。\n\n" +
+        '示例：{"target":"https://example.com"}\n\n' +
+        "target 也可传搜索结果返回的对象引用（如 web@https://…、file@… 或适配器 ref）；web@ 始终使用内置 Web 抓取，不接受 source/render 覆盖，并支持 max_chars 与 offset。\n\n" +
+        "续读长文：首段结果末尾会给出下一段 offset，例如 " +
+        '{"target":"https://example.com","max_chars":650,"offset":650}。' +
+        "offset 从 0 起按 Unicode 码点定位当次 URL 返回文本；页面更新可能移动位置，不保存游标或分页状态。\n\n" +
+        "成功结果标明实际使用的来源；普通 URL 与 web@ 支持 max_chars/offset，其余对象引用不接受续读参数。\n\n" +
+        "HTML 转为 Markdown，PDF 提取正文，纯文本及 JSON 等直接返回，二进制文件返回本地路径和下载链接。\n\n" +
+        '指定 source="builtin:web" 可绕过插件，强制使用内置抓取。',
       inputSchema: z.strictObject({
-        url: z.string().url().describe("资源 URL"),
+        target: z
+          .string()
+          .describe("要读取的 http/https URL，或搜索结果返回的对象引用（web@…、file@…、适配器 ref）"),
+        offset: z
+          .number()
+          .int()
+          .min(0)
+          .max(Number.MAX_SAFE_INTEGER)
+          .optional()
+          .describe(
+            "普通 URL 与 web@ 从 0 开始的 Unicode 码点偏移，用于续读同一 URL 的返回文本；省略为 0。示例：{\"offset\":650}。页面更新可能移动位置",
+          ),
         max_chars: z
           .number()
           .int()
           .positive()
           .max(200000)
           .optional()
-          .describe("返回文本的最大字符数"),
+          .describe("普通 URL 与 web@ 输出 markdown 最大字符数（上限 200000）；续读时配合 offset 使用；其余对象引用不接受此参数"),
         render: z
           .enum(["auto", "always", "never"])
           .optional()
           .describe(
-            "浏览器渲染策略：auto（默认，正文为空/疑似 JS 时自动升级）、always（强制渲染）、never（不渲染）",
+            "普通 URL 的浏览器渲染策略：auto（默认，正文为空/疑似 JS 时自动升级）、always（强制渲染）、never（不渲染）；对象引用不接受此参数",
           ),
         source: z
           .string()
           .refine((value) => value.trim().length > 0, "不能为空")
           .optional()
           .describe(
-            "优先尝试的 sourceId；未知、禁用或不匹配时报 FETCH_SOURCE_INVALID。指定 builtin:web 则只用内置抓取。",
+            "仅普通 URL 可用的优先 sourceId；未知、禁用或不匹配时报 FETCH_SOURCE_INVALID。指定 builtin:web 则只用内置抓取；对象引用不接受 source，web@ 始终使用内置 Web 抓取。",
           ),
       }),
     },
     async (args, { signal }) => {
-      const result = await fetchService.fetch({
-        signal,
-        url: args.url,
-        maxChars: args.max_chars,
-        render: args.render,
-        source: args.source,
-      });
-      const content = [{ type: "text" as const, text: result.text }];
-      if (result.errorCounts) {
-        const summary = Object.entries(result.errorCounts).map(([code, count]) => `${code} × ${count}`);
-        content.push({ type: "text", text: `抓取回退成功：${summary.join("、")}` });
+      const classified = classifyFetchTarget(args.target);
+      if (!classified.ok) {
+        return fetchFailureResult(ErrorCodes.FETCH_INVALID_URL, invalidFetchTargetMessage(classified));
       }
-      return { content, isError: !result.ok };
+      if (classified.kind === "ref") {
+        const conflict = objectParamConflictMessage(classified.target, args);
+        if (conflict !== undefined) {
+          return fetchFailureResult(ErrorCodes.FETCH_PARAM_INVALID, conflict);
+        }
+        const resolved: FetchResolveOutcome = await fetchService.resolve(
+          classified.target,
+          resolveFetchParams(classified.target, args, signal),
+        );
+        return {
+          content: [{
+            type: "text" as const,
+            text: formatResolvedFetchText(resolved),
+          }],
+          isError: !resolved.ok,
+        };
+      }
+      const result: FetchOutcome = await fetchService.fetch(
+        urlFetchParams(classified.target, args, signal),
+      );
+      return fetchResultContent(result);
     },
   );
 

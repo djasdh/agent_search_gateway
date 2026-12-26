@@ -63,7 +63,7 @@ echo "===== 1. 搜索压测（并发 2，5 个查询） ====="
 for i in 1 2 3 4 5; do
   Q="test query $i"
   T0=$(date +%s%N)
-  mcp_call "$SID" $((100+i)) search "{\"query\":\"$Q\",\"num_results\":5}" >/dev/null
+  mcp_call "$SID" $((100+i)) search "{\"query\":\"$Q\",\"limit\":5}" >/dev/null
   T1=$(date +%s%N)
   echo "  search[$i]: $(( (T1-T0)/1000000 ))ms"
 done
@@ -72,7 +72,7 @@ mem_sample "搜索后"
 echo "===== 2. fetch 压测（普通站 direct） ====="
 for i in 1 2 3; do
   T0=$(date +%s%N)
-  mcp_call "$SID" $((200+i)) fetch '{"url":"http://1.1.1.1/","max_chars":500}' >/dev/null
+  mcp_call "$SID" $((200+i)) fetch '{"target":"http://1.1.1.1/","max_chars":500}' >/dev/null
   T1=$(date +%s%N)
   echo "  fetch[$i]: $(( (T1-T0)/1000000 ))ms"
 done

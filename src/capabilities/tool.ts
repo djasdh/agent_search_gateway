@@ -30,6 +30,7 @@ import { sourcePolicy } from "../sources/policy.js";
 import { isNativeCommercialSearch, sourceStatusAvailable } from "../sources/runtime.js";
 import { createSourceState, type SourceState } from "../sources/state.js";
 import {
+  CapabilityPageError,
   discoverCapabilities,
   includesTool,
   type CapabilitySearchResult,
@@ -305,7 +306,8 @@ function fetchCapabilityLabel(capability: Extract<CapabilityResultItem, { tool: 
 function objectCapabilityLabel(capability: Extract<CapabilityResultItem, { tool: "object" }>["capability"]): string {
   const type = compactText(capability.type, MAX_NAME_CHARS) || "未命名类型";
   const searchable = capability.searchable ? "是" : "否";
-  return `类型 ${type}｜可搜索 ${searchable}`;
+  const syntax = compactText(capability.refSyntax, MAX_FIELD_CHARS);
+  return `类型 ${type}｜可搜索 ${searchable}` + (syntax ? `｜引用 ${syntax}` : "");
 }
 
 function searchCapabilityLabel(capability: Extract<CapabilityResultItem, { tool: "search" }>["capability"]): string {
@@ -345,15 +347,21 @@ function selectTextLines(results: readonly CapabilityResultItem[], headerChars: 
   return lines;
 }
 
-/** 渲染精简安全文本：只展示工具、源 ID、能力/类别、可用性与用途。 */
+function finiteCount(value: unknown, fallback: number, minimum = 0): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(minimum, Math.trunc(value))
+    : fallback;
+}
+
+/** 渲染精简安全文本：包括可读对象的引用语法，避免调用方猜测地址。 */
 function renderCapabilityText(payload: CapabilitySearchResult): string {
   const results = payload.results;
-  const total =
-    typeof payload.total === "number" && Number.isFinite(payload.total)
-      ? Math.max(0, Math.trunc(payload.total))
-      : results.length;
+  const total = finiteCount(payload.total, results.length);
+  const page = finiteCount(payload.page, 1, 1);
+  const totalPages = finiteCount(payload.total_pages, 1, 1);
+  const pageSize = finiteCount(payload.page_size, results.length, 1);
   const header =
-    `共 ${total} 条能力，显示 ${results.length} 条；` +
+    `共 ${total} 条能力，第 ${page}/${totalPages} 页，每页 ${pageSize} 条，本页显示 ${results.length} 条；` +
     "search：sourceId→engines、capability.category→categories；fetch 按 URL 自动分发，可用 sourceId→source 指定优先来源。";
   if (results.length === 0) return `${header}\n未找到匹配的能力。`;
   const lines = selectTextLines(results, header.length);
@@ -387,6 +395,9 @@ function sanitizeObjectDefinition(
     ...item,
     ...(item.description !== undefined
       ? { description: sanitizePublicText(item.description, secretValues) }
+      : {}),
+    ...(item.aliases !== undefined
+      ? { aliases: sanitizeTextList(item.aliases, secretValues) }
       : {}),
     ...(item.ref_syntax !== undefined
       ? { ref_syntax: sanitizePublicText(item.ref_syntax, secretValues) }
@@ -473,6 +484,9 @@ export async function searchCapabilityCatalog(
   }
 }
 
-export function capabilityErrorMessage(): string {
+export function capabilityErrorMessage(error?: unknown): string {
+  if (error instanceof CapabilityPageError) {
+    return `[${error.code}] ${error.message}`;
+  }
   return "能力目录查询失败，请检查配置或稍后重试。";
 }

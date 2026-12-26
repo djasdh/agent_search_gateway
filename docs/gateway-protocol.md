@@ -4,7 +4,7 @@ HTTP `/mcp` 默认注册 `python`，与原有 `search`、`fetch`、`search_capab
 
 本文描述统一对象与搜索协议、正式支持范围与边界。以下字段表采用协议层示意命名（snake_case）；现行运行期 TypeScript 契约使用 camelCase（如 `sourceId`、`requestId`），V2 manifest 以 `asg-extension.json` 为准，详见 [Extension V2 接口契约](extension-v2-contract.md)。
 
-搜索的候选、融合与当次用量观测只取决于本次请求、显式配置、源能力、外部输入和本次执行条件；网关不保存历史搜索结果供后续请求回放。源级配额、轮换游标以及明确耗尽/限流等待由网关按显式配置管理，默认持久化于 `<root>/data/source-state.sqlite`（跨进程事务），`source_state.persistent: false` 时使用宿主内存；允许请求内排队、取消、截止、去重和连接池/重连，插件可显式使用隔离的缓存、文件和索引。配置、默认值与分发规则见[使用指南](usage.md)，厂商官方额度依据见[来源额度策略与厂商计量依据](source-quota-providers.md)。历史需求文档[无状态搜索需求](stateless-search-requirements.md)中的跨请求无状态条款已被替代。
+新搜索的候选、融合与当次用量观测只取决于本次请求、显式配置、源能力、外部输入和本次执行条件；只有显式传入 `page` 才按搜索 ID 读取 7 天内保存的结果。源级配额、轮换游标以及明确耗尽/限流等待由网关按显式配置管理，默认持久化于 `<root>/data/source-state.sqlite`（跨进程事务），`source_state.persistent: false` 时使用宿主内存；允许请求内排队、取消、截止、去重和连接池/重连，插件可显式使用隔离的缓存、文件和索引。配置、默认值与分发规则见[使用指南](usage.md)，厂商官方额度依据见[来源额度策略与厂商计量依据](source-quota-providers.md)。历史需求文档[无状态搜索需求](stateless-search-requirements.md)中的跨请求无状态条款已被替代。
 
 复杂度检查、虚拟时钟和 fuzz 反例重放见[网关回归检查](testing.md)。
 
@@ -279,7 +279,9 @@ search:
 
 ### 3.2 读取入口与结果
 
-内部读取入口是抓取服务的 `resolve(ref, { version?, signal? })`；遵守现行 MCP 契约，不新增 Agent 工具或参数，当前也不通过 MCP `fetch` 工具接收 `ref`。结果沿用 `FetchOutcome` 外层，成功带对象字段、失败带错误码：
+内部读取入口是抓取服务的 `resolve(ref, { version?, offset?, maxChars?, signal? })`。MCP 不单独注册 `resolve` 工具：Agent 统一调用 `fetch`，入参为 `target`（无旧 `url` 别名），可传普通 http/https URL 或对象引用（`web@…`、`file@…`、适配器 ref）；CLI `asg fetch <url|ref>` 同样把 `target` 发给 MCP。`target` 以 scheme 开头时按 URL 处理（路径、查询或 userinfo 中的 `@` 不改变 URL 路径，凭据与协议安全校验不放宽），不含 scheme 且含 `@` 时交给对象读取；空 target、畸形引用、非 http/https 协议和对象参数冲突返回明确业务错误，不静默忽略。普通 URL 与 `web@` 支持 `max_chars` / `offset`，`web@` 始终传给 `resolve` 并直达内置 Web 抓取，继续拒绝 `source` / `render`；`file@` 与其他对象拒绝 `max_chars` / `offset` / `source` / `render` 组合。Python `resolve(ref, ...)` 保留，公开 `fetch` 参数为 `target`（无旧 `url` 别名）。
+
+结果沿用 `FetchOutcome` 外层，成功带对象字段、失败带错误码：
 
 ```ts
 interface FetchResolveOutcome {
@@ -296,6 +298,7 @@ interface FetchResolveOutcome {
 
 - 成功：`ok: true`，含原始 `ref`、`type`、`data`、可选 `version` 与文本 `text`。
 - 失败：`ok: false`，含原始 `ref`、稳定 `code` 与 `text`。无效引用、未找到、版本不匹配、插件返回结构非法分别为 `OBJECT_INVALID_REF`、`OBJECT_NOT_FOUND`、`OBJECT_VERSION_MISMATCH`、`OBJECT_INVALID_RESULT`。`web@` 通用抓取失败沿用 `FETCH_*`。
+- MCP `fetch` 读取对象引用与普通 URL 时保留紧凑文本：正文只输出对象 `text`（来自 `data`），有 `links` 时在正文后追加“关联：”并逐行列出关系名、`ref` 与可选 `text`/`version`，不重复输出 `data`/`text` 结构；成功结果标明实际使用的来源（`来源：<sourceId>`），有下一段时附 `…（内容已截断，下一段 offset=<next_offset>）`，不留空段或末尾提示。`web@` 由 `resolve` 直达内置 Web 抓取，结果不再重复携带 `data` 网页正文；`file@` 与其他对象保持原契约。失败走原生 `isError: true`，文本以 `[CODE] ` 开头。普通 URL 与 `web@` 支持 `max_chars` / `offset`；`web@` 拒绝 `source` / `render`，其余对象拒绝 `max_chars` / `offset` / `source` / `render`，均返回 `FETCH_PARAM_INVALID`。
 - `fetch.timeout_ms` 是整次抓取或读取的总期限（默认 15000 ms），DNS、重定向、浏览器回退、正文处理与落盘共享预算。对象读取超时返回 `OBJECT_TIMEOUT`，其中 `web@` 沿用 `FETCH_TIMEOUT`。只有调用方取消才映射为 `OBJECT_ABORTED`。
 - `web@` 直达内置通用 Web 抓取（跳过 URL 抓取插件与原生商业抓取，不提供版本）；`file@` 只读取文件存储，返回脱敏元数据与 `version`（文件 id）。
 - 第三方插件声明非空 `objects` 时须导出 `resolve(address, { version?, signal }, ctx)`，`provides` 可为空数组。上下文只包含自身的 `pluginConfig` / `pluginSecrets` / `pluginBackends` 和第 7 节中已授权且可用的服务，不提供宿主配置、密钥或 `logger`。
@@ -339,7 +342,7 @@ search(query: string, options: SourceSearchOptions, ctx)
 
 ### 4.1 显式模糊搜索
 
-`search` 可用 `match: "fuzzy"` 近似解析 `engines` 和 `categories`。优先使用精确标识；无法唯一确定时拒绝本次请求，可通过 `search_capabilities` 检查候选并改用精确标识。Python 示例：`search('pyhton', match='fuzzy', variants=['python'])`。
+`search` 可用 `match: "fuzzy"` 近似解析 `engines` 和 `categories` 数组。优先使用精确标识；无法唯一确定时拒绝本次请求，可通过 `search_capabilities` 检查候选并改用精确标识。Python 示例：`search('pyhton', match='fuzzy', variants=['python'])`。
 
 对普通文本查询，模糊模式会尝试规范化文本变体。也可独立指定 `variants`（最多三个非空字符串），把纠错词、别称或同义表达直接送往上游。例如 `{"query":"pyhton", "variants":["python"]}`。不同查询可能产生额外的上游调用和费用；最多追加三个变体，结果共用最终条数上限。网关不会假定上游支持特定搜索引擎的模糊查询语法。
 
@@ -362,7 +365,8 @@ search(query: string, options: SourceSearchOptions, ctx)
 - 两者都省略时，每个非空白行生成一个单元。空白行占行号，不独立产出命中。
 - `ranges` 只选取指定范围，保留段内原文和换行。范围必须有序、不重叠且不越界；非法范围会报告来源和位置，不回退到默认分行。
 - `range` 表示已分段的单元，行号指向原集合。网关不再拆分，也不按当前片段的长度重算行号。
-- 以 `(key ?? ref, version, range)` 区分命中。跨源合并保留各自的原始引用；同一对象的不同版本、不同分段分别交付。`num_results` 只限制最终交付的单元数，不改变单源召回目标。
+- 以 `(key ?? ref, version, range)` 区分命中。跨源合并保留各自的原始引用；同一对象的不同版本、不同分段分别交付。`limit` 固定本次搜索的每页条数，不改变单源召回目标。
+- 翻页只传 `query`（搜索 ID）及 `page`（从 1 开始的整数），不重新调用来源；同时传其他搜索参数返回 `SEARCH_INVALID`。搜索 ID 不存在或过期返回 `SEARCH_PAGE_NOT_FOUND`，页码越界返回 `SEARCH_PAGE_OUT_OF_RANGE`，存储故障返回 `SEARCH_PAGE_STORAGE`。
 
 **普通网页搜索：**
 
@@ -482,6 +486,7 @@ interface SearchDisplayItem {
 - `source_id`、源内排名、融合分、重排分、执行状态由网关补充；各来源上报的原始名次与 `score` 保留在对应来源记录中，不被覆盖。
 - 清洗后只有一个来源提供有效候选时，关闭轻量重排保留源内顺序；开启后，有分候选按 `score × engine_boost` 稳定降序排列，缺分候选保持原位。
 - 至少两个来源提供有效候选时，所有类别（含反图）统一按源内名次计算融合分，缺少原始 `score` 的候选也参与。按融合分降序排列，只有 `rerank.enabled=true` 时才乘以真实来源的 `engine_boost`。同分按计划顺序、源内顺序排列。文本候选还可独立进行语义重排。
+- MCP `search` 仍只交付 Markdown 文本与 `isError`（不输出 `structuredContent`）。首次搜索页尾展示搜索 ID、页码/总页数、总条数、每页条数与 7 天有效期；显式 `page` 时 `query` 传搜索 ID，只读取该页且不调用来源；省略 `page` 始终执行新搜索。Python 返回分页元数据对象，见[Python 使用说明](python.md)。
 
 ### 6.1 可选用量契约
 
@@ -520,7 +525,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 
 ### 6.3 能力目录查询工具 `search_capabilities`
 
-`search_capabilities` 是网关 MCP server 暴露的只读工具（`tools/call`），用于查询当前本地搜索源与抓取能力目录，帮助调用方选择 `search` 的 `engines` / `categories` 参数并了解可用的抓取能力。它只读取本地设置、已加载 provider / 扩展注册表、manifest 与能力声明，**不访问上游**：不调用 SearXNG、不创建 MCP 连接、不调用配置的上游 MCP 工具或 `tools/list`、不执行 `runtime.search` 或源预检，也不探测上游可用性。工具声明 `readOnlyHint: true`、`destructiveHint: false`、`idempotentHint: true`、`openWorldHint: false`。
+`search_capabilities` 是网关 MCP server 暴露的只读工具（`tools/call`），用于查询本地搜索、抓取和对象能力。它不调用上游业务、`tools/list` 或源预检。工具声明 `readOnlyHint: true`、`destructiveHint: false`、`idempotentHint: true`；仅在启用了可用的发现向量服务时 `openWorldHint` 为 `true`。
 
 **输入参数：**
 
@@ -529,21 +534,24 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 | `query` | string | 否 | 可选过滤关键词，所有匹配模式下统一最多 256 字符；省略或空白时列出当前全部能力条目（受 `limit` 限制） |
 | `match` | string | 否 | 匹配模式：`fuzzy`（默认）、`exact` 或 `regex` |
 | `tool` | string | 否 | 能力类型过滤：`search`、`fetch` 或 `object` |
-| `limit` | integer | 否 | 返回条数上限，1–50，省略默认 10；只截断 `results`，不改变 `total` |
+| `limit` | integer | 否 | 每页条数，1–50，省略默认 10；先筛选匹配排序去重再分页，只截断当前页 `results`，不改变 `total` |
+| `page` | integer | 否 | 从 1 开始的页码，省略默认 1；空目录第 1 页可读，越界报错 |
+
+**分页与顺序：** 先按 `query`/`tool`/`match` 筛选、匹配、排序、去重，再按 `limit`/`page` 分页；返回 `structuredContent: { page, page_size, total, total_pages, results }`，空目录第 1 页返回空 `results` 且 `total_pages: 1`。页码越界时工具返回 `isError: true`，文本包含 `[CAPABILITY_PAGE_OUT_OF_RANGE]` 及请求页码、总页数、总条数，不返回 `structuredContent`。该工具仅查询本地目录，不支持仓库发现或聚合视图。
 
 **匹配模式：**
 
-- `fuzzy`（默认）：使用 Fuse.js 做本地模糊匹配；多个词（空白等分隔）要求全部命中（跨字段 AND）。
+- `fuzzy`（默认）：按能力项融合 Fuse.js 拼写近似、BM25 词项匹配与可选的向量语义检索。可以传入业务问句，不必事先知道源名。匹配是候选建议，不会自动安装或调用命中的工具。
 - `exact`：忽略大小写并按 NFKC 归一化后，与字段完整内容相等才命中，不做子串匹配。
 - `regex`：按 `iu` 标志使用正则匹配；模式长度受 `query` 的 256 字符上限约束，单次执行限时 50ms。
-- 空白 `query` 按稳定顺序列出目录条目。匹配是本地文本检索，**不调用也不承诺语义模型/embedding 语义召回**。
+- 空白 `query` 按稳定顺序列出目录条目。基础检索无需模型。仅在显式打开 `embedding.enabled` 与 `embedding.discovery` 后，已启动的宿主才会把模糊查询和能力元数据送到配置的向量服务。可使用[本地 E5 服务](../scripts/local-embedding/README.md)或现有向量服务。不可用时仍可进行文本检索；冷启动的只读仓库查询不初始化服务。
 
 **检索范围：**
 
 - `search`：搜索源名、源 ID、源别名、类别及类别别名、类别说明、源说明、能力说明、能力别名与示例。
 - `fetch`：抓取 provider 的 ID、展示名、别名、说明，以及其能力对象的 `name` / `description` / `aliases` / `examples`。
-- `object`：按插件和所声明的对象类型发现可读对象。`searchable` 表示插件声明该类型可作为搜索范围，不保证任意引用均存在。
-- 结果按能力项去重（`search` 按 `(sourceId, category)`，`fetch` 按 `(sourceId, capability.name)`）；`total` 为匹配总数（`limit` 截断前），`results` 为截断后的条目。可用（`available`）项与精确命中优先，其后按匹配分及稳定的 `sourceId` / 类别或能力名排序，不依赖注册顺序。
+- `object`：按插件和所声明的对象类型发现可读对象，仅列当前宿主**已加载**插件声明的类型（不扫描未加载/未启用插件）；`searchable` 表示插件声明该类型可作为搜索范围，不保证任意引用均存在。`web@` / `file@` 由内置能力直接读取，不依赖对象目录，可直接用 `fetch` 读取。
+- 结果按能力项去重（`search` 按 `(sourceId, category)`，`fetch` 按 `(sourceId, capability.name)`）；`total` 为匹配总数（分页前），`results` 为当前页条目。可用（`available`）项与精确命中优先，其后按匹配分及稳定的 `sourceId` / 类别或能力名排序，不依赖注册顺序。
 
 **本地元数据来源：**
 
@@ -554,12 +562,12 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 
 **返回：**
 
-结果同时提供 `structuredContent`（`outputSchema` 为 `{ total, results }`）和 `content` 中单个 `text` 块（面向 Agent 的精简文本摘要；列出总数与当前显示条数、各命中项的工具/源/类别或能力/用途/可用性，以及 `search` 与 `fetch` 的选源提示，**不回显 `query` 原文**；超出文本预算时省略其余条目并提示查看 `structuredContent`）。每个结果项为：
+结果同时提供 `structuredContent`（`outputSchema` 为 `{ page, page_size, total, total_pages, results }`）和 `content` 中单个 `text` 块（面向 Agent 的精简文本摘要；列出总数、页码/总页数、每页条数与当前显示条数、各命中项的工具/源/类别或能力/用途/可用性，以及 `search` 与 `fetch` 的选源提示，**不回显 `query` 原文**；超出文本预算时省略其余条目并提示查看 `structuredContent`）。每个结果项为：
 
 | 字段 | 类型 | 必填 | 含义 |
 | --- | --- | --- | --- |
 | `tool` | string | 是 | 能力类型：`search`、`fetch` 或 `object` |
-| `sourceId` | string | 是 | 搜索源标识、抓取 provider ID 或对象命名空间。仅搜索源标识可直接填入 `search` 的 `engines` |
+| `sourceId` | string | 是 | 搜索源标识、抓取 provider ID 或对象命名空间。仅搜索源标识可直接填入 `search` 的 `engines` 数组 |
 | `displayName` | string | 是 | 源或 provider 展示名（最多 500 字） |
 | `description` | string | 否 | 源或 provider 说明（最多 500 字） |
 | `available` | boolean | 是 | 当前本地目录判定可用（已启用、可用且无跳过原因；非上游实时探测） |
@@ -569,22 +577,25 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 
 | `tool` | 字段 |
 | --- | --- |
-| `object` | `type`、`searchable` 与可选的 `description`、`refSyntax`、`examples`，来源为 V2 对象声明 |
+| `object` | `type`、`searchable` 与可选的 `description`、`aliases`、`refSyntax`、`examples`，来源为 V2 对象声明，别名只用于发现 |
 | `search` | `{ category, requiresQuery, description?, aliases?, examples? }` |
 | `fetch` | `{ name, description?, aliases?, examples? }` |
 
-- `search` 的 `capability.category` 可直接填入 `search` 的 `categories` 参数，或按现有规则配合 `sourceId` 限定；`capability.description` 为该能力声明的说明（能力未提供说明时可回退到类别定义说明）。
+- `search` 的 `capability.category` 可直接填入 `search` 的 `categories` 数组（如 `["general"]`），或按现有规则配合 `sourceId` 限定；`capability.description` 为该能力声明的说明（能力未提供说明时可回退到类别定义说明）。分页时使用 `page` 继续读取后续页；超过 50 项时需按页枚举，没有搜索 ID 或额外快照。
 - `fetch` 的 `capability.name` 仅用于发现。普通 URL 优先匹配平台插件，显式插件来源沿用旧规则；插件未接管时依次尝试启用的原生商业抓取源（`native:tavily` / `native:firecrawl`），最后内置 Web 兜底；显式 `native:` 来源优先，显式 `source: "builtin:web"`、`web@` 与 `ctx.fetch.page` 直达内置 Web。回退成功只附 `errorCounts`，全部失败才逐项报告；所有尝试共用取消与 `fetch.timeout_ms` 总预算。详见[使用指南](usage.md)与[普通 URL 的选源与回退](fetch-plugin-contract.md#普通-url-的选源与回退)。
 - `search` 的 `capability.aliases` 仅用于本地能力目录发现，不参与类别路由；`fetch` 的 `aliases` 同属能力元数据。
 
-只输出上述白名单字段。公开展示/说明文本及 fetch 能力名（`displayName`、`description`、`capability.name`、`capability.description`、`capability.aliases`、`capability.examples`）会清洗敏感信息并受长度/条数限制（单字段或单条示例最多 500 字，`examples` 最多 10 条）；但 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖，确保结果可直接传回 `search`。`query` 原文不回显在文本或结构化结果中；不返回 `provider` / `account` / `authHint` / `requires` / `skipReason` / `recall` 或密钥配置。查询失败时返回 `isError: true` 和固定提示 `能力目录查询失败，请检查配置或稍后重试。` 文本，不返回 `structuredContent`。
+只输出上述白名单字段。公开展示/说明文本及 fetch 能力名（`displayName`、`description`、`capability.name`、`capability.description`、`capability.aliases`、`capability.examples`）会清洗敏感信息并受长度/条数限制（单字段或单条示例最多 500 字，`examples` 最多 10 条）；但 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖，确保结果可直接传回 `search`。`query` 原文不回显在文本或结构化结果中；不返回 `provider` / `account` / `authHint` / `requires` / `skipReason` / `recall` 或密钥配置。查询失败时返回 `isError: true` 和固定提示 `能力目录查询失败，请检查配置或稍后重试。` 文本，不返回 `structuredContent`；页码越界时文本明确提示 `[CAPABILITY_PAGE_OUT_OF_RANGE]` 与页码范围。
 
 示例（`arguments: { "query": "热榜", "limit": 5 }`）：
 
 ```json
 {
   "structuredContent": {
+    "page": 1,
+    "page_size": 10,
     "total": 1,
+    "total_pages": 1,
     "results": [
       {
         "tool": "search",
@@ -605,7 +616,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
   "content": [
     {
       "type": "text",
-      "text": "共 1 条能力，显示 1 条；search：sourceId→engines、capability.category→categories；fetch 按 URL 自动分发，可用 sourceId→source 指定优先来源。\n- [搜索] gateway.search:example（示例搜索）｜类别 example_hot｜需关键词 否｜可用 是｜用途：示例源本地说明；获取当前热榜"
+      "text": "共 1 条能力，第 1/1 页，每页 10 条，本页显示 1 条；search：sourceId→engines、capability.category→categories；fetch 按 URL 自动分发，可用 sourceId→source 指定优先来源。\n- [搜索] gateway.search:example（示例搜索）｜类别 example_hot｜需关键词 否｜可用 是｜用途：示例源本地说明；获取当前热榜"
     }
   ]
 }
@@ -759,7 +770,7 @@ ctx.pluginBackends.state(id)
 
 ## 8. 基础设施数据流转图
 
-网关只排序当次返回的候选，不自动缓存或回放最终结果，不自动写入或召回历史索引；源配额用量、轮换游标与临时等待由显式配置的 `source_state` 管理（见[使用指南](usage.md)），不保存历史搜索结果。正式服务和 bench 共用运行期装配；插件服务不增加 MCP 工具或参数。
+网关只排序当次返回的候选，不自动写入或召回历史索引。分页快照与 `source_state` 管理的源配额用量、轮换游标和临时等待分开存储（见[使用指南](usage.md)）。正式服务和 bench 共用运行期装配；插件服务不增加 MCP 工具或参数。
 
 ```mermaid
 flowchart TD

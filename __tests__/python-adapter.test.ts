@@ -36,10 +36,10 @@ function createBridge() {
     { ok: true, ref, text: "" }
   ));
   const discover = vi.fn(async (_params: unknown, _signal?: AbortSignal): Promise<CapabilitySearchResult> => (
-    { total: 0, results: [] }
+    { page: 1, page_size: 10, total: 0, total_pages: 1, results: [] }
   ));
   const install = vi.fn(async (_target: unknown, _signal: AbortSignal) => (
-    { id: "demo", repository: "official", version: "1.0.0", packageSha256: "a".repeat(64), installed: true, loaded: true, available: "partial", changed: true } as const
+    { id: "demo", repository: "official", version: "1.0.0", packageSha256: "a".repeat(64), installed: true, loaded: true, availability: "partial", changed: true } as const
   ));
   const publish = vi.fn(async () => ({ ref: "file@x" }));
   const bridge = createPythonBridge({ search, fetch, resolve, discover, install, publish });
@@ -98,7 +98,7 @@ describe("Python discover/install 参数契约", () => {
         "    help(discover)",
         "    help(install)",
         "text = buf.getvalue()",
-        "assert 'repository' in text and 'packageSha256' in text, text",
+        "assert 'repository' in text and 'packageSha256' in text and 'availability' in text, text",
         "assert all(s in text for s in ('full', 'partial', 'none')), text",
       ].join("\n"),
       timeoutMs: 10_000,
@@ -114,8 +114,138 @@ describe("Python discover/install 参数契约", () => {
   });
 });
 
+describe("Python fetch 续读参数契约", () => {
+  it("fetch 转发 offset / max_chars / render，省略默认值并校验取值范围", async () => {
+    const { result, seen } = await runScript([
+      "fetch('https://example.com/a')",
+      "fetch('https://example.com/a', max_chars=10)",
+      "fetch('https://example.com/a', offset=0, max_chars=200000)",
+      "fetch('https://example.com/a', offset=9007199254740991)",
+      "fetch('https://example.com/a', render='never')",
+      "fetch('https://example.com/a', render='auto', max_chars=10)",
+      "fetch('https://example.com/a', render='always')",
+    ].join("\n"));
+    expect(result).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+    expect(seen).toEqual([
+      { method: "fetch", params: { url: "https://example.com/a" } },
+      { method: "fetch", params: { url: "https://example.com/a", max_chars: 10 } },
+      { method: "fetch", params: { url: "https://example.com/a", max_chars: 200000 } },
+      {
+        method: "fetch",
+        params: { url: "https://example.com/a", offset: 9007199254740991 },
+      },
+      {
+        method: "fetch",
+        params: { url: "https://example.com/a", render: "never" },
+      },
+      {
+        method: "fetch",
+        params: { url: "https://example.com/a", render: "auto", max_chars: 10 },
+      },
+      {
+        method: "fetch",
+        params: { url: "https://example.com/a", render: "always" },
+      },
+    ]);
+  });
+
+  it("fetch 本地拒绝非法 offset / max_chars / render 且不调用宿主", async () => {
+    const { result, seen } = await runScript([
+      "target = 'https://example.com/a'",
+      "bad = [",
+      "    lambda: fetch(target, offset=-1),",
+      "    lambda: fetch(target, offset=1.5),",
+      "    lambda: fetch(target, offset=True),",
+      "    lambda: fetch(target, offset=2**53),",
+      "    lambda: fetch(target, offset='1'),",
+      "    lambda: fetch(target, max_chars=0),",
+      "    lambda: fetch(target, max_chars=-1),",
+      "    lambda: fetch(target, max_chars=200001),",
+      "    lambda: fetch(target, max_chars=1.5),",
+      "    lambda: fetch(target, max_chars=True),",
+      "    lambda: fetch(target, max_chars='10'),",
+      "    lambda: fetch(target, render='sometimes'),",
+      "    lambda: fetch(target, render='AUTO'),",
+      "    lambda: fetch(target, render=''),",
+      "    lambda: fetch(target, render=1),",
+      "    lambda: fetch(target, render=True),",
+      "    lambda: fetch(target, render=[]),",
+      "]",
+      "for call in bad:",
+      "    try:",
+      "        call()",
+      "    except (TypeError, ValueError):",
+      "        pass",
+      "    else:",
+      "        raise AssertionError('非法参数未拒绝')",
+      "print('invalid_ok')",
+    ].join("\n"));
+    expect(result).toEqual({ exitCode: 0, stdout: "invalid_ok\n", stderr: "" });
+    expect(seen).toEqual([]);
+  });
+
+  it("fetch 对象引用拒绝 render 覆盖且不调用宿主", async () => {
+    const { result, seen } = await runScript([
+      "calls = [",
+      "    lambda: fetch('book@123', render='never'),",
+      "    lambda: fetch({'ref': 'web@https://example.com/a'}, render='always'),",
+      "    lambda: fetch('web@https://example.com/a', render='auto'),",
+      "]",
+      "for call in calls:",
+      "    try:",
+      "        call()",
+      "    except ValueError as exc:",
+      "        assert 'render' in str(exc), exc",
+      "    else:",
+      "        raise AssertionError('对象引用未拒绝 render')",
+      "print('object_render_rejected')",
+    ].join("\n"));
+    expect(result).toEqual({ exitCode: 0, stdout: "object_render_rejected\n", stderr: "" });
+    expect(seen).toEqual([]);
+  });
+
+  it("Python 直接读取 next_offset，末尾为 None 且帮助含续读示例", async () => {
+    const seen: SeenCall[] = [];
+    const result = await runPython({
+      executable: PYTHON,
+      cwd: cwd(),
+      timeoutMs: 10_000,
+      code: [
+        "from asg import fetch",
+        "target = 'https://example.com/a'",
+        "first = fetch(target, max_chars=3)",
+        "assert first['text'] == '第一段' and first['next_offset'] == 3, first",
+        "second = fetch(target, offset=first['next_offset'], max_chars=3)",
+        "assert second['text'] == '第二段' and second['next_offset'] is None, second",
+        "import contextlib, io",
+        "buf = io.StringIO()",
+        "with contextlib.redirect_stdout(buf):",
+        "    help(fetch)",
+        "text = buf.getvalue()",
+        "for word in ('offset', 'max_chars', 'next_offset', 'Unicode', 'None', 'render', 'auto', 'always', 'never'):",
+        "    assert word in text, (word, text)",
+        "assert 'fetch(\"https://example.com\", offset=' in text, text",
+        "assert 'render=\"never\"' in text, text",
+        "print('offset_ok')",
+      ].join("\n"),
+      call: async (method, params) => {
+        seen.push({ method, params });
+        if (method === "fetch" && params.offset === 3) {
+          return { ok: true, text: "第二段", offset: 3, next_offset: null, truncated: false };
+        }
+        return { ok: true, text: "第一段", offset: 0, next_offset: 3, truncated: true };
+      },
+    });
+    expect(result).toEqual({ exitCode: 0, stdout: "offset_ok\n", stderr: "" });
+    expect(seen).toEqual([
+      { method: "fetch", params: { url: "https://example.com/a", max_chars: 3 } },
+      { method: "fetch", params: { url: "https://example.com/a", offset: 3, max_chars: 3 } },
+    ]);
+  });
+});
+
 describe("Python 桥接 discover/install", () => {
-  it("仓库 discover 转发 repository 与取消信号并返回 results", async () => {
+  it("仓库 discover 转发 repository 与取消信号并返回分页结果对象", async () => {
     const { bridge, discover } = createBridge();
     const signal = new AbortController().signal;
     const results: CapabilitySearchResult["results"] = [
@@ -135,7 +265,7 @@ describe("Python 桥接 discover/install", () => {
         loaded: false,
       },
     ];
-    discover.mockResolvedValue({ total: 1, results });
+    discover.mockResolvedValue({ page: 1, page_size: 10, total: 1, total_pages: 1, results });
 
     const output = await bridge(
       "discover",
@@ -147,14 +277,14 @@ describe("Python 桥接 discover/install", () => {
       { query: "演示", tool: "search", repository: "official" },
       signal,
     );
-    expect(output).toEqual(results);
+    expect(output).toEqual({ page: 1, page_size: 10, total: 1, total_pages: 1, results });
   });
 
   it("install 转发字符串、投影记录、透传错误码与取消", async () => {
     const { bridge, install } = createBridge();
     const signal = new AbortController().signal;
     const ack = await bridge("install", { target: "official:demo" }, signal);
-    expect(ack).toMatchObject({ id: "demo", available: "partial", changed: true });
+    expect(ack).toMatchObject({ id: "demo", availability: "partial", changed: true });
     expect(install).toHaveBeenCalledWith("official:demo", signal);
 
     await bridge(

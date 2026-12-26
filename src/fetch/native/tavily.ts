@@ -7,7 +7,8 @@ import {
   invalidResponseFailure,
   runNativeFetch,
   toFetchResult,
-  truncateUtf8,
+  truncateUtf8Info,
+  truncatedFlag,
   type NativeFetchCallOptions,
   type NativeFetchParseContext,
   type NativeFetchResult,
@@ -69,7 +70,13 @@ function parseTavily(data: unknown, ctx: NativeFetchParseContext): NativeFetchRe
   const content = pickTavilyContent(data.results, ctx.url.toString());
   if (!content) return failedExtractionFailure(ctx, failedResultDetail(data));
   const billing = tavilyBilling(data);
-  return { ok: true, text: truncateUtf8(content, ctx.maxBytes), ...(billing ? { billing } : {}) };
+  const clipped = truncateUtf8Info(content, ctx.maxBytes);
+  return {
+    ok: true,
+    text: clipped.text,
+    ...truncatedFlag(clipped.truncated),
+    ...(billing ? { billing } : {}),
+  };
 }
 
 export function fetchTavily(options: NativeFetchCallOptions): Promise<NativeFetchResult> {

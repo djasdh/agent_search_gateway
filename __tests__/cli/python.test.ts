@@ -166,6 +166,66 @@ function writeFixturePlugin(root: string): void {
   writeFileSync(join(pluginDir, "index.mjs"), FIXTURE_PLUGIN_SOURCE, "utf8");
 }
 
+const BULK_PLUGIN_ID = "bulk-cli-pages";
+const BULK_SOURCE_ID = "gateway.search:bulkcli";
+
+function writeBulkPlugin(root: string): void {
+  const pluginDir = join(root, "data", "extensions", BULK_PLUGIN_ID);
+  mkdirSync(pluginDir, { recursive: true });
+  writeFileSync(
+    join(pluginDir, "asg-extension.json"),
+    JSON.stringify(
+      {
+        id: BULK_PLUGIN_ID,
+        name: "Bulk CLI Pages",
+        version: "1.0.0",
+        api_version: 2,
+        description: "bulk-cli 分页验收插件",
+        provides: ["search"],
+        entry: "index.mjs",
+        search_engines: [
+          {
+            id: BULK_SOURCE_ID,
+            name: "批量分页验收源",
+            description: "bulk-cli 分页验收源的本地说明",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  writeFileSync(
+    join(pluginDir, "index.mjs"),
+    [
+      "export const engine = {",
+      `  id: ${JSON.stringify(BULK_SOURCE_ID)},`,
+      "  group: 'gateway.search',",
+      "  name: 'bulkcli',",
+      "  kind: 'gateway',",
+      "  displayName: '批量分页验收源',",
+      "  description: 'bulk-cli 分页验收源的本地说明',",
+      "  capabilities: () => Array.from({ length: 54 }, (_, index) => {",
+      "    const suffix = String(index + 1).padStart(2, '0');",
+      "    return {",
+      "      category: 'bulk_' + suffix,",
+      "      own: true,",
+      "      requiresQuery: true,",
+      "      description: 'bulk-cli 能力 ' + suffix,",
+      "      examples: ['bulk-cli 示例 ' + suffix],",
+      "    };",
+      "  }),",
+      "  available: () => true,",
+      "  enabled: () => true,",
+      "  runtime: { kind: 'search', async search() { throw new Error('BULK_CLI_SHOULD_NOT_BE_CALLED'); } },",
+      "};",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+}
+
 function writeRealConfig(root: string): void {
   writeFileSync(
     join(root, "gateway.yaml"),
@@ -232,11 +292,19 @@ function workflowScript(): string {
     "from asg import discover, publish, resolve, search",
     "",
     "found = discover('Python 验收源', tool='search', match='exact')",
-    "assert isinstance(found, list), type(found)",
+    "assert isinstance(found, dict), type(found)",
+    "assert found['page'] == 1 and found['page_size'] == 10, found",
+    "assert found['total_pages'] == 1 and isinstance(found['total'], int), found",
+    "assert isinstance(found['results'], list), found",
     `matched = [item for item in found if item.get('sourceId') == '${FIXTURE_SOURCE_ID}']`,
     "assert matched, found",
     `hits = search('CSV 验收', engines=[matched[0]['sourceId']])`,
-    "assert isinstance(hits, list) and hits, hits",
+    "assert isinstance(hits, dict), hits",
+    "assert isinstance(hits.get('search_id'), str) and hits['search_id'], hits",
+    "assert hits.get('page') == 1 and hits.get('page_size') == 5, hits",
+    "assert hits.get('total') == 1 and hits.get('total_pages') == 1, hits",
+    "assert isinstance(hits.get('results'), list) and len(hits['results']) == 1, hits",
+    "assert len(hits) == 1 and hits[0] == hits['results'][0], hits",
     "hit = hits[0]",
     `assert hit['ref'] == '${FIXTURE_REF}', hit`,
     "assert 'fixture:' in hit['text'] and 'from-config' in hit['text'], hit",
@@ -502,9 +570,38 @@ describe("asg python 本地脚本命令", () => {
     expect(result.status, result.stderr).toBe(7);
     const lines = result.stdout.trim().split(/\r?\n/).filter(Boolean);
     expect(lines).toHaveLength(1);
-    const payload = JSON.parse(lines[0]!) as { ok?: unknown; data?: { exit_code?: unknown } };
+    const payload = JSON.parse(lines[0]!) as { ok?: unknown; data?: { exit_code?: unknown; exitCode?: unknown } };
     expect(payload.ok).toBe(false);
     expect(payload.data?.exit_code).toBe(7);
+    expect(payload.data).not.toHaveProperty("exitCode");
+  });
+
+  it("真实 CLI 本地 discover 分页自动迭代 54 项能力且显式 page 只读指定页", () => {
+    const workspace = makeWorkspace();
+    writeBulkPlugin(workspace.root);
+    const result = runAsg({
+      root: workspace.root,
+      cwd: workspace.work,
+      args: [
+        "-c",
+        [
+          "from asg import discover",
+          "rows = discover('bulk-cli', tool='search', match='regex', limit=50)",
+          "assert rows['page'] == 1 and rows['page_size'] == 50, rows",
+          "assert rows['total'] == 54 and rows['total_pages'] == 2, rows",
+          "assert len(rows) == 50 and len(rows['results']) == 50, rows",
+          "assert rows[0] == rows['results'][0], rows",
+          "items = list(discover('bulk-cli', tool='search', match='regex', limit=50))",
+          "cats = [r['capability']['category'] for r in items]",
+          "assert len(cats) == 54 and len(set(cats)) == 54, len(cats)",
+          "page2 = list(discover('bulk-cli', tool='search', match='regex', limit=50, page=2))",
+          "assert len(page2) == 4 and page2[-1]['capability']['category'] == 'bulk_54', page2",
+          "print('bulk-cli-ok')",
+        ].join("\n"),
+      ],
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe("bulk-cli-ok");
   });
 
   it("discover() 无参默认列出夹具源，非法关键字以稳定 .code 报错", () => {
@@ -517,7 +614,9 @@ describe("asg python 本地脚本命令", () => {
         [
           "from asg import discover",
           "items = discover()",
-          "assert isinstance(items, list) and items, items",
+          "assert isinstance(items, dict), type(items)",
+          "assert items['page'] == 1 and items['page_size'] == 10, items",
+          "assert items['total_pages'] == 1 and items['total'] >= len(items['results']) > 0, items",
           `assert any(item.get('sourceId') == '${FIXTURE_SOURCE_ID}' for item in items), items`,
           "assert any(item.get('sourceId') == 'builtin:web' for item in items), items",
           "try:",

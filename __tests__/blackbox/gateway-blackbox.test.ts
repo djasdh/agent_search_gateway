@@ -54,7 +54,7 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
     const res = await mcpCall(env.baseUrl, "search", {
       query: "baseline general",
       language: "en",
-      num_results: 3,
+      limit: 3,
     });
     expect(res.status).toBe(200);
     expect(res.isError).toBe(false);
@@ -68,8 +68,8 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
     const before = env.searxngRequests.length;
     const res = await mcpCall(env.baseUrl, "search", {
       query: "baseline plugin",
-      categories: "bbdemo",
-      num_results: 4,
+      categories: ["bbdemo"],
+      limit: 4,
       // 按历史源入参重放；现在需要单独指定召回量。
       recall_limit: 4,
     });
@@ -88,7 +88,7 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
     const before = env.searxngRequests.length;
     const res = await mcpCall(env.baseUrl, "search", {
       query: "",
-      categories: "bbdemo_hot",
+      categories: ["bbdemo_hot"],
       recall_limit: 5,
     });
     expect(res.isError).toBe(false);
@@ -104,12 +104,12 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
       [4, undefined, 10], [4, 17, 17], [2, 17, 17], [2, undefined, 10],
     ] as const) {
       const res = await mcpCall(env.baseUrl, "search", {
-        query: "baseline plugin", categories: "bbdemo", num_results, recall_limit,
+        query: "baseline plugin", categories: ["bbdemo"], limit: num_results, recall_limit,
       });
       expect(res.isError).toBe(false);
       expect(res.text).toContain(`limit=${expected} prefix=cfg`);
     }
-    const hot = await mcpCall(env.baseUrl, "search", { query: "", categories: "bbdemo_hot" });
+    const hot = await mcpCall(env.baseUrl, "search", { query: "", categories: ["bbdemo_hot"] });
     expect(hot.text).toContain("hot=true limit=10 prefix=cfg");
   });
 
@@ -117,9 +117,9 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
     const before = env.searxngRequests.length;
     const res = await mcpCall(env.baseUrl, "search", {
       query: "baseline images",
-      categories: "images",
-      engines: "exaapi",
-      num_results: 2,
+      categories: ["images"],
+      engines: ["exaapi"],
+      limit: 2,
     });
     expect(res.isError).toBe(true);
     expect(res.text).toMatch(/^\[SEARCH_INVALID\]/);
@@ -129,7 +129,7 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
   it("显式具名 searxng:mock-images 仍能搜索图片并返回图片元数据", async () => {
     const before = env.searxngRequests.length;
     const res = await mcpCall(env.baseUrl, "search", {
-      query: "baseline images", categories: "images", engines: "searxng:mock-images", num_results: 2,
+      query: "baseline images", categories: ["images"], engines: ["searxng:mock-images"], limit: 2,
     });
     expect(res.isError).toBe(false);
     const calls = env.searxngRequests.slice(before);
@@ -150,7 +150,7 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
   it("未知裸引擎名返回 SEARCH_INVALID 且不隐式转投 SearXNG", async () => {
     const before = env.searxngRequests.length;
     const res = await mcpCall(env.baseUrl, "search", {
-      query: "baseline images", categories: "images", engines: "mock-images", num_results: 2,
+      query: "baseline images", categories: ["images"], engines: ["mock-images"], limit: 2,
     });
     expect(res.isError).toBe(true);
     expect(res.text).toMatch(/^\[SEARCH_INVALID\]/);
@@ -161,12 +161,30 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
     const before = env.searxngRequests.length;
     const res = await mcpCall(env.baseUrl, "search", {
       query: "baseline mystery",
-      categories: "mystery",
+      categories: ["mystery"],
     });
     expect(res.isError).toBe(false);
     expect(res.text).toContain("mystery");
     const calls = env.searxngRequests.slice(before);
     record("mcp.unknown.category", { text: res.text, searxng: calls }, env);
+  });
+
+  it("旧 MCP 搜索参数在生产入口被明确拒绝且不出站", async () => {
+    const before = env.searxngRequests.length;
+    const renamed = await mcpCall(env.baseUrl, "search", { query: "old-limit", num_results: 2 });
+    expect(renamed.status).toBe(200);
+    expect(renamed.isError).toBe(true);
+    expect(renamed.text).toContain("num_results");
+    expect(renamed.text).toContain("limit");
+
+    const oldEngines = await mcpCall(env.baseUrl, "search", { query: "old-engines", engines: "mock" });
+    expect(oldEngines.isError).toBe(true);
+    expect(oldEngines.text).toContain('["exa"]');
+
+    const oldCategories = await mcpCall(env.baseUrl, "search", { query: "old-categories", categories: "general" });
+    expect(oldCategories.isError).toBe(true);
+    expect(oldCategories.text).toContain('["general"]');
+    expect(env.searxngRequests.length).toBe(before);
   });
 
   it("CLI engines list 从插件加载并展示路由/依赖", () => {
@@ -214,5 +232,38 @@ describe("原始黑盒基线（真实外部入口 + 插件夹具）", () => {
       { status: res.status, ok: res.json?.ok, command: res.json?.command, data: res.json?.data },
       env,
     );
+  });
+
+  it("真实 MCP/CLI fetch 使用 target，引用与协议错误给稳定码且不出站", async () => {
+    const before = env.searxngRequests.length;
+    const webRef = await mcpCall(env.baseUrl, "fetch", { target: "web@ftp://example.invalid/a" });
+    expect(webRef.status).toBe(200);
+    expect(webRef.isError).toBe(true);
+    expect(webRef.text).toMatch(/^\[FETCH_INVALID_URL\]/);
+
+    const protocol = await mcpCall(env.baseUrl, "fetch", { target: "ftp://example.invalid/a" });
+    expect(protocol.status).toBe(200);
+    expect(protocol.isError).toBe(true);
+    expect(protocol.text).toMatch(/^\[FETCH_INVALID_URL\]/);
+    expect(protocol.text).toContain("不支持协议");
+
+    const malformed = await mcpCall(env.baseUrl, "fetch", { target: "@" });
+    expect(malformed.status).toBe(200);
+    expect(malformed.isError).toBe(true);
+    expect(malformed.text).toMatch(/^\[OBJECT_INVALID_REF\]/);
+
+    const cliRef = runCli(env.root, ["fetch", "web@ftp://example.invalid/a"]);
+    expect(cliRef.status).toBe(1);
+    expect(cliRef.json).toMatchObject({
+      ok: false,
+      error: { code: "FETCH_INVALID_URL" },
+    });
+    const cliProtocol = runCli(env.root, ["fetch", "ftp://example.invalid/a"]);
+    expect(cliProtocol.status).toBe(2);
+    expect(cliProtocol.json).toMatchObject({
+      ok: false,
+      error: { code: "UNEXPECTED", message: expect.stringContaining("http/https URL 或对象引用") },
+    });
+    expect(env.searxngRequests.slice(before)).toEqual([]);
   });
 });

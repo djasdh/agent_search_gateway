@@ -14,7 +14,7 @@
 - 正式支持：`search.sources.<id>` 的 `type: searxng` 与 `type: mcp`（Streamable HTTP / stdio）、V2 `gateway.search` / `gateway.reverse_image` 扩展源，以及当前仓库仍注册的内置 provider。新增能用现有协议表达的供应商只需配置 `search.sources.<id>`（字段、MCP 字段映射、凭据与限制见 [网关协议](gateway-protocol.md) 1.1），不修改核心；复杂转换、非 MCP 本地 CLI/HTTP、对象引用、分段或展示映射通过 V2 私有后端/插件接入。
 - 每个配置键生成独立源实例；MCP 每次搜索新建独立 Client + Transport 并在结束/失败/取消时关闭，只调用指定 `tool`；SearXNG 多实例按 ID 隔离，具名引擎写 `<实例ID>:<引擎名>`。`search.sources` 默认 `{}`；未配置 SearXNG 时启动、健康检查、搜索和 bench 均不探测它，仅配置其他源即可运行；不按同名引擎隐式回退。
 - 通用 MCP 映射的真实边界：只写 `input.query` / 可选 `input.limit`，只读 `structuredContent`（不解析自由文本 `content`），仅映射公开 http/https `ref`、文本、可选有限 `score` 与可选 `billing` 路径；不表达 `key` / `version` / `range` / `display` / 对象引用或任意额外工具参数。HTTP 3xx 不跟随、不自动重试，HTTP/stdio 响应上限 4 MiB，默认 `timeout_ms` 15000。
-- `search.routing` 只保存源 ID 路由策略（默认角色、类别角色、顺序、排除、扇出、`distribution`），不保存实例、凭据或历史结果。逐源配额用量、轮换游标及明确耗尽/限流等待由网关 `SourceState` 单独管理（默认持久化于 `<root>/data/source-state.sqlite`，`source_state.persistent: false` 时用宿主内存），见[使用指南](usage.md)。旧顶层 `searxng` 与 `search.routing.searxng_role` 已移除，启动即报错并指出字段。
+- `search.routing` 只保存源 ID 路由策略（默认角色、类别角色、顺序、排除、扇出、`distribution`），不保存实例、凭据或搜索结果。逐源配额用量、轮换游标及明确耗尽/限流等待由网关 `SourceState` 单独管理（默认持久化于 `<root>/data/source-state.sqlite`，`source_state.persistent: false` 时用宿主内存），见[使用指南](usage.md)。旧顶层 `searxng` 与 `search.routing.searxng_role` 已移除，启动即报错并指出字段。
 - 当前仓库仍保留若干内置 provider 与旧商业源配置段；它们作为独立正式适配器保留，不因通用 MCP 接入而回退或替换，新增接入不应再以新增内置 provider 或供应商专属配置段为路径。
 
 CLI 与运行期共享 `src/engines/types.ts` 里的 `EngineKind` / `EngineGroup` / `EngineRecord`；`src/cli/engines/types.ts` 只是重新导出这些公共类型，并保留 CLI 专属的 `EngineStore` 契约。
@@ -122,7 +122,7 @@ loader 对 `provides: ["search"]` 的入口只接受 `gateway.search` / `gateway
   开启且已装配浏览器池，启用后的启动/渲染失败属调用错误，不会使字段缺省）。
   句柄仅当次调用有效，不得跨调用保存；在 `cache.remember` 共享 loader 内各服务默认跟随共享任务生命周期，
   普通调用受请求生命周期与关闭约束。完整 API、可用性、作用域、索引命中（可直接作候选，按需把 `similarity` 转为 `score`）
-  与取消语义见 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8；插件须显式调用，未使用不建库，网关不自动缓存/回放或写索引。
+  与取消语义见 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8；插件须显式调用，未使用不建库，网关分页不使用插件缓存或索引。
 - provider 内部一律用 `asObject` / `dig` 读取，不依赖完整 schema 类型，因此两种调用方可以共用。
 - 外部 search 插件读取 `ctx.pluginConfig`：来源是 `gateway.yaml` 的
   `extensions.<manifest id>.config`，已按 manifest 的 `config_schema` 校验并补齐默认值，递归冻结。
@@ -170,7 +170,7 @@ loader 对 `provides: ["search"]` 的入口只接受 `gateway.search` / `gateway
 
 ### 2.1 召回与最终返回（0.6.0）
 
-`num_results` 只控制最终选择。调度器按源、按类别解析 `recall_limit`，将目标放入 `options.recallLimit`。插件可以在 `config_schema` 定义私有配置，例如整数 `page_size`，由 `capabilities(ctx)` 读取已校验的 `ctx.pluginConfig`：
+`limit`（MCP 每页条数）只控制最终选择。调度器按源、按类别解析 `recall_limit`，将目标放入 `options.recallLimit`。插件可以在 `config_schema` 定义私有配置，例如整数 `page_size`，由 `capabilities(ctx)` 读取已校验的 `ctx.pluginConfig`：
 
 ```ts
 capabilities(ctx) {
@@ -303,7 +303,7 @@ provider 的 `available()` 必须先用 `resolveSecretValue` 解析 `env:` 再�
 - 最终加权分写入 `rerankScore`，不覆盖来源原始 `score` 或原始名次；不再调用旧的
   `rerankResults` 做二次 boost。
 - 部分源失败时保留可用候选、提示并标记不完整；全部失败时按公开码聚合（规则见 [网关协议](gateway-protocol.md) 6.2），不按供应商身份优先取错。
-- 结果只来自当次调用，不自动写回或召回历史语料，也不自动缓存最终文本。
+- 新搜索只使用当次召回的结果。网关保存 7 天的分页快照，显式翻页不调用搜索源。
 - 通用上游的执行记录并入统一 `SearchMetrics.sourceMetrics`（包含 `called` / `status` / 原始与清洗计数等），没有独立的 `generalUpstreams` 指标。
 
 CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg categories route` 管理。该组只允许内置 provider。
@@ -328,7 +328,7 @@ CLI 支持 `asg engines list/enable/disable/secret`，类别角色通过 `asg ca
 - 显式 `engines` 选择已注册源；SearXNG 具名引擎写作 `<实例ID>:<引擎名>`，由该实例 `/config` 校验。未知、重复、歧义或不支持的显式选择在出站前失败，不转投同名引擎。插件自有类别只能由所属源执行。
 - 搜图插件通过 `gateway.search` 声明原生 `images` 能力；反图插件通过 `gateway.reverse_image` 接收图片 URL 或 `file@...` 字符串（仅 `file@...` / `image_path` 输入通过当次只读 `ctx.files.get(ref)` / `ctx.files.openReadStream(ref)` 读取，且仅授权本次查询引用；URL 输入不获额外文件授权；声明 `"files"` 时叠加完整文件服务），在 `search.reverse_image.sources` 中使用注册短名。未配置 SearXNG 实例时不调用 SearXNG；显式策略决定实际参与的源。
 - 所有类别共用上述融合规则，空结果源不改变排序。图片与反图跳过文本向量重排；文本聚合支持基于当次候选的语义重排与 MMR。可替换源的对照测试见 `__tests__/source-rerank-{text,image,semantic}.test.ts`。
-- 运行期与 bench 正式运行期都装配同一套扩展基础设施服务（按 manifest `services` 与配置可用性注入，规则见 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8）；插件须显式调用，网关不自动缓存/回放搜索结果或写索引，MCP 对外契约不变。
+- 运行期与 bench 正式运行期都装配同一套扩展基础设施服务（按 manifest `services` 与配置可用性注入，规则见 [Extension V2 接口契约](extension-v2-contract.md) 3.6–3.8）；插件须显式调用，网关分页不依赖插件缓存或索引。
 
 ### 单源诊断与 bench
 
@@ -439,7 +439,7 @@ search:
 
 ### 6.5 本地能力目录与 `search_capabilities`
 
-网关 MCP 暴露只读工具 `search_capabilities`（参数、返回结构和匹配规则的完整契约见 [网关协议](gateway-protocol.md) 6.3）。它按当前设置与已加载 provider / 扩展重建只读搜索源与抓取能力目录，不修改目录、不调用 `runtime.search` 或源预检；`query` 可选（省略/空白时列出全部，所有模式统一最长 256 字符），`match` 可选 `fuzzy`（默认，Fuse.js 多词 AND）/ `exact`（忽略大小写 NFKC 完整字段）/ `regex`（`iu`，限时 50ms），`tool` 可选 `search` / `fetch`（省略时两类都返回），`limit` 为 1–50 的整数默认 10。返回 `structuredContent: { total, results }` 与单个精简 `text` 内容块（不回显 `query` 原文；超出文本预算时省略其余条目并提示查看 `structuredContent`）。每个结果项为 `{ tool, sourceId, displayName, description?, available, capability }`：`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`，`sourceId` 可直接填入 `search` 的 `engines`、`capability.category` 可直接填入 `categories`；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`。空白查询与所有匹配均按稳定顺序输出；`total` 是 `limit` 截断前的匹配总数。
+网关 MCP 暴露只读工具 `search_capabilities`（完整契约见[网关协议](gateway-protocol.md) 6.3）。按当前设置与已加载 provider / 扩展发现能力，不调用 `runtime.search` 或源预检。`tool` 可选 `search`、`fetch` 或 `object`；`limit` 每页 1–50 条，默认 10；`page` 从 1 开始，默认 1。先筛选、匹配、排序和去重，再分页，返回 `structuredContent: { page, page_size, total, total_pages, results }` 与精简文本摘要。空目录第 1 页可读，越界返回 `CAPABILITY_PAGE_OUT_OF_RANGE`。`search` 的 `sourceId` 可填入 `search` 的 `engines` 数组，`capability.category` 可填入 `categories` 数组。对象能力按 `sourceId` 与 `capability.type` 区分，可附业务别名、引用语法和示例；仅列当前宿主已加载的对象类型，`web@` / `file@` 引用可直接用 `fetch` 读取。空白查询按稳定顺序输出，`total` 是分页前的匹配总数。
 
 **元数据来源（均为本地声明，不向上游发现）：**
 
@@ -451,13 +451,16 @@ search:
 | 抓取 `capability` | 本地通用抓取 `sourceId: "builtin:web"` 的能力（`html` / `text` / `pdf` / `binary`，见 `src/fetch/capabilities.ts`）、已加载 fetch provider 的可选 `capabilities`（`{ name, description?, aliases?, examples? }[]`，可省略）与已启用的原生商业抓取源 `native:tavily` / `native:firecrawl`（禁用原生源隐藏，缺凭据或配额耗尽/冷却时 `available: false`）；provider 的 `id` / `displayName` / `description` / `aliases` 作为外层源字段。普通 URL 插件匹配优先，未匹配时依次尝试原生商业抓取源并由内置 Web 兜底，详见[使用指南](usage.md)；内部 `FetchChannel.capabilities` 仍为字符串数组 |
 | `tool` / `available` | 能力类型（`search` / `fetch`）与当前本地目录计算的启用/可用状态（`enabled`、`available` 与跳过原因）；不是上游实时健康探测结果 |
 
-匹配范围：`search` 包括源名、源 ID、别名、类别（含原生类别别名与说明）、源说明、能力说明、能力别名与示例；`fetch` 包括 provider ID / 展示名 / 别名 / 说明与能力对象的 `name` / `description` / `aliases` / `examples`。`fuzzy` 默认使用 Fuse.js 多词 AND；`exact` 忽略大小写并按 NFKC 归一化后做完整字段相等匹配；`regex` 使用 `iu` 标志且单次执行限时 50ms；`query` 在所有模式下统一最长 256 字符；**不调用也不承诺语义模型或 embedding 语义召回**。结果按能力项去重（`search` 按 `(sourceId, category)`，`fetch` 按 `(sourceId, capability.name)`），优先 `available` 项与精确命中，其后按匹配分及稳定的 `sourceId` / 类别或能力名排序，与注册顺序无关。公开展示/说明文本及 fetch 能力名（`displayName`、`description`、`capability.name`、`capability.description`、`capability.aliases`、`capability.examples`）单字段或单条示例最多 500 字，`examples` 最多 10 条，并清洗敏感值；但 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖。不暴露 `provider`、`account`、`authHint`、`requires`、`skipReason`、`recall` 或私有配置，也不回显 `query` 原文。
+匹配范围：`search` 包括源名、源 ID、别名、类别（含原生类别别名与说明）、源说明、能力说明、能力别名与示例；`fetch` 包括 provider ID / 展示名 / 别名 / 说明与能力对象的 `name` / `description` / `aliases` / `examples`。`fuzzy` 默认融合 Fuse.js 与 BM25，可通过 `embedding.discovery` 复用已启用的向量服务，详见[能力目录](gateway-protocol.md)。`exact` 忽略大小写并按 NFKC 归一化后做完整字段相等匹配；`regex` 使用 `iu` 标志且单次执行限时 50ms；`query` 最长 256 字符。结果按能力项去重（`search` 按 `(sourceId, category)`，`fetch` 按 `(sourceId, capability.name)`）。公开展示/说明文本及 fetch 能力名（`displayName`、`description`、`capability.name`、`capability.description`、`capability.aliases`、`capability.examples`）单字段或单条示例最多 500 字，`examples` 最多 10 条，并清洗敏感值；但 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段原样保留、不被脱敏覆盖。不暴露 `provider`、`account`、`authHint`、`requires`、`skipReason`、`recall` 或私有配置，也不回显 `query` 原文。
 
 短例（`structuredContent`）：
 
 ```json
 {
+  "page": 1,
+  "page_size": 10,
   "total": 1,
+  "total_pages": 1,
   "results": [
     {
       "tool": "search",

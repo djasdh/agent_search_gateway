@@ -57,11 +57,35 @@ const fetchChannelSchema = z.object({
 
 export type ExtensionFetchChannel = z.infer<typeof fetchChannelSchema>;
 
+/** 单类别搜索能力的可选发现元数据；只补充展示/发现字段，不参与选源与类别路由。 */
+const searchDiscoverySchema = z.object({
+  description: z
+    .string()
+    .refine(
+      (value) => value.trim().length > 0,
+      "search_engines[].discovery.description 不能为空",
+    )
+    .optional(),
+  aliases: z
+    .array(
+      z.string().refine(
+        (value) => value.trim().length > 0,
+        "search_engines[].discovery.aliases 不能包含空别名",
+      ),
+      "search_engines[].discovery.aliases 必须是字符串数组",
+    )
+    .optional(),
+});
+
+export type ExtensionSearchDiscovery = z.infer<typeof searchDiscoverySchema>;
+
 /** V2 搜索源声明。 */
 const searchEngineSchema = z.object({
   id: z.string().min(1, "search_engines[].id 不能为空"),
   name: z.string().optional(),
   description: z.string().optional(),
+  /** 可选；仅在该搜索源的全部能力属于同一类别时用于能力展示与发现。 */
+  discovery: searchDiscoverySchema.optional(),
 });
 
 export type ExtensionSearchEngine = z.infer<typeof searchEngineSchema>;
@@ -74,6 +98,11 @@ const objectDefinitionSchema = z
       .min(1, "objects[].type 不能为空")
       .refine((value) => value.trim().length > 0, "objects[].type 不能为空"),
     description: z.string().optional(),
+    /** 对象业务别名只用于能力发现，不参与引用解析。 */
+    aliases: z.array(
+      z.string().refine((value) => value.trim().length > 0, "对象别名不能为空"),
+      "objects[].aliases 必须是字符串数组",
+    ).optional(),
     ref_syntax: z.string().optional(),
     examples: z.array(z.string(), "objects[].examples 必须是字符串数组").optional(),
     /** 是否允许作为范围搜索对象；可选，默认 false。 */

@@ -29,7 +29,7 @@ npm run build
 
 ## 搜索与源状态契约及真实端口测试
 
-`npm test` 收集以下用例；正式搜索链路为：MCP `search` 工具 → 正式搜索服务 → 请求计划与源目录（`search.sources.<id>` 显式实例 + V2 扩展源 + 内置 provider）→ 调度器 → 单源执行器（预算/取消/并发/超时、结果校验清洗、错误归一化、用量归一化）→ 融合/重排/交付 → MCP 结果（`isError`、首段公开码、展示文本）。核心搜索执行模块不导入具体适配器、不按供应商身份分支、不保存历史搜索结果；显式逐源配额、轮换游标与明确耗尽/限流等待由 `src/sources/state.ts` 的 `SourceState` 管理（默认持久化 `<root>/data/source-state.sqlite`，可切宿主内存；配置与语义见[使用指南](usage.md)）。测试从正式设置加载、扩展加载、搜索工厂与 MCP 回环入口发起，核对真实上游收到的请求/参数/次数、`metricsSink` 的源级终态与用量/计数，以及真实 MCP Client 收到的 `isError`、公开码、原因与候选。
+`npm test` 收集以下用例；正式搜索链路为：MCP `search` 工具 → 正式搜索服务 → 请求计划与源目录（`search.sources.<id>` 显式实例 + V2 扩展源 + 内置 provider）→ 调度器 → 单源执行器（预算/取消/并发/超时、结果校验清洗、错误归一化、用量归一化）→ 融合/重排/交付 → MCP 结果（`isError`、首段公开码、展示文本）。核心搜索执行模块不导入具体适配器、不按供应商身份分支。显式翻页从 `search-results.sqlite` 读取，测试覆盖网关重启、过期和不重复请求上游。逐源配额、轮换游标与明确耗尽/限流等待由 `src/sources/state.ts` 的 `SourceState` 管理（默认持久化 `<root>/data/source-state.sqlite`，可切宿主内存；配置与语义见[使用指南](usage.md)）。测试从正式设置加载、扩展加载、搜索工厂与 MCP 回环入口发起，核对真实上游收到的请求/参数/次数、`metricsSink` 的源级终态与用量/计数，以及真实 MCP Client 收到的 `isError`、公开码、原因与候选。
 
 | 路径（`__tests__/` 下） | 核验内容 |
 | --- | --- |
@@ -46,6 +46,7 @@ npm run build
 | `source-state.test.ts`、`source-state-concurrency.test.ts` | 源状态 SQLite 跨连接/跨进程事务、并发预留与结算、轮换游标隔离、UTC 日/月周期重置与 `once`、本地预算重置和耗尽等待分离、默认 86400 秒 `retry_interval`、宿主内存模式与关闭行为 |
 | `source-distribution.test.ts`、`source-policy.test.ts` | 固定顺序/严格轮转/等概率无偏随机排列；厂商默认额度与单次预扣声明、配置覆盖与同厂商搜索/抓取共享预算、密钥账户哈希与用量/错误反馈提取 |
 | `settings-quota-distribution.test.ts` | `search.routing.distribution` / `fetch.distribution` 默认值与取值校验、`source_state.persistent` 默认 true、逐源 `quota` 字段与严格拒绝、搜索/抓取共享配额单边继承与冲突拒绝、`fetch.tavily` / `fetch.firecrawl` 默认关闭与 `timeout_ms` 5000、`gateway.yaml.example` 可直接加载 |
+| `search-pagination.test.ts`、`page-store.test.ts`、`python-pagination.test.ts` | 搜索分页快照按搜索 ID 与固定页宽读取、7 天 TTL 与跨进程/重启、显式翻页不重复请求上游、省略 `page` 执行新搜索；Python 按需跨页、`break` 不预读、显式 `page` 只读该页 |
 | `fetch-native-providers.test.ts`、`fetch-native-routing.test.ts`、`fetch-native-routing-service.test.ts` | 原生商业抓取配置/协议（Tavily Extract、Firecrawl Scrape）、凭据复用、候选过滤与分布、显式 native 校验、插件优先与回退链、取消/总期限、成功 `errorCounts` 与全败详细汇总、共享配额结算 |
 | `source-gateway-e2e.test.ts` | 真实 CLI/Python 与 stdio/HTTP MCP 跨进程：严格轮询、顺序打满、逐源 `once` 配额持久化与耗尽跳过；本地协议模拟 Tavily/Firecrawl 目录发现、搜索/抓取共享预算与内置 Web 兜底 |
 

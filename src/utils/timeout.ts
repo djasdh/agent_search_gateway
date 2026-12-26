@@ -1,4 +1,10 @@
 /**
+ * Node.js setTimeout 支持的最大延迟（2^31-1 毫秒）；超过会溢出并按 1ms 处理。
+ * 对外暴露毫秒预算的入口据此校验上限。
+ */
+export const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/**
  * 统一的超时控制：setTimeout + AbortController。
  *
  * 调用方必须在 finally 中 dispose()，并且要让 fetch 与响应体读取都处于同一个

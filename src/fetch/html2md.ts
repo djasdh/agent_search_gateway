@@ -36,6 +36,19 @@ const CLEAN_SELECTORS = [
  */
 const NON_VISIBLE_SELECTORS = ["script", "style", "noscript"];
 
+/** clean 模式优先保留的正文语义容器，按顺序尝试。 */
+const MAIN_CONTENT_SELECTORS = ["main", "[role='main']", "article"] as const;
+
+interface ContentElement extends DominoElement {
+  parentElement?: ContentElement | null;
+  closest?(selector: string): ContentElement | null;
+  outerHTML: string;
+}
+
+interface EditableBodyElement extends DominoElement {
+  innerHTML: string;
+}
+
 function absoluteUrl(href: string, base: string): string {
   try {
     return new URL(href, base).toString();
@@ -79,6 +92,40 @@ function removeNoiseElements(doc: DominoDocument): void {
       if (!isRootElement(el, roots)) el.remove();
     });
   }
+}
+
+function hasMatchingAncestor(el: DominoElement, selector: string): boolean {
+  const parent = (el as ContentElement).parentElement;
+  return Boolean(parent?.closest?.(selector));
+}
+
+function topLevelContentElements(doc: DominoDocument, selector: string): DominoElement[] {
+  const result: DominoElement[] = [];
+  each(doc.querySelectorAll(selector), (el) => {
+    if (!hasMatchingAncestor(el, selector)) result.push(el);
+  });
+  return result;
+}
+
+function isReliableContentRoot(el: DominoElement): boolean {
+  return countVisibleChars(el.textContent ?? "") > 0;
+}
+
+function selectMainContentRoots(doc: DominoDocument): DominoElement[] {
+  for (const selector of MAIN_CONTENT_SELECTORS) {
+    const reliable = topLevelContentElements(doc, selector).filter(isReliableContentRoot);
+    if (reliable.length > 0) return reliable;
+  }
+  return [];
+}
+
+/** 只保留首个有可靠正文的语义容器层级；多个 article 一并保留。 */
+function focusMainContent(doc: DominoDocument): void {
+  const body = doc.querySelector("body") as EditableBodyElement | null;
+  if (!body) return;
+  const roots = selectMainContentRoots(doc);
+  if (roots.length === 0) return;
+  body.innerHTML = roots.map((el) => (el as ContentElement).outerHTML).join("");
 }
 
 /** 把相对 URL（href/src）转为绝对 URL，基于 baseUrl。 */
@@ -161,6 +208,7 @@ function prepareDocument(
   doc.querySelector("head")?.remove();
   if (structural === "clean") {
     removeNoiseElements(doc);
+    focusMainContent(doc);
   }
   if (stripNonVisible) {
     removeNonVisibleElements(doc);

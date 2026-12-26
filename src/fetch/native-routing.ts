@@ -10,6 +10,7 @@ import { sourceFeedback, sourcePolicy } from "../sources/policy.js";
 import type { SourceFeedback, SourcePolicy, SourceState } from "../sources/state.js";
 import { ErrorCodes } from "../utils/errors.js";
 import { raceWithAbort, startDeadline, type DeadlineHandle } from "../utils/timeout.js";
+import { truncatedFlag } from "./native/shared.js";
 import type { NativeFetchProvider, NativeFetchResult } from "./providers/native.js";
 
 export const NATIVE_FETCH_SCOPE = "fetch:native";
@@ -27,7 +28,7 @@ export type NativeSelection =
   | { ok: false; stateFault: NativeStateStage };
 
 export type NativeFetchRunResult =
-  | { status: "success"; text: string; attempts: NativeAttemptFailure[] }
+  | { status: "success"; text: string; source: string; truncated?: boolean; attempts: NativeAttemptFailure[] }
   | { status: "failed"; attempts: NativeAttemptFailure[] }
   | { status: "invalid"; reason: NativeSourceInvalidReason }
   | { status: "state_fault"; stage: NativeStateStage }
@@ -136,7 +137,7 @@ export function nativeAttemptBudgetMs(providerTimeoutMs: number, remainingMs: nu
 }
 
 type AttemptOutcome =
-  | { kind: "success"; text: string }
+  | { kind: "success"; text: string; source: string; truncated?: boolean }
   | { kind: "failure"; failure: NativeAttemptFailure }
   | { kind: "invalid" }
   | { kind: "state_fault"; stage: NativeStateStage }
@@ -166,7 +167,12 @@ function resultOutcome(result: NativeFetchResult, ctx: AttemptContext, policy: S
     if (settleOrFault(settle, sourceFeedback(policy, result.billing))) {
       ctx.warnStateFault?.("settle");
     }
-    return { kind: "success", text: result.text };
+    return {
+      kind: "success",
+      text: result.text,
+      source: ctx.candidate.provider.id,
+      ...truncatedFlag(result.truncated),
+    };
   }
   return settleOrFault(settle, sourceFeedback(policy, result.billing, result.error)) ?? {
     kind: "failure",
@@ -222,7 +228,15 @@ async function attemptOnce(ctx: AttemptContext): Promise<AttemptOutcome> {
 }
 
 function runResultFor(outcome: Exclude<AttemptOutcome, { kind: "failure" } | { kind: "skip" }>, attempts: NativeAttemptFailure[]): NativeFetchRunResult {
-  if (outcome.kind === "success") return { status: "success", text: outcome.text, attempts };
+  if (outcome.kind === "success") {
+    return {
+      status: "success",
+      text: outcome.text,
+      source: outcome.source,
+      ...truncatedFlag(outcome.truncated),
+      attempts,
+    };
+  }
   if (outcome.kind === "invalid") return { status: "invalid", reason: "unavailable" };
   if (outcome.kind === "state_fault") return { status: "state_fault", stage: outcome.stage };
   return { status: outcome.kind };

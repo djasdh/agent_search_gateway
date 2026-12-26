@@ -17,6 +17,40 @@ _JSON_BRACKETS = frozenset("{}[]")
 _JSON_PAIRS = {"{": "}", "[": "]"}
 _DATE_CN = re.compile(r"(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]")
 _ISO_DATE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
+_YMD_SLASH_DOT = re.compile(
+    r"(?<![\dA-Za-z])(\d{4})([./])(\d{1,2})\2(\d{1,2})(?![\dA-Za-z]|[./]\d)"
+)
+_MONTHS = {
+    "january": 1,
+    "jan": 1,
+    "february": 2,
+    "feb": 2,
+    "march": 3,
+    "mar": 3,
+    "april": 4,
+    "apr": 4,
+    "may": 5,
+    "june": 6,
+    "jun": 6,
+    "july": 7,
+    "jul": 7,
+    "august": 8,
+    "aug": 8,
+    "september": 9,
+    "sept": 9,
+    "sep": 9,
+    "october": 10,
+    "oct": 10,
+    "november": 11,
+    "nov": 11,
+    "december": 12,
+    "dec": 12,
+}
+_MONTH_PATTERN = "|".join(sorted(_MONTHS, key=len, reverse=True))
+_DATE_EN = re.compile(
+    rf"(?<![A-Za-z0-9])({_MONTH_PATTERN})\s+(\d{{1,2}})(?:\s*,\s*|\s+)(\d{{4}})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 _NUMBER_TOKEN = re.compile(
     r"(?<![\dA-Za-z_.,])[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\dA-Za-z_.,])"
 )
@@ -28,11 +62,18 @@ def _normalize_text(value):
     return unicodedata.normalize("NFKC", value).casefold()
 
 
+_DEFAULT_RECORD_FIELDS = ("title", "text", "ref")
+
+
 def _value_fields(value):
     if isinstance(value, str):
         return [value]
     if isinstance(value, Mapping):
-        return [value[name] for name in ("text", "ref") if name in value]
+        fields = []
+        for name in _DEFAULT_RECORD_FIELDS:
+            if name in value and isinstance(value[name], str):
+                fields.append(value[name])
+        return fields
     return []
 
 
@@ -40,7 +81,7 @@ def _default_fields(item):
     fields = _value_fields(item)
     if fields:
         return fields
-    raise TypeError("默认 key 仅支持字符串或含 text/ref 的 Mapping")
+    raise TypeError("默认 key 仅支持字符串或含 title/text/ref 字符串字段的 Mapping")
 
 
 def _key_value(item, key):
@@ -74,6 +115,9 @@ def _mapping_entries(items, key):
 
 def _entries(items, key):
     if isinstance(items, Mapping):
+        if getattr(items, "__asg_search_result__", False):
+            rows = items.get("results")
+            return _record_entries(rows if isinstance(rows, list) else [], key)
         return _mapping_entries(items, key)
     return _record_entries(list(items), key)
 
@@ -97,6 +141,16 @@ def _rank(query, items, key, threshold, limit):
     if limit is not None and limit < 0:
         raise ValueError("limit 必须是非负整数")
     fuzz, process = _rapidfuzz()
+
+    def score(s1, s2, *, score_cutoff=None):
+        if s1 == s2:
+            return 100.0
+        similarity = fuzz.WRatio(s1, s2, score_cutoff=score_cutoff)
+        # 完整子串保留局部匹配分，超过 90 的阈值仍要求整体相似度达标。
+        if s1 and s1 in s2 and (score_cutoff or 0) <= 90:
+            return max(90.0, similarity)
+        return similarity
+
     entries = _entries(items, key)
     choices, owners = _flatten_fields(entries)
     max_fields = max((len(fields) for _, fields in entries), default=1)
@@ -104,7 +158,7 @@ def _rank(query, items, key, threshold, limit):
     matches = process.extract(
         query,
         choices,
-        scorer=fuzz.WRatio,
+        scorer=score,
         processor=_normalize_text,
         limit=field_limit,
         score_cutoff=threshold,
@@ -127,14 +181,23 @@ def fuzzy_search(query, items, *, key=None, threshold=70, limit=10):
 
     参数:
         query: 要匹配的查询字符串。
-        items: 可迭代对象或映射；元素可为字符串或 Mapping，Mapping 输入按键名及
-            记录的 text/ref 字段匹配，返回其中原始值。
-        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 取 text 和 ref。
+        items: 可迭代对象或映射；元素可为字符串或 Mapping。Mapping 记录默认
+            匹配 title、text、ref 中存在的字符串字段（缺失或 None 忽略），
+            映射输入另匹配外层键名，返回其中原始值。
+        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 记录取 title、
+            text、ref 中存在的字符串字段（映射输入另含外层键名）；显式指定时
+            只匹配该字段。
         threshold: 最低相似度分数（0-100），默认 70。
         limit: 最多返回条数，默认 10。
 
     返回:
         按相似度从高到低排列的原对象列表，同分保持输入顺序。
+        规范化后完全相等按 100 分、作为完整子串出现至少按 90 分处理，
+        完全相等优先于包含子串，长摘要也能命中完整标题。
+
+    示例:
+        print(fuzzy_search('keyboard', [{'title': 'Keyboard'}], key='title'))
+        # 预期结果: [{'title': 'Keyboard'}]
     """
     return [item for _, item in _rank(query, items, key, threshold, limit)]
 
@@ -144,14 +207,23 @@ def fuzzy_match(query, items, *, key=None, threshold=70):
 
     参数:
         query: 要匹配的查询字符串。
-        items: 可迭代对象或映射；元素可为字符串或 Mapping，Mapping 输入按键名及
-            记录的 text/ref 字段匹配，返回其中原始值。
-        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 取 text 和 ref。
+        items: 可迭代对象或映射；元素可为字符串或 Mapping。Mapping 记录默认
+            匹配 title、text、ref 中存在的字符串字段（缺失或 None 忽略），
+            映射输入另匹配外层键名，返回其中原始值。
+        key: 可选字段名或取值函数；None 时字符串取自身，Mapping 记录取 title、
+            text、ref 中存在的字符串字段（映射输入另含外层键名）；显式指定时
+            只匹配该字段。
         threshold: 最低相似度分数（0-100），默认 70。
 
     返回:
         唯一最高分的原对象；无分数达到 threshold 时返回 None；
-        最高分并列时抛出 ValueError，请改用 fuzzy_search 查看候选。
+        规范化后完全相等按 100 分、作为完整子串出现至少按 90 分处理，
+        完全相等优先于包含子串，长摘要也能命中完整标题；
+        同等匹配最高分并列时抛出 ValueError，请改用 fuzzy_search 查看候选。
+
+    示例:
+        print(fuzzy_match('keyboard', [{'title': 'Keyboard'}], key='title'))
+        # 预期结果: {'title': 'Keyboard'}
     """
     scored = _rank(query, items, key, threshold, 2)
     if not scored:
@@ -299,20 +371,29 @@ def _parse_json(text):
     raise ValueError("文本中没有有效的 JSON 对象或数组")
 
 
-def _normalize_chinese_date(match):
-    year, month, day = (int(part) for part in match.groups())
-    return f"{year:04d}-{month:02d}-{day:02d}"
+def _date_candidates(text):
+    for match in _DATE_CN.finditer(text):
+        year, month, day = (int(part) for part in match.groups())
+        yield match.start(), year, month, day
+    for match in _ISO_DATE.finditer(text):
+        year, month, day = (int(part) for part in match.group(0).split("-"))
+        yield match.start(), year, month, day
+    for match in _YMD_SLASH_DOT.finditer(text):
+        yield match.start(), int(match.group(1)), int(match.group(3)), int(match.group(4))
+    for match in _DATE_EN.finditer(text):
+        month = _MONTHS[match.group(1).casefold()]
+        yield match.start(), int(match.group(3)), month, int(match.group(2))
 
 
 def _parse_date(text):
     from dateutil.parser import parse
 
-    normalized = _DATE_CN.sub(_normalize_chinese_date, text)
-    match = _ISO_DATE.search(normalized)
-    if match is None:
+    candidates = list(_date_candidates(text))
+    if not candidates:
         raise ValueError(f"无法解析日期：{text!r}")
+    _, year, month, day = min(candidates, key=lambda item: item[0])
     try:
-        return parse(match.group(0), fuzzy=True).date()
+        return parse(f"{year:04d}-{month:02d}-{day:02d}").date()
     except (OverflowError, TypeError, ValueError) as exc:
         raise ValueError(f"无法解析日期：{text!r}") from exc
 
@@ -343,12 +424,26 @@ def _find_ast_node(nodes, kind):
     return None
 
 
+def _ast_link(text, attrs):
+    url = attrs.get("url", "")
+    if "(" in url or ")" in url:
+        url = f"<{url}>"
+    title = attrs.get("title")
+    if title:
+        escaped = title.replace("\\", "\\\\").replace('"', '\\"')
+        return f'[{text}]({url} "{escaped}")'
+    return f"[{text}]({url})"
+
+
 def _ast_text(node):
     if not isinstance(node, dict):
         return ""
     children = node.get("children")
     if isinstance(children, list):
-        return "".join(_ast_text(child) for child in children)
+        text = "".join(_ast_text(child) for child in children)
+        if node.get("type") == "link":
+            return _ast_link(text, node.get("attrs") or {})
+        return text
     if node.get("type") == "text":
         return node.get("raw", "")
     return node.get("raw", "")
@@ -397,16 +492,23 @@ def _parse_table(text):
 
 
 def parse_text(text, kind):
-    """从文本提取 JSON、日期、数字或 Markdown 表格。
+    r"""从文本提取 JSON、日期、数字或 Markdown 表格。
 
     参数:
         text: 待解析的字符串。
         kind: 目标类型，必须是 "json"、"date"、"number" 或 "table"。
-            json 返回对象或数组；date 返回 datetime.date；number 返回 Decimal；
-            table 返回由 Markdown 表格得到的字典列表。
+            json 返回对象或数组；
+            date 提取日期并返回 datetime.date，支持年月日、ISO 日期、英文月份及年月日顺序的斜线或点号分隔格式。
+            number 提取首个数字并返回 Decimal，不进行单位换算。
+            table 提取 Markdown 表格并返回字典列表，要求包含表头和分隔行，单元格值均为字符串，保留 Markdown 链接。
 
     返回:
         解析结果；text 不是字符串、kind 不支持或无法解析时抛出 ValueError。
+
+    示例:
+        text = "| 名称 | 链接 |\n| --- | --- |\n| 苹果 | [官网](https://example.com) |"
+        print(parse_text(text, "table"))
+        # 预期结果: [{'名称': '苹果', '链接': '[官网](https://example.com)'}]
     """
     if not isinstance(text, str):
         raise ValueError("text 必须是字符串")

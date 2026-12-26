@@ -485,8 +485,8 @@ async function runMcpSearch(
   world.clearCalls();
   const reply = await callGatewaySearch(world.gateway.client, {
     query,
-    categories: "general",
-    num_results: 20,
+    categories: ["general"],
+    limit: 20,
   });
   assertActualCalls(world, query, mapping);
   return { reply, query };

@@ -35,13 +35,14 @@ function fakeMcpServer(): McpServer {
     {
       inputSchema: {
         query: z.string().optional(),
+        page: z.number().int().positive().optional(),
         image_path: z.string().optional(),
         language: z.string().optional(),
         safesearch: z.string().optional(),
-        categories: z.string().optional(),
-        engines: z.string().optional(),
+        categories: z.array(z.string()).optional(),
+        engines: z.array(z.string()).optional(),
         min_score: z.number().optional(),
-        num_results: z.number().optional(),
+        limit: z.number().optional(),
         recall_limit: z.number().optional(),
         fanout: z.number().optional(),
         match: z.enum(["fuzzy"]).optional(),
@@ -68,7 +69,7 @@ function fakeMcpServer(): McpServer {
     "fetch",
     {
       inputSchema: {
-        url: z.string(),
+        target: z.string(),
         max_chars: z.number().optional(),
         render: z.enum(["auto", "always", "never"]).optional(),
         source: z.string().optional(),
@@ -76,17 +77,23 @@ function fakeMcpServer(): McpServer {
     },
     async (args) => {
       lastCall = { tool: "fetch", args };
-      if (args.url.includes("fail")) {
+      if (args.target.endsWith("@")) {
+        return {
+          content: [{ type: "text" as const, text: "[OBJECT_INVALID_REF] 无效的对象引用" }],
+          isError: true,
+        };
+      }
+      if (args.target.includes("fail")) {
         return {
           content: [{ type: "text" as const, text: "[FETCH_BLOCKED] blocked by test" }],
           isError: true,
         };
       }
-      if (args.url.includes("plain")) {
+      if (args.target.includes("plain")) {
         // 普通正文可以以 [INFO] 开头，不应误判为数据面失败。
         return { content: [{ type: "text" as const, text: "[INFO] hello" }] };
       }
-      if (args.url.includes("fallback")) {
+      if (args.target.includes("fallback")) {
         return {
           content: [
             { type: "text" as const, text: "回退正文" },
@@ -178,9 +185,9 @@ describe("asg search / fetch 数据面命令", () => {
     const result = await asSearch(root, [
       "hello world",
       "--categories",
-      "news",
+      "news,general",
       "--engines",
-      "google",
+      "google,bing",
       "--language",
       "zh-CN",
       "--safesearch",
@@ -207,11 +214,11 @@ describe("asg search / fetch 数据面命令", () => {
     expect(typeof data.elapsed_ms).toBe("number");
     expect(JSON.parse(data.text)).toEqual({
       query: "hello world",
-      categories: "news",
-      engines: "google",
+      categories: ["news", "general"],
+      engines: ["google", "bing"],
       language: "zh-CN",
       safesearch: "1",
-      num_results: 5,
+      limit: 5,
       recall_limit: 20,
       fanout: 2,
       min_score: 0.4,
@@ -264,6 +271,22 @@ describe("asg search / fetch 数据面命令", () => {
     expect(lastCall).toBeUndefined();
   });
 
+  it("search 拒绝 --categories / --engines 的空项", async () => {
+    const root = makeRoot();
+    for (const [flag, value] of [
+      ["--categories", "news,"],
+      ["--engines", ",google"],
+      ["--engines", "google, "],
+    ] as const) {
+      await expect(asSearch(root, ["x", flag, value])).rejects.toMatchObject({
+        code: "UNEXPECTED",
+        exitCode: 2,
+        message: expect.stringContaining(flag),
+      });
+    }
+    expect(lastCall).toBeUndefined();
+  });
+
   it("search 拒绝超过 3 个 --variants", async () => {
     const root = makeRoot();
     await expect(asSearch(root, ["x", "--variants", "a,b,c,d"])).rejects.toMatchObject({
@@ -274,16 +297,31 @@ describe("asg search / fetch 数据面命令", () => {
     expect(lastCall).toBeUndefined();
   });
 
-  it("fetch 映射 url / max_chars", async () => {
+  it("fetch 映射 target / max_chars", async () => {
     const root = makeRoot();
     const result = await asFetch(root, ["https://example.com/a", "--max-chars", "123"]);
     const data = result.data as any;
 
     expect(data).toMatchObject({ tool: "fetch", ok: true, code: null, render: "auto" });
     expect(JSON.parse(data.text)).toEqual({
-      url: "https://example.com/a",
+      target: "https://example.com/a",
       max_chars: 123,
     });
+  });
+
+  it("fetch 把对象引用作为 target 发给 MCP 并透传稳定错误", async () => {
+    const root = makeRoot();
+    const refs = ["web@https://example.com/a", "file@" + "a".repeat(64), "plugin-a@item=1"];
+    for (const target of refs) {
+      const result = await asFetch(root, [target]);
+      expect(JSON.parse((result.data as any).text)).toEqual({ target });
+      expect(lastCall).toEqual({ tool: "fetch", args: { target } });
+    }
+    const failed = await asFetch(root, ["plugin-a@"]);
+    expect(failed.ok).toBe(false);
+    expect(failed.exitCode).toBe(1);
+    expect((failed.data as any).code).toBe("OBJECT_INVALID_REF");
+    expect(lastCall).toEqual({ tool: "fetch", args: { target: "plugin-a@" } });
   });
 
   it("fetch 映射 --render", async () => {
@@ -293,7 +331,7 @@ describe("asg search / fetch 数据面命令", () => {
 
     expect(data).toMatchObject({ tool: "fetch", ok: true, render: "always" });
     expect(JSON.parse(data.text)).toEqual({
-      url: "https://example.com/a",
+      target: "https://example.com/a",
       render: "always",
     });
   });
@@ -302,17 +340,17 @@ describe("asg search / fetch 数据面命令", () => {
     const root = makeRoot();
     const sourced = await asFetch(root, ["https://example.com/a", "--source", "builtin:web"]);
     expect(JSON.parse((sourced.data as any).text)).toEqual({
-      url: "https://example.com/a",
+      target: "https://example.com/a",
       source: "builtin:web",
     });
     expect(lastCall).toEqual({
       tool: "fetch",
-      args: { url: "https://example.com/a", source: "builtin:web" },
+      args: { target: "https://example.com/a", source: "builtin:web" },
     });
 
     const inline = await asFetch(root, ["https://example.com/b", "--source=plugin:one"]);
     expect(JSON.parse((inline.data as any).text)).toEqual({
-      url: "https://example.com/b",
+      target: "https://example.com/b",
       source: "plugin:one",
     });
 
@@ -368,14 +406,31 @@ describe("asg search / fetch 数据面命令", () => {
     expect(JSON.parse(data.text)).toEqual({
       query: "",
       image_path: path.resolve("./test.jpg"),
-      categories: "search_by_image",
+      categories: ["search_by_image"],
     });
+  });
+
+  it("search 将显式页码与搜索 ID 一同交给网关", async () => {
+    await asSearch(makeRoot(), ["saved-id", "--page", "3"]);
+    expect(lastCall).toEqual({ tool: "search", args: { query: "saved-id", page: 3 } });
+  });
+
+  it("search 拒绝非正或非整数 --page 且不调用网关", async () => {
+    const root = makeRoot();
+    for (const page of ["0", "-1", "1.5", "abc"]) {
+      await expect(asSearch(root, ["saved-id", "--page", page])).rejects.toMatchObject({
+        code: "UNEXPECTED",
+        exitCode: 2,
+        message: expect.stringContaining("--page"),
+      });
+    }
+    expect(lastCall).toBeUndefined();
   });
 
   it("只有 --categories 时允许空 query（如 weibo_hot）", async () => {
     const root = makeRoot();
     await asSearch(root, ["--categories", "weibo_hot"]);
-    expect(lastCall).toEqual({ tool: "search", args: { query: "", categories: "weibo_hot" } });
+    expect(lastCall).toEqual({ tool: "search", args: { query: "", categories: ["weibo_hot"] } });
   });
 
   it("-- 之后的 token 当作 query，不按选项解析", async () => {
@@ -413,7 +468,7 @@ describe("asg search / fetch 数据面命令", () => {
   it("fetch 的 -- 之后 URL 仍作为位置参数", async () => {
     const root = makeRoot();
     const result = await asFetch(root, ["--", "https://example.com/a"]);
-    expect(JSON.parse((result.data as any).text)).toEqual({ url: "https://example.com/a" });
+    expect(JSON.parse((result.data as any).text)).toEqual({ target: "https://example.com/a" });
   });
 
   it("单横线短选项按未知选项报错，且不调用网关", async () => {
@@ -476,7 +531,7 @@ describe("asg search / fetch 数据面命令", () => {
     await asSearch(root, ["x", "--fanout", "2", "--num-results", "3"]);
     expect(lastCall).toEqual({
       tool: "search",
-      args: { query: "x", num_results: 3, fanout: 2 },
+      args: { query: "x", limit: 3, fanout: 2 },
     });
   });
 
@@ -555,7 +610,11 @@ describe("asg search / fetch 数据面命令", () => {
     await expect(asSearch(root, ["x", "--fanout", "5"])).rejects.toMatchObject({ exitCode: 2 });
     await expect(asSearch(root, ["x", "--bogus"])).rejects.toMatchObject({ exitCode: 2 });
     await expect(asFetch(root, [])).rejects.toMatchObject({ exitCode: 2 });
-    await expect(asFetch(root, ["ftp://example.com"])).rejects.toMatchObject({ exitCode: 2 });
+    await expect(asFetch(root, ["ftp://example.com"])).rejects.toMatchObject({
+      exitCode: 2,
+      message: expect.stringContaining("http/https URL 或对象引用"),
+    });
+    await expect(asFetch(root, ["example.com"])).rejects.toMatchObject({ exitCode: 2 });
     await expect(asFetch(root, ["https://example.com", "--max-chars", "0"])).rejects.toMatchObject({
       exitCode: 2,
     });

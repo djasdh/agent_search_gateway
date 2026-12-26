@@ -97,7 +97,7 @@ export interface PythonToolResult {
   isError: boolean;
   stdout: string;
   stderr: string;
-  exitCode: unknown;
+  exit_code: unknown;
 }
 
 function probePython(command: string): boolean {
@@ -252,6 +252,7 @@ function catalogObjectCapability(
       type: object.type,
       searchable: object.searchable === true,
       ...(typeof object.description === "string" ? { description: object.description } : {}),
+      ...(Array.isArray(object.aliases) ? { aliases: object.aliases } : {}),
       ...(typeof object.ref_syntax === "string" ? { refSyntax: object.ref_syntax } : {}),
       ...(Array.isArray(object.examples) ? { examples: object.examples } : {}),
     },
@@ -633,7 +634,7 @@ export async function callPythonTool(client: Client, code: string): Promise<Pyth
     isError: raw.isError === true,
     stdout: structuredField(structured?.stdout),
     stderr: structuredField(structured?.stderr),
-    exitCode: structured?.exitCode,
+    exit_code: structured?.exit_code,
   };
 }
 

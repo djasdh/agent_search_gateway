@@ -108,7 +108,7 @@ repositories:
 
 - 必须非空；只允许 `tool` 为 `search` / `object` / `fetch`。
 - `search` 的 `sourceId` 与 `capability.category` 必须从正式能力目录（正式 ASG 的 `discover(tool="search")` 结果）提取，不得凭 manifest 或配置猜测；`capability` 必填 `category`、`requiresQuery`，可选 `description`、`aliases`、`examples`。
-- `object` 的 `sourceId` 必须等于 `adapterId`；`capability` 必填 `type`、`searchable`，可选 `description`、`refSyntax`、`examples`（由 manifest `ref_syntax` 转为 `refSyntax`）。
+- `object` 的 `sourceId` 必须等于 `adapterId`；`capability` 必填 `type`、`searchable`，可选 `description`、`aliases`、`refSyntax`、`examples`（manifest 的 `ref_syntax` 转为 `refSyntax`）。`aliases` 来自对应的 `objects[].aliases`，是元素非空的字符串数组，仅供该对象发现；不写入顶层 `objects` 或适配器别名。旧索引可省略。引用参数的含义和来源写在 `description` 中，配合引用模板和实际示例说明。
 - `fetch` 的 `capability` 必填 `name`，可选 `description`、`aliases`、`examples`。
 
 示意条目（虚构示例，非现有产物）：
@@ -140,8 +140,9 @@ repositories:
         "capability": {
           "type": "note",
           "searchable": false,
-          "description": "一条笔记",
-          "refSyntax": "example-notes@note=<id>",
+          "description": "读取一条笔记。id 是笔记编号，取自笔记搜索结果 ref 中 note= 后的值。",
+          "aliases": ["笔记详情", "手记"],
+          "refSyntax": "example-notes@note={id}",
           "examples": ["example-notes@note=42"]
         }
       },

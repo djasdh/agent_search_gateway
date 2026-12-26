@@ -5,6 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { TIMEOUT_MS } from "../src/python/session.js";
 import { closeGatewayRuntime, createServer, startHttpServer } from "../src/server.js";
 import type { Settings } from "../src/settings/index.js";
 import { createSilentLogger } from "./helpers/logger.js";
@@ -57,7 +58,8 @@ async function callPython(client: Client, code: string, timeoutMs?: number) {
 type PythonResult = Awaited<ReturnType<typeof callPython>>;
 function expectDone(result: PythonResult, stdout: string): void {
   expect(result.isError, result.text).toBe(false);
-  expect(result.structured).toEqual({ stdout, stderr: "", exitCode: 0 });
+  expect(result.structured).toEqual({ stdout, stderr: "", exit_code: 0 });
+  expect(result.structured).not.toHaveProperty("exitCode");
 }
 
 describe("HTTP /mcp python 工具", () => {
@@ -89,13 +91,53 @@ describe("HTTP /mcp python 工具", () => {
     expectDone(await callPython(client, code), "discover-host-ok\n");
   });
 
-  it("脚本异常与超时后同一会话仍可恢复执行", { timeout: 20_000 }, async () => {
-    expect((await callPython(client, "raise ValueError('boom')")).isError).toBe(true);
+  it("timeout_ms 支持超过默认 300000，并校验正整数与 Node 定时器溢出边界", { timeout: 20_000 }, async () => {
+    expect(TIMEOUT_MS).toBe(300_000);
+    expectDone(await callPython(client, "print('默认预算可用')"), "默认预算可用\n");
+    expectDone(await callPython(client, "print('过了默认值')", 300_001), "过了默认值\n");
+    expectDone(await callPython(client, "print('上限内')", 2_147_483_647), "上限内\n");
+    for (const timeoutMs of [2_147_483_648, 0, -1, 1.5]) {
+      const rejected = await callPython(client, "print('不应执行')", timeoutMs);
+      expect(rejected.isError, rejected.text).toBe(true);
+      expect(rejected.stdout).toBe("");
+    }
+  });
+
+  it("脚本异常仍返回成功工具结果、保留 stdout 与 traceback，超时后会话仍可恢复", { timeout: 20_000 }, async () => {
+    const failed = await callPython(client, "print('before')\nraise ValueError('boom')");
+    expect(failed.isError, failed.text).toBe(false);
+    expect(failed.structured).toMatchObject({ stdout: "before\n", exit_code: 1 });
+    expect(failed.structured).not.toHaveProperty("exitCode");
+    const stderr = String(failed.structured?.stderr ?? "");
+    expect(stderr).toContain("Traceback (most recent call last)");
+    expect(stderr).toContain("ValueError: boom");
+    expect(failed.stdout).toBe("before");
+    expect(failed.text).toContain("Python 退出码 1");
+    expect(failed.text).toContain("before");
+
+    const exited = await callPython(client, "import sys\nprint('partial')\nsys.exit(7)");
+    expect(exited.isError, exited.text).toBe(false);
+    expect(exited.structured).toEqual({ stdout: "partial\n", stderr: "", exit_code: 7 });
+    expect(exited.text).toContain("Python 退出码 7");
+
     expectDone(await callPython(client, "print('after-error')"), "after-error\n");
     const timed = await callPython(client, "import time\ntime.sleep(5)\nprint('late')", 200);
     expect(timed.isError).toBe(true);
     expect(timed.text.length).toBeGreaterThan(0);
     expectDone(await callPython(client, "print('after-timeout')"), "after-timeout\n");
+  });
+
+  it("解释器启动失败属于工具错误而不是脚本退出码", { timeout: 20_000 }, async () => {
+    try {
+      vi.stubEnv("ASG_PYTHON", join(DOWNLOAD_DIR, "missing-python"));
+      const failed = await callPython(client, "print('should-not-run')");
+      expect(failed.isError).toBe(true);
+      expect(failed.structured).toBeUndefined();
+      expect(failed.text).toMatch(/无法启动 Python 子进程/);
+    } finally {
+      vi.stubEnv("ASG_PYTHON", PYTHON);
+    }
+    expectDone(await callPython(client, "print('after-launch-failure')"), "after-launch-failure\n");
   });
 
   it("并发同名文件使用不同 cwd 且结束后清理", { timeout: 20_000 }, async () => {
@@ -104,7 +146,7 @@ describe("HTTP /mcp python 工具", () => {
     const results = await Promise.all([callPython(client, code), callPython(client, code)]);
     const cwds = results.map((result) => {
       expect(result.isError, result.text).toBe(false);
-      expect(result.structured).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(result.structured).toMatchObject({ stderr: "", exit_code: 0 });
       return result.stdout;
     });
     expect(cwds[0]).not.toBe(cwds[1]);
@@ -124,6 +166,53 @@ describe("HTTP /mcp python 工具", () => {
       `assert resolved['ref'] == ${JSON.stringify(ref)}, resolved\nprint(resolved['ref'])`);
     expect(resolved.isError, resolved.text).toBe(false);
     expect(resolved.stdout).toBe(ref);
+  });
+
+  it("publish 改为不同文件名同内容仍复用同一 file@ 且可跨调用读取", { timeout: 20_000 }, async () => {
+    const first = await callPython(client, "import pathlib\n" +
+      "pathlib.Path('same.txt').write_text('hello publish', encoding='utf-8')\n" +
+      "print(publish('same.txt')['ref'])");
+    expect(first.isError, first.text).toBe(false);
+    const ref = first.stdout;
+    const second = await callPython(client, "import pathlib\n" +
+      "pathlib.Path('same-copy.png').write_text('hello publish', encoding='utf-8')\n" +
+      `published = publish('same-copy.png')\nassert published['ref'] == ${JSON.stringify(ref)}, published\n` +
+      `resolved = resolve(${JSON.stringify(ref)})\nassert resolved['type'] == 'file', resolved\nprint(published['ref'])`);
+    expect(second.isError, second.text).toBe(false);
+    expect(second.stdout).toBe(ref);
+  });
+
+  it("publish 失败向 Python 暴露稳定 AsgError.code", { timeout: 20_000 }, async () => {
+    const code = [
+      "import json, os, pathlib",
+      "from asg import publish",
+      "codes = {}",
+      "def check(label, fn):",
+      "    try:",
+      "        fn()",
+      "    except RuntimeError as exc:",
+      "        assert type(exc).__name__ == 'AsgError', (label, type(exc).__name__)",
+      "        codes[label] = exc.code",
+      "    else:",
+      "        raise AssertionError(label + ' 未失败')",
+      "pathlib.Path('folder').mkdir()",
+      "check('missing', lambda: publish('nope.txt'))",
+      "check('outside', lambda: publish('../outside.txt'))",
+      "check('directory', lambda: publish('folder'))",
+      "if hasattr(os, 'symlink'):",
+      "    pathlib.Path('real.txt').write_text('x', encoding='utf-8')",
+      "    os.symlink('real.txt', 'link.txt')",
+      "    check('symlink', lambda: publish('link.txt'))",
+      "print(json.dumps(codes, sort_keys=True))",
+    ].join("\n");
+    const result = await callPython(client, code);
+    expect(result.isError, result.text).toBe(false);
+    expect(JSON.parse(result.stdout)).toEqual({
+      directory: "PUBLISH_NOT_REGULAR_FILE",
+      missing: "PUBLISH_NOT_FOUND",
+      outside: "PUBLISH_OUTSIDE_CWD",
+      ...(process.platform === "win32" ? {} : { symlink: "PUBLISH_NOT_REGULAR_FILE" }),
+    });
   });
 
   it("已配置 Bearer token 时 python 仍受现有鉴权保护", { timeout: 20_000 }, async () => {

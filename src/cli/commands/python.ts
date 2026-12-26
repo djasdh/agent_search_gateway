@@ -123,7 +123,24 @@ function finishRun(
     return { data: { exit_code: output.exitCode }, human: "", exitCode: output.exitCode };
   }
   if (output.stderr) process.stderr.write(output.stderr);
-  const data = { exit_code: output.exitCode, stdout: output.stdout, stderr: output.stderr };
+  const data = {
+    exit_code: output.exitCode,
+    stdout: output.stdout,
+    stderr: output.stderr,
+    ...(output.truncated
+      ? {
+          truncated: output.truncated,
+          total_chars: output.total_chars,
+          returned_chars: output.returned_chars,
+          stdout_truncated: output.stdout_truncated,
+          stdout_total_chars: output.stdout_total_chars,
+          stdout_returned_chars: output.stdout_returned_chars,
+          stderr_truncated: output.stderr_truncated,
+          stderr_total_chars: output.stderr_total_chars,
+          stderr_returned_chars: output.stderr_returned_chars,
+        }
+      : {}),
+  };
   if (output.exitCode === 0) return { data, human: "", exitCode: 0 };
   const error = aborted
     ? { code: "PYTHON_ABORTED", message: "Python 执行已取消" }

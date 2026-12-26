@@ -106,7 +106,10 @@ interface FetchCapabilityRow extends BaseCapabilityRow {
 type CapabilityRow = SearchCapabilityRow | FetchCapabilityRow;
 
 interface CapabilityPayload {
+  page: number;
+  page_size: number;
   total: number;
+  total_pages: number;
   results: CapabilityRow[];
   [key: string]: unknown;
 }
@@ -733,10 +736,11 @@ function expectCapabilityToolSchema(tool: { description?: string; inputSchema: u
   const props = schema.properties ?? {};
   const required = schema.required ?? [];
   expect(schema.type).toBe("object");
-  expect(Object.keys(props).sort()).toEqual(["limit", "match", "query", "tool"]);
-  expectOptionalFields(required, ["limit", "match", "query", "tool"]);
+  expect(Object.keys(props).sort()).toEqual(["limit", "match", "page", "query", "tool"]);
+  expectOptionalFields(required, ["limit", "match", "page", "query", "tool"]);
   expect(props.query).toMatchObject({ type: "string" });
   expect(props.limit).toMatchObject({ type: "integer", minimum: 1, maximum: 50 });
+  expect(props.page).toMatchObject({ type: "integer", minimum: 1 });
   expectEnumProperty(props.match, ["exact", "regex", "fuzzy"]);
   expectEnumProperty(props.tool, ["search", "fetch", "object"]);
 }
@@ -747,17 +751,23 @@ function expectSearchToolContract(tool: { description?: string; inputSchema: unk
     "categories",
     "engines",
     "fanout",
+    "fields",
     "image_path",
     "language",
+    "limit",
     "match",
     "min_score",
-    "num_results",
+    "page",
     "query",
     "recall_limit",
     "safesearch",
     "scope",
+    "timeout_ms",
     "variants",
   ]);
+  expect(props.engines).toMatchObject({ type: "array", minItems: 1, items: { type: "string" } });
+  expect(props.categories).toMatchObject({ type: "array", minItems: 1, items: { type: "string" } });
+  expect(props.limit).toMatchObject({ type: "integer", minimum: 1 });
   const description = tool.description ?? "";
   expect(description).toContain("search_capabilities");
   expect(description).not.toMatch(
@@ -765,8 +775,65 @@ function expectSearchToolContract(tool: { description?: string; inputSchema: unk
   );
 }
 
+const BULK_PLUGIN_ID = "bulk_pages";
+const BULK_SOURCE_ID = "gateway.search:bulkpages";
+const BULK_PLUGIN_SOURCE = [
+  "export const engine = {",
+  "  id: 'gateway.search:bulkpages',",
+  "  group: 'gateway.search',",
+  "  name: 'bulkpages',",
+  "  kind: 'gateway',",
+  "  displayName: '批量分页源',",
+  "  description: 'bulk-page 测试源',",
+  "  capabilities: () => Array.from({ length: 54 }, (_, index) => {",
+  "    const suffix = String(index + 1).padStart(2, '0');",
+  "    return {",
+  "      category: 'bulk_' + suffix,",
+  "      own: true,",
+  "      requiresQuery: true,",
+  "      description: 'bulk-page 能力 ' + suffix,",
+  "      examples: ['bulk-page ' + suffix],",
+  "    };",
+  "  }),",
+  "  available: () => true,",
+  "  enabled: () => true,",
+  "  runtime: { kind: 'search', async search() { throw new Error('BULK_SHOULD_NOT_BE_CALLED'); } },",
+  "};",
+  "",
+].join("\n");
+
+async function setupBulkGateway(): Promise<GatewayHandle> {
+  const root = createTempRoot("asg-capability-bulk-");
+  defer(() => removeTempRoot(root));
+  writePlugin(
+    root,
+    BULK_PLUGIN_ID,
+    {
+      id: BULK_PLUGIN_ID,
+      name: "批量分页插件",
+      version: "1.0.0",
+      api_version: 2,
+      provides: ["search"],
+      entry: "index.mjs",
+      search_engines: [
+        { id: BULK_SOURCE_ID, name: "批量分页源", description: "bulk-page 测试源" },
+      ],
+    },
+    BULK_PLUGIN_SOURCE,
+  );
+  const port = await getFreeLoopbackPort();
+  const loaded = loadGatewayConfig(root, buildGatewayConfig(root, port, {}));
+  const plugins = await loadExtensions(root, { extensionConfig: loaded.settings.extensions });
+  expect(plugins.errors).toEqual([]);
+  const providers = vi.spyOn(engineRegistry, "allProviders").mockReturnValue(plugins.engines);
+  defer(() => providers.mockRestore());
+  const gateway = await startGateway(loaded, plugins.engines);
+  defer(() => gateway.close());
+  return gateway;
+}
+
 describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
-  it("listTools 暴露 search_capabilities 并约束可选 query/match/tool/limit，search 参数含 match/variants 且文案指向发现工具、不硬编码平台", async () => {
+  it("listTools 暴露 search_capabilities 并约束可选 query/match/tool/limit/page，search 参数含 match/variants 且文案指向发现工具、不硬编码平台", async () => {
     const gateway = await setupEmptyGateway();
     const listed = await gateway.client.listTools();
     expect(listed.tools.map((tool) => tool.name).sort()).toEqual([
@@ -1228,8 +1295,8 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
 
     const mcpSearch = await callGatewaySearch(fixture.gateway.client, {
       query: "cap-mcp",
-      categories: mcpRow.capability.category,
-      engines: mcpRow.sourceId,
+      categories: [mcpRow.capability.category],
+      engines: [mcpRow.sourceId],
     });
     expect(mcpSearch.isError, mcpSearch.text).toBe(false);
     expect(mcpSearch.text).toContain("vendor summary cap-mcp");
@@ -1241,8 +1308,8 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
 
     const searxSearch = await callGatewaySearch(fixture.gateway.client, {
       query: "cap-searx",
-      categories: searxRow.capability.category,
-      engines: searxRow.sourceId,
+      categories: [searxRow.capability.category],
+      engines: [searxRow.sourceId],
     });
     expect(searxSearch.isError, searxSearch.text).toBe(false);
     expect(searxSearch.text).toContain("searx summary cap-searx");
@@ -1250,8 +1317,8 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
 
     const pluginSearch = await callGatewaySearch(fixture.gateway.client, {
       query: "cap-plugin",
-      categories: pluginRow.capability.category,
-      engines: pluginRow.sourceId,
+      categories: [pluginRow.capability.category],
+      engines: [pluginRow.sourceId],
     });
     expect(pluginSearch.isError, pluginSearch.text).toBe(false);
     expect(pluginSearch.text).toContain("GUIDE_HIT:cap-plugin:couple_date");
@@ -1263,7 +1330,7 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     const fetchUrl = `https://${FETCH_HOST}/cap-fetch`;
     const fetched = await fixture.gateway.client.callTool({
       name: "fetch",
-      arguments: { url: fetchUrl },
+      arguments: { target: fetchUrl },
     });
     const fetchText = textOf(fetched);
     expect(fetched.isError, fetchText).not.toBe(true);
@@ -1313,6 +1380,93 @@ describe("MCP 能力发现契约（真实 listTools / callTool）", () => {
     expect(JSON.stringify(bySecret.payload)).not.toContain(FAKE_PLUGIN_SECRET);
     expectConciseText(bySecret);
   });
+  it("search_capabilities 分页可枚举超过 50 项能力，末页、空结果与越界提示明确", async () => {
+    const gateway = await setupBulkGateway();
+    const client = gateway.client;
+    const first = await callCapabilities(client, { tool: "search", limit: 50 });
+    expect(first.payload).toMatchObject({
+      page: 1,
+      page_size: 50,
+      total: 54,
+      total_pages: 2,
+    });
+    expect(first.payload.results).toHaveLength(50);
+    expect(first.text).toContain("第 1/2 页");
+    const second = await callCapabilities(client, { tool: "search", limit: 50, page: 2 });
+    expect(second.payload).toMatchObject({
+      page: 2,
+      page_size: 50,
+      total: 54,
+      total_pages: 2,
+    });
+    expect(second.payload.results).toHaveLength(4);
+    expect(second.text).toContain("第 2/2 页");
+    const categories = [...first.payload.results, ...second.payload.results].map((row) =>
+      row.tool === "search" ? row.capability.category : row.capability.name,
+    );
+    expect(new Set(categories).size).toBe(54);
+
+    const defaultPage = await callCapabilities(client, { tool: "search" });
+    expect(defaultPage.payload).toMatchObject({
+      page: 1,
+      page_size: 10,
+      total: 54,
+      total_pages: 6,
+    });
+
+    const filteredRows: CapabilityRow[] = [];
+    for (let page = 1; page <= 3; page += 1) {
+      const reply = await callCapabilities(client, {
+        query: "bulk-page",
+        match: "regex",
+        tool: "search",
+        limit: 20,
+        page,
+      });
+      expect(reply.payload).toMatchObject({
+        page,
+        page_size: 20,
+        total: 54,
+        total_pages: 3,
+      });
+      filteredRows.push(...reply.payload.results);
+    }
+    expect(filteredRows).toHaveLength(54);
+    expect(
+      new Set(filteredRows.map((row) => (row.tool === "search" ? row.capability.category : ""))).size,
+    ).toBe(54);
+
+    const noMatch = await callCapabilities(client, {
+      query: "no-such-bulk",
+      tool: "search",
+      limit: 10,
+    });
+    expect(noMatch.payload).toEqual({
+      page: 1,
+      page_size: 10,
+      total: 0,
+      total_pages: 1,
+      results: [],
+    });
+    expect(noMatch.text).toMatch(/共 0 条能力/);
+    expect(noMatch.text).toContain("未找到匹配的能力");
+
+    const outOfRange = await client.callTool({
+      name: "search_capabilities",
+      arguments: { tool: "search", limit: 50, page: 3 },
+    });
+    const errorText = textOf(outOfRange);
+    expect(outOfRange.isError, errorText).toBe(true);
+    expect(errorText).toContain("CAPABILITY_PAGE_OUT_OF_RANGE");
+    expect(errorText).toContain("页码 3 超出");
+    expect(outOfRange.structuredContent).toBeUndefined();
+
+    for (const args of [{ page: 0 }, { page: -1 }, { page: 1.5 }, { limit: 51 }, { limit: 0 }]) {
+      const invalid = await client.callTool({ name: "search_capabilities", arguments: args });
+      expect(invalid.isError).toBe(true);
+    }
+  });
+
 });
 
 function expectJsonFreeOfSecrets(reply: CapabilityCall, secrets: readonly string[]): void {

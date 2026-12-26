@@ -1,8 +1,8 @@
 import type { SourceCatalog } from "../engines/source-catalog.js";
-import type { CleanedResult } from "./clean.js";
 import type { PublishResult } from "./image-publish.js";
 import type { SourceExecutionMetric } from "./metrics.js";
 import { renderSearchMarkdown } from "./render.js";
+import { saveSearchPages } from "./pagination.js";
 import type { RoutePlan } from "./routing.js";
 import type { ScheduledSourceOutcome, ScheduleResult } from "./scheduler.js";
 import {
@@ -309,10 +309,19 @@ function skipDescription(metric: SourceExecutionMetric): string {
   return skipReasonText(metric.skipReason);
 }
 
+function missingCredentialsHint(catalog: SourceCatalog, sourceId: string): string {
+  const names = catalog.byId.get(sourceId)?.missingCredentials;
+  if (!names || names.length === 0) return "";
+  return `，缺少凭据：${names.join("、")}`;
+}
+
 function skippedReasonLine(catalog: SourceCatalog, metric: SourceExecutionMetric): string {
   const label = catalog.byId.get(metric.sourceId)?.displayName ?? metric.sourceId;
   const category = metric.status === "timeout" ? "timeout" : skipCategory(metric.skipReason);
-  return `${label}：${skipDescription(metric)}（${category}，已跳过）`;
+  const credentials = metric.skipReason === "missing_credentials"
+    ? missingCredentialsHint(catalog, metric.sourceId)
+    : "";
+  return `${label}：${skipDescription(metric)}${credentials}（${category}，已跳过）`;
 }
 
 function failureReasons(
@@ -483,7 +492,10 @@ function sourceNotes(outcomes: readonly ScheduledSourceOutcome[]): string[] {
 function participationNote(catalog: SourceCatalog, metric: SourceExecutionMetric): string {
   const label = catalog.byId.get(metric.sourceId)?.displayName ?? metric.sourceId;
   const category = metric.status === "timeout" ? "timeout" : skipCategory(metric.skipReason);
-  return `${label} 未参与本次搜索（${skipDescription(metric)}，${category}）；以下结果不含 ${label}。`;
+  const credentials = metric.skipReason === "missing_credentials"
+    ? missingCredentialsHint(catalog, metric.sourceId)
+    : "";
+  return `${label} 未参与本次搜索（${skipDescription(metric)}${credentials}，${category}）；以下结果不含 ${label}。`;
 }
 
 function failedSuccessNote(
@@ -517,12 +529,21 @@ function skippedRelevantSuccessNote(
   return participationNote(catalog, metric);
 }
 
+function optionalAutoSkip(metric: SourceExecutionMetric): boolean {
+  if (metric.role === "explicit") return false;
+  return metric.skipReason === "missing_credentials" || metric.skipReason === "unavailable";
+}
+
+function reportedSkippedRelevant(view: ScheduledView): SourceExecutionMetric[] {
+  return view.skippedRelevant.filter((metric) => !optionalAutoSkip(metric));
+}
+
 function buildSuccessNotes(catalog: SourceCatalog, view: ScheduledView): string[] {
   return [
     ...view.failed
       .map((outcome) => failedSuccessNote(catalog, outcome))
       .filter((note): note is string => note !== undefined),
-    ...view.skippedRelevant
+    ...reportedSkippedRelevant(view)
       .map((metric) => skippedRelevantSuccessNote(catalog, metric))
       .filter((note): note is string => note !== undefined),
     ...view.timedOutUncalled.map((metric) => participationNote(catalog, metric)),
@@ -555,7 +576,26 @@ function zeroResultFilterNote(params: SearchParams): string | undefined {
   if (engines.length > 0) parts.push(`engines=${engines.join(",")}`);
   if (categories.length > 0) parts.push(`categories=${categories.join(",")}`);
   if (parts.length === 0) return undefined;
-  return `> 注：已按 ${parts.join(" / ")} 过滤；0 结果可能是该来源未启用或无匹配。`;
+  return `注：已按 ${parts.join(" / ")} 过滤；0 结果可能是该来源未启用或无匹配。`;
+}
+
+function siteConstraintNotes(hits: RankedHits): string[] {
+  const { domains, invalidTokens, keptCount, filteredCount } = hits.siteFilter;
+  const notes: string[] = [];
+  if (domains.length > 0) {
+    if (keptCount === 0) {
+      notes.push(`没有符合 site: ${domains.join(", ")} 主机名约束的结果（无匹配）。`);
+    } else {
+      const detail = filteredCount > 0 ? `，已过滤 ${filteredCount} 条不匹配结果` : "";
+      notes.push(`已执行 site: 主机名约束（${domains.join(", ")}）${detail}。`);
+    }
+  }
+  if (invalidTokens.length > 0) {
+    notes.push(
+      `无法识别 site: 约束语法（${invalidTokens.join(", ")}），不支持该写法，未执行对应主机名过滤。`,
+    );
+  }
+  return notes;
 }
 
 interface Presentation {
@@ -563,46 +603,93 @@ interface Presentation {
   notes: readonly string[];
 }
 
+function renderWarnings(warnings: readonly string[]): string {
+  return warnings.map((note) => `> ${note}`).join("\n>\n");
+}
+
+/** 必要警告统一为纯文本：展示时按原 Markdown 引用块渲染，并随结果结构化交付。 */
+function deliveryWarnings(
+  prepared: PreparedSearch,
+  hits: RankedHits,
+  notes: readonly string[],
+): string[] {
+  const warnings = [...notes];
+  if (hits.ranked.length === 0) {
+    const filterNote = zeroResultFilterNote(prepared.shape.effParams);
+    if (filterNote !== undefined) warnings.push(filterNote);
+  }
+  return warnings;
+}
+
+function renderPage(
+  scope: RequestScope,
+  prepared: PreparedSearch,
+  hits: RankedHits,
+  presentation: Presentation,
+  results: RankedHits["ranked"],
+  offset: number,
+  warnings: readonly string[],
+): string {
+  const rendered = renderSearchMarkdown({
+    query: presentation.displayQuery,
+    display: offset === 0 ? hits.display : undefined,
+    offset,
+    maxResultChars: scope.runtime.deps.search.max_result_chars,
+    results,
+    latencyMs: hits.latencyMs,
+    skipped: hits.blockedCount,
+    cappedAt: prepared.requested > prepared.limit ? prepared.limit : undefined,
+    availableCount: scope.runtime.searchDeps.pageStore ? undefined : hits.candidateCount,
+  });
+  return warnings.length > 0 ? `${rendered}\n\n${renderWarnings(warnings)}` : rendered;
+}
+
 function renderDelivery(
   scope: RequestScope,
   prepared: PreparedSearch,
   hits: RankedHits,
   presentation: Presentation,
-): { text: string; renderMs: number } {
-  const tRender = performance.now();
-  const rendered = renderSearchMarkdown({
-    query: presentation.displayQuery,
-    display: hits.display,
-    maxResultChars: scope.runtime.deps.search.max_result_chars,
-    results: hits.ranked,
-    latencyMs: hits.latencyMs,
-    skipped: hits.blockedCount > 0 ? hits.blockedCount : undefined,
-    cappedAt: prepared.requested > prepared.limit ? prepared.limit : undefined,
-    availableCount: hits.candidateCount,
-  });
-  let text = presentation.notes.length > 0
-    ? `${rendered}\n\n${presentation.notes.map((note) => `> ${note}`).join("\n>\n")}`
-    : rendered;
-  const filterNote = hits.ranked.length === 0
-    ? zeroResultFilterNote(prepared.shape.effParams)
-    : undefined;
-  if (filterNote) text = `${text}\n\n${filterNote}`;
-  return { text, renderMs: performance.now() - tRender };
+  partial: boolean,
+): SearchOutcome {
+  const warnings = deliveryWarnings(prepared, hits, presentation.notes);
+  const render = (results: RankedHits["ranked"], offset: number) =>
+    renderPage(scope, prepared, hits, presentation, results, offset, warnings);
+  const store = scope.runtime.searchDeps.pageStore;
+  if (!store) {
+    return { ok: true, text: render(hits.ranked, 0), results: hits.ranked, partial, warnings };
+  }
+  const stored = saveSearchPages(
+    store,
+    hits.allRanked ?? hits.ranked,
+    prepared.limit,
+    render,
+    partial,
+    hits.display,
+    warnings,
+  );
+  if (!stored.ok) {
+    return {
+      ok: false,
+      ...(stored.code !== undefined ? { code: stored.code } : {}),
+      text: stored.text,
+    };
+  }
+  return { ...stored, results: hits.ranked };
 }
 
 function allResultsFiltered(
-  ranked: readonly CleanedResult[],
+  hits: RankedHits,
   successful: readonly ScheduledSourceOutcome[],
 ): boolean {
-  if (ranked.length !== 0) return false;
+  if (hits.ranked.length !== 0) return false;
   if (successful.length === 0) return false;
-  if (!successful.every((outcome) => outcome.cleaned.results.length === 0)) return false;
+  if (hits.candidateCount !== 0) return false;
   return successful.some((outcome) => outcome.rawCount > 0);
 }
 
 function deliveryIncomplete(view: ScheduledView, timedOut: boolean): boolean {
   if (view.failed.length > 0) return true;
-  if (view.skippedRelevant.length > 0) return true;
+  if (reportedSkippedRelevant(view).length > 0) return true;
   if (view.timedOutUncalled.length > 0) return true;
   return timedOut;
 }
@@ -634,16 +721,22 @@ async function deliverSuccess(state: DeliveryState): Promise<SearchOutcome> {
   }
   const notes = buildSuccessNotes(catalog, view);
   if (budget.canceled) return canceledOutcome("cancelled", budget.totalMs, metrics.extra);
+  const incomplete = deliveryIncomplete(view, budget.timedOut);
   if (budget.timedOut) notes.unshift("请求预算已耗尽，结果可能不完整。");
-  else if (deliveryIncomplete(view, false)) notes.unshift("本次结果不完整（部分源失败或未完成）。");
-  notes.push(...state.unavailableUpstreamNotes);
+  else if (incomplete) notes.unshift("本次结果不完整（部分源失败或未完成）。");
   notes.push(...state.reverseNotes);
+  notes.push(...siteConstraintNotes(hits));
   const displayQuery = displayQueryFor(prepared);
   metrics.extra.query = displayQuery;
-  const rendered = renderDelivery(scope, prepared, hits, { displayQuery, notes });
-  metrics.extra.renderMs = rendered.renderMs;
-  const incomplete = deliveryIncomplete(view, budget.timedOut);
-  const allFiltered = allResultsFiltered(hits.ranked, view.successful);
+  const tRender = performance.now();
+  const rendered = renderDelivery(scope, prepared, hits, { displayQuery, notes }, incomplete);
+  metrics.extra.renderMs = performance.now() - tRender;
+  if (!rendered.ok) {
+    metrics.extra.outcome = "exception";
+    metrics.extra.errorCode = rendered.code;
+    return rendered;
+  }
+  const allFiltered = allResultsFiltered(hits, view.successful);
   metrics.extra.finalCount = hits.ranked.length;
   metrics.extra.resultSources = resultSourcesOf(hits.ranked);
   metrics.extra.incomplete = incomplete;
@@ -652,7 +745,7 @@ async function deliverSuccess(state: DeliveryState): Promise<SearchOutcome> {
   runtime.logger.debug(
     `search done (unified): requestId=${metrics.requestId} (${hits.ranked.length}/${hits.rawCount} results, ${hits.blockedCount} blocked)`,
   );
-  return { ok: true, text: rendered.text, results: hits.ranked };
+  return rendered;
 }
 
 // ---- 交付主入口 ----
@@ -683,7 +776,7 @@ export async function deliverSearch(
   if (scheduled.canceled) {
     return canceledOutcome("cancelled", budget.totalMs, metrics.extra);
   }
-  if (scheduled.timedOut && view.successful.length === 0 && deadlineOnlyFailure(view)) {
+  if (scheduled.timedOut && !view.usable && deadlineOnlyFailure(view)) {
     return canceledOutcome("budget", budget.totalMs, metrics.extra);
   }
   if (shouldReportFailure(view)) return deliverFailure(state);

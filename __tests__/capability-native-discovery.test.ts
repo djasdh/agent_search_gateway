@@ -50,6 +50,28 @@ type CapabilityRow = {
 };
 
 describe("本地能力发现：原生商业源与共享状态可用性", () => {
+  it("对象别名在本地检索前脱敏并清洗控制字符，不调用 resolve", async () => {
+    const secrets = defaultSecrets();
+    const secret = "private-alias-secret";
+    secrets.extensions = { notes: { cookie: secret } };
+    const plugin: ObjectPlugin = {
+      pluginId: "notes",
+      objects: [{ type: "note", schema: {}, aliases: ["手写\t记录", secret], ref_syntax: "notes@note=<id>" }],
+      resolve: vi.fn(),
+    };
+    const lookup = (query: string) => searchCapabilityCatalog({
+      settings: defaultSettings(), secrets, logger, query, match: "exact", tool: "object",
+      objectPlugins: new Map([[plugin.pluginId, plugin]]),
+    });
+    const found = await lookup("手写 记录");
+    expect(found.structuredContent.results[0]).toMatchObject({
+      capability: { type: "note", aliases: ["手写 记录", "[REDACTED]"] },
+    });
+    expect((await lookup(secret)).structuredContent.total).toBe(0);
+    expect(found.text).toContain("notes@note=<id>");
+    expect(plugin.resolve).not.toHaveBeenCalled();
+  });
+
   it("隐藏禁用的原生商业搜索/抓取源，保留 builtin:web、插件、对象与旧非商业元数据", async () => {
     const settings = defaultSettings();
     const secrets = defaultSecrets();
@@ -217,6 +239,33 @@ describe("本地能力发现：原生商业源与共享状态可用性", () => {
     expect(rows.some((row) => row.sourceId === "gateway.upstream:deepseek")).toBe(false);
   });
 
+  it("Python discover 只在显式启用时使用共享向量服务，精确请求保持本地", async () => {
+    const settings = defaultSettings();
+    settings.embedding.enabled = true;
+    const embed = vi.fn(async (texts: string[]) => ({
+      ok: true as const, dim: 2, vectors: texts.map(() => new Float32Array([1, 0])),
+    }));
+    const plugin: ObjectPlugin = {
+      pluginId: "photos", objects: [{ type: "album", schema: {}, description: "相册" }], resolve: vi.fn(),
+    };
+    const bridge = createGatewayPythonBridge({
+      settings, secrets: defaultSecrets(), logger, cwd: process.cwd(),
+      services: {
+        semantic: { provider: { name: "fake", model: "mock", embed, probe: vi.fn(), dim: vi.fn() } },
+        searchService: { search: vi.fn() }, fetchService: { fetch: vi.fn(), resolve: vi.fn() },
+        fetchStore: {} as never, extensions: { registry: { list: () => [] }, objects: new Map([[plugin.pluginId, plugin]]), adapters: {} as never },
+      },
+    });
+    const lookup = (query: string) => bridge("discover", { query, tool: "object" }, new AbortController().signal);
+    expect(await lookup("影集")).toMatchObject({ total: 0, results: [] });
+    settings.embedding.discovery = true;
+    expect(await lookup("photos:album")).toMatchObject({ total: 1, results: [{ sourceId: "photos" }] });
+    expect(embed).not.toHaveBeenCalled();
+    expect(await lookup("影集")).toMatchObject({ total: 1, results: [{ sourceId: "photos" }] });
+    expect(embed).toHaveBeenCalledTimes(2);
+    expect(plugin.resolve).not.toHaveBeenCalled();
+  });
+
   it("Python 桥接的本地 discover 复用注入的 SourceState 与原生抓取目录", async () => {
     const settings = defaultSettings();
     const secrets = defaultSecrets();
@@ -249,11 +298,14 @@ describe("本地能力发现：原生商业源与共享状态可用性", () => {
         sourceState: state,
       },
     });
-    const rows = (await bridge(
+    const payload = (await bridge(
       "discover",
       { tool: "fetch", limit: 50 },
       new AbortController().signal,
-    )) as CapabilityRow[];
+    )) as { page: number; page_size: number; total: number; total_pages: number; results: CapabilityRow[] };
+    expect(payload).toMatchObject({ page: 1, page_size: 50, total_pages: 1 });
+    expect(payload.total).toBe(payload.results.length);
+    const rows = payload.results;
     const tavily = rows.find((row) => row.sourceId === "native:tavily");
     expect(tavily).toMatchObject({ tool: "fetch", available: false });
     expect(tavily?.capability.description).toContain("普通网页正文");
@@ -261,5 +313,119 @@ describe("本地能力发现：原生商业源与共享状态可用性", () => {
       available: true,
     });
     expect(rows.some((row) => row.sourceId === "builtin:web")).toBe(true);
+  });
+
+  it("默认 fuzzy 精确命中 exa 与 searxng 的 ID、名称或别名时只返回对应来源，共享别名返回全部精确来源", async () => {
+    const settings = defaultSettings();
+    const secrets = defaultSecrets();
+    settings.search.exa.enabled = true;
+    secrets.search.exa.api_key = "exa-secret";
+    settings.search.sources = {
+      searx: {
+        type: "searxng",
+        url: "http://searxng.invalid",
+        timeout_ms: 1000,
+        display_name: "SearXNG 聚合",
+        description: "包含 exa 字样的公开说明，避免模糊匹配串源",
+        aliases: ["searx_alias", "多源共享别名"],
+      },
+      mirror: {
+        type: "searxng",
+        url: "http://mirror.invalid",
+        timeout_ms: 1000,
+        display_name: "镜像搜索",
+        aliases: ["多源共享别名"],
+      },
+    };
+    const state = newState();
+    const options = {
+      settings,
+      secrets,
+      logger,
+      sourceState: state,
+      tool: "search" as const,
+      limit: 50,
+    };
+    const [byName, byId, byAlias, searxById, searxByAlias, shared] = await Promise.all([
+      searchCapabilityCatalog({ ...options, query: "exa" }),
+      searchCapabilityCatalog({ ...options, query: "gateway.search:exa" }),
+      searchCapabilityCatalog({ ...options, query: "exaapi" }),
+      searchCapabilityCatalog({ ...options, query: "searx" }),
+      searchCapabilityCatalog({ ...options, query: "searx_alias" }),
+      searchCapabilityCatalog({ ...options, query: "多源共享别名" }),
+    ]);
+    for (const result of [byName, byId, byAlias]) {
+      const rows = result.structuredContent.results as CapabilityRow[];
+      expect(rows).toHaveLength(3);
+      expect(rows.every((row) => row.sourceId === "gateway.search:exa")).toBe(true);
+      expect(new Set(rows.map((row) => row.capability.category))).toEqual(
+        new Set(["general", "news", "finance"]),
+      );
+    }
+    for (const result of [searxById, searxByAlias]) {
+      const rows = result.structuredContent.results as CapabilityRow[];
+      expect(rows.length).toBeGreaterThan(1);
+      expect(rows.every((row) => row.sourceId === "searx")).toBe(true);
+      expect(new Set(rows.map((row) => row.capability.category)).size).toBeGreaterThan(1);
+    }
+    const sharedRows = shared.structuredContent.results as CapabilityRow[];
+    expect(new Set(sharedRows.map((row) => row.sourceId))).toEqual(
+      new Set(["searx", "mirror"]),
+    );
+    expect(sharedRows.some((row) => row.sourceId === "gateway.search:exa")).toBe(false);
+  });
+
+  it("Python 本地 discover 与 MCP search_capabilities 共用来源精确优先的模糊规则", async () => {
+    const settings = defaultSettings();
+    const secrets = defaultSecrets();
+    settings.search.exa.enabled = true;
+    secrets.search.exa.api_key = "exa-secret";
+    settings.search.sources = {
+      searx: {
+        type: "searxng",
+        url: "http://searxng.invalid",
+        timeout_ms: 1000,
+        description: "包含 exa 字样的公开说明",
+      },
+    };
+    const state = newState();
+    const toolResult = await searchCapabilityCatalog({
+      settings,
+      secrets,
+      logger,
+      sourceState: state,
+      query: "exa",
+      tool: "search",
+      limit: 50,
+    });
+    const bridge = createGatewayPythonBridge({
+      settings,
+      secrets,
+      logger,
+      cwd: process.cwd(),
+      services: {
+        searchService: { search: async () => ({ ok: false, text: "" }) },
+        fetchService: {
+          fetch: async () => ({ ok: false, text: "" }),
+          resolve: async () => ({ ok: false, text: "", ref: "" }),
+        },
+        fetchStore: {} as never,
+        extensions: {
+          registry: { list: () => [] },
+          objects: new Map(),
+          adapters: {} as never,
+        },
+        sourceState: state,
+      },
+    });
+    const payload = (await bridge(
+      "discover",
+      { query: "exa", tool: "search", limit: 50 },
+      new AbortController().signal,
+    )) as { page: number; page_size: number; total: number; total_pages: number; results: CapabilityRow[] };
+    expect(payload).toEqual(toolResult.structuredContent);
+    const rows = payload.results;
+    expect(rows).toHaveLength(3);
+    expect(rows.every((row) => row.sourceId === "gateway.search:exa")).toBe(true);
   });
 });

@@ -453,8 +453,8 @@ describe("内部 MCP 调用服务", () => {
       name: "search",
       arguments: {
         query: JSON.stringify({ op: "call", sourceId: "vendor", args: internalArgs }),
-        categories: "mcpbridge",
-        engines: "gateway.search:mcp_bridge",
+        categories: ["mcpbridge"],
+        engines: ["gateway.search:mcp_bridge"],
       },
     });
     const internalText = callToolText(internal);
@@ -464,12 +464,13 @@ describe("内部 MCP 调用服务", () => {
 
     const generic = await gateway.client.callTool({
       name: "search",
-      arguments: { query: "search-query", categories: "general", engines: "vendor", recall_limit: 5 },
+      arguments: { query: "search-query", categories: ["general"], engines: ["vendor"], recall_limit: 5 },
     });
     const genericText = callToolText(generic);
     expect(generic.isError, genericText).not.toBe(true);
-    expect(genericText).toContain("web@https://vendor.example/search-query");
-    expect(genericText).toContain("vendor summary search-query");
+    expect(genericText).toContain("[vendor summary search-query](https://vendor.example/search-query)");
+    expect(genericText.split("https://vendor.example/search-query")).toHaveLength(2);
+    expect(genericText).not.toContain("web@https://vendor.example/search-query");
     expect(fixture.calls[1]).toEqual({
       name: "lookup",
       arguments: { q: "search-query", count: 5 },

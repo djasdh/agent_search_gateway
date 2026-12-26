@@ -333,6 +333,7 @@ export function createObjectPlugin(params: {
   const declared = deepFreeze(
     definitions.map((item) => ({
       ...item,
+      ...(item.aliases ? { aliases: [...item.aliases] } : {}),
       ...(item.examples ? { examples: [...item.examples] } : {}),
     })),
   );

@@ -59,6 +59,7 @@ const objectCapabilitySchema = z.strictObject({
     type: nonEmptyString,
     searchable: z.boolean(),
     description: z.string().optional(),
+    aliases: stringListSchema.optional(),
     refSyntax: z.string().optional(),
     examples: stringListSchema.optional(),
   }),

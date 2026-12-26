@@ -347,7 +347,7 @@ describe("adapter_only 内部 MCP 调用与正式目录隔离", () => {
       name: "search",
       arguments: {
         query: "global-query",
-        categories: "general",
+        categories: ["general"],
         recall_limit: 5,
       },
     });
@@ -362,8 +362,8 @@ describe("adapter_only 内部 MCP 调用与正式目录隔离", () => {
       name: "search",
       arguments: {
         query: "explicit-adapter",
-        engines: "adapter_vendor",
-        categories: "general",
+        engines: ["adapter_vendor"],
+        categories: ["general"],
       },
     });
     expect(explicit.isError).toBe(true);

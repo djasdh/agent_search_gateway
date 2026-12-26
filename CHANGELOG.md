@@ -1,5 +1,28 @@
 # 更新日志
 
+## 0.7.0-rc.2 — 2026-12-22
+
+**第二个候选版。** 搜索、发现与抓取补齐分页、续读和字段控制，并统一 Python 与 MCP 的参数和结果契约。
+
+### 升级与配置
+
+- 这是预发布版。通过安装脚本显式选择 `--version 0.7.0-rc.2`；默认稳定版通道仍为 `v0.6.2`。
+- 以下相对 `0.7.0-rc.1` 的破坏性迁移不保留旧别名：
+  - **`search` 参数**：MCP 的 `num_results` 改为 `limit`，`engines`、`categories` 改为非空字符串数组（每项非空且不含逗号）；CLI 选项保留。Python `search` 的 `engines`、`categories` 只接受列表，直接传字符串会拒绝。
+  - **分页结果对象**：Python `search` 与 `discover` 返回分页字典（`results`、`page`、`page_size`、`total`、`total_pages`，`search` 另含 `search_id` 等），不再是裸列表；当前页用 `result["results"]`，直接迭代按需逐页读取。`search` 用 `search_id` 加 `page` 读取已保存的后续页（保留 7 天）。
+  - **`fetch` 与 `web@`**：MCP 与 Python 的抓取目标参数统一为 `target`，Python 移除 `url` 别名；`web@` 始终直达内置 Web，公开 `source`、`url`、`offset`、`next_offset` 与 `truncated`，支持 `offset`/`max_chars` 续读，拒绝 `source`/`render` 覆盖，且 `data` 不重复携带正文。
+  - **`exit_code`**：Python MCP 的 `structuredContent` 将 `exitCode` 改为 `exit_code`，移除旧键；非零退出仍返回 `isError: false`，只有启动失败、超时、取消或传输错误等工具失败才返回 `isError: true`。
+  - **`availability`**：适配器安装确认（ACK）的包级 `available` 改名为 `availability`（`full`/`partial`/`none`）；`discover` 每条能力的 `available` 仍为布尔值。
+  - **`fields` / `timeout_ms`**：MCP 与 Python `search` 新增可选 `fields`（非空展示字段数组，仅影响最终输出）与 `timeout_ms`（本次搜索总预算）；预算到期返回已完成结果并标记 `partial`/警告，显式翻页仅接受搜索 ID、`page` 与 `fields`。
+  - **仓库聚合**：Python `discover(repository=..., group_by="adapter")` 按 `(repository, adapterId)` 聚合适配器并保留全部能力，结果可直接传给 `install`；本地 `discover` 与 MCP 不支持 `group_by`。
+
+### 搜索、发现与抓取
+
+- 搜索分页快照独立存入 `<root>/data/search-results.sqlite`，跨重启保留 7 天；MCP `search` 文本页尾附带搜索 ID 与分页信息，翻页不重新请求上游。Python 搜索候选使用统一公开投影，`fields` 只返回所选公开字段并保留来源、链接与图像元数据。
+- 仓库发现支持 `page`/`limit` 分页与懒迭代，并按适配器聚合；发现记录及安装回执的字段与查询契约同步调整。
+- 普通 URL 抓取支持 `render`（`auto`/`always`/`never`）与 `offset`/`max_chars` 分段续读，MCP 与 Python 可传搜索结果引用；`clean` 模式优先提取语义正文，结果公开实际来源、URL 与续读位置。
+- Python MCP `python` 的 `timeout_ms` 上限调整为 2147483647；输出超限时返回 `truncated`、`total_chars`、`returned_chars` 及各路截断统计。Python 模糊匹配忽略缺失字段并默认匹配 `title`，`parse_text` 扩展日期与数字解析。
+
 ## 0.7.0-rc.1 — 2026-12-22
 
 **0.7 系列首个候选版。** 现在可以在同一条 Python 命令里发现、安装并调用适配器。搜索和通用抓取支持跨请求轮询、额度管理及自动换源。
@@ -12,6 +35,7 @@
 
 ### 搜索与抓取
 
+- **破坏性对齐 MCP `search` 参数**：`num_results` 更名为 `limit`；`engines`、`categories` 改为非空字符串数组（每项非空且不能包含逗号）。不提供旧别名，旧 `num_results` 及字符串形式的 `engines`/`categories` 会被明确拒绝并提示正确写法。内部服务类型、适配器协议、Python `search` 与 `fetch` 不变；CLI 的 `--num-results`/`--engines`/`--categories` 选项保留，向网关发送新格式。
 - `search.routing.distribution` 和 `fetch.distribution` 使用同一套规则：`0` 等概率随机，`1` 严格轮询，`2` 按顺序优先用完靠前来源的额度（默认）。搜索保留类别路由、常驻来源、分批并发和结果融合。
 - 用 `asg engines status` 查看来源状态与本地预算。`quota.limit`、`period` 和 `retry_interval` 按来源配置。上游明确报告耗尽时，默认等待 24 小时再试；重试不重置本地预算。Tavily 和 Firecrawl 各自按同一密钥共享搜索与抓取预算。
 - 普通 URL 优先使用匹配的平台插件；无人接管时依次尝试启用的 Tavily Extract 和 Firecrawl Scrape，失败后由内置 Web 兜底。`fetch(url, source=...)` 支持指定优先来源，`builtin:web` 直达内置抓取。回退成功仅附错误码计数，全部失败才逐项报告。
@@ -23,7 +47,7 @@
 - 新增 `asg extensions repo list|add <name> <source> [--ref]|remove|enable|disable|update [name]` 管理仓库配置与索引缓存；`asg extensions search --repo <name>` 查询指定仓库能力目录，旧 GitHub `topic:asg-plugin` 搜索保留。
 - 新增 `asg extensions install [repo:]adapterId` 精确安装静态仓库适配器，支持同源有效安装离线复用、幂等返回与冲突/完整性错误码；旧 `<owner/repo>[@version]` GitHub Release 安装与 `--backend`/`--no-setup` 保留。
 - 安装包包含 `adapter.json`、V2 manifest 和 `index.mjs`；只有声明 `mcp` 服务的包才带私有 `gateway.yaml`。安装时校验包与文件摘要，支持通过主配置 `extensions.<id>.bindings.<source>.transport` 覆盖包内传输。
-- Python 支持 `discover(..., repository=True)` 与 `install(target)`。安装成功后当前宿主立即可用，包级 `available` 分为 `full`、`partial`、`none`，缺失条件由 `missing` 报告；发现记录仍按能力返回布尔值。
+- Python 支持 `discover(..., repository=True)` 与 `install(target)`。安装成功后当前宿主立即可用，包级 `availability` 分为 `full`、`partial`、`none`，缺失条件由 `missing` 报告；发现记录仍按能力返回布尔值。
 - 明确进程模型：HTTP `/mcp` 与 stdio 长期 Node 宿主持有加载状态并在多个 Python 脚本子进程间共享；每次 Python 脚本仍是新子进程，CLI `asg python` 每次新 Node 宿主。已加载版本不热替换，更新/卸载在下一个 Node 宿主进程生效；磁盘 `data/extensions/<id>/` 是共享事实，无全局 IPC、后台同步或隐式升级。
 - 目录、配置与文档更新：`repositories.yaml` 与 `gateway.yaml` 一样作为本地实例配置被 `.gitignore` 忽略；README、扩展开发、Python 指南与插件作者 skill 同步补充生产端/网关本地仓库流程、前提与最小脚本。
 

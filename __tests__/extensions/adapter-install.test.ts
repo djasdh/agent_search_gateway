@@ -421,6 +421,16 @@ describe("V1 适配器持久化", () => {
     }
   });
 
+  it("旧索引可安装声明对象别名的包；别名不替代安装 ID，重读时仍保留", async () => {
+    const object = { type: "note", aliases: ["memo-entry"], schema: { type: "object" } };
+    const { root } = createLocalFixture({ manifest: { objects: [object] } });
+    await expectAdapterError(ensurePersisted(root, "local:memo-entry"), "ADAPTER_NOT_FOUND");
+    const first = await ensurePersisted(root, "local:demo-adapter");
+    expect(first.manifest.objects).toEqual([object]);
+    const reread = await readInstalledAdapter(root, "demo-adapter");
+    expect(reread?.manifest.objects).toEqual([object]);
+  });
+
   it("发现记录目标重新校验包摘要并支持首次安装与复用", async () => {
     const { root, pkg } = createLocalFixture();
     const target = {

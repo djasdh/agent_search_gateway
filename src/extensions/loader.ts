@@ -5,7 +5,8 @@
  * - 目录名必须等于 `manifest.id`，否则视为坏包；
  * - `provides: ["fetch"]` 读取命名导出 `fetch`，`provides: ["search"]` 读取 `engine`；
  * - `manifest.objects` 非空时读取命名导出 `resolve`（`provides: []` 也可只声明对象）；
- * - `fetch_channels` 只用于派生 platform，`search_engines` 补充展示名、描述等展示元数据；
+ * - `fetch_channels` 只用于派生 platform，`search_engines` 补充展示名、描述等展示元数据，
+ *   其可选 `discovery` 仅用于单类别搜索能力的展示/发现，不影响选源与路由；
  * - manifest 声明 `backends` 时，把后端目录与状态注入插件上下文；
  * - 单个插件加载失败只记录 error + warn，不影响网关启动与其它插件。
  */
@@ -24,6 +25,7 @@ import type {
 } from "../engines/provider.js";
 import type { FetchCapability, FetchProvider } from "../fetch/plugins/types.js";
 import { hasBuiltinEngineProvider } from "../engines/registry.js";
+import { normalizeCategory } from "../search/categories.js";
 import type { Logger } from "../logger.js";
 import { mcpSourcesSchema } from "../settings/schema.js";
 import { resolveSecretValue } from "../settings/secret-ref.js";
@@ -45,7 +47,12 @@ import {
   redactSearchFailure,
 } from "./diagnostics.js";
 import { extensionsDir } from "./install.js";
-import { V2_MANIFEST_FILE, parseManifest, type ExtensionManifest } from "./manifest.js";
+import {
+  V2_MANIFEST_FILE,
+  parseManifest,
+  type ExtensionManifest,
+  type ExtensionSearchEngine,
+} from "./manifest.js";
 import { manifestUsesMcp } from "./package.js";
 import { createMcpSourceService, type McpServiceHost } from "./mcp.js";
 import {
@@ -360,6 +367,45 @@ function bindEngineTimeoutMs(raw: Record<string, unknown>): EngineProvider["time
   return (raw.timeoutMs as NonNullable<EngineProvider["timeoutMs"]>).bind(raw);
 }
 
+/** 判断能力声明是否只包含一个规范化类别；含非法项或类别不唯一时返回 false。 */
+function hasSingleSearchCategory(declared: readonly SourceCapability[]): boolean {
+  let category: string | undefined;
+  for (const item of declared) {
+    const rawCategory = (item as { category?: unknown } | null)?.category;
+    if (typeof rawCategory !== "string") return false;
+    const normalized = normalizeCategory(rawCategory);
+    if (!normalized) return false;
+    if (category === undefined) category = normalized;
+    else if (category !== normalized) return false;
+  }
+  return category !== undefined;
+}
+
+/**
+ * manifest.search_engines[].discovery 仅补充“单类别”搜索能力的展示/发现元数据：
+ * - 只覆盖该能力的 description / aliases，且不进入 engine.aliases，因此不参与选源与类别路由；
+ * - 多类别（或含无效类别项）时原样返回，不覆盖各类别独立语义；
+ * - 不改变 category / requiresQuery / own / multiCategory / examples / recall。
+ */
+function bindEngineCapabilities(
+  raw: Record<string, unknown>,
+  declaredEngine: ExtensionSearchEngine | undefined,
+): EngineProvider["capabilities"] {
+  const original = (raw.capabilities as EngineProvider["capabilities"]).bind(raw);
+  const discovery = declaredEngine?.discovery;
+  if (!discovery) return original;
+  return function (ctx: EngineProviderContext): readonly SourceCapability[] {
+    const declared = original(ctx);
+    if (!Array.isArray(declared) || declared.length === 0) return declared;
+    if (!hasSingleSearchCategory(declared)) return declared;
+    return declared.map((item) => ({
+      ...item,
+      ...(discovery.description !== undefined ? { description: discovery.description } : {}),
+      ...(discovery.aliases !== undefined ? { aliases: [...discovery.aliases] } : {}),
+    }));
+  };
+}
+
 /** 校验 search 插件的最小契约，并把 V2 元数据归一化为内部字段。 */
 function toEngineProvider(manifest: ExtensionManifest, raw: Record<string, unknown>): EngineProvider {
   validateEngineIdentity(raw);
@@ -382,7 +428,7 @@ function toEngineProvider(manifest: ExtensionManifest, raw: Record<string, unkno
     kind: "gateway",
     displayName: engineDisplayName(raw, declaredEngine, manifest),
     description: engineDescription(raw, declaredEngine, manifest),
-    capabilities: (raw.capabilities as EngineProvider["capabilities"]).bind(raw),
+    capabilities: bindEngineCapabilities(raw, declaredEngine),
     available: bindEngineAvailable(raw),
     enabled: bindEngineEnabled(raw),
     timeoutMs: bindEngineTimeoutMs(raw),
@@ -1214,9 +1260,14 @@ function assertNoRegistrationConflicts(
 function withEngineAdapterAvailability(
   provider: EngineProvider,
   available: boolean,
+  missingCredentials: readonly string[],
 ): EngineProvider {
   if (available) return provider;
-  return { ...provider, available: () => false };
+  return {
+    ...provider,
+    available: () => false,
+    missingCredentials: [...missingCredentials],
+  };
 }
 
 function withFetchAdapterAvailability(
@@ -1232,6 +1283,7 @@ function decorateStagedAvailability(
   staged: StagedExports,
   commonAvailable: boolean,
   engineDependenciesAvailable: boolean,
+  missingCredentials: readonly string[],
 ): StagedExports {
   return {
     ...(staged.object
@@ -1246,7 +1298,13 @@ function decorateStagedAvailability(
       ? { fetch: withFetchAdapterAvailability(staged.fetch, commonAvailable) }
       : {}),
     ...(staged.engine
-      ? { engine: withEngineAdapterAvailability(staged.engine, engineDependenciesAvailable) }
+      ? {
+          engine: withEngineAdapterAvailability(
+            staged.engine,
+            engineDependenciesAvailable,
+            missingCredentials,
+          ),
+        }
       : {}),
   };
 }
@@ -1474,7 +1532,12 @@ async function loadDirectory(
   }
   const { commonAvailable, engineDependenciesAvailable, missing } =
     evaluateAdapterDependencies(load, persisted, prepared, staged);
-  const committed = decorateStagedAvailability(staged, commonAvailable, engineDependenciesAvailable);
+  const committed = decorateStagedAvailability(
+    staged,
+    commonAvailable,
+    engineDependenciesAvailable,
+    missing.credentials,
+  );
   const state: AdapterState = {
     receipt: persisted.receipt,
     ...adapterAvailability(committed, load.opts),

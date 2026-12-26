@@ -1,4 +1,4 @@
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -63,10 +63,14 @@ def assert_repo_record(ident, record):
     require_ok(record["capability"]["category"] == "general", "repository category", record)
 
 def assert_repo_object(ident):
-    records, record = repo_record(ident, "object")
+    _, record = repo_record(ident, "object")
+    alias = ident["objectAlias"]
+    matches = discover(alias, match="exact", repository="local")
+    require_ok(matches["results"] == [record] and record["capability"]["aliases"] == [alias], "repository object alias", matches)
     require_ok(record["sourceId"] == ident["adapterId"], "repository object sourceId", record)
     require_ok(record["capability"]["type"] == ident["objectType"], "repository object type", record)
     require_ok(record["installed"] is False and record["available"] is False, "repository object flags", record)
+    return matches[0]
 
 def assert_local_absent(ident):
     records = discover(ident["engineId"], tool="search", match="exact", repository=False)
@@ -80,7 +84,8 @@ def install_new(ident, record):
     require_ok(ack["id"] == ident["adapterId"] and ack["repository"] == "local" and ack["version"] == "1.0.0",
                "ack identity", ack)
     require_ok(ack["packageSha256"] == ident["packageSha256"] and ack["changed"] is True, "ack sha", ack)
-    require_ok(ack["installed"] is True and ack["loaded"] is True and ack["available"] == "full", "ack flags", ack)
+    require_ok(ack["installed"] is True and ack["loaded"] is True and ack["availability"] == "full", "ack flags", ack)
+    require_ok("available" not in ack, "ack has no legacy available", ack)
     require_ok(not ack.get("missing"), "ack missing", ack)
     return ack
 
@@ -89,27 +94,40 @@ def assert_reused(ack, ident, expected_changed):
                "reuse identity", ack)
     require_ok(ack["packageSha256"] == ident["packageSha256"] and ack["changed"] == expected_changed,
                "reuse sha/changed", ack)
-    require_ok(ack["installed"] is True and ack["loaded"] is True and ack["available"] == "full", "reuse flags", ack)
+    require_ok(ack["installed"] is True and ack["loaded"] is True and ack["availability"] == "full", "reuse flags", ack)
+    require_ok("available" not in ack, "reuse has no legacy available", ack)
 
 def local_records(ident):
     records = discover(ident["engineId"], tool="search", match="exact")
     rec = find_record(records, {"sourceId": ident["engineId"], "tool": "search"})
     require_ok(rec is not None and rec["available"] is True, "local search visibility", records)
     require_ok("repository" not in rec and "adapterId" not in rec, "local search fields", rec)
+    search_alias = ident["adapterId"] + "-query-alias"
+    require_ok(discover(search_alias, tool="search", match="exact")["results"] == [rec], "local search alias", rec)
     objects = discover(ident["objectType"], tool="object", match="exact")
-    require_ok(find_record(objects, {"sourceId": ident["adapterId"], "tool": "object"}) is not None,
-               "local object visibility", objects)
+    obj = find_record(objects, {"sourceId": ident["adapterId"], "tool": "object"})
+    require_ok(obj is not None, "local object visibility", objects)
+    alias = ident["objectAlias"]
+    require_ok(discover(alias, tool="object", match="exact")["results"] == [obj] and obj["capability"]["aliases"] == [alias],
+               "local object alias", obj)
     return rec
 
 def installed_repo_record(ident):
     records, record = repo_record(ident, "search")
     require_ok(record["installed"] is True and record["loaded"] is True and record["available"] is True,
                "installed repository flags", record)
+    objects = discover(ident["objectAlias"], tool="object", match="exact", repository="local")
+    require_ok(len(objects) == 1 and objects[0]["available"] is True, "installed repository object alias", objects)
     return record
 
 def search_object(ident, engine_record, query):
     hits = search(query, engines=[engine_record], categories=[engine_record], limit=2)
-    require_ok(isinstance(hits, list) and hits, "hits", hits)
+    require_ok(isinstance(hits, dict), "hits mapping", hits)
+    require_ok(isinstance(hits.get("search_id"), str) and hits["search_id"], "hits search_id", hits)
+    require_ok(hits.get("page") == 1 and hits.get("page_size") == 2, "hits page metadata", hits)
+    require_ok(hits.get("total_pages") == 1 and hits.get("total") == 2, "hits totals", hits)
+    require_ok(isinstance(hits.get("results"), list) and len(hits["results"]) == 2, "hits results", hits)
+    require_ok(len(hits) == 2 and hits[0] == hits["results"][0], "hits indexing", hits)
     hit = hits[0]
     require_ok(hit["ref"].startswith(ident["adapterId"] + "@note="), "hit ref", hit)
     require_ok(ident["marker"] in hit.get("text", ""), "hit text", hit)
@@ -175,6 +193,7 @@ function identityLiteral(ws: AdapterE2eWorkspace, kind: AdapterKind): string {
     marker: pkg.marker,
     engineId: pkg.engineId,
     objectType: pkg.objectType,
+    objectAlias: `${kind}手记`,
   })}`;
 }
 
@@ -186,9 +205,9 @@ function alphaWorkflowBody(ws: AdapterE2eWorkspace, fileName: string): string {
   return `${identityLiteral(ws, "alpha")}
 _, alpha_rec = repo_record(ALPHA_ID, "search")
 assert_repo_record(ALPHA_ID, alpha_rec)
-assert_repo_object(ALPHA_ID)
+alpha_obj = assert_repo_object(ALPHA_ID)
 assert_local_absent(ALPHA_ID)
-install_new(ALPHA_ID, alpha_rec)
+install_new(ALPHA_ID, alpha_obj)
 assert_reused(install("local:alpha-e2e"), ALPHA_ID, False)
 local_records(ALPHA_ID)
 installed_repo_record(ALPHA_ID)
@@ -394,6 +413,18 @@ describe("Adapter V1 离线端到端 HTTP MCP", () => {
       expect(alphaCaps.isError).not.toBe(true);
       expect(JSON.stringify(alphaCaps.structuredContent)).toContain(ws.packages.alpha.engineId);
 
+      const byAlias = await host.client.callTool({
+        name: "search_capabilities",
+        arguments: { query: "alpha手记", tool: "object", match: "exact" },
+      });
+      expect(byAlias.structuredContent).toMatchObject({
+        total: 1,
+        results: [{
+          sourceId: ws.packages.alpha.id,
+          capability: { type: ws.packages.alpha.objectType, aliases: ["alpha手记"] },
+        }],
+      });
+
       const second = await host.callPython(script(crossAlphaBody(ws), betaWorkflowBody(ws)));
       expect(second.isError, second.text).toBe(false);
       const lines = parseJsonLines(second.stdout);
@@ -417,4 +448,164 @@ describe("Adapter V1 离线端到端 HTTP MCP", () => {
       await host.close();
     }
   });
+});
+
+describe("Adapter V1 仓库分页端到端", () => {
+  it("真实 CLI discover 分页可无遗漏无重复枚举 54 项多能力仓库记录并明确末页/越界", { timeout: 120_000 }, async () => {
+    const ws = addWorkspace(await createAdapterE2eWorkspace());
+    const indexPath = join(ws.repoDir, "catalog", "index.json");
+    const existing = JSON.parse(readFileSync(indexPath, "utf8")) as Array<Record<string, unknown>>;
+    const bulk = Array.from({ length: 18 }, (_, index) => {
+      const suffix = String(index + 1).padStart(2, "0");
+      const adapterId = `bulk-e2e-${suffix}`;
+      return {
+        adapterId,
+        platforms: ["e2e"],
+        domain: "bulk",
+        objects: [`bulk_note_${suffix}`],
+        status: "passed",
+        version: "1.0.0",
+        name: `Bulk E2E Adapter ${suffix}`,
+        description: `bulk-e2e 仓库分页 ${suffix}`,
+        aliases: ["bulk-e2e-shared"],
+        gatewayMin: "0.6.2",
+        packageSha256: `${suffix}${"c".repeat(62)}`,
+        requires: { commands: [], credentials: [] },
+        capabilities: [
+          {
+            tool: "search",
+            sourceId: `gateway.search:bulk_e2e_${suffix}`,
+            capability: {
+              category: `bulk_cat_${suffix}`,
+              requiresQuery: true,
+              description: `bulk-e2e 搜索 ${suffix}`,
+              aliases: ["bulk-e2e-shared"],
+              examples: [`bulk-e2e 示例 ${suffix}`],
+            },
+          },
+          {
+            tool: "fetch",
+            sourceId: adapterId,
+            capability: {
+              name: `bulk_page_${suffix}`,
+              description: `bulk-e2e 抓取 ${suffix}`,
+            },
+          },
+          {
+            tool: "object",
+            sourceId: adapterId,
+            capability: {
+              type: `bulk_note_${suffix}`,
+              searchable: true,
+              description: `bulk-e2e 对象 ${suffix}`,
+            },
+          },
+        ],
+      };
+    });
+    writeFileSync(indexPath, JSON.stringify([...existing, ...bulk]), "utf8");
+
+    const result = await runCliPython(
+      ws.root,
+      ws.work,
+      [
+        "import json",
+        "from asg import discover",
+        "rows = discover(repository='local', limit=50)",
+        "assert rows['page'] == 1 and rows['page_size'] == 50, rows",
+        "assert rows['total'] == 58 and rows['total_pages'] == 2, rows",
+        "assert len(rows) == 50 and rows[0] == rows['results'][0], rows",
+        "items = list(discover(repository='local', limit=50))",
+        "def key(r):",
+        "    c = r['capability']",
+        "    cap = c.get('category', c.get('name', c.get('type')))",
+        "    return (r['repository'], r['adapterId'], r['tool'], r['sourceId'], cap)",
+        "keys = {key(r) for r in items}",
+        "assert len(items) == 58 and len(keys) == 58, (len(items), len(keys))",
+        "bulk_items = [r for r in items if r['adapterId'].startswith('bulk-e2e-')]",
+        "by_adapter = {}",
+        "for r in bulk_items:",
+        "    by_adapter.setdefault(r['adapterId'], set()).add(r['tool'])",
+        "assert len(by_adapter) == 18 and all(v == {'search', 'fetch', 'object'} for v in by_adapter.values())",
+        "filtered = discover('bulk-e2e-07', repository='local', match='exact', limit=50)",
+        "assert filtered['total'] == 3 and len(filtered) == 3, filtered",
+        "p1 = discover('bulk-e2e-07', repository='local', match='exact', limit=2, page=1)",
+        "p2 = discover('bulk-e2e-07', repository='local', match='exact', limit=2, page=2)",
+        "assert len(p1) == 2 and len(p2) == 1, (p1, p2)",
+        "last = list(discover(repository='local', limit=50, page=2))",
+        "assert len(last) == 8, len(last)",
+        "try:",
+        "    discover(repository='local', limit=50, page=3)",
+        "except RuntimeError as exc:",
+        "    assert exc.code == 'CAPABILITY_PAGE_OUT_OF_RANGE', getattr(exc, 'code', None)",
+        "    assert '页码 3 超出' in str(exc), str(exc)",
+        "else:",
+        "    raise AssertionError('越界未报错')",
+        "print(json.dumps({'stage': 'bulk-pages', 'total': len(items)}))",
+      ].join("\n"),
+    );
+    expectSuccess(result);
+    expect(parseJsonLines(result.stdout)[0]).toEqual({ stage: "bulk-pages", total: 58 });
+    expect(ws.upstream.alpha.calls).toHaveLength(0);
+    expect(ws.upstream.beta.calls).toHaveLength(0);
+  });
+
+  it("真实 CLI group_by=adapter 五项能力仅一条，匹配一项保留全部且聚合记录可直接 install", { timeout: 120_000 }, async () => {
+    const ws = addWorkspace(await createAdapterE2eWorkspace());
+    const indexPath = join(ws.repoDir, "catalog", "index.json");
+    const entries = JSON.parse(readFileSync(indexPath, "utf8")) as Array<Record<string, unknown>>;
+    const alphaId = ws.packages.alpha.id;
+    const alpha = entries.find((entry) => entry.adapterId === alphaId)!;
+    const originalCaps = alpha.capabilities as Array<Record<string, unknown>>;
+    const searchCap = originalCaps.find((item) => item.tool === "search")!;
+    const baseCapability = searchCap.capability as Record<string, unknown>;
+    alpha.capabilities = [
+      ...originalCaps,
+      ...Array.from({ length: 3 }, (_, index) => ({
+        tool: "search",
+        sourceId: searchCap.sourceId,
+        capability: {
+          category: `alpha_extra_${index + 1}`,
+          requiresQuery: true,
+          description: `alpha 扩展能力 ${index + 1}`,
+        },
+      })),
+    ];
+    expect((alpha.capabilities as unknown[]).length).toBe(5);
+    expect(baseCapability.category).toBe("general");
+    writeFileSync(indexPath, JSON.stringify(entries), "utf8");
+
+    const result = await runCliPython(
+      ws.root,
+      ws.work,
+      [
+        "import json",
+        "from asg import discover, install",
+        `ALPHA = ${JSON.stringify(alphaId)}`,
+        `BETA = ${JSON.stringify(ws.packages.beta.id)}`,
+        `SHA = ${JSON.stringify(ws.packages.alpha.packageSha256)}`,
+        "rows = discover(repository='local', group_by='adapter', limit=50)",
+        "assert rows['page'] == 1 and rows['total'] == 2 and rows['total_pages'] == 1, rows",
+        "assert len(rows) == 2, rows",
+        "alpha = next(r for r in rows if r['adapterId'] == ALPHA)",
+        "beta = next(r for r in rows if r['adapterId'] == BETA)",
+        "assert len(alpha['capabilities']) == 5, alpha",
+        "assert len(beta['capabilities']) == 2, beta",
+        "assert alpha['repository'] == 'local' and alpha['version'] == '1.0.0', alpha",
+        "assert alpha['packageSha256'] == SHA and alpha['verification'] == 'passed', alpha",
+        "matched = discover('alpha_extra_2', repository='local', match='exact', tool='search', group_by='adapter', limit=50)",
+        "assert matched['total'] == 1 and len(matched['results'][0]['capabilities']) == 5, matched",
+        "ack = install(alpha)",
+        "assert ack['id'] == ALPHA and ack['version'] == '1.0.0' and ack['packageSha256'] == SHA, ack",
+        "assert ack['installed'] is True and ack['loaded'] is True, ack",
+        "print(json.dumps({'stage': 'grouped-install', 'caps': len(alpha['capabilities'])}, ensure_ascii=False))",
+      ].join("\n"),
+    );
+    expectSuccess(result);
+    expect(JSON.parse(result.stdout.trim())).toEqual({ stage: "grouped-install", caps: 5 });
+    expectInstalledAudit(ws, "alpha");
+    expect(ws.upstream.alpha.calls).toHaveLength(0);
+    expect(ws.upstream.beta.calls).toHaveLength(0);
+  });
+
 });

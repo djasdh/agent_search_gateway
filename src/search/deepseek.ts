@@ -2,7 +2,7 @@
  * DeepSeek 通用搜索上游客户端。
  *
  * 两种模式：
- * - `raw`：POST /search，官方 rerank_score 只用于源内排序 / min_score；
+ * - `raw`：POST /search，官方 rerank_score 只用于源内排序；
  * - `harness`：模拟 DeepSeek Harness 的 Messages + `deepseek_web_search` 工具，
  *   无原始分，结果按返回顺序交给融合层做名次归一化。
  *
@@ -29,7 +29,6 @@ export interface DeepSeekRawOptions {
   limit: number;
   needContent: boolean;
   localization: string;
-  minScore?: number;
   signal?: AbortSignal;
 }
 
@@ -249,7 +248,7 @@ interface MappedRawItem {
   hit: WebHit;
   /**
    * 仅用于该源内部的候选排序；上游未给 rerank_score 时取中性次序分 0.5。
-   * 这不是来源原始分，不写入候选 score；min_score 也不据它过滤缺失分项。
+   * 这不是来源原始分，不写入候选 score。
    */
   sortScore: number;
 }
@@ -388,15 +387,6 @@ function mapRawItems(items: unknown, needContent: boolean): MappedRawItem[] {
     if (result) mapped.push(result);
   }
   return mapped;
-}
-
-function filterRawResults(
-  mapped: MappedRawItem[],
-  minScore: number | undefined,
-): MappedRawItem[] {
-  if (minScore === undefined) return mapped;
-  const threshold = minScore;
-  return mapped.filter((result) => result.hit.score === undefined || result.hit.score >= threshold);
 }
 
 function buildHarnessPayload(
@@ -560,10 +550,9 @@ export async function searchDeepSeekRaw(
     const mapped = mapRawItems(rawResults, options.needContent);
     // 稳定降序：Array.prototype.sort 在现代运行时保证稳定。
     mapped.sort((a, b) => b.sortScore - a.sortScore);
-    const filtered = filterRawResults(mapped, options.minScore);
 
     const page = webSearchResult(
-      filtered.slice(0, limit).map((result) => result.hit),
+      mapped.slice(0, limit).map((result) => result.hit),
       Date.now() - started,
     );
     return { ...page, billing: requestBilling(billable ? 1 : 0) };

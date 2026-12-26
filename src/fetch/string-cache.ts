@@ -1,15 +1,21 @@
-interface CacheEntry {
+interface CacheEntry<T> {
   value: string;
   expiresAt: number;
   freq: number;
+  meta?: T;
+}
+
+export interface StringCacheHit<T> {
+  value: string;
+  meta?: T;
 }
 
 /**
  * 通用抓取的 TTL + LFU 文本缓存。
- * 键由调用方构造（稳定字符串）。
+ * 键由调用方构造（稳定字符串）；可附带调用方自定义的元信息。
  */
-export class StringCache {
-  private map = new Map<string, CacheEntry>();
+export class StringCache<T = unknown> {
+  private map = new Map<string, CacheEntry<T>>();
   private maxEntries: number;
   private defaultTtlMs: number;
 
@@ -18,7 +24,7 @@ export class StringCache {
     this.defaultTtlMs = defaultTtlMs;
   }
 
-  get(key: string): string | undefined {
+  getEntry(key: string): StringCacheHit<T> | undefined {
     const entry = this.map.get(key);
     if (!entry) return undefined;
     if (Date.now() >= entry.expiresAt) {
@@ -26,15 +32,28 @@ export class StringCache {
       return undefined;
     }
     entry.freq += 1;
-    return entry.value;
+    return { value: entry.value, ...(entry.meta !== undefined ? { meta: entry.meta } : {}) };
   }
 
-  set(key: string, value: string, ttlMs?: number): void {
+  get(key: string): string | undefined {
+    return this.getEntry(key)?.value;
+  }
+
+  setEntry(key: string, value: string, meta?: T, ttlMs?: number): void {
     const ttl = ttlMs ?? this.defaultTtlMs;
     if (this.map.size >= this.maxEntries) {
       this.evict();
     }
-    this.map.set(key, { value, expiresAt: Date.now() + ttl, freq: 1 });
+    this.map.set(key, {
+      value,
+      expiresAt: Date.now() + ttl,
+      freq: 1,
+      ...(meta !== undefined ? { meta } : {}),
+    });
+  }
+
+  set(key: string, value: string, ttlMs?: number): void {
+    this.setEntry(key, value, undefined, ttlMs);
   }
 
   has(key: string): boolean {

@@ -676,7 +676,7 @@ describe("来源网关真实入口：Tavily/Firecrawl 本地协议与共享预�
     expect(firecrawlFetch.text).toContain("FIRECRAWL_FETCH_MARKER");
 
     const tavilyFetch = await callMcpFetch(host.client, {
-      url: "https://target.example/tavily",
+      target: "https://target.example/tavily",
       source: tavilyFetchId,
     });
     expect(tavilyFetch.isError, tavilyFetch.text).toBe(false);
@@ -695,9 +695,9 @@ describe("来源网关真实入口：Tavily/Firecrawl 本地协议与共享预�
       name: "search",
       arguments: {
         query: "firecrawl local query",
-        engines: firecrawlSearchId,
-        categories: "general",
-        num_results: 1,
+        engines: [firecrawlSearchId],
+        categories: ["general"],
+        limit: 1,
       },
     });
     expect(firecrawlSearch.isError).not.toBe(true);
@@ -761,9 +761,9 @@ describe("来源网关真实入口：Tavily/Firecrawl 本地协议与共享预�
       name: "search",
       arguments: {
         query: "shared firecrawl",
-        engines: firecrawlSearchId,
-        categories: "general",
-        num_results: 1,
+        engines: [firecrawlSearchId],
+        categories: ["general"],
+        limit: 1,
       },
     });
     expect(firecrawlSearch.isError).not.toBe(true);
@@ -771,7 +771,7 @@ describe("来源网关真实入口：Tavily/Firecrawl 本地协议与共享预�
 
     const beforeFetch = vendor.protocolRequests().length;
     const fallback = await callMcpFetch(host.client, {
-      url: `${vendor.url}/web-fallback`,
+      target: `${vendor.url}/web-fallback`,
     });
     expect(fallback.isError, fallback.text).toBe(false);
     expect(fallback.text).toContain("WEB FALLBACK MARKER");

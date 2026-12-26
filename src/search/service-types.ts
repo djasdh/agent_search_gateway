@@ -1,5 +1,5 @@
 import type { DomainFilter } from "../filter/domain-filter.js";
-import type { EngineProviderContext, SearchScope } from "../engines/provider.js";
+import type { EngineProviderContext, SearchDisplay, SearchScope } from "../engines/provider.js";
 import type { Logger } from "../logger.js";
 import type { FetchSettings, RerankSettings, SearchSettings, Secrets, Settings } from "../settings/index.js";
 import type { SourceState } from "../sources/state.js";
@@ -7,15 +7,20 @@ import { ErrorCodes } from "../utils/errors.js";
 import type { Semaphore } from "../utils/semaphore.js";
 import type { BillingSummary } from "./billing.js";
 import type { RequestBudget } from "./budget.js";
-import type { CleanedResult } from "./clean.js";
+import type { CleanedResult, PublicSearchCandidate } from "./clean.js";
+import type { SearchPageStore } from "./page-store.js";
 import type { EmbeddingProvider } from "./embedding/provider.js";
 import type { SemanticTimings } from "./embedding/semantic.js";
 import type { CriticalPathMetric, RoutePlanMetric, SourceExecutionMetric } from "./metrics.js";
 
 export type { SearchScope } from "../engines/provider.js";
 
+export type SearchResultCandidate = CleanedResult | PublicSearchCandidate;
+
 export interface SearchParams {
   query: string;
+  /** 显式指定页码时 query 是搜索 ID，不再执行上游搜索。 */
+  page?: number;
   language?: string;
   safeSearch?: string;
   categories?: string;
@@ -38,16 +43,36 @@ export interface SearchParams {
   variants?: string[];
 }
 
-export interface SearchOutcome {
+export interface SearchPagination {
+  search_id: string;
+  page: number;
+  page_size: number;
+  total: number;
+  total_pages: number;
+  /** 部分源失败/未完成或预算耗尽时为 true；完整结果与正常空命中为 false。 */
+  partial?: boolean;
+  /** 以下四项仅第一页携带已校验的返回级展示元数据；其它页均为空数组。 */
+  answers?: NonNullable<SearchDisplay["answers"]>;
+  corrections?: string[];
+  suggestions?: string[];
+  infoboxes?: NonNullable<SearchDisplay["infoboxes"]>;
+}
+
+export interface SearchOutcome<Result = CleanedResult> {
   ok: boolean;
+  pagination?: SearchPagination;
   code?: (typeof ErrorCodes)[keyof typeof ErrorCodes];
   text: string;
-  /** 内部命中保留原文与出处；MCP/CLI 仍只交付本次渲染的文本。 */
-  results?: CleanedResult[];
+  /** 与 metrics.incomplete 同口径：本次结果不完整；成功结果始终给出布尔值。 */
+  partial?: boolean;
+  /** 成功结果的必要提示（纯文本，不含 Markdown 前缀）；随分页快照保存并在翻页时读回。 */
+  warnings?: string[];
+  /** 普通搜索保留内部命中；显式 page 读取持久化公开候选。 */
+  results?: Result[];
 }
 
 /** 内部阶段失败结果：ok=false 的 SearchOutcome，可直接作为对外结果返回。 */
-export type SearchFailure = SearchOutcome & { ok: false };
+export type SearchFailure<Result = CleanedResult> = SearchOutcome<Result> & { ok: false };
 
 export interface SingleSourceRequest extends Omit<SearchParams, "engines" | "fanout" | "imagePath"> {
   sourceId: string;
@@ -65,7 +90,13 @@ export interface SingleSourceResult {
   degraded?: boolean;
 }
 
+export type SearchServiceCall = (
+  params: SearchParams,
+) => Promise<SearchOutcome<SearchResultCandidate>>;
+
 export interface SearchService {
+  /** 显式 page 读取持久化公开候选。 */
+  search(params: SearchParams & { page: number }): Promise<SearchOutcome<PublicSearchCandidate>>;
   search(params: SearchParams): Promise<SearchOutcome>;
   single(request: SingleSourceRequest): Promise<SingleSourceResult>;
 }
@@ -79,6 +110,7 @@ export type DomainFilterSource = DomainFilter | (() => DomainFilter);
 
 /** 搜索只对本次候选使用向量计算。 */
 export interface SearchDeps {
+  pageStore?: SearchPageStore;
   embeddingProvider?: EmbeddingProvider | null;
   files?: EngineProviderContext["files"];
   objectPlugins?: ReadonlyMap<string, unknown>;

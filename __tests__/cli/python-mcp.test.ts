@@ -59,7 +59,7 @@ async function callPython(args: Record<string, unknown>) {
   const sc = raw.structuredContent;
   const text = (raw.content ?? []).flatMap((b) => (b.type === "text" && b.text ? [b.text] : [])).join("");
   const field = (key: string): string => (typeof sc?.[key] === "string" ? (sc[key] as string) : "");
-  return { raw, text, isError: raw.isError === true, sc, stdout: field("stdout"), stderr: field("stderr"), exitCode: sc?.exitCode };
+  return { raw, text, isError: raw.isError === true, sc, stdout: field("stdout"), stderr: field("stderr"), exit_code: sc?.exit_code };
 }
 
 beforeAll(async () => {
@@ -85,6 +85,10 @@ describe("asg python --mcp", () => {
     const description = tools[0]!.description ?? "";
     expect(description).toContain("help");
     expect(description).toContain("search");
+    expect(description).toContain("discover(repository=True, group_by='adapter')");
+    expect(description).not.toContain("repository=...");
+    expect(description).toContain("exit_code");
+    expect(description).toContain("isError=false");
     expect(description).not.toMatch(
       /from asg import\s+(discover|search|fetch|resolve|publish|fuzzy_search|fuzzy_match|parse_text)/,
     );
@@ -93,7 +97,12 @@ describe("asg python --mcp", () => {
     expect(schema.required).toContain("code");
     expect(props.code).toMatchObject({ type: "string" });
     expect(props.packages).toMatchObject({ type: "array", items: { type: "string" } });
-    expect(props.timeout_ms).toMatchObject({ type: "integer", minimum: 1, maximum: 300000 });
+    expect(props.timeout_ms).toMatchObject({
+      type: "integer",
+      minimum: 1,
+      maximum: 2_147_483_647,
+      description: "执行超时时间（毫秒），默认 300000，可按需调整。",
+    });
   });
 
   it("直接注入函数，help(search) 可用且覆盖名字不影响下一次调用", { timeout: TIMEOUT }, async () => {
@@ -112,18 +121,18 @@ describe("asg python --mcp", () => {
       ].join("\n"),
     });
     expect(direct.isError, direct.text).toBe(false);
-    expect(direct.sc).toEqual({ stdout: "direct_ok\n", stderr: "", exitCode: 0 });
+    expect(direct.sc).toEqual({ stdout: "direct_ok\n", stderr: "", exit_code: 0 });
     const next = await callPython({
       code: "import asg\nassert callable(search) and search is asg.search\nprint('clean')",
     });
     expect(next.isError, next.text).toBe(false);
-    expect(next.sc).toEqual({ stdout: "clean\n", stderr: "", exitCode: 0 });
+    expect(next.sc).toEqual({ stdout: "clean\n", stderr: "", exit_code: 0 });
   });
 
   it("真实 discover('pdf', tool='fetch', match='exact') 命中内置抓取能力", { timeout: TIMEOUT }, async () => {
     const result = await callPython({ code: "from asg import discover\nitems = discover('pdf', tool='fetch', match='exact')\nassert any(i['sourceId'] == 'builtin:web' and i['capability']['name'] == 'pdf' for i in items), items\nprint('pdf-ok')" });
     expect(result.isError, result.text).toBe(false);
-    expect(result.sc).toEqual({ stdout: "pdf-ok\n", stderr: "", exitCode: 0 });
+    expect(result.sc).toEqual({ stdout: "pdf-ok\n", stderr: "", exit_code: 0 });
     expect(result.text).toContain("pdf-ok");
   });
 
@@ -134,7 +143,7 @@ describe("asg python --mcp", () => {
     expect(result.isError, result.text).toBe(false);
     const digest = createHash("sha256").update(readFileSync(join(workspace.work, "artifact.txt"))).digest("hex");
     expect(result.stdout.trim()).toBe(`file@${digest}`);
-    expect(result.exitCode).toBe(0);
+    expect(result.exit_code).toBe(0);
   });
 
   it("并发调用隔离环境与 packages，且离线包可用", { timeout: TIMEOUT }, async () => {
@@ -152,11 +161,44 @@ describe("asg python --mcp", () => {
     const full = `HEAD-${"a".repeat(5000)}\nTAIL-END\n`;
     const result = await callPython({ code: "print('HEAD-' + 'a' * 5000)\nprint('TAIL-END')" });
     expect(result.isError, result.text).toBe(false);
-    expect(result.sc).toEqual({ stdout: full, stderr: "", exitCode: 0 });
+    expect(result.sc).toEqual({ stdout: full, stderr: "", exit_code: 0 });
     expect(result.text.length).toBeLessThan(full.length);
     expect(result.text.length).toBeLessThanOrEqual(4096);
     expect(result.text.startsWith("HEAD-")).toBe(true);
     expect(result.text).not.toContain("TAIL-END");
+    expect(result.text).toContain("完整内容见 structuredContent");
+  });
+
+  it("超过 1 MiB 的 stdout/stderr 以结构化字段报告截断与真实字符数", { timeout: TIMEOUT }, async () => {
+    const out = await callPython({ code: "print('y' * 1500000)" });
+    expect(out.isError, out.text).toBe(false);
+    const outSc = out.sc ?? {};
+    expect(outSc.truncated).toBe(true);
+    expect(outSc.stdout_truncated).toBe(true);
+    expect(outSc.stderr_truncated).toBe(false);
+    expect(outSc.total_chars).toBe(1500001);
+    expect(outSc.stdout_total_chars).toBe(1500001);
+    expect(outSc.returned_chars).toBe(1_048_576);
+    expect(outSc.stdout_returned_chars).toBe(1_048_576);
+    expect(out.stdout.length).toBe(1_048_576);
+    expect(out.text).toContain("输出已截断");
+    expect(out.text).toContain("structuredContent");
+    expect(out.text).not.toContain("完整内容");
+    expect(out.text.length).toBeLessThanOrEqual(4096);
+
+    const err = await callPython({ code: "import sys\nsys.stderr.write('错' * 400000)" });
+    expect(err.isError, err.text).toBe(false);
+    const errSc = err.sc ?? {};
+    expect(errSc.truncated).toBe(true);
+    expect(errSc.stderr_truncated).toBe(true);
+    expect(errSc.total_chars).toBe(400000);
+    expect(errSc.stderr_total_chars).toBe(400000);
+    expect(err.stderr).not.toContain("\uFFFD");
+    expect(errSc.returned_chars).toBe([...err.stderr].length);
+    expect(errSc.stderr_returned_chars).toBe([...err.stderr].length);
+    expect(err.text).toContain("输出已截断");
+    expect(err.text).toContain("structuredContent");
+    expect(err.text).not.toContain("完整内容");
   });
 
   it("未知参数与非法包名拒绝且不执行脚本", { timeout: TIMEOUT }, async () => {
@@ -176,15 +218,54 @@ describe("asg python --mcp", () => {
     expect(timed.text.length).toBeGreaterThan(0);
     const next = await callPython({ code: "print('after-timeout')" });
     expect(next.isError, next.text).toBe(false);
-    expect(next.sc).toEqual({ stdout: "after-timeout\n", stderr: "", exitCode: 0 });
+    expect(next.sc).toEqual({ stdout: "after-timeout\n", stderr: "", exit_code: 0 });
   });
 
-  it("非零退出返回 isError 与完整结构化输出", { timeout: TIMEOUT }, async () => {
+  it("非零退出返回成功工具结果与完整结构化输出", { timeout: TIMEOUT }, async () => {
     const result = await callPython({
       code: "import sys\nprint('out-line')\nprint('err-line', file=sys.stderr)\nsys.exit(7)",
     });
-    expect(result.isError).toBe(true);
-    expect(result.sc).toEqual({ stdout: "out-line\n", stderr: "err-line\n", exitCode: 7 });
-    expect(result.text.length).toBeGreaterThan(0);
+    expect(result.isError, result.text).toBe(false);
+    expect(result.sc).toEqual({ stdout: "out-line\n", stderr: "err-line\n", exit_code: 7 });
+    expect(result.sc).not.toHaveProperty("exitCode");
+    expect(result.text).toContain("Python 退出码 7");
+    expect(result.text).toContain("out-line");
+    expect(result.text).toContain("err-line");
+  });
+
+  it("未捕获异常保留 traceback 且异常前 stdout 可按字段读取", { timeout: TIMEOUT }, async () => {
+    const result = await callPython({
+      code: "print('before')\nraise ValueError('demo')",
+    });
+    expect(result.isError, result.text).toBe(false);
+    expect(result.sc).toMatchObject({ stdout: "before\n", exit_code: 1 });
+    expect(result.sc).not.toHaveProperty("exitCode");
+    expect(result.stderr).toContain("Traceback (most recent call last)");
+    expect(result.stderr).toContain("ValueError: demo");
+    expect(result.text).toContain("Python 退出码 1");
+    expect(result.text).toContain("before");
+  });
+
+  it("stdio 解释器启动失败返回工具错误而不是结构化结果", { timeout: TIMEOUT }, async () => {
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [TSX_CLI, CLI_ENTRY, "--root", workspace.root, "python", "--mcp"],
+      cwd: workspace.work,
+      env: { ...testEnv(workspace), ASG_PYTHON: join(workspace.work, "missing-python") },
+    });
+    const failed = new Client({ name: "python-mcp-launch-failure", version: "1.0.0" });
+    try {
+      await failed.connect(transport);
+      const result = (await failed.callTool({
+        name: "python",
+        arguments: { code: "print('should-not-run')" },
+      })) as RawResult;
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toBeUndefined();
+      const text = (result.content ?? []).flatMap((b) => (b.type === "text" && b.text ? [b.text] : [])).join("");
+      expect(text).toMatch(/无法启动 Python 子进程/);
+    } finally {
+      await failed.close().catch(() => undefined);
+    }
   });
 });

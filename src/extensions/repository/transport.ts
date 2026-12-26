@@ -14,13 +14,26 @@ import {
 
 export type TransportFailureKind = "network" | "redirect" | "protocol" | "too_large" | "timeout";
 
+export interface TransportFailureOptions {
+  timeoutMs?: number;
+  elapsedMs?: number;
+}
+
 export class TransportError extends Error {
   readonly kind: TransportFailureKind;
+  readonly timeoutMs?: number;
+  readonly elapsedMs?: number;
 
-  constructor(kind: TransportFailureKind, message: string) {
+  constructor(
+    kind: TransportFailureKind,
+    message: string,
+    options: TransportFailureOptions = {},
+  ) {
     super(message);
     this.name = "TransportError";
     this.kind = kind;
+    this.timeoutMs = options.timeoutMs;
+    this.elapsedMs = options.elapsedMs;
   }
 }
 
@@ -242,13 +255,16 @@ function httpsFailure(
   error: unknown,
   externalSignal: AbortSignal | undefined,
   deadline: DeadlineHandle,
+  started: number,
 ): never {
   // 外部取消优先于内部期限，避免把调用方主动中止误报为网络超时。
   if (externalSignal?.aborted) assertActive(externalSignal);
   if (deadline.timedOut()) {
+    const elapsedMs = Math.max(0, Math.round(performance.now() - started));
     throw new TransportError(
       "timeout",
-      `HTTPS 资源超过 ${HTTPS_REQUEST_TIMEOUT_MS / 1000} 秒总期限`,
+      `单个 HTTPS 资源超过 ${HTTPS_REQUEST_TIMEOUT_MS / 1000} 秒期限`,
+      { timeoutMs: HTTPS_REQUEST_TIMEOUT_MS, elapsedMs },
     );
   }
   if (error instanceof TransportError) throw error;
@@ -262,11 +278,12 @@ export async function fetchHttpsBytes(
   options: FetchHttpsOptions,
 ): Promise<FetchHttpsResult> {
   assertActive(options.signal);
+  const started = performance.now();
   const deadline = startDeadline(HTTPS_REQUEST_TIMEOUT_MS, options.signal);
   try {
     return await fetchWithRedirects(initialUrl, options, deadline);
   } catch (error) {
-    return httpsFailure(error, options.signal, deadline);
+    return httpsFailure(error, options.signal, deadline, started);
   } finally {
     deadline.dispose();
   }

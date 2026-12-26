@@ -467,7 +467,8 @@ export function sanitizeValue(value: unknown, env: BlackboxEnv): unknown {
     .join("127.0.0.1:<PORT>")
     .split(`127.0.0.1:${new URL(env.searxngUrl).port}`)
     .join("127.0.0.1:<SEARXNG_PORT>")
-    .replace(/\d+(?:\.\d+)?ms/g, "<MS>");
+    .replace(/\d+(?:\.\d+)?ms/g, "<MS>")
+    .replace(/搜索 ID：`[0-9a-f-]{36}`/g, "搜索 ID：`<SEARCH_ID>`");
   return JSON.parse(text);
 }
 

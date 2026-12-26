@@ -19,7 +19,29 @@ source_state:
 
 - `persistent: true`（默认）：逐源额度用量、轮换游标及明确耗尽/限流等待状态保存在 `<root>/data/source-state.sqlite`，通过 SQLite 短事务跨进程共享。
 - `persistent: false`：仅保存在当前 Node 宿主内存中，不跨进程、也不跨重启；HTTP `/mcp` 与 `asg python --mcp` 这类长期宿主内的多个请求共享该内存状态，新进程互不可见。
-- 该状态用于来源选择与配额控制，不是搜索结果缓存：网关不会把历史搜索结果或最终文本自动保存下来供后续请求回放。
+- 来源状态只用于选源与配额控制。搜索分页独立存储，不参与新搜索的召回或排序。
+
+### 搜索翻页
+
+首次调用 `search` 传 `{"query":"Python asyncio","limit":5}`；`engines`、`categories` 为非空字符串数组（每项非空且不含逗号），例如 `{"query":"Python asyncio","limit":5,"engines":["web"],"categories":["general"]}`。旧参数 `num_results` 与字符串形式的 `engines`/`categories` 会被拒绝并提示正确写法。MCP `search` 仍返回 Markdown 文本，页尾给出搜索 ID、当前页/总页数、总条数、每页条数与 7 天有效期。翻页时只传 `query`（替换为返回的搜索 ID）和 `page`（可另传 `fields` 限定展示字段），例如 `{"query":"上次返回的搜索 ID","page":2}`。CLI 对应 `asg search <搜索ID> --page 2`。
+
+页码从 1 开始，可跳页或重读，页宽按首次搜索实际生效的数量固定。传 `page` 只读同一批已排序结果，不请求上游、不推进轮换。省略 `page` 始终发起新搜索，即使 `query` 是一个搜索 ID。同时传其他搜索参数（显式翻页仅可额外携带 `fields`）、ID 不存在或过期、页码越界时返回错误。
+
+结果保存在 `<root>/data/search-results.sqlite`，自搜索起保留 7 天，翻页不续期。同一安装根的 MCP 和 Python 可共用搜索 ID，重启后仍能读取。Python 中 `for row in search("关键词", limit=5): print(row["ref"])` 按需遍历所有页；只取当前页用 `result["results"]`，详见 [Python 使用说明](python.md)。
+
+### 搜索时间预算
+
+MCP `search` 与 Python `search` 支持可选正整数 `timeout_ms`（上限 2147483647）：本次搜索的总时间预算（毫秒），默认使用网关配置。超时后返回已完成的结果。未传入时沿用 `search.request_timeout_ms`；该参数只约束本次搜索，不改变 Python 脚本自身执行期限。
+
+预算到期时保留已完成来源的结果：MCP 文本保留预算耗尽与未完成源提示，Python 分页元数据带 `"partial": true`（完整结果与正常空命中为 `false`；按搜索 ID 读取保存的后续页沿用同一标记，与首次入库结果一致）。没有任何可用结果且预算耗尽时返回 `SEARCH_TIMEOUT`；各源在预算内正常返回空命中不视为超时。显式 `page` 翻页只接受 `query`（搜索 ID）与 `page`（可另带 `fields`），传入 `timeout_ms` 会被拒绝。详见 [Python 使用说明](python.md)。
+
+### 按字段展示
+
+MCP `search` 与 Python `search` 都支持可选的 `fields` 参数（非空数组），只影响最终展示，不会发送给搜索来源或上游，也不改变排序、去重或已保存的分页快照。可选字段：
+
+`ref`、`title`、`url`、`text`、`sources`、`engines`、`score`、`published_at`、`range`、`version`、`key`、`image_url`、`thumbnail_url`、`resolution`、`image_format`、`image_source`。
+
+MCP 示例：首次搜索 `{"query":"Python asyncio","fields":["ref","title","url"]}`，翻页可同时指定 `{"query":"<搜索 ID>","page":2,"fields":["ref","title"]}`。未传 `fields` 时保持默认 Markdown；指定后成功页只展示所选候选字段，并保留分页信息与必要警告，不输出未选择的字段；失败仍返回原错误。非法 `fields`（空数组、未知字段或非数组）会被参数校验拒绝。Python 返回当前页候选对象，`fields` 限制每行返回的公开字段，详见 [Python 使用说明](python.md)。
 
 查看来源状态：
 
@@ -129,7 +151,7 @@ fetch:
 
 普通 URL 的抓取链路：
 
-1. **直达内置 Web**：`web@` 引用、显式 `source: "builtin:web"` 以及插件内的 `ctx.fetch.page` 始终直接使用内置通用 Web 抓取，跳过平台插件与原生商业抓取。
+1. **直达内置 Web**：`web@` 引用、显式 `source: "builtin:web"` 以及插件内的 `ctx.fetch.page` 始终直接使用内置通用 Web 抓取，跳过平台插件与原生商业抓取。MCP `fetch` 的 `target` 可传普通 URL 或搜索结果引用（`web@`、`file@`、适配器 ref）；普通 URL 与 `web@` 支持 `max_chars` / `offset`，`web@` 始终直达内置 Web 且不接受 `source` / `render` 覆盖，其他对象引用不接受 `max_chars` / `offset` / `source` / `render`（返回 `FETCH_PARAM_INVALID`）。
 2. **显式来源**：显式指定插件 `sourceId` 时沿用旧规则（必须已注册、启用且匹配 URL，否则 `FETCH_SOURCE_INVALID`；失败只在其他匹配插件间回退，不转交原生源或内置 Web）。显式指定 `source: "native:tavily"` / `"native:firecrawl"` 时，该源必须已启用、可用且额度未耗尽，否则返回 `FETCH_SOURCE_INVALID`、不出站也不回退；有效时优先尝试该原生源，执行失败后按分发顺序尝试其余可用原生源，最后由内置 Web 兜底。
 3. **平台插件匹配优先**：未显式指定来源的普通 URL 先按原规则检查平台插件。匹配并接管后保持旧规则不变（失败只尝试其他匹配插件，不回退到原生商业抓取或内置 Web；`enabled` / `match` 抛错中止选源）。
 4. **通用商业抓取与 Web 兜底**：没有平台插件接管时，按 `fetch.distribution` 顺序依次尝试已启用、有凭据、未处于配额耗尽/冷却等待中的原生源；全部失败或暂不可用后，最后由现有内置 Web 抓取（直连/FlareSolverr/浏览器回退）兜底。

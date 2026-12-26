@@ -39,6 +39,7 @@ import {
 } from "./repository/origin.js";
 import {
   AdapterError,
+  type AdapterErrorOptions,
   getRepository,
   readPackageFile,
   readRepository,
@@ -92,6 +93,14 @@ interface PreparedPackage {
   files: InstallFileContents;
   packageSha256: string;
   revision: string;
+}
+
+interface InstallTracker {
+  started: number;
+  stage: string;
+  file?: string;
+  completedFiles: number;
+  totalFiles?: number;
 }
 
 interface CommitContext {
@@ -540,10 +549,12 @@ async function preparePackage(
   repository: Repository,
   origin: Origin,
   spec: TargetSpec,
+  tracker: InstallTracker,
   signal?: AbortSignal,
   warn?: WarnFn,
 ): Promise<PreparedPackage> {
   throwIfAborted(signal);
+  tracker.stage = "读取仓库索引";
   const snapshot = await readRepository(root, repository, {
     refresh: true,
     signal,
@@ -558,21 +569,29 @@ async function preparePackage(
   }
   const packageSha256 = requireEntrySha(entry);
   if (spec.packageSha256 !== undefined) assertSnapshotSha(spec.packageSha256, packageSha256);
+  tracker.stage = "读取包文件";
+  tracker.file = ADAPTER_META_FILE;
   const metaRaw = await readPackageFileSafely(
     snapshot,
     spec.adapterId,
     ADAPTER_META_FILE,
     signal,
   );
+  tracker.completedFiles += 1;
   const meta = validateAdapterMetadata(
     metaRaw,
     packageSha256,
     spec.adapterId,
     entry.version,
   );
-  const { manifest, files } = await readValidatedInstallFiles(meta, (name) => {
+  tracker.totalFiles = 1 + Object.keys(meta.files).length;
+  const { manifest, files } = await readValidatedInstallFiles(meta, async (name) => {
     throwIfAborted(signal);
-    return readPackageFileSafely(snapshot, spec.adapterId, name, signal);
+    tracker.stage = "读取包文件";
+    tracker.file = name;
+    const bytes = await readPackageFileSafely(snapshot, spec.adapterId, name, signal);
+    tracker.completedFiles += 1;
+    return bytes;
   });
   validateCatalogIdentity(entry, meta, manifest);
   const revision = resolveRevision(origin, snapshot, packageSha256);
@@ -783,6 +802,89 @@ async function commitPersisted(ctx: CommitContext): Promise<PersistedAdapter> {
   }
 }
 
+function firstDefined<T>(value: T | undefined, fallback: T | undefined): T | undefined {
+  return value !== undefined ? value : fallback;
+}
+
+function formatDuration(ms: number): string {
+  const seconds = ms / 1000;
+  if (Number.isInteger(seconds)) return `${seconds} 秒`;
+  return `${Number(seconds.toFixed(2))} 秒`;
+}
+
+function retryLabel(retryable: boolean | undefined): string | undefined {
+  if (retryable === true) return "可重试";
+  if (retryable === false) return "不可重试";
+  return undefined;
+}
+
+function pushPart(parts: string[], condition: boolean, text: () => string): void {
+  if (condition) parts.push(text());
+}
+
+function contextParts(options: AdapterErrorOptions): string[] {
+  const parts: string[] = [];
+  pushPart(parts, options.repository !== undefined, () => `仓库 ${options.repository}`);
+  pushPart(parts, options.adapterId !== undefined, () => `适配器 ${options.adapterId}`);
+  pushPart(parts, options.stage !== undefined, () => `阶段：${options.stage}`);
+  pushPart(parts, options.file !== undefined, () => `文件：${options.file}`);
+  pushPart(parts, options.completedFiles !== undefined, () =>
+    options.totalFiles !== undefined
+      ? `已完成文件：${options.completedFiles}/${options.totalFiles}`
+      : `已完成文件：${options.completedFiles}`);
+  pushPart(
+    parts,
+    options.timeoutMs !== undefined,
+    () => `单资源期限：${formatDuration(options.timeoutMs!)}`,
+  );
+  pushPart(
+    parts,
+    options.elapsedMs !== undefined,
+    () => `累计耗时：${formatDuration(options.elapsedMs ?? 0)}`,
+  );
+  pushPart(
+    parts,
+    options.attempts !== undefined,
+    () => `尝试次数：${options.attempts}（未自动重试）`,
+  );
+  const retry = retryLabel(options.retryable);
+  pushPart(parts, retry !== undefined, () => retry!);
+  return parts;
+}
+
+function formatInstallContext(options: AdapterErrorOptions): string {
+  return `（${contextParts(options).join("，")}）`;
+}
+
+function enrichInstallFailure(
+  error: unknown,
+  spec: TargetSpec,
+  tracker: InstallTracker,
+): unknown {
+  if (!(error instanceof AdapterError)) return error;
+  const elapsedMs = Math.max(0, Math.round(performance.now() - tracker.started));
+  const options: AdapterErrorOptions = {
+    repository: firstDefined(error.repository, spec.repository),
+    adapterId: firstDefined(error.adapterId, spec.adapterId),
+    stage: firstDefined(error.stage, tracker.stage),
+    file: firstDefined(error.file, tracker.file),
+    completedFiles: firstDefined(error.completedFiles, tracker.completedFiles),
+    totalFiles: firstDefined(error.totalFiles, tracker.totalFiles),
+    timeoutMs: error.timeoutMs,
+    elapsedMs,
+    attempts: firstDefined(error.attempts, 1),
+    retryable: firstDefined(
+      error.retryable,
+      error.timeoutMs !== undefined ? true : undefined,
+    ),
+  };
+  return new AdapterError(
+    error.code,
+    `${error.message}${formatInstallContext(options)}`,
+    options,
+  );
+}
+
 /**
  * 安装或复用 V1 适配器包，返回磁盘最终事实。
  * 现有同源有效安装可离线复用；损坏安装或来源/包冲突抛 ADAPTER_*；取消保留取消错误。
@@ -796,27 +898,39 @@ export async function ensurePersisted(
 ): Promise<PersistedAdapter> {
   throwIfAborted(signal);
   const spec = parseInstallTarget(target);
-  const repository = await resolveRepository(root, spec.repository);
-  const origin = parseOriginValue(repository.origin, "repository.origin", "REPOSITORY_INVALID", root);
-  const existing = await readInstalledAdapter(root, spec.adapterId);
-  if (existing) {
-    return reuseExisting(root, repository, origin, spec, existing, loaded, signal, warn);
-  }
-  const prepared = await preparePackage(root, repository, origin, spec, signal, warn);
-  checkLoadedConflict(loaded, spec.adapterId, prepared.meta.version, prepared.packageSha256);
-  const receipt = buildReceipt(spec.repository, origin, spec.adapterId, prepared);
-  const staging = await createStaging(root, spec.adapterId, prepared, receipt, signal);
+  const tracker: InstallTracker = {
+    started: performance.now(),
+    stage: "解析仓库配置",
+    completedFiles: 0,
+  };
   try {
-    return await commitPersisted({
-      root,
-      origin,
-      prepared,
-      receipt,
-      staging,
-      signal,
-      loaded,
-    });
-  } finally {
-    await fsp.rm(staging, { recursive: true, force: true }).catch(() => {});
+    const repository = await resolveRepository(root, spec.repository);
+    const origin = parseOriginValue(repository.origin, "repository.origin", "REPOSITORY_INVALID", root);
+    const existing = await readInstalledAdapter(root, spec.adapterId);
+    if (existing) {
+      return reuseExisting(root, repository, origin, spec, existing, loaded, signal, warn);
+    }
+    const prepared = await preparePackage(root, repository, origin, spec, tracker, signal, warn);
+    checkLoadedConflict(loaded, spec.adapterId, prepared.meta.version, prepared.packageSha256);
+    const receipt = buildReceipt(spec.repository, origin, spec.adapterId, prepared);
+    tracker.stage = "写入暂存目录";
+    delete tracker.file;
+    const staging = await createStaging(root, spec.adapterId, prepared, receipt, signal);
+    try {
+      tracker.stage = "提交安装";
+      return await commitPersisted({
+        root,
+        origin,
+        prepared,
+        receipt,
+        staging,
+        signal,
+        loaded,
+      });
+    } finally {
+      await fsp.rm(staging, { recursive: true, force: true }).catch(() => {});
+    }
+  } catch (error) {
+    throw enrichInstallFailure(error, spec, tracker);
   }
 }
