@@ -9,6 +9,7 @@ import { discoverRepository } from "../src/extensions/repository/discovery.js";
 import type { AdapterState } from "../src/extensions/runtime.js";
 import { createPythonHost } from "../src/python/host.js";
 import { runPython } from "../src/python/runner.js";
+import type { EmbeddingProvider } from "../src/search/embedding/provider.js";
 
 const SHA = "a".repeat(64);
 const roots: string[] = [];
@@ -47,6 +48,7 @@ function notesEntry(overrides: Partial<CatalogEntry> = {}): CatalogEntry {
           type: "note",
           searchable: false,
           description: "一条笔记",
+          aliases: ["\u001b[32m手札\u001b[0m", "Memo\tEntry"],
           refSyntax: "example-notes@note=<id>",
           examples: ["example-notes@note=42"],
         },
@@ -58,7 +60,7 @@ function notesEntry(overrides: Partial<CatalogEntry> = {}): CatalogEntry {
           category: "general",
           requiresQuery: true,
           description: "笔记搜索",
-          aliases: ["notes"],
+          aliases: ["notes", "搜笔记"],
           examples: ["周报"],
         },
       },
@@ -294,6 +296,48 @@ describe("discoverRepository", () => {
     const all = await discoverRepository(root, { repository: "team" });
     expect(all.total).toBe(3);
     expect(all.results.every((item) => item.available === false)).toBe(true);
+  });
+
+  it("按清洗后的业务别名只命中对应对象或搜索能力", async () => {
+    const root = makeRoot();
+    writeValidTeam(root);
+    const object = await discoverRepository(root, { repository: "team", query: "memo entry", match: "exact" });
+    expect(object.total).toBe(1);
+    expect(object.results[0]).toMatchObject({
+      tool: "object",
+      capability: { type: "note", searchable: false, aliases: ["手札", "Memo Entry"] },
+    });
+    const search = await discoverRepository(root, { repository: "team", query: "搜笔记", match: "exact" });
+    expect(search.total).toBe(1);
+    expect(search.results[0]).toMatchObject({
+      tool: "search",
+      capability: { category: "general", aliases: ["notes", "搜笔记"] },
+    });
+  });
+
+  it("仓库发现复用词法与语义检索，向量输入限于过滤后的公开检索元数据", async () => {
+    const root = makeRoot();
+    writeValidTeam(root);
+    const lexical = await discoverRepository(root, { repository: "team", query: "周报笔记" });
+    expect(lexical.results.map((row) => row.tool)).toEqual(["search"]);
+    const params = { repository: "team", tool: "object", query: "往事回忆" } as const;
+    expect((await discoverRepository(root, params)).total).toBe(0);
+    const documents: string[] = [];
+    const provider: EmbeddingProvider = {
+      name: "fixture", model: "fixture", dim: vi.fn(), probe: vi.fn(),
+      async embed(texts, kind) {
+        if (kind === "passage") documents.push(...texts);
+        return { ok: true, vectors: texts.map(() => new Float32Array([1, 0])), dim: 2 };
+      },
+    };
+    const result = await discoverRepository(root, params, undefined, undefined, undefined, provider);
+    expect(result.results).toMatchObject([{ tool: "object", repository: "team", available: false }]);
+    const grouped = await discoverRepository(root, { ...params, group_by: "adapter" }, undefined, undefined, undefined, provider);
+    expect(grouped.results).toHaveLength(1);
+    expect(grouped.results[0].capabilities).toHaveLength(3);
+    expect(documents).toHaveLength(1);
+    expect(documents[0]).toContain("一条笔记");
+    expect(documents[0]).not.toMatch(/NOTES_API_KEY|npx|周报|抓取笔记页面/);
   });
 
   it("多仓独立失败时告警并返回其余候选，全部失败才抛首个错误码", async () => {

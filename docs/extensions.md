@@ -115,8 +115,9 @@ platform 从 `fetch_channels[].id` 前缀派生。
 | --- | --- | --- |
 | `type` | 是 | 对象类型；非空且同一插件内唯一 |
 | `schema` | 是 | 对象数据 schema（JSON 对象）；只作声明元数据，不走 `config_schema` 校验；`schema.type` 为 `"array"`（或数组且包含 `"array"`）时必须声明 `schema.items` |
-| `description` | 否 | 人类可读摘要 |
-| `ref_syntax` | 否 | 引用写法说明 |
+| `description` | 否 | 说明对象用途、引用参数的含义及获取方式 |
+| `aliases` | 否 | 对象业务别名，字符串数组，元素不能全为空白；仅用于发现该对象 |
+| `ref_syntax` | 否 | 引用模板；在能力目录中对应 `refSyntax` |
 | `examples` | 否 | 引用示例，字符串数组 |
 
 ```json
@@ -124,8 +125,9 @@ platform 从 `fetch_channels[].id` 前缀派生。
   "objects": [
     {
       "type": "example.item",
-      "description": "示例业务对象",
-      "ref_syntax": "example-plugin@item=123",
+      "description": "读取商品详情。id 是商品编号，取自商品搜索结果 ref 中 item= 后的值。",
+      "aliases": ["商品详情", "产品信息"],
+      "ref_syntax": "example-plugin@item={id}",
       "examples": ["example-plugin@item=123"],
       "schema": {
         "type": "object",

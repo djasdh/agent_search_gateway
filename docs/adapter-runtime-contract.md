@@ -48,6 +48,7 @@ def discover(query='', *, tool=None, match='fuzzy', limit=10, repository=False, 
 
 - 索引条目按 `capabilities` 展开为多条结果：`tool`、`sourceId`、`capability` 取自能力记录；`displayName` 使用索引 `name`；`capabilityKey` 是从 `capability` 现有字段（`search.category`、`fetch.name`、`object.type`）导出的**内部去重键，不是返回字段**。索引能力非空，`search` 的 `sourceId`/`category` 来自正式能力目录，`object.sourceId` 等于 `adapterId`。
 - 多仓按 `(repository, adapterId, tool, sourceId, capabilityKey)` 去重；匹配与排序复用现有本地目录规则，并覆盖 `adapterId`、`name`、`description`、`aliases` 与能力字段。
+- 对象业务别名 `capability.aliases` 仅用于发现对应对象。安装前从仓库索引检索，安装并加载后从本地 manifest 的 `objects[].aliases` 检索。可将命中的仓库记录传给 `install`；别名字符串不能代替 `adapterId` 或对象引用。旧包可省略此字段。
 
 ### 2.2 `install`
 

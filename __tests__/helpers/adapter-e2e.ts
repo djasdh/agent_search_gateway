@@ -252,6 +252,7 @@ function catalogObjectCapability(
       type: object.type,
       searchable: object.searchable === true,
       ...(typeof object.description === "string" ? { description: object.description } : {}),
+      ...(Array.isArray(object.aliases) ? { aliases: object.aliases } : {}),
       ...(typeof object.ref_syntax === "string" ? { refSyntax: object.ref_syntax } : {}),
       ...(Array.isArray(object.examples) ? { examples: object.examples } : {}),
     },

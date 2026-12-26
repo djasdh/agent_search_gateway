@@ -4,11 +4,12 @@ import { readdir } from "node:fs/promises";
 import {
   CapabilityPageError,
   collectCapabilityMatchFields,
-  matchAllCapabilityCandidates,
-  matchCapabilityCandidates,
+  matchAllCapabilityCandidatesAsync,
+  matchCapabilityCandidatesAsync,
   type CapabilityMatchCandidate,
   type CapabilitySearchResult,
 } from "../../capabilities/catalog.js";
+import type { EmbeddingProvider } from "../../search/embedding/provider.js";
 import { adapterCapabilityKey } from "../adapter-availability.js";
 import { readAdapterReceipt, sameOrigin } from "../adapter-install.js";
 import { extensionsDir } from "../install.js";
@@ -219,10 +220,7 @@ function sanitizeObjectCapability(sourceId: string, capability: ObjectCapability
       type: capability.type,
       searchable: capability.searchable,
       ...(refSyntax !== undefined ? { refSyntax } : {}),
-      ...displayFields({
-        description: capability.description,
-        examples: capability.examples,
-      }),
+      ...displayFields(capability),
     },
   };
 }
@@ -327,7 +325,7 @@ function capabilityFields(entry: CatalogEntry, meta: DisplayMeta): string[] {
       capability.capability.description,
       capability.capability.refSyntax,
     );
-    lists.push(capability.capability.examples);
+    lists.push(capability.capability.aliases, capability.capability.examples);
   }
   return collectCapabilityMatchFields(values, lists);
 }
@@ -466,19 +464,6 @@ function adapterPageOf(page: number | undefined): number {
   return page;
 }
 
-/** 复用目录匹配/排序/去重阶段一次性取全量匹配项，再在适配器层分组与分页。 */
-function allMatchedCapabilities(
-  inputs: readonly CapabilityMatchCandidate[],
-  params: RepositoryDiscoverParams,
-): RepositoryCapabilityItem[] {
-  const matchOptions = {
-    ...(params.query !== undefined ? { query: params.query } : {}),
-    ...(params.tool !== undefined ? { tool: params.tool } : {}),
-    ...(params.match !== undefined ? { match: params.match } : {}),
-  };
-  return matchAllCapabilityCandidates(inputs, matchOptions);
-}
-
 function adapterKeyOf(item: RepositoryCapabilityItem): string | undefined {
   const { repository, adapterId } = item;
   if (typeof repository !== "string" || typeof adapterId !== "string") return undefined;
@@ -567,10 +552,10 @@ function aggregateAdapterRecord(
 
 function discoverAdapters(
   candidates: readonly CapabilityMatchCandidate[],
+  matched: readonly RepositoryCapabilityItem[],
   params: RepositoryDiscoverParams,
 ): AdapterDiscoveryResult {
   const allByAdapter = collectAdapterCapabilities(candidates);
-  const matched = allMatchedCapabilities(candidates, params);
   const { order, representative } = matchedAdapterOrder(matched);
   const pageSize = adapterLimitOf(params.limit);
   const page = adapterPageOf(params.page);
@@ -594,6 +579,7 @@ export function discoverRepository(
   loaded?: ReadonlyMap<string, AdapterState>,
   signal?: AbortSignal,
   warn?: (message: string) => void,
+  embeddingProvider?: EmbeddingProvider | null,
 ): Promise<AdapterDiscoveryResult>;
 export function discoverRepository(
   root: string,
@@ -601,6 +587,7 @@ export function discoverRepository(
   loaded?: ReadonlyMap<string, AdapterState>,
   signal?: AbortSignal,
   warn?: (message: string) => void,
+  embeddingProvider?: EmbeddingProvider | null,
 ): Promise<CapabilitySearchResult>;
 export async function discoverRepository(
   root: string,
@@ -608,6 +595,7 @@ export async function discoverRepository(
   loaded?: ReadonlyMap<string, AdapterState>,
   signal?: AbortSignal,
   warn?: (message: string) => void,
+  embeddingProvider?: EmbeddingProvider | null,
 ): Promise<CapabilitySearchResult | AdapterDiscoveryResult> {
   const repositories = await resolveRepositories(root, params.repository);
   const reads = await Promise.all(
@@ -622,6 +610,10 @@ export async function discoverRepository(
   );
   ensureNotAborted(signal);
   const candidates = groups.flat();
-  if (params.group_by === "adapter") return discoverAdapters(candidates, params);
-  return matchCapabilityCandidates(candidates, params);
+  const options = { ...params, signal, embeddingProvider };
+  if (params.group_by === "adapter") {
+    const matched = await matchAllCapabilityCandidatesAsync(candidates, options);
+    return discoverAdapters(candidates, matched, params);
+  }
+  return matchCapabilityCandidatesAsync(candidates, options);
 }

@@ -1,7 +1,6 @@
-/** 本地能力目录：统一检索搜索源能力与抓取能力；只读，不访问网络或 runtime。 */
+/** 本地与仓库能力发现：只检索公开元数据，不执行搜索、抓取或对象读取。 */
 
 import { runInNewContext } from "node:vm";
-import Fuse from "fuse.js";
 import {
   sourceIdentityFields,
   type CategoryDefinitionEntry,
@@ -14,6 +13,9 @@ import type { FetchCapability, FetchProvider } from "../fetch/plugins/types.js";
 import type { ObjectPlugin } from "../extensions/objects.js";
 import type { ExtensionObjectDefinition } from "../extensions/manifest.js";
 import { nativeCategoryDefinition } from "../search/categories.js";
+import type { EmbeddingProvider } from "../search/embedding/provider.js";
+import { lexicalRanks, reciprocalRankFusion } from "./ranking.js";
+import { semanticRanks } from "./semantic.js";
 
 export interface RepositoryCapabilityMetadata {
   repository: string;
@@ -33,6 +35,7 @@ type FetchCapabilityResult = Pick<FetchCapability, "name" | "description" | "ali
 type ObjectCapabilityResult = {
   type: string;
   searchable: boolean;
+  aliases?: string[];
   description?: string;
   refSyntax?: string;
   examples?: string[];
@@ -107,6 +110,8 @@ export interface CapabilityMatchOptions {
   page?: number;
   tool?: CapabilityTool;
   match?: "regex" | "exact" | "fuzzy";
+  embeddingProvider?: EmbeddingProvider | null;
+  signal?: AbortSignal;
 }
 
 const DEFAULT_LIMIT = 10, MAX_LIMIT = 50, MAX_FIELD_CHARS = 2048, MAX_OUTPUT_TEXT_CHARS = 500;
@@ -379,6 +384,7 @@ function objectCapabilityResult(definition: ExtensionObjectDefinition): ObjectCa
   return {
     type: definition.type,
     searchable: definition.searchable === true,
+    ...optionalField("aliases", boundedList(definition.aliases)),
     ...optionalField("description", boundedText(definition.description)),
     ...optionalField("refSyntax", boundedText(definition.ref_syntax)),
     ...optionalField("examples", boundedList(definition.examples)),
@@ -391,6 +397,7 @@ function objectFields(plugin: ObjectPlugin, definition: ExtensionObjectDefinitio
     plugin.pluginId, plugin.displayName, plugin.description,
     definition.type, definition.description, definition.ref_syntax,
   ]) addField(fields, value);
+  addListFields(fields, definition.aliases);
   addListFields(fields, definition.examples);
   return fields;
 }
@@ -432,46 +439,7 @@ function isExactIdentifier(candidate: Candidate, normalizedQuery: string): boole
     normalizedQuery === candidate.normalizedCombinedId;
 }
 
-function qualifiedCandidates(candidates: Candidate[], normalizedQuery: string): Candidate[] {
-  return candidates.filter((candidate) => {
-    if (candidate.normalizedCombinedId !== normalizedQuery) return false;
-    candidate.exactId = true;
-    return true;
-  });
-}
-
-function matchSourceIdentity(candidates: Candidate[], normalizedQuery: string): Candidate[] {
-  return candidates.filter((candidate) => {
-    if (!candidate.sourceIdentities.includes(normalizedQuery)) return false;
-    candidate.exactId = true;
-    candidate.score = 0;
-    return true;
-  });
-}
-
-function matchFuzzy(candidates: Candidate[], normalizedQuery: string): Candidate[] {
-  const qualified = qualifiedCandidates(candidates, normalizedQuery);
-  if (qualified.length > 0) return qualified;
-  const sourceMatches = matchSourceIdentity(candidates, normalizedQuery);
-  if (sourceMatches.length > 0) return sourceMatches;
-  if (candidates.length === 0) return [];
-  const terms = normalizedQuery.split(/\s+/u).filter((term) => term.length > 0);
-  const docs = candidates.map((candidate) => ({ candidate, fields: candidate.normalizedFields }));
-  const fuse = new Fuse(docs, {
-    keys: ["fields"], useTokenSearch: true, tokenMatch: "all", ignoreLocation: true,
-    threshold: 0.34, includeScore: true, isCaseSensitive: false,
-  });
-  return fuse.search([...new Set(terms)].join(" ")).map((hit) => {
-    const candidate = hit.item.candidate;
-    candidate.exactId = isExactIdentifier(candidate, normalizedQuery);
-    candidate.score = hit.score ?? 1;
-    return candidate;
-  });
-}
-
 function matchExact(candidates: Candidate[], normalizedQuery: string): Candidate[] {
-  const qualified = qualifiedCandidates(candidates, normalizedQuery);
-  if (qualified.length > 0) return qualified;
   const matches: Candidate[] = [];
   for (const candidate of candidates) {
     if (!candidate.normalizedFields.includes(normalizedQuery)) continue;
@@ -498,14 +466,6 @@ function matchRegex(candidates: Candidate[], pattern: string): Candidate[] {
   return matches;
 }
 
-function applyMatch(candidates: Candidate[], query: string, mode: "regex" | "exact" | "fuzzy"): Candidate[] {
-  if (mode === "regex") return matchRegex(candidates, query);
-  const normalizedQuery = normalizeText(query);
-  return mode === "exact"
-    ? matchExact(candidates, normalizedQuery)
-    : matchFuzzy(candidates, normalizedQuery);
-}
-
 function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -521,16 +481,19 @@ function compareTieBreak(a: Candidate, b: Candidate): number {
   return 0;
 }
 
-function compareCandidates(a: Candidate, b: Candidate): number {
+function compareIdentity(a: Candidate, b: Candidate): number {
   return (
-    Number(b.item.available) - Number(a.item.available) ||
-    Number(b.exactId) - Number(a.exactId) ||
-    a.score - b.score ||
     compareText(a.item.sourceId, b.item.sourceId) ||
     compareText(a.capKey, b.capKey) ||
     compareText(a.item.tool, b.item.tool) ||
     compareTieBreak(a, b)
   );
+}
+
+function compareCandidates(a: Candidate, b: Candidate): number {
+  return Number(b.exactId) - Number(a.exactId) ||
+    Number(b.item.available) - Number(a.item.available) ||
+    b.score - a.score || compareIdentity(a, b);
 }
 
 function addMatchCandidate(
@@ -542,16 +505,6 @@ function addMatchCandidate(
   const key = input.dedupeKey ?? `${input.item.tool}\u0000${input.item.sourceId}\u0000${input.capKey}`;
   if (seen.has(key)) return;
   seen.set(key, makeCandidate(input.item, input.capKey, input.fields, [], input.tieBreak));
-}
-
-function selectMatchedCandidates(
-  candidates: Candidate[],
-  options: CapabilityMatchOptions,
-): Candidate[] {
-  const query = typeof options.query === "string" ? options.query.trim() : "";
-  const matched = query ? applyMatch(candidates, query, options.match ?? "fuzzy") : candidates;
-  matched.sort(compareCandidates);
-  return matched;
 }
 
 function paginateCandidates(
@@ -573,28 +526,83 @@ function paginateCandidates(
   };
 }
 
-function finalizeCandidates(
-  candidates: Candidate[],
-  options: CapabilityMatchOptions,
-): CapabilitySearchResult {
-  return paginateCandidates(selectMatchedCandidates(candidates, options), options);
-}
-
-function matchInputCandidates(
-  inputs: readonly CapabilityMatchCandidate[],
-  options: CapabilityMatchOptions,
-): Candidate[] {
+function projectCandidates(inputs: readonly CapabilityMatchCandidate[], tool?: CapabilityTool): Candidate[] {
   const seen = new Map<string, Candidate>();
-  for (const input of inputs) addMatchCandidate(seen, input, options.tool);
-  return selectMatchedCandidates([...seen.values()], options);
+  for (const input of inputs) addMatchCandidate(seen, input, tool);
+  return [...seen.values()];
 }
 
-/** 对已投影的能力记录复用同一匹配、排序与去重规则；供仓库发现与本地目录共用。 */
+interface FuzzyMatch {
+  candidates: Candidate[];
+  query: string;
+  rankings: number[][];
+}
+
+function prepareFuzzy(candidates: Candidate[], query: string, normalized: string): FuzzyMatch | Candidate[] {
+  // 本地目录精确命中正式来源名或别名时，不能把说明中提及它的其他来源也交给搜索。
+  const identities = candidates.filter((candidate) => candidate.sourceIdentities.includes(normalized));
+  if (identities.length) return identities;
+  for (const candidate of candidates) {
+    candidate.exactId = candidate.normalizedSourceId === normalized ||
+      normalizeText(candidate.item.adapterId ?? "") === normalized;
+  }
+  // 已投影的仓库记录保留标识相同或包含该标识的镜像，精确匹配排在前面。
+  if (candidates.some((candidate) => candidate.exactId)) {
+    return candidates.filter((candidate) => candidate.exactId ||
+      candidate.normalizedFields.some((field) => field.includes(normalized)));
+  }
+  // 统一各路相同分值的先后顺序，也使注册顺序变化时仍能复用索引。
+  candidates.sort(compareIdentity);
+  for (const candidate of candidates) candidate.exactId = normalizeText(candidate.capKey) === normalized;
+  const rankings = lexicalRanks(normalized, candidates.map((candidate) => candidate.normalizedFields));
+  return { candidates, query, rankings };
+}
+
+/** 先处理完整标识与非模糊模式；只有普通模糊查询需要建索引。 */
+function prepareMatch(candidates: Candidate[], options: CapabilityMatchOptions): FuzzyMatch | Candidate[] {
+  const query = typeof options.query === "string" ? options.query.trim() : "";
+  if (!query) return candidates;
+  if (options.match === "regex") return matchRegex(candidates, query);
+  const normalized = normalizeText(query);
+  const qualified = candidates.filter((candidate) => candidate.normalizedCombinedId === normalized);
+  if (qualified.length || !candidates.length) return qualified;
+  if (options.match === "exact") return matchExact(candidates, normalized);
+  return prepareFuzzy(candidates, query, normalized);
+}
+
+function fusedMatches(match: FuzzyMatch): Candidate[] {
+  const scores = reciprocalRankFusion(match.rankings);
+  return match.candidates.filter((candidate, index) => {
+    candidate.score = scores.get(index) ?? 0;
+    return candidate.exactId || candidate.score > 0;
+  });
+}
+
+function sortedMatches(match: FuzzyMatch | Candidate[]): Candidate[] {
+  return (Array.isArray(match) ? match : fusedMatches(match)).sort(compareCandidates);
+}
+
+async function discover(candidates: Candidate[], options: CapabilityMatchOptions): Promise<Candidate[]> {
+  const { embeddingProvider, signal } = options;
+  signal?.throwIfAborted();
+  const match = prepareMatch(candidates, options);
+  if (!Array.isArray(match) && embeddingProvider && !match.candidates.some((candidate) => candidate.exactId)) {
+    // 仅提交可检索元数据，排除补入的组合标识以及仓库收据、凭据要求等字段。
+    const documents = match.candidates.map(({ fields }) => [...new Set(fields.slice(0, -1))].join("\n"));
+    const ranks = await semanticRanks(match.query, documents, embeddingProvider, signal);
+    signal?.throwIfAborted();
+    match.rankings.push(ranks);
+  }
+  return sortedMatches(match);
+}
+
+/** 同步调用只使用词法检索，保留已投影能力记录的原有调用方式。 */
 export function matchCapabilityCandidates(
   inputs: readonly CapabilityMatchCandidate[],
   options: CapabilityMatchOptions = {},
 ): CapabilitySearchResult {
-  return paginateCandidates(matchInputCandidates(inputs, options), options);
+  const match = prepareMatch(projectCandidates(inputs, options.tool), options);
+  return paginateCandidates(sortedMatches(match), options);
 }
 
 /** 一次性完成筛选、去重、匹配与排序并返回全量匹配项，供调用方自行分组/分页。 */
@@ -602,7 +610,25 @@ export function matchAllCapabilityCandidates(
   inputs: readonly CapabilityMatchCandidate[],
   options: CapabilityMatchOptions = {},
 ): CapabilitySearchResult["results"] {
-  return matchInputCandidates(inputs, options).map((candidate) => candidate.item);
+  const match = prepareMatch(projectCandidates(inputs, options.tool), options);
+  return sortedMatches(match).map((candidate) => candidate.item);
+}
+
+/** 适配器聚合须在完整的混合排序结果上执行，不能先在能力层截断。 */
+export async function matchAllCapabilityCandidatesAsync(
+  inputs: readonly CapabilityMatchCandidate[],
+  options: CapabilityMatchOptions = {},
+): Promise<CapabilitySearchResult["results"]> {
+  const matched = await discover(projectCandidates(inputs, options.tool), options);
+  return matched.map((candidate) => candidate.item);
+}
+
+/** 仓库投影与本地发现共用异步混合检索。 */
+export async function matchCapabilityCandidatesAsync(
+  inputs: readonly CapabilityMatchCandidate[],
+  options: CapabilityMatchOptions = {},
+): Promise<CapabilitySearchResult> {
+  return paginateCandidates(await discover(projectCandidates(inputs, options.tool), options), options);
 }
 
 /** 在本地搜索源与抓取能力目录中检索；结果只含白名单字段。 */
@@ -610,5 +636,5 @@ export async function discoverCapabilities(
   input: DiscoverInput = {},
   options: CapabilityMatchOptions = {},
 ): Promise<CapabilitySearchResult> {
-  return finalizeCandidates(collectCandidates(input, options.tool), options);
+  return paginateCandidates(await discover(collectCandidates(input, options.tool), options), options);
 }

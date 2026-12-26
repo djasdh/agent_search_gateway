@@ -525,7 +525,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 
 ### 6.3 能力目录查询工具 `search_capabilities`
 
-`search_capabilities` 是网关 MCP server 暴露的只读工具（`tools/call`），用于查询当前本地搜索源与抓取能力目录，帮助调用方选择 `search` 的 `engines` / `categories` 参数并了解可用的抓取能力。它只读取本地设置、已加载 provider / 扩展注册表、manifest 与能力声明，**不访问上游**：不调用 SearXNG、不创建 MCP 连接、不调用配置的上游 MCP 工具或 `tools/list`、不执行 `runtime.search` 或源预检，也不探测上游可用性。工具声明 `readOnlyHint: true`、`destructiveHint: false`、`idempotentHint: true`、`openWorldHint: false`。
+`search_capabilities` 是网关 MCP server 暴露的只读工具（`tools/call`），用于查询本地搜索、抓取和对象能力。它不调用上游业务、`tools/list` 或源预检。工具声明 `readOnlyHint: true`、`destructiveHint: false`、`idempotentHint: true`；仅在启用了可用的发现向量服务时 `openWorldHint` 为 `true`。
 
 **输入参数：**
 
@@ -541,10 +541,10 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 
 **匹配模式：**
 
-- `fuzzy`（默认）：使用 Fuse.js 做本地模糊匹配；多个词（空白等分隔）要求全部命中（跨字段 AND）。
+- `fuzzy`（默认）：按能力项融合 Fuse.js 拼写近似、BM25 词项匹配与可选的向量语义检索。可以传入业务问句，不必事先知道源名。匹配是候选建议，不会自动安装或调用命中的工具。
 - `exact`：忽略大小写并按 NFKC 归一化后，与字段完整内容相等才命中，不做子串匹配。
 - `regex`：按 `iu` 标志使用正则匹配；模式长度受 `query` 的 256 字符上限约束，单次执行限时 50ms。
-- 空白 `query` 按稳定顺序列出目录条目。匹配是本地文本检索，**不调用也不承诺语义模型/embedding 语义召回**。
+- 空白 `query` 按稳定顺序列出目录条目。基础检索无需模型。仅在显式打开 `embedding.enabled` 与 `embedding.discovery` 后，已启动的宿主才会把模糊查询和能力元数据送到配置的向量服务。可使用[本地 E5 服务](../scripts/local-embedding/README.md)或现有向量服务。不可用时仍可进行文本检索；冷启动的只读仓库查询不初始化服务。
 
 **检索范围：**
 
@@ -577,7 +577,7 @@ MCP `search` 失败作为工具失败交付：`CallToolResult` 的 `isError: tru
 
 | `tool` | 字段 |
 | --- | --- |
-| `object` | `type`、`searchable` 与可选的 `description`、`refSyntax`、`examples`，来源为 V2 对象声明 |
+| `object` | `type`、`searchable` 与可选的 `description`、`aliases`、`refSyntax`、`examples`，来源为 V2 对象声明，别名只用于发现 |
 | `search` | `{ category, requiresQuery, description?, aliases?, examples? }` |
 | `fetch` | `{ name, description?, aliases?, examples? }` |
 

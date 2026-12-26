@@ -579,6 +579,7 @@ export const browserSchema = z
 export const embeddingSchema = z
   .object({
     enabled: z.boolean().default(false),
+    discovery: z.boolean().optional(),
     provider: z.enum(["openai", "ollama"]).default("openai"),
     base_url: z.string().default("http://127.0.0.1:11434/v1"),
     model: z.string().default(""),

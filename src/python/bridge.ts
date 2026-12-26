@@ -20,6 +20,7 @@ import {
 import type { AdapterInstallAck, AdapterRuntime } from "../extensions/runtime.js";
 import { publicCandidate } from "../search/clean.js";
 import type { SearchService, SearchServiceCall } from "../search/service-types.js";
+import type { EmbeddingProvider } from "../search/embedding/provider.js";
 import type { Secrets, Settings } from "../settings/index.js";
 import type { SourceState } from "../sources/state.js";
 import { ErrorCodes } from "../utils/errors.js";
@@ -231,6 +232,7 @@ function toSearchParams(
 }
 
 export interface GatewayPythonServices {
+  semantic?: { provider: EmbeddingProvider | null };
   searchService: Pick<SearchService, "search">;
   fetchService: Pick<FetchService, "fetch" | "resolve">;
   fetchStore: FetchStore;
@@ -284,9 +286,12 @@ export function createGatewayPythonBridge(options: GatewayPythonBridgeOptions) {
     resolve: (ref, params) => services.fetchService.resolve(ref, params),
     discover: async (params, signal) => {
       const { repository, ...local } = params;
+      const embeddingProvider = settings.embedding.discovery ? services.semantic?.provider ?? null : null;
       if (repository === undefined || repository === false) {
         return (
           await searchCapabilityCatalog({
+            embeddingProvider,
+            signal,
             settings,
             secrets,
             logger,
@@ -303,6 +308,7 @@ export function createGatewayPythonBridge(options: GatewayPythonBridgeOptions) {
         adapters.loaded,
         signal,
         warn,
+        embeddingProvider,
       );
     },
     install: (target, signal) => adapters.install(target, signal, warn),

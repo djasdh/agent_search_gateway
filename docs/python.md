@@ -177,7 +177,7 @@ printf 'print("标准输入脚本")\n' | ASG_PYTHON=python3 asg --root "$DEMO/ro
 
 - `tool == "search"` 时，`capability` 包含 `category`、`requiresQuery`，可选 `description`、`aliases`、`examples`。
 - `tool == "fetch"` 时，`capability` 包含 `name`，可选 `description`、`aliases`、`examples`。
-- `tool == "object"` 时，`sourceId` 是对象命名空间，不是搜索引擎 ID。本地目录仅列当前宿主已加载插件声明的对象类型（不扫描未加载/未启用插件）；`web@` / `file@` 引用不依赖对象目录，可直接用 `fetch` 读取。使用 `scope` 传入实际对象引用，而非发现记录。
+- `tool == "object"` 时，`capability` 包含 `type`、`searchable`，可选 `description`、`aliases`、`refSyntax`、`examples`。本地与仓库都可按业务别名查找对象。`sourceId` 是对象命名空间，不是搜索引擎 ID。本地目录仅列当前宿主已加载插件声明的对象类型（不扫描未加载/未启用插件）；`web@` / `file@` 引用不依赖对象目录，可直接用 `fetch` 读取。传给 `scope` 的应为实际对象引用，不能直接传别名或发现记录。
 
 不指定 `page` 时，直接迭代结果对象会保留 `query`、`tool`、`match`、`limit` 与 `repository` 参数按需逐页读取后续页；`break` 会立即停止且不预读下一页，也不会重新请求第 1 页。显式 `page` 的结果只返回该页且只迭代该页，不再请求后续页。不创建搜索 ID 或额外快照；每页重新读取当前目录或仓库有效缓存并应用同一筛选/排序/去重规则。空目录第 1 页返回空列表；页码越界抛出 `AsgError`，`code` 为 `CAPABILITY_PAGE_OUT_OF_RANGE`，消息明确给出请求页码、总页数与总条数。
 

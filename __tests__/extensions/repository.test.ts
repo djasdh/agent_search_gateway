@@ -459,6 +459,18 @@ describe("本地仓库读取、缓存与包文件", () => {
     expect(cacheFilesOf(root)).toHaveLength(2);
   });
 
+  it("静态索引拒绝非法对象别名和未声明的对象参数字段", async () => {
+    const root = tempRoot();
+    for (const extra of [{ aliases: "条目" }, { aliases: [1] }, { aliases: [" "] }, { params: [] }]) {
+      const dir = fs.mkdtempSync(path.join(root, "case-"));
+      createLocalRepo(dir);
+      const entry = validEntry();
+      Object.assign(entry.capabilities[0]!.capability, extra);
+      writeText(path.join(dir, "catalog", "index.json"), JSON.stringify([entry]));
+      await expectCode(readRepository(root, localRepo(dir)), "REPOSITORY_INVALID");
+    }
+  });
+
   it("仓库声明缺失、索引字段非法或能力违反契约均报 REPOSITORY_INVALID", async () => {
     const root = tempRoot();
     const fixture = path.join(root, "repo");

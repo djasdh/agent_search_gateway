@@ -246,6 +246,7 @@ const objectCapabilitySchema = z
   .object({
     type: z.string(),
     searchable: z.boolean(),
+    aliases: z.array(z.string()).optional(),
     description: z.string().optional(),
     refSyntax: z.string().optional(),
     examples: z.array(z.string()).optional(),
@@ -811,7 +812,7 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         match: z
           .enum(["regex", "exact", "fuzzy"])
           .optional()
-          .describe("匹配方式：fuzzy 模糊（默认）、exact 精确、regex 正则"),
+          .describe("匹配方式：fuzzy 模糊（默认，可用业务别名和自然语言，支持可选向量服务）、exact 精确、regex 正则"),
       },
       outputSchema: capabilityOutputSchema,
       annotations: {
@@ -819,12 +820,14 @@ export async function createServer(settings: Settings, secrets: Secrets, logger:
         readOnlyHint: true,
         destructiveHint: false,
         idempotentHint: true,
-        openWorldHint: false,
+        openWorldHint: !!settings.embedding.discovery && !!semantic.provider,
       },
     },
-    async (args) => {
+    async (args, { signal }) => {
       try {
         const { structuredContent, text } = await searchCapabilityCatalog({
+          embeddingProvider: settings.embedding.discovery ? semantic.provider : null,
+          signal: toolSignal(signal),
           settings,
           secrets,
           logger,

@@ -90,8 +90,9 @@ def discover(
         不会自动跨页扩大来源。available 是布尔值；tool="search" 时 capability
         含 category、requiresQuery；tool="fetch" 时 capability 含 name；
         tool="object" 时 capability 含 type、searchable 及可选 description、
-        refSyntax、examples；本地 object 仅列已加载插件声明的类型，web@ / file@
-        引用可直接 fetch。仓库发现失败时抛出 RuntimeError，带稳定错误码时为
+        aliases、refSyntax、examples。对象业务别名只用于发现，不能替代引用或安装 ID。
+        本地 object 仅列已加载插件声明的类型，web@ / file@ 引用可直接 fetch。
+        仓库发现失败时抛出 RuntimeError，带稳定错误码时为
         AsgError（可用 .code 读取，例如 REPOSITORY_NOT_FOUND、
         REPOSITORY_UNAVAILABLE、REPOSITORY_INVALID）。
 

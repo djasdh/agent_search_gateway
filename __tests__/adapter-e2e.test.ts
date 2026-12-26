@@ -63,10 +63,14 @@ def assert_repo_record(ident, record):
     require_ok(record["capability"]["category"] == "general", "repository category", record)
 
 def assert_repo_object(ident):
-    records, record = repo_record(ident, "object")
+    _, record = repo_record(ident, "object")
+    alias = ident["objectAlias"]
+    matches = discover(alias, match="exact", repository="local")
+    require_ok(matches["results"] == [record] and record["capability"]["aliases"] == [alias], "repository object alias", matches)
     require_ok(record["sourceId"] == ident["adapterId"], "repository object sourceId", record)
     require_ok(record["capability"]["type"] == ident["objectType"], "repository object type", record)
     require_ok(record["installed"] is False and record["available"] is False, "repository object flags", record)
+    return matches[0]
 
 def assert_local_absent(ident):
     records = discover(ident["engineId"], tool="search", match="exact", repository=False)
@@ -98,15 +102,22 @@ def local_records(ident):
     rec = find_record(records, {"sourceId": ident["engineId"], "tool": "search"})
     require_ok(rec is not None and rec["available"] is True, "local search visibility", records)
     require_ok("repository" not in rec and "adapterId" not in rec, "local search fields", rec)
+    search_alias = ident["adapterId"] + "-query-alias"
+    require_ok(discover(search_alias, tool="search", match="exact")["results"] == [rec], "local search alias", rec)
     objects = discover(ident["objectType"], tool="object", match="exact")
-    require_ok(find_record(objects, {"sourceId": ident["adapterId"], "tool": "object"}) is not None,
-               "local object visibility", objects)
+    obj = find_record(objects, {"sourceId": ident["adapterId"], "tool": "object"})
+    require_ok(obj is not None, "local object visibility", objects)
+    alias = ident["objectAlias"]
+    require_ok(discover(alias, tool="object", match="exact")["results"] == [obj] and obj["capability"]["aliases"] == [alias],
+               "local object alias", obj)
     return rec
 
 def installed_repo_record(ident):
     records, record = repo_record(ident, "search")
     require_ok(record["installed"] is True and record["loaded"] is True and record["available"] is True,
                "installed repository flags", record)
+    objects = discover(ident["objectAlias"], tool="object", match="exact", repository="local")
+    require_ok(len(objects) == 1 and objects[0]["available"] is True, "installed repository object alias", objects)
     return record
 
 def search_object(ident, engine_record, query):
@@ -182,6 +193,7 @@ function identityLiteral(ws: AdapterE2eWorkspace, kind: AdapterKind): string {
     marker: pkg.marker,
     engineId: pkg.engineId,
     objectType: pkg.objectType,
+    objectAlias: `${kind}手记`,
   })}`;
 }
 
@@ -193,9 +205,9 @@ function alphaWorkflowBody(ws: AdapterE2eWorkspace, fileName: string): string {
   return `${identityLiteral(ws, "alpha")}
 _, alpha_rec = repo_record(ALPHA_ID, "search")
 assert_repo_record(ALPHA_ID, alpha_rec)
-assert_repo_object(ALPHA_ID)
+alpha_obj = assert_repo_object(ALPHA_ID)
 assert_local_absent(ALPHA_ID)
-install_new(ALPHA_ID, alpha_rec)
+install_new(ALPHA_ID, alpha_obj)
 assert_reused(install("local:alpha-e2e"), ALPHA_ID, False)
 local_records(ALPHA_ID)
 installed_repo_record(ALPHA_ID)
@@ -400,6 +412,18 @@ describe("Adapter V1 离线端到端 HTTP MCP", () => {
       });
       expect(alphaCaps.isError).not.toBe(true);
       expect(JSON.stringify(alphaCaps.structuredContent)).toContain(ws.packages.alpha.engineId);
+
+      const byAlias = await host.client.callTool({
+        name: "search_capabilities",
+        arguments: { query: "alpha手记", tool: "object", match: "exact" },
+      });
+      expect(byAlias.structuredContent).toMatchObject({
+        total: 1,
+        results: [{
+          sourceId: ws.packages.alpha.id,
+          capability: { type: ws.packages.alpha.objectType, aliases: ["alpha手记"] },
+        }],
+      });
 
       const second = await host.callPython(script(crossAlphaBody(ws), betaWorkflowBody(ws)));
       expect(second.isError, second.text).toBe(false);

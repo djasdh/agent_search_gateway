@@ -482,8 +482,9 @@ manifest 可声明 `objects`；非空时入口导出 `resolve`（不要求 `prov
   "objects": [
     {
       "type": "example.item",
-      "description": "示例业务对象",
-      "ref_syntax": "example-plugin@item=123",
+      "description": "读取商品详情。id 是商品编号，取自商品搜索结果 ref 中 item= 后的值。",
+      "aliases": ["商品详情", "产品信息"],
+      "ref_syntax": "example-plugin@item={id}",
       "examples": ["example-plugin@item=123"],
       "schema": {
         "type": "object",
@@ -505,6 +506,7 @@ export async function resolve(address, { version, signal }, ctx) {
 ```
 
 - `type`、`schema` 必填，`type` 插件内唯一；`schema` 仅作发现元数据，不走 `config_schema` 校验，数组类型须声明 `items`，当前不用于 Catalog/CLI 展示。
+- `aliases` 可选，填写用户查找该对象时常用的业务称呼，每项为非空白字符串。用 `description` 交代参数的含义和来源、`ref_syntax` 给出模板、`examples` 展示完整引用。
 - 网关保留 `web` / `file` 对象命名空间，声明 `objects` 的 `manifest.id` 不能是 `web` / `file`。
 - 返回 `{ type, data, version? }`；请求了 `version` 时返回版本必须一致，否则 `OBJECT_VERSION_MISMATCH`。失败不转交 URL 抓取或其它插件，网关不猜测地址类型。
 - `fetch.timeout_ms` 是 `fetch` / `web@` / 第三方对象读取共用的整次总期限；第三方对象宿主总期限到期返回 `OBJECT_TIMEOUT`，`web@` 超时沿用 `FETCH_TIMEOUT`。只有真正调用方 `signal` 取消才返回 `OBJECT_ABORTED`；插件内部超时/中止/抛错仍按原契约透传非空 `code` 或返回 `OBJECT_RESOLVE_FAILED`，不会伪装成宿主超时或调用方取消。
@@ -512,12 +514,13 @@ export async function resolve(address, { version, signal }, ctx) {
 
 ### 5.2 本地能力目录（`search_capabilities`）
 
-网关 MCP 还暴露只读工具 `search_capabilities`，用于本地查询搜索源与抓取能力目录，帮助选择 `search` 的 `engines` / `categories` 并了解可用的抓取能力：
+网关 MCP 还暴露只读工具 `search_capabilities`，用于查询本地搜索源、抓取与对象能力目录：
 
-- 参数：`query` 可选（省略或空白时列出全部；所有匹配模式统一最多 256 字符）；`match` 可选 `fuzzy`（默认，Fuse.js 多词 AND）/ `exact`（忽略大小写 NFKC 完整字段）/ `regex`（`iu`，限时 50ms）；`tool` 可选 `search` / `fetch`（省略时两类都返回）；`limit` 为 1–50 的整数，默认 10。
-- 返回：`structuredContent` 含 `total`（截断前匹配总数）与 `results`，同时有单个精简 `text` 摘要块（不回显 `query` 原文，超出文本预算时提示查看 `structuredContent`）。
+- 参数：`query` 可选（省略或空白时列出全部；所有匹配模式统一最多 256 字符）；`match` 可选 `fuzzy`（默认）/ `exact` / `regex`；`tool` 可选 `search` / `fetch` / `object`（省略时检索全部）；`limit` 为 1–50 的整数，默认 10。
+- `object` 的 `capability` 为 `{ type, searchable, description?, aliases?, refSyntax?, examples? }`。业务别名只用于发现，读取对象仍须使用实际引用。
+- 返回：按 `limit` 和 `page`（默认 1）分页，`structuredContent` 含 `page`、`page_size`、`total`（分页前匹配总数）、`total_pages` 与 `results`，同时有单个精简 `text` 摘要块（不回显 `query` 原文，超出文本预算时提示查看 `structuredContent`）。
 - 结果项字段：`{ tool, sourceId, displayName, description?, available, capability }`。`search` 的 `capability` 为 `{ category, requiresQuery, description?, aliases?, examples? }`（`sourceId` 可直接填入 `search` 的 `engines` 数组，`category` 可直接填入 `categories` 数组）；`fetch` 的 `capability` 为 `{ name, description?, aliases?, examples? }`。能力未提供 `description` 时回退到类别说明；公开展示/说明文本每项或单条示例最多 500 字，`examples` 最多 10 条；仅输出公开元数据，敏感文本、能力 `aliases` 与 fetch `capability.name` 会脱敏但不覆盖 `sourceId`、搜索 `category` 及搜索源路由 `aliases` 等标识/路由字段。
-- 匹配范围：`search` 匹配源名、源 ID、别名、类别与类别别名/说明、源说明、能力说明、能力别名与示例；`fetch` 匹配 provider ID、展示名、别名、说明与能力对象的 `name` / `description` / `aliases` / `examples`。默认 `fuzzy` 使用 Fuse.js，多词要求全部命中；`exact` 忽略大小写并按 NFKC 归一化后匹配完整字段；`regex` 使用 `iu` 标志且单次限时 50ms；`query` 在所有模式下统一最长 256 字符。**不访问上游**，不调用 SearXNG / MCP / 搜索 runtime，不执行源预检；本地匹配**不依赖或承诺语义模型**。
+- 匹配范围：`search` 匹配源名、源 ID、别名、类别与类别别名/说明、源说明、能力说明、能力别名与示例；`fetch` 匹配 provider ID、展示名、别名、说明与能力对象的 `name` / `description` / `aliases` / `examples`；`object` 匹配插件 ID、展示名、说明与对象类型、说明、业务别名、引用模板和示例。匹配规则见 `docs/gateway-protocol.md` 6.3。
 - 让 search 插件可被发现：填好 `manifest.search_engines[].description`、入口 `displayName` / `description` / `aliases`、`capabilities` 返回项的 `description` / `aliases` / `examples`（能力 `aliases` 仅用于本地发现，不参与类别路由）。让 fetch 插件可被发现：填好入口 `description` / `aliases` 与可选的 `capabilities: { name, description?, aliases?, examples? }[]`（可省略；`channels[].capabilities` 仍为字符串数组）。
 - 抓取目录包含本地 `builtin:web`（能力名 `html` / `text` / `pdf` / `binary`）、已启用原生商业抓取源 `native:tavily` / `native:firecrawl` 与已加载平台插件；禁用原生源隐藏，缺凭据或配额耗尽/冷却中的源暂不可用（`available: false`）。抓取来源的 `sourceId` 可传给 `fetch` 的 `source`。
 - **与 MCP 标准 `tools/list` 区分**：`tools/list` 是 MCP 客户端发现网关工具 schema 的协议方法；`search_capabilities` 是通过 `tools/call` 调用的网关只读能力目录工具，不自动调用或枚举上游 MCP 的 `tools/list`。

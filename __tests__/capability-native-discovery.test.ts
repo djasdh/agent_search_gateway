@@ -50,6 +50,28 @@ type CapabilityRow = {
 };
 
 describe("本地能力发现：原生商业源与共享状态可用性", () => {
+  it("对象别名在本地检索前脱敏并清洗控制字符，不调用 resolve", async () => {
+    const secrets = defaultSecrets();
+    const secret = "private-alias-secret";
+    secrets.extensions = { notes: { cookie: secret } };
+    const plugin: ObjectPlugin = {
+      pluginId: "notes",
+      objects: [{ type: "note", schema: {}, aliases: ["手写\t记录", secret], ref_syntax: "notes@note=<id>" }],
+      resolve: vi.fn(),
+    };
+    const lookup = (query: string) => searchCapabilityCatalog({
+      settings: defaultSettings(), secrets, logger, query, match: "exact", tool: "object",
+      objectPlugins: new Map([[plugin.pluginId, plugin]]),
+    });
+    const found = await lookup("手写 记录");
+    expect(found.structuredContent.results[0]).toMatchObject({
+      capability: { type: "note", aliases: ["手写 记录", "[REDACTED]"] },
+    });
+    expect((await lookup(secret)).structuredContent.total).toBe(0);
+    expect(found.text).toContain("notes@note=<id>");
+    expect(plugin.resolve).not.toHaveBeenCalled();
+  });
+
   it("隐藏禁用的原生商业搜索/抓取源，保留 builtin:web、插件、对象与旧非商业元数据", async () => {
     const settings = defaultSettings();
     const secrets = defaultSecrets();
@@ -215,6 +237,33 @@ describe("本地能力发现：原生商业源与共享状态可用性", () => {
     expect(rows.some((row) => row.sourceId === "gateway.search:firecrawl")).toBe(false);
     expect(rows.some((row) => row.sourceId === "gateway.search:zhihu")).toBe(false);
     expect(rows.some((row) => row.sourceId === "gateway.upstream:deepseek")).toBe(false);
+  });
+
+  it("Python discover 只在显式启用时使用共享向量服务，精确请求保持本地", async () => {
+    const settings = defaultSettings();
+    settings.embedding.enabled = true;
+    const embed = vi.fn(async (texts: string[]) => ({
+      ok: true as const, dim: 2, vectors: texts.map(() => new Float32Array([1, 0])),
+    }));
+    const plugin: ObjectPlugin = {
+      pluginId: "photos", objects: [{ type: "album", schema: {}, description: "相册" }], resolve: vi.fn(),
+    };
+    const bridge = createGatewayPythonBridge({
+      settings, secrets: defaultSecrets(), logger, cwd: process.cwd(),
+      services: {
+        semantic: { provider: { name: "fake", model: "mock", embed, probe: vi.fn(), dim: vi.fn() } },
+        searchService: { search: vi.fn() }, fetchService: { fetch: vi.fn(), resolve: vi.fn() },
+        fetchStore: {} as never, extensions: { registry: { list: () => [] }, objects: new Map([[plugin.pluginId, plugin]]), adapters: {} as never },
+      },
+    });
+    const lookup = (query: string) => bridge("discover", { query, tool: "object" }, new AbortController().signal);
+    expect(await lookup("影集")).toMatchObject({ total: 0, results: [] });
+    settings.embedding.discovery = true;
+    expect(await lookup("photos:album")).toMatchObject({ total: 1, results: [{ sourceId: "photos" }] });
+    expect(embed).not.toHaveBeenCalled();
+    expect(await lookup("影集")).toMatchObject({ total: 1, results: [{ sourceId: "photos" }] });
+    expect(embed).toHaveBeenCalledTimes(2);
+    expect(plugin.resolve).not.toHaveBeenCalled();
   });
 
   it("Python 桥接的本地 discover 复用注入的 SourceState 与原生抓取目录", async () => {

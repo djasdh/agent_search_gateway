@@ -306,7 +306,8 @@ function fetchCapabilityLabel(capability: Extract<CapabilityResultItem, { tool: 
 function objectCapabilityLabel(capability: Extract<CapabilityResultItem, { tool: "object" }>["capability"]): string {
   const type = compactText(capability.type, MAX_NAME_CHARS) || "未命名类型";
   const searchable = capability.searchable ? "是" : "否";
-  return `类型 ${type}｜可搜索 ${searchable}`;
+  const syntax = compactText(capability.refSyntax, MAX_FIELD_CHARS);
+  return `类型 ${type}｜可搜索 ${searchable}` + (syntax ? `｜引用 ${syntax}` : "");
 }
 
 function searchCapabilityLabel(capability: Extract<CapabilityResultItem, { tool: "search" }>["capability"]): string {
@@ -346,13 +347,13 @@ function selectTextLines(results: readonly CapabilityResultItem[], headerChars: 
   return lines;
 }
 
-/** 渲染精简安全文本：只展示工具、源 ID、能力/类别、可用性与用途。 */
 function finiteCount(value: unknown, fallback: number, minimum = 0): number {
   return typeof value === "number" && Number.isFinite(value)
     ? Math.max(minimum, Math.trunc(value))
     : fallback;
 }
 
+/** 渲染精简安全文本：包括可读对象的引用语法，避免调用方猜测地址。 */
 function renderCapabilityText(payload: CapabilitySearchResult): string {
   const results = payload.results;
   const total = finiteCount(payload.total, results.length);
@@ -394,6 +395,9 @@ function sanitizeObjectDefinition(
     ...item,
     ...(item.description !== undefined
       ? { description: sanitizePublicText(item.description, secretValues) }
+      : {}),
+    ...(item.aliases !== undefined
+      ? { aliases: sanitizeTextList(item.aliases, secretValues) }
       : {}),
     ...(item.ref_syntax !== undefined
       ? { ref_syntax: sanitizePublicText(item.ref_syntax, secretValues) }
