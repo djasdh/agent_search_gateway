@@ -1,5 +1,20 @@
 # 更新日志
 
+## 0.7.0-rc.3 — 2026-12-26
+
+**第三个候选版。** 现在可以直接用业务问句查找适配器能力。例如，`discover("查找学术论文", repository=True)` 会在已启用的仓库中查找候选，无需事先知道适配器名。
+
+### 能力发现
+
+- MCP `search_capabilities` 和 Python `discover` 的默认模糊检索融合 Fuse.js 与 BM25，中文按相邻双字、英文按词匹配。先对候选排序和去重，再分页；仓库按适配器聚合时也使用完整的排序结果。
+- 对象可通过 `objects[].aliases` 声明业务别名，供本地和仓库检索。发现记录可同时返回别名、说明、引用模板和示例。读取对象仍使用原有 `ref`，安装仍使用适配器 ID 或仓库记录。
+- 单类别搜索源可通过 `search_engines[].discovery` 补充能力说明与别名。这些字段只用于发现和展示，不改变选源或类别路由。详见[扩展契约](https://github.com/djasdh/agent_search_gateway/blob/v0.7.0-rc.3/docs/extension-v2-contract.md)。
+
+### 升级与配置
+
+- 通过安装脚本指定 `--version 0.7.0-rc.3`。默认使用本地文本检索，无需下载模型；旧版适配器和仓库索引可省略新增字段。
+- 如需语义检索，在 `gateway.yaml` 中同时开启 `embedding.enabled` 和 `embedding.discovery`。模糊查询和能力说明会发往配置的向量服务；服务不可用时回退到文本检索。`exact` 和 `regex` 不请求向量服务。可按[本地 CPU 部署指南](https://github.com/djasdh/agent_search_gateway/blob/v0.7.0-rc.3/scripts/local-embedding/README.md)运行独立的 E5 服务。
+
 ## 0.7.0-rc.2 — 2026-12-22
 
 **第二个候选版。** 搜索、发现与抓取补齐分页、续读和字段控制，并统一 Python 与 MCP 的参数和结果契约。
